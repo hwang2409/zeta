@@ -66,8 +66,11 @@ class SubscriptionLimit:
 def classify_subscription_limit(
     provider: str, account: AccountId, failure: object
 ) -> SubscriptionLimit | None:
-    """Accept only the verified Codex and Anthropic exhaustion shapes."""
+    """Accept only the verified Codex, Anthropic, and OpenAI-endpoint exhaustion shapes."""
 
+    if provider == "openai":
+        # the endpoint adapter never reads error bodies: classify on status and code only
+        return _openai_credits(account, failure)
     error = _error_object(failure)
     if error is None:
         return None
@@ -199,6 +202,21 @@ def _extra_usage_400(
         probe_at=probe if reset is None else min(probe, reset),
         extra_usage=True,
     )
+
+
+# fixed text: an endpoint's own error text never reaches clients or hold text
+OPENAI_CREDITS_DETAIL = "insufficient credits on the endpoint; add credits there or choose another account with /accounts"
+
+
+def _openai_credits(account: AccountId, failure: object) -> SubscriptionLimit | None:
+    """An OpenAI-compatible 402: credits can come back at any time, so no reset is known."""
+    from ..providers.rate_limit_hold import RATE_LIMIT_PROBE_SECONDS
+
+    if getattr(failure, "status_code", None) != 402 and getattr(failure, "code", None) != "insufficient_credits":
+        return None
+    probe = datetime.now(UTC) + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS)
+    minutes = max(1, int(RATE_LIMIT_PROBE_SECONDS // 60))
+    return SubscriptionLimit(account, None, minutes, detail=OPENAI_CREDITS_DETAIL, probe_at=probe)
 
 
 # the provider's hint goes to clients and hold text: one printable line, bounded

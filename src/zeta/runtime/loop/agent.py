@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
+from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
@@ -1262,7 +1263,7 @@ class AgentLoop(
             if provider_started and has_active_delivery:
                 await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                 wake_acknowledged = True
-            if completion_succeeded and isinstance(attempt_credentials, AccountCredentials):
+            if completion_succeeded and isinstance(attempt_credentials, (AccountCredentials, StaticCredentials)):
                 self._account_succeeded(attempt_credentials.account)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()

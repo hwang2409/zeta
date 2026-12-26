@@ -482,7 +482,6 @@ async def test_cancel_stream_drains_response_and_retired_backend_refuses_new_wor
 @pytest.mark.parametrize(("status", "code", "message"), [
     (401, "auth_error", ("account openai:work is unavailable; sign in again or run "
      "'zeta login openai --account work --paste --replace'")),
-    (402, "insufficient_credits", "OpenAI-compatible endpoint has insufficient credits"),
 ])
 async def test_serve_openai_http_error_is_safe(tmp_path, monkeypatch, status, code, message):
     from zeta.accounts.login import import_openai_key

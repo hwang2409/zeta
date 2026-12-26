@@ -912,8 +912,8 @@ class SessionAccountContext:
 
     def rate_limit_account(self, credentials: object) -> AccountId | None:
         """The account a rate limit on ``credentials`` can hold for the notification gate, or None:
-        the active pin, never in api-key mode."""
-        account = credentials.account if isinstance(credentials, AccountCredentials) else None
+        the active pin (an OpenAI endpoint's pin is per profile), never in api-key mode."""
+        account = credentials.account if isinstance(credentials, (AccountCredentials, StaticCredentials)) else None
         if account is None or api_key_mode(account.provider) or self._active_pin_key is None:
             return None
         return account if self._pins.get(self._active_pin_key) == account else None
@@ -947,14 +947,20 @@ class SessionAccountContext:
 
     def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
         provider = self.active_provider
-        if provider not in {"anthropic", "codex"} or api_key_mode(provider):
+        if provider not in {"anthropic", "codex", "openai"} or api_key_mode(provider):
             return None
-        try:
-            account = self.resolve(provider)
-        except AccountError:
-            # A forced resume runs another provider until its first success; a stale
-            # pin of the stored provider must not replace that provider's own error.
-            return None
+        if provider == "openai":
+            # the active endpoint's pin; a keyless endpoint has no pin and so no active provider
+            account = self._pins.get(self._active_pin_key or "")
+            if account is None:
+                return None
+        else:
+            try:
+                account = self.resolve(provider)
+            except AccountError:
+                # A forced resume runs another provider until its first success; a stale
+                # pin of the stored provider must not replace that provider's own error.
+                return None
         limit = classify_subscription_limit(provider, account, failure)
         if limit is None:
             return None
@@ -965,5 +971,6 @@ class SessionAccountContext:
         if limit.extra_usage:
             self.store.extra_usage_rejections.reject(self.store, account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
-        alternatives = recovery_alternatives(account, self.store.list_display(), now)
+        # an endpoint names at most one account: never suggest moving a key to another endpoint
+        alternatives = () if provider == "openai" else recovery_alternatives(account, self.store.list_display(), now)
         return limit.recovery_event(frozen=self._frozen, alternatives=alternatives)

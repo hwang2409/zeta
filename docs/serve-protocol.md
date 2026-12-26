@@ -3471,7 +3471,9 @@ once to its profile model on the other provider and continues there; `status`
 stays `held` and `to_model` is its model from then on. `not_switched` reasons are
 `target_account_held`, `no_target_account`, `no_fallback_model`,
 `already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`);
+`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
+moves account or switches provider: its hold reports `not_switched` with reason
+`pinned`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -4943,7 +4945,10 @@ extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
 provider; checking again at <local time>; switch account or log in to resume
-(<provider hint>)`. `reset_known` is additive. A re-login or a user
+(<provider hint>)`. An OpenAI-compatible endpoint account that answers HTTP 402
+(insufficient credits) is the same no-reset limit: `reset_known` is false, the
+next check is after five minutes, and `detail` is fixed Zeta text, never the
+endpoint's own text. `reset_known` is additive. A re-login or a user
 account switch wakes the hold at once and probes again. The runtime never
 switches accounts by itself: an `account_limit` event with the recovery
 suggestion follows the `retry` event, and only the client or user acts on it.
@@ -4956,7 +4961,8 @@ account that is not held, or after a request on that account succeeds. A
 `status: "dropped"`, `reason: "failed"`; send it again with `send`.
 
 Before its first output, a notification turn on a signed-in account (not
-API-key mode) also does not hold on an ordinary rate limit (`limit: "rate"`
+API-key mode; an OpenAI-compatible endpoint account counts, a keyless endpoint
+has no account) also does not hold on an ordinary rate limit (`limit: "rate"`
 longer than the retry budget). It ends with `error` carrying the provider's
 code and the message `<account> is rate-limited; retry after <local time>`,
 with no `account_limit` event, and its notifications stay pending. They run
@@ -5402,7 +5408,7 @@ error code and message. Provider status and origin remain internal.
   {"profile":"openrouter","context_window":32768,"warning":null,
    "input_modalities":["text","image"],"tools":true,
    "supported_parameters":["tools"],"max_completion_tokens":4096,
-   "input_price":"0.000002","output_price":"0"}
+   "input_price":"0.000002","output_price":"0","stream_usage":true}
   ```
   Prices are provider strings per token, not numbers or billing estimates;
   unavailable prices and completion limits are `null`. Unknown context reports
@@ -5473,7 +5479,10 @@ error code and message. Provider status and origin remain internal.
   absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
   `action` (`switch`, `accounts`, or `none`), an optional single
   `alternative`, and `detail` (string) only when the provider gave a recovery
-  hint: its own text on one printable line, at most 300 characters. When
+  hint: its own text on one printable line, at most 300 characters. For an
+  OpenAI-compatible endpoint account (HTTP 402, insufficient credits) `detail`
+  is fixed Zeta text, `action` is `accounts` (or `none` in a child), and there is
+  never an `alternative`: an endpoint names at most one account. When
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
@@ -5914,7 +5923,10 @@ and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
 ordinary terminal `error` with code `session_tree_budget_exhausted` and message
 `session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. No budget event or error snapshot carries
+snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+no token usage ends with the terminal `error` code
+`session_tree_budget_usage_missing` and message
+`endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
 provider, account, prompt, or retry data.
 
 A restart retains limits and charges, retiring stale in-flight markers without

@@ -113,7 +113,8 @@ class ChildFailover:
         from_model = str(getattr(self._child.backend, "model", "") or "unknown")
         pins = self._child.account_context.snapshot() if self._child.account_context is not None else {}
         from_account = hold.get("account") or (str(pins[held]) if held in pins else None)
-        if status is not None and status["usable_alternatives"] > 0:
+        # an endpoint names at most one account, and its key must never reach another host
+        if held != "openai" and status is not None and status["usable_alternatives"] > 0:
             # same model, another account of the held provider; a refused move falls through
             moved = await self._commit(from_model, from_model, from_account, move=True)
             if isinstance(moved, SwitchOutcome):
@@ -131,6 +132,8 @@ class ChildFailover:
 
     def _refusal(self, held: str | None, status: AccountStatus | None) -> str | _Refusal:
         """The target model, or why this hold does not switch; reads memory only."""
+        if held == "openai":
+            return _Refusal("pinned", f"OpenAI endpoint accounts never move or switch provider; {_WAITS}")
         recorded = (self._store.agent_lifecycle() or {}).get("provider_switch")
         if self._switched or isinstance(recorded, dict) and recorded.get("state") != "pinned":
             return _Refusal("already_switched", f"this child already switched provider once; {_WAITS}")
