@@ -263,6 +263,105 @@ async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
         store.close()
 
 
+def _long_tool_session(store: ConversationStore) -> None:
+    # More rows than the store's recent window, so covered rows live only on disk.
+    store.append_message(text(MessageRole.USER, "request"))
+    for index in range(60):
+        for message in tool_pair(
+            "read", f"read-{index}", f"output {index}\n" * 400, arguments={"path": f"file-{index}.md"}
+        ):
+            store.append_message(message)
+    store.append_message(text(MessageRole.USER, "latest"))
+
+
+@pytest.mark.asyncio
+async def test_forced_eviction_does_not_reread_current_receipt_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.store._rows import ResidentRows
+
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        first = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        assert first.compacted
+        receipts = {
+            item["seq"]
+            for item in marker_view(store, ContextAssembler._active_markers(branch_entries(store))[0])
+            if item["message"].get("metadata", {}).get("eviction_receipt") == "tool_result"
+        }
+        assert len(receipts) > 30
+        read: list[int] = []
+        decode = ResidentRows._decode
+
+        def counted(self: ResidentRows, fd: int, ref: Any) -> ConversationEntry:
+            read.append(ref.seq)
+            return decode(self, fd, ref)
+
+        monkeypatch.setattr(ResidentRows, "_decode", counted)
+        for message in tool_pair("read", "read-new", "new output\n" * 400, arguments={"path": "new.md"}):
+            store.append_message(message)
+        store.append_message(text(MessageRole.USER, "newest"))
+        second = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+
+        assert second.compacted
+        # A current receipt is rebuilt from nothing: its source row stays on disk.
+        assert not receipts & set(read), sorted(receipts & set(read))
+        assert len(read) < len(store.branch_refs()) // 2, (len(read), len(store.branch_refs()))
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_forced_eviction_plan_equals_a_plan_from_every_branch_row(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        for message in tool_pair("read", "read-new", "new output\n" * 400, arguments={"path": "new.md"}):
+            store.append_message(message)
+        store.append_message(text(MessageRole.USER, "newest"))
+        owner = assembler._preparation_owner
+        branch, preparation = await owner.prepare_and_take(
+            force=True, reserved_estimator_tokens=0, system_append=""
+        )
+        every_row = {
+            entry.seq: Message.from_dict(entry.data["message"])
+            for entry in branch_entries(store)
+            if entry.type == "message"
+        }
+        plan_args = {
+            "operation": None,
+            "accept": lambda plan: False,
+            "branch": branch,
+            "branch_id": branch[-1].id,
+            "items": preparation.items,
+            "active_source_seqs": preparation.active_source_seqs,
+            "pinned_source_seqs": preparation.pinned_source_seqs,
+            "latest_user": preparation.latest_user,
+            "system_messages": preparation.system_messages,
+            "bypass_hysteresis": True,
+            "target_ratio": eviction_module.TARGET_RATIO,
+            "assembly_budget": owner.budget(0),
+            "reserved_estimator_tokens": 0,
+        }
+        rows_read = await assembler.plan_and_commit_eviction(sources=preparation.sources, **plan_args)
+        every = await assembler.plan_and_commit_eviction(sources=SourceMessages.of(every_row), **plan_args)
+
+        assert rows_read is not None and every is not None
+        assert rows_read.outcome == every.outcome == "rejected"
+        assert rows_read.view == every.view
+        assert rows_read.fact_floor == every.fact_floor
+        assert rows_read.pinned_message == every.pinned_message
+        assert rows_read.replaces == every.replaces
+        assert rows_read.context.messages == every.context.messages
+        assert (rows_read.source_start, rows_read.source_end) == (every.source_start, every.source_end)
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)

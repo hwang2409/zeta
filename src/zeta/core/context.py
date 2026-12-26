@@ -10,7 +10,6 @@ from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.runs import compaction_operation, take_preparation
 from .context_parts.markers import ContextMarkerMixin
-from .context_parts.eviction_sources import EvictionSources
 from .context_parts.preparation import ContextPreparation
 from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
 from .context_parts.types import (
@@ -47,6 +46,7 @@ from ..context_eviction import (
     valid_eviction_view,
 )
 from ..context_eviction import _fact_floor
+from ..context_eviction.source_messages import SourceMessages
 from ..context_eviction.notification_lanes import (
     PendingQuestionSnapshot, RawNotificationSource,
     is_notification_receipt, notification_lane_candidate, parse_bundle,
@@ -737,7 +737,7 @@ class ContextAssembler(ContextMarkerMixin):
         pinned_source_seqs: Mapping[str, int | None],
         force: bool,
         assembly_budget: int,
-        sources: EvictionSources,
+        sources: SourceMessages,
         system_append: str = "",
         system_prompt: Message | None = None,
     ) -> _AssemblyPreparation:
@@ -932,7 +932,7 @@ class ContextAssembler(ContextMarkerMixin):
         items: Sequence[_ContextItem],
         active_source_seqs: frozenset[int],
         pinned_source_seqs: Mapping[str, int | None],
-        sources: EvictionSources,
+        sources: SourceMessages,
         latest_user: int | None,
         system_messages: Sequence[Message],
         bypass_hysteresis: bool,

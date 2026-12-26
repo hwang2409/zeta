@@ -31,6 +31,11 @@ class SourceMessages(Mapping[int, Message]):
         """The messages of ``seqs``, in one read where rows are not loaded."""
         return {seq: self[seq] for seq in seqs}
 
+    def without(self, seqs: Iterable[int]) -> SourceMessages:
+        """These sources without ``seqs``."""
+        dropped = set(seqs)
+        return _MappedSources({seq: self[seq] for seq in self if seq not in dropped})
+
     @abstractmethod
     def calls(self, ids: Iterable[str]) -> dict[str, ToolCall]:
         """The source call of each id, from the last source message holding it."""
