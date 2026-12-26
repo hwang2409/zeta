@@ -51,7 +51,7 @@ from .capacity import (
     CapacitySnapshot,
     CapacityTimer,
 )
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, STARTUP_PROGRESS
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, STARTUP_PROGRESS, StartupProgress
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 log = logging.getLogger(__name__)
@@ -249,7 +249,7 @@ def _connect(path: Path, **options: Any) -> sqlite3.Connection:
     return connection
 
 
-def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns, progress: _StartupProgress | None = None) -> None:
+def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns, progress: StartupProgress | None = None) -> None:
     """Create or migrate the database to ``SCHEMA_VERSION``; the receiver's writer thread calls it before serving."""
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(descriptor); os.chmod(path, 0o600)
@@ -473,42 +473,6 @@ def _probe_layout(path: Path) -> tuple[int, int, int] | None:
         return None
     finally:
         conn.close()
-
-
-PROGRESS_TOUCH_SECONDS = 1.0
-PROGRESS_VM_STEPS = 10_000
-
-
-class _StartupProgress:
-    """Show the launching supervisor that the writer's startup still moves (autostart.STARTUP_STALL_SECONDS).
-
-    The writer touches ``telemetry/receiver-startup`` at most once per ``PROGRESS_TOUCH_SECONDS``: at
-    each startup step, and from a SQLite progress handler, so one long migration statement counts as
-    progress while a deadlocked writer thread touches nothing. Removed when startup ends.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._next = 0.0
-
-    def touch(self) -> int:
-        now = time.monotonic()
-        if now >= self._next:
-            self._next = now + PROGRESS_TOUCH_SECONDS
-            try:
-                descriptor = os.open(self._path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-                try: os.utime(descriptor)
-                finally: os.close(descriptor)
-            except OSError:  # the supervisor then sees no progress and, after its window, ends this start
-                pass
-        return 0  # SQLite continues the statement
-
-    def watch(self, connection: sqlite3.Connection) -> None:
-        connection.set_progress_handler(self.touch, PROGRESS_VM_STEPS)
-
-    def close(self) -> None:
-        try: self._path.unlink(missing_ok=True)
-        except OSError: pass
 
 
 class Writer:
@@ -848,7 +812,7 @@ class Writer:
             },
         }
 
-    def _catch_up(self, progress: _StartupProgress) -> None:
+    def _catch_up(self, progress: StartupProgress) -> None:
         try:
             self._control(control.Request("sweep"))
         except control.ControlRefused:
@@ -877,7 +841,7 @@ class Writer:
 
     def _run_writer(self) -> None:
         self._volume.bind_writer_thread()
-        progress = _StartupProgress(self._path.parent / STARTUP_PROGRESS)
+        progress = StartupProgress(self._path.parent / STARTUP_PROGRESS)
         progress.touch()
         try:
             pre_layout = _probe_layout(self._path)

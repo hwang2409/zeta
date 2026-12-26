@@ -29,7 +29,7 @@ from tests.telemetry.test_serve_propagation import (  # noqa: F401 - traced is a
 )
 from zeta.telemetry import OTLP_URL, ReceiverState, Telemetry
 from zeta.telemetry.health import live_view
-from zeta.telemetry.receiver import autostart, process, store
+from zeta.telemetry.receiver import autostart, paths, process
 from zeta.telemetry.receiver.process import receiver_ready
 from zeta.telemetry.spool import CAPTURE_PROTOCOL
 
@@ -259,8 +259,8 @@ def test_one_long_startup_statement_moves_the_progress_mark(tmp_path: Path, monk
     marker.touch()
     os.utime(marker, ns=(0, 0))
     # test-contract: seam every handler call may touch, so one fast statement shows it
-    monkeypatch.setattr(store, "PROGRESS_TOUCH_SECONDS", 0.0)
-    progress = store._StartupProgress(marker)
+    monkeypatch.setattr(paths, "PROGRESS_TOUCH_SECONDS", 0.0)
+    progress = paths.StartupProgress(marker)
     connection = sqlite3.connect(":memory:")
     try:
         progress.watch(connection)

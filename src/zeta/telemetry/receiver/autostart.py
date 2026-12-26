@@ -42,7 +42,7 @@ from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
 from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process
-from .paths import STARTUP_PROGRESS
+from .paths import STARTUP_PROGRESS, startup_progress_mark
 from .process import MISMATCH, _home_id, open_receiver_lock
 
 POLL_SECONDS = 10.0
@@ -235,7 +235,7 @@ class ReceiverSupervisor:
         launched = progressed = time.monotonic()
         deadline = launched + STARTUP_SECONDS
         marker = self._home / "telemetry" / STARTUP_PROGRESS
-        mark = _progress_mark(marker)
+        mark = startup_progress_mark(marker)
         while not self._stopped.is_set():
             if _health() is not None:  # this home's receiver, or another home's that the next check reports
                 return True
@@ -244,7 +244,7 @@ class ReceiverSupervisor:
                 # A launch that lost the lock exits at once; watch until the deadline, the winner may still be starting.
                 if now >= deadline:
                     return False
-            elif (seen := _progress_mark(marker)) != mark:
+            elif (seen := startup_progress_mark(marker)) != mark:
                 mark, progressed = seen, now
             elif now - progressed >= STARTUP_STALL_SECONDS:
                 _kill(child)  # a live child that stopped progressing is hung; a slow one keeps touching the mark
@@ -252,14 +252,6 @@ class ReceiverSupervisor:
             self._state = replace(self._state, error=f"for {now - launched:.0f}s, last progress {now - progressed:.0f}s ago")
             self._stopped.wait(STARTUP_POLL_SECONDS)
         return False
-
-
-def _progress_mark(marker: Path) -> int | None:
-    """The mark's mtime; only a change counts as progress, so a missing or foreign file counts from the launch."""
-    try:
-        return os.stat(marker, follow_symlinks=False).st_mtime_ns
-    except OSError:
-        return None
 
 
 def _kill(child: Popen) -> None:
