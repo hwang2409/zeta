@@ -29,9 +29,10 @@ from .context_parts.admission import (
     AdmittedSessionRequest,
     RequestBudgetExceeded,
     SessionRequestAdmission,
-    ollama_model_window_guidance,
+    model_window_guidance,
 )
 from .store import ConversationEntry, ConversationStore
+from .store.eviction_view import stored_eviction_view
 from .store._delivery_fold import staged_notification_ids
 from .store._rows import NotificationEvidence
 from ..context_eviction import (
@@ -163,6 +164,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._request_admission = SessionRequestAdmission(
             estimate=self.estimate_request,
             budget=lambda: self.estimator_token_budget,
+            provider_budget=lambda: self.token_budget,
             begin_attempt=lambda messages, estimate: self.begin_provider_attempt(
                 messages, estimated_tokens=estimate
             ),
@@ -292,13 +294,7 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> AdmittedSessionRequest:
         """Build the one immutable request value allowed to reach the backend."""
 
-        try:
-            return await self._request_admission.admit(messages, tool_schemas)
-        except RequestBudgetExceeded as exc:
-            model_limit = ollama_model_window_guidance(self.backend, self.token_budget)
-            if model_limit is not None:
-                raise BudgetExceeded(f"{exc}; {model_limit}") from exc
-            raise BudgetExceeded(str(exc)) from exc
+        return await self._request_admission.admit(messages, tool_schemas)
 
     @property
     def request_admission(self) -> SessionRequestAdmission:
@@ -876,6 +872,7 @@ class ContextAssembler(ContextMarkerMixin):
         lifecycle = self.notification_lifecycle(False)
         stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
         plan_args = {key: value for key, value in snapshot.items() if key != "branch_id"}
+        plan_args["view_zlib"] = self.store.eviction_view_zlib_enabled
         plan = await asyncio.to_thread(_cooperative_call, self._plan_eviction, **plan_args)
         if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
             history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
@@ -897,7 +894,8 @@ class ContextAssembler(ContextMarkerMixin):
                         "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
                         replaces=list(plan.replaces), pinned_message=plan.pinned_message,
                         expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
-                        view=list(plan.view), telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
+                        view=None if plan.stored_view else list(plan.view), stored_view=plan.stored_view,
+                        telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
                     )
                 except ValueError:
                     stale = True
@@ -941,6 +939,7 @@ class ContextAssembler(ContextMarkerMixin):
         target_ratio: float,
         assembly_budget: int,
         reserved_estimator_tokens: int,
+        view_zlib: bool,
         notification_history: tuple[
             tuple[RawNotificationSource, ...],
             tuple[NotificationEvidence, ...],
@@ -955,7 +954,7 @@ class ContextAssembler(ContextMarkerMixin):
             m for m in active_markers if m.data.get("kind") == EVICTION_KIND
         ]
         invalid_markers, invalid_floor_markers = invalid_eviction_markers(
-            eviction_markers, active_source_seqs
+            eviction_markers, active_source_seqs, branch
         )
         if invalid_markers:
             bypass_hysteresis = True
@@ -1113,15 +1112,8 @@ class ContextAssembler(ContextMarkerMixin):
             result, context.token_count, self.token_counter
         )
         return _EvictionPlan(
-            "marker",
-            context,
-            source_start,
-            source_end,
-            replaces,
-            pinned_message,
-            tuple(view),
-            telemetry,
-            floor_plan.floor,
+            "marker", context, source_start, source_end, replaces, pinned_message, tuple(view), telemetry,
+            floor_plan.floor, stored_eviction_view(view, replaces, branch) if view_zlib else None,
         )
 
     def _plan_reuse_eviction(
@@ -1299,7 +1291,7 @@ class ContextAssembler(ContextMarkerMixin):
         """Raise for a request over ``budget``, blaming the committed tail when it alone overflows."""
         if committed_tokens <= budget:
             raise BudgetExceeded(overflow)
-        model_limit = ollama_model_window_guidance(self.backend, self.token_budget)
+        model_limit = model_window_guidance(self.backend, self.token_budget)
         if model_limit is not None:
             raise BudgetExceeded(
                 "system prompt and retained tail "
@@ -1377,7 +1369,7 @@ class ContextAssembler(ContextMarkerMixin):
             entry
             for entry in markers
             if entry.data.get("kind") != EVICTION_KIND
-            or valid_eviction_view(entry, active_source_seqs)
+            or valid_eviction_view(entry, active_source_seqs, entries)
         ]
         if excluded is not None:
             if len(all_markers) != len(markers):

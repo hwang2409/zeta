@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 import zeta.context_eviction as eviction_module
-from tests.support.branch_reads import branch_entries, branch_messages
+from tests.support.branch_reads import branch_entries, branch_messages, marker_view
 from zeta.agent.tool_results import validated_tool_result
 from zeta.context_accounting import message_token_count
 from zeta.context_eviction import (
@@ -3232,7 +3232,7 @@ async def _pinned_request_eviction(
 
     assert context.compacted
     marker = next(entry for entry in branch_entries(store) if entry.type == "compaction")
-    return [message.to_dict() for message in context.messages], marker.data
+    return [message.to_dict() for message in context.messages], {**marker.data, "view": marker_view(store, marker)}
 
 
 @pytest.mark.asyncio
@@ -3657,7 +3657,8 @@ async def test_parallel_results_stay_ordered_and_paired_across_evictions(tmp_pat
                 assert [seq for seq, _ in records] == sorted(seq for seq, _ in records)
             markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
             for marker in markers:
-                assert [item["seq"] for item in marker.data["view"]] == sorted(item["seq"] for item in marker.data["view"])
+                view = marker_view(store, marker)
+                assert [item["seq"] for item in view] == sorted(item["seq"] for item in view)
             assert_payload_pairing(context.messages)
             if index < 3:
                 store.append_message(text(MessageRole.ASSISTANT, f"follow-up {index}"))

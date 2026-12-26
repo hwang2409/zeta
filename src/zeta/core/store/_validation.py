@@ -25,6 +25,7 @@ from ..delivery_tool_policy import (
     public_notification_fields,
     read_policy_bounds,
 )
+from .eviction_view import MAX_VIEW_ZLIB_BYTES
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
@@ -410,16 +411,39 @@ def validate_compaction_data(data: Mapping[str, Any]) -> None:
     if kind not in {"summary", "evict"}:
         raise ValueError("unknown compaction kind")
     if kind == "evict":
-        if type(view) is not list or not view:
+        if "view_zlib" in data:
+            # Items are checked when the view is resolved; a bad blob is an invalid view.
+            _validate_view_zlib(data, replaces)
+        elif "view_base" in data:
+            raise ValueError("eviction view base requires a zlib view")
+        elif type(view) is not list or not view:
             raise ValueError("eviction view must be a nonempty array")
-        for item in view:
-            if type(item) is not dict or type(item.get("seq")) is not int:
-                raise ValueError("invalid eviction view item")
-            message = item.get("message")
-            if type(message) is not dict:
-                raise ValueError("invalid eviction view message")
-            Message.from_dict(message)
+        else:
+            for item in view:
+                if type(item) is not dict or type(item.get("seq")) is not int:
+                    raise ValueError("invalid eviction view item")
+                message = item.get("message")
+                if type(message) is not dict:
+                    raise ValueError("invalid eviction view message")
+                Message.from_dict(message)
         if telemetry is not None and type(telemetry) is not dict:
             raise ValueError("eviction telemetry must be an object")
-    elif view is not None or telemetry is not None or fact_floor is not None:
+    elif (
+        view is not None
+        or "view_zlib" in data
+        or "view_base" in data
+        or telemetry is not None
+        or fact_floor is not None
+    ):
         raise ValueError("summary compaction cannot contain eviction data")
+
+
+def _validate_view_zlib(data: Mapping[str, Any], replaces: list[str]) -> None:
+    blob = data["view_zlib"]
+    base = data.get("view_base")
+    if "view" in data:
+        raise ValueError("eviction marker stores one view form")
+    if type(blob) is not str or not blob or not blob.isascii() or len(blob) > MAX_VIEW_ZLIB_BYTES:
+        raise ValueError("invalid zlib eviction view")
+    if "view_base" in data and (type(base) is not str or not base or base not in replaces):
+        raise ValueError("eviction view base must be a replaced marker")

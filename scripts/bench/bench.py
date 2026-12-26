@@ -352,6 +352,7 @@ async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list
 
     from zeta.context_eviction import EVICTION_KIND
     from zeta.context_eviction._fact_floor import FACT_FLOOR_CHAR_CAP
+    from zeta.core.store.eviction_view import eviction_view_items
     from zeta.protocol.types import (
         Message,
         MessageOrigin,
@@ -420,7 +421,7 @@ async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list
                 "context_tokens": context.token_count,
                 "source_seq_end": marker.data["source_seq_end"],
                 "compaction_kind": kind,
-                "retained_view_items": len(marker.data["view"]) if kind == EVICTION_KIND else 0,
+                "retained_view_items": len(eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs()))) or ()) if kind == EVICTION_KIND else 0,
                 "fact_floor_chars": floor_chars,
             })
         return reports
