@@ -7,6 +7,7 @@ models a child may run on.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -128,8 +129,31 @@ def publish_openai_metadata(metadata: dict[str, OpenAIModelMetadata]) -> None:
     _OPENAI_METADATA = metadata.copy()
 
 
+@dataclass(frozen=True, slots=True)
+class ModelPricing:
+    """USD price per million tokens for one model."""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float | None
+
+
 def openai_model_metadata(model: str) -> OpenAIModelMetadata:
     return _OPENAI_METADATA.get(model, OpenAIModelMetadata())
+
+
+def openai_model_pricing(model: str) -> ModelPricing | None:
+    meta = openai_model_metadata(model)
+    if meta.input_price is None or meta.output_price is None:
+        return None
+    try:
+        inp, out = float(meta.input_price) * 1_000_000, float(meta.output_price) * 1_000_000
+    except ValueError:
+        return None
+    if math.isfinite(inp) and math.isfinite(out) and inp >= 0 and out >= 0:
+        return ModelPricing(inp, out, inp, None)
+    return None
 
 
 def validate_provider(provider: str) -> str:

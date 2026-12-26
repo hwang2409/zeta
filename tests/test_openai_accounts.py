@@ -140,6 +140,7 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
         login_named_account(tmp_path, "openai", "test", paste=True, replace_existing=True)
     assert StaticCredentials(AccountStore(tmp_path), ACCOUNT).read() == key, "key was not saved"
     capture = capsys.readouterr()
+    assert capture.out.strip() == "logged in as openai:test"
     if key in capture.out + capture.err + caplog.text + repr(subprocess_env()):
         pytest.fail("the import exposed the API key", pytrace=False)
 

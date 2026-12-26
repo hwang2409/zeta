@@ -4183,7 +4183,11 @@ The unnegotiated methods keep legacy error handling.
 | `account_import_key` | `1.1` | `openai_account_import_v1` | `controller_write` |
 
 Negotiate `openai_account_import_v1` in `hello` to advertise and use this
-controller-only method. No session is required. Params are a strict object:
+controller-only method. `hello` offers `openai_account_import_v1` only on a
+home whose storage epoch includes `openai_accounts`; on an older home it omits
+the feature from `capabilities.features` and lists `openai_account_import_v1`
+in `storage_upgrade.unavailable_features`. No session is required. Params are a
+strict object:
 
 - `provider`: exactly `"openai"`.
 - `account`: required short name or label, 1–32 ASCII letters, digits, `_` or
@@ -4203,12 +4207,14 @@ revisions, or telemetry, and does not validate it by calling a provider. It
 emits no import event. An imported account can be read with `account_list` and
 selected with the existing account controls.
 
-Invalid input and refused imports (for example, an existing account without
-`replace` or an unknown profile) return `-32602` / `invalid_params`. Contention
-with a same-provider login returns `-32004` / `operation_busy`. Other storage
-failures return a generic closed error (`-32000`). Observers receive `-32008` /
-`observer_read_only` before params are validated. Clients that do not negotiate
-the feature cannot invoke the method.
+Invalid input returns `-32602` with `data.code: "invalid_params"`. Refused
+imports (for example, an existing account without `replace` or an unknown
+profile) return `-32602` with `data.code: "invalid_params"` and
+`data.reason: "account_import_refused"`. Contention with a same-provider login
+returns `-32004` / `operation_busy`. Other storage failures return a generic
+closed error (`-32000`). Observers receive `-32008` / `observer_read_only`
+before params are validated. Clients that do not negotiate the feature cannot
+invoke the method.
 
 ### login callback submission (`login_callback_submit_v1` feature)
 

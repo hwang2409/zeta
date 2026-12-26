@@ -184,9 +184,9 @@ def login_named_account(
     if paste:
         if provider != "openai":
             raise AccountError("pasted keys are only supported for openai login")
-        import_openai_key(home, label, _hidden_api_key, profile=profile,
-                          replace_existing=replace_existing)
-        return None
+        return str(import_openai_key(
+            home, label, _hidden_api_key, profile=profile, replace_existing=replace_existing,
+        ))
     return asyncio.run(oauth_named_account(
         home, provider, label, replace_existing=replace_existing, profile=profile, login=login,
     ))

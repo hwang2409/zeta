@@ -587,7 +587,7 @@ def loopback_only(tmp_path, monkeypatch):
 
 
 @asynccontextmanager
-async def offline_endpoint(parameters, bodies):
+async def offline_endpoint(parameters, bodies, *, pricing=None):
     requests, errors = [], []
 
     async def respond(reader, writer):
@@ -597,11 +597,14 @@ async def offline_endpoint(parameters, bodies):
             headers = dict(line.lower().split(":", 1) for line in headers.splitlines()[1:] if line)
             assert "authorization" not in headers
             if (method, url.split("?", 1)[0]) == ("GET", "/v1/models"):
-                body = json.dumps({"data": [{
+                model_row = {
                     "id": "vendor/model", "context_length": 32768,
                     "architecture": {"input_modalities": ["text", "image"]},
                     "supported_parameters": parameters,
-                }]}).encode()
+                }
+                if pricing is not None:
+                    model_row["pricing"] = pricing
+                body = json.dumps({"data": [model_row]}).encode()
                 media_type = "application/json"
             else:
                 assert (method, url) == ("POST", "/v1/chat/completions")
@@ -652,9 +655,13 @@ async def tui_turn(root, settings, prompt, image, monkeypatch):
             await app._handle_prompt_value(prompt)
             assert app._active_task is not None
             await await_or_fail(app._active_task, what="OpenAI TUI turn")
+            app._active_session = None
+            status = await app._slash_commands.dispatch(app, "/status")
+            assert status is not None and " / 32768\n" in status and "fill: [" in status
+            assert "fill: [????????????????????] unknown" not in status
             # A finished thought renders folded; open the folds to read its trace.
             app._transcript.toggle_all_folds()
-            visible = "\n".join(Text.from_ansi(line).plain for line in app._transcript.lines(120))
+            visible = "\n".join(Text.from_ansi(line).plain for line in app._transcript.lines(120)) + "\n" + status
             stored = json.dumps([message.to_dict() for message in branch_messages(app.loop.store)])
     return visible, stored
 
@@ -702,11 +709,13 @@ async def serve_turn(root, settings, prompt, image, monkeypatch, *, first_run=Fa
             sent = await client.request("send", method, params)
             assert "result" in sent, sent
             frames = await client.event("agent_end", collect=True)
+            status = (await client.request("status", "slash_run", {"text": "/status", "session_id": sid}))["result"]["text"]
+            assert " / 32768\n" in status and "fill: [" in status and "fill: [????????????????????] unknown" not in status
             history = await client.request("history", "session_history", {"session_id": sid})
             assert "result" in history, history
         finally:
             await contract.close()
-    return json.dumps([frames, history], ensure_ascii=False), (home / "sessions" / sid / "conversation.jsonl").read_text()
+    return json.dumps([frames, history, status], ensure_ascii=False), (home / "sessions" / sid / "conversation.jsonl").read_text()
 
 
 @pytest.mark.asyncio
@@ -723,7 +732,11 @@ async def test_openai_dialects_reach_fresh_tui_and_serve(tmp_path, monkeypatch, 
             root = Path(directory)
             for name in ("a", "b"):
                 (root / name).write_text(f"file-result-{name}")
-            async with offline_endpoint(parameters, bodies) as (settings, requests):
+            async with offline_endpoint(
+                parameters,
+                bodies,
+                pricing={"prompt": "0.000002", "completion": "0.000006"} if dialect == "openrouter" else None,
+            ) as (settings, requests):
                 visible, stored = await surface(root, settings, "look", dialect == "openrouter", monkeypatch)
         assert not root.exists()
         assert reasoning in visible and "answer" in visible and "opaque-" not in visible
@@ -742,10 +755,12 @@ async def test_openai_dialects_reach_fresh_tui_and_serve(tmp_path, monkeypatch, 
         elif dialect == "openrouter":
             assert "data:image/png;base64," in json.dumps(requests[0])
             assert "café" in visible
+            assert "estimated_cost_usd: $0.000048" in visible
             if surface is serve_turn:
                 assert '"input_tokens": 9' in visible and '"output_tokens": 5' in visible
         else:
             assert set(requests[0]) == {"model", "messages", "stream", "stream_options"}
+            assert "estimated_cost_usd: unavailable" in visible
 
 
 @pytest.mark.asyncio

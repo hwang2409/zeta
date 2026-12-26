@@ -1954,20 +1954,29 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "idempotent_child_run_spawn_v1",
         "session_tree_budget_set_v1",
         "resident_health_v1",
+        "openai_account_import_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
     assert set(storage_upgrade_signal(upgrade_21)["unavailable_features"]) == {
         "session_tree_budget_set_v1",
         "resident_health_v1",
+        "openai_account_import_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
-    assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == ["session_tree_budget_set_v1"]
+    assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == [
+        "openai_account_import_v1",
+        "session_tree_budget_set_v1",
+    ]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (StorageFeature.OPENAI_ACCOUNTS, StorageFeature.EVICTION_VIEW_ZLIB)
-    # zlib eviction views change no serve method or field.
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == []
+    # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["openai_account_import_v1"]
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
+    assert "openai_account_import_v1" in storage_gated_off(24)
+    assert "openai_account_import_v1" not in storage_gated_off(25)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (StorageFeature.OPENAI_ACCOUNTS,)
+    assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == ["openai_account_import_v1"]
     assert storage_upgrade(25) is None

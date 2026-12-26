@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..model_input import ModelInputEnvelope
-from ..models.catalog import openai_model_metadata
+from ..models.catalog import ModelPricing, openai_model_metadata, openai_model_pricing
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -170,15 +170,6 @@ class CompactionSummary:
     turn: int
     entries_folded: int
     tokens_saved: int
-
-@dataclass(frozen=True, slots=True)
-class ModelPricing:
-    """USD price per million tokens for one model."""
-
-    input: float
-    output: float
-    cache_read: float
-    cache_write: float | None
 
 
 # Unknown models remain valid and show no cost estimate. Prices are standard
@@ -479,10 +470,14 @@ LONG_CONTEXT_MODELS = frozenset(
 )
 
 
+def _model_pricing(provider: str, model: str) -> ModelPricing | None:
+    return openai_model_pricing(model) if provider == "openai" else MODEL_PRICES.get(provider, {}).get(model)
+
+
 def _snapshot_cost(provider: str, snapshot: UsageSnapshot) -> float | None:
     if snapshot.model is None:
         return None
-    pricing = MODEL_PRICES.get(provider, {}).get(snapshot.model)
+    pricing = _model_pricing(provider, snapshot.model)
     if pricing is None:
         return None
     multiplier = (
@@ -1020,7 +1015,7 @@ def _format_estimated_cost(status: SlashStatus) -> str:
 
     usage = status.usage_cost_by_model or status.usage_history
     if not usage:
-        if MODEL_PRICES.get(status.provider, {}).get(status.model) is None:
+        if _model_pricing(status.provider, status.model) is None:
             return f"unavailable (unknown model: {status.model})"
         return "unavailable (model attribution unavailable)"
     if status.usage_cost_by_model and all(
@@ -1036,7 +1031,7 @@ def _format_estimated_cost(status: SlashStatus) -> str:
     for snapshot in usage:
         if snapshot.model is None:
             return "unavailable (model attribution unavailable)"
-        pricing = MODEL_PRICES.get(status.provider, {}).get(snapshot.model)
+        pricing = _model_pricing(status.provider, snapshot.model)
         if pricing is None:
             return f"unavailable (unknown model: {snapshot.model})"
         if snapshot.cache_creation_input_tokens and pricing.cache_write is None:
