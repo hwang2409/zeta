@@ -407,6 +407,9 @@ class FeatureDescriptor(StrEnum):
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
     CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
     IDEMPOTENT_CHILD_RUN_SPAWN_V1 = "idempotent_child_run_spawn_v1", ("child_run_control_v1",)
+    CHILD_RUN_SPAWN_WORKTREE_REPOSITORY_V1 = (
+        "child_run_spawn_worktree_repository_v1", ("idempotent_child_run_spawn_v1",)
+    )
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
@@ -425,6 +428,7 @@ class FeatureDescriptor(StrEnum):
     RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
     RESIDENT_HEALTH_V1 = "resident_health_v1"
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
+    SESSION_COMPACT_V1 = "session_compact_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -508,8 +512,10 @@ class EventDescriptor(StrEnum):
 
     AGENT_START = "agent_start"
     TURN_START = "turn_start"
-    COMPACTION_START = "compaction_start"
-    COMPACTION_END = "compaction_end"
+    COMPACTION_START = "compaction_start", _EventRoute(field_features={"cause": ("session_compact_v1",)})
+    COMPACTION_END = "compaction_end", _EventRoute(
+        field_features={"cause": ("session_compact_v1",), "outcome": ("session_compact_v1",)},
+    )
     MESSAGE_START = "message_start"
     ASSISTANT_DELTA = "assistant_delta"
     ASSISTANT_MESSAGE = "assistant_message"

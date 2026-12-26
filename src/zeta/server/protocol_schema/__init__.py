@@ -235,6 +235,12 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; '
         'returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21)'
     ),
+    FeatureDescriptor.CHILD_RUN_SPAWN_WORKTREE_REPOSITORY_V1: (
+        '`child_run_spawn` accepts optional `worktree.repository`, the absolute real path (no symbolic link, '
+        'at most 4096 UTF-8 bytes) of a main checkout root; the worktree is created in that repository instead '
+        'of the repository of the session\'s shell directory. Any other path returns `-32602` and creates '
+        'nothing; when present the field is part of the `operation_id` request identity'
+    ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
         'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '
@@ -285,6 +291,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional '
         '`refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` '
         'before any file mutation'
+    ),
+    FeatureDescriptor.SESSION_COMPACT_V1: (
+        'protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) '
+        'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
+        '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
 }
 

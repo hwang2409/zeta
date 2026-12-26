@@ -117,6 +117,8 @@ MAX_AGENT_NOTIFICATION_LINE = 78
 MAX_APPROVAL_ROW_DETAIL = 60
 _NOTIFICATION_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
 SPINNER_FRAMES = ("·", "•", "●", "•")
+# the root status while an idle compaction runs between turns
+IDLE_COMPACTING = "compacting (idle)"
 RECEIPT_TOOLS = frozenset(
     {"read", "glob", "grep", "search", "find", "list", "websearch"}
 )
@@ -1054,7 +1056,7 @@ def display_state(state: str) -> str:
         if state
         in {
             "streaming", "tool-running", "approval", "idle", "interrupted", "compacting",
-            "restoring workspace", "saving snapshot",
+            IDLE_COMPACTING, "restoring workspace", "saving snapshot",
         }
         else "streaming"
     )
@@ -1138,7 +1140,7 @@ def format_status(
     decisions_marker = "● " + " · ".join(attention) if attention else None
 
     state = loop_state if parent_state is not None else display_state(loop_state)
-    if show_spinner and state not in {"interrupted", "compacting"}:
+    if show_spinner and state not in {"interrupted", "compacting", IDLE_COMPACTING}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
         state_text = "" if state == "idle" else state

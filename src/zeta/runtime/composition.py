@@ -382,6 +382,8 @@ def compose_runtime(
             loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.explicit_finish = config.agents_explicit_finish
         loop.stall_notice_minutes = config.agents_stall_notice_minutes
+        if not metadata.parent_session_id:
+            loop.idle_compaction.tokens = config.idle_compaction_tokens
 
         def prepare_project_context(projection: Any) -> ProjectContext:
             cwd_project = (

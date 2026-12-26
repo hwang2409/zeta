@@ -189,6 +189,8 @@ class CheckpointTranscriptMixin:
     # The progress label of a running workspace step that a cancel cannot stop.
     _uncancellable_step: str | None = None
     _uncancellable_step_noted: bool = False
+    # The footer state that a running workspace step's progress label hides.
+    _state_after_step: str = "idle"
 
     def _snapshots(self) -> WorkspaceSnapshotStore:
         if self._closed:
@@ -491,8 +493,8 @@ class CheckpointTranscriptMixin:
         """
 
         task = asyncio.create_task(operation)
-        previous_state = self._loop_state
         if progress is not None:
+            self._state_after_step = self._loop_state
             self._loop_state = progress
             self._uncancellable_step = progress
             self._invalidate_prompt()
@@ -508,7 +510,7 @@ class CheckpointTranscriptMixin:
             self._uncancellable_step = None
             self._uncancellable_step_noted = False
             if progress is not None and self._loop_state == progress:
-                self._loop_state = previous_state
+                self._loop_state = self._state_after_step
                 self._invalidate_prompt()
         return task.result()
 
