@@ -203,7 +203,7 @@ def test_a_receiver_start_that_makes_no_progress_is_killed_and_launched_again(tm
     children: list[subprocess.Popen] = []
     monkeypatch.setattr(autostart, "Popen", _receiver_stand_in("import time; time.sleep(60)", children))  # hung before serving
     # test-contract: seam a short stall window stands in for ten minutes without progress
-    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5)
+    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5, raising=False)  # absent before ZETA-607
     checks = Checks(monkeypatch, health=lambda: None)
     supervisor = autostart.supervisor_for(home, OTLP_URL)
     try:
@@ -225,7 +225,7 @@ def test_a_receiver_start_that_keeps_progressing_is_never_killed(tmp_path: Path,
     touching = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(marker)!r}).touch(); time.sleep(0.05)"
     monkeypatch.setattr(autostart, "Popen", _receiver_stand_in(touching, children))  # a long migration
     # test-contract: seam a short stall window; the start below runs four windows long
-    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5)
+    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5, raising=False)  # absent before ZETA-607
     serving = threading.Event()
     late_checks: list[ReceiverState] = []
 
