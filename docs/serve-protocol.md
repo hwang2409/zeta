@@ -1527,7 +1527,9 @@ stats. An external collector does not expose its own health through zeta.
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
   `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
-  `capacity_refused`.
+  `capacity_refused`, `rate_limited`. `rate_limited` is exporter-only: spans
+  the producer dropped past its per-run, per-trace, or process span-rate
+  bound before they reached the export queue.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter

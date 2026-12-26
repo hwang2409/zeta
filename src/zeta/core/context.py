@@ -32,7 +32,6 @@ from .context_parts.admission import (
     ollama_model_window_guidance,
 )
 from .store import ConversationEntry, ConversationStore
-from .store._client_delivery import without_client_delivery_marker
 from .store._delivery_fold import staged_notification_ids
 from .store._rows import NotificationEvidence
 from ..context_eviction import (
@@ -963,8 +962,9 @@ class ContextAssembler(ContextMarkerMixin):
         previous_ends = [m.data["source_seq_end"] for m in eviction_markers]
         if previous_ends:
             previous_end = max(previous_ends)
+            projections = self._preparation_owner.projections
             growth = sum(
-                self.token_counter(Message.from_dict(e.data["message"]))
+                projections.stored_tokens(e, self.token_counter)
                 for e in branch
                 if e.type == "message" and e.seq > previous_end
             )
@@ -1012,8 +1012,9 @@ class ContextAssembler(ContextMarkerMixin):
             eviction_markers, invalid_markers
         )
         record_rows = self._eviction_records(candidates)
+        projections = self._preparation_owner.projections
         source_messages = {
-            entry.seq: Message.from_dict(entry.data["message"])
+            entry.seq: projections.stored_message(entry)
             for entry in branch
             if entry.type == "message"
         }
@@ -1390,6 +1391,7 @@ class ContextAssembler(ContextMarkerMixin):
         pending_markers = sorted(
             valid_markers, key=lambda marker: marker.data["source_seq_start"]
         )
+        projections = self._preparation_owner.projections
         items: list[_ContextItem] = []
         emitted_marker_ids: set[str] = set()
         failed_tool_call_ids: set[str] = set()
@@ -1406,6 +1408,7 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
+                        cache=projections,
                     )
                 )
                 emitted_marker_ids.add(marker.id)
@@ -1429,7 +1432,8 @@ class ContextAssembler(ContextMarkerMixin):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
-            message = Message.from_dict(raw_message)
+            # Read-only: the cache owns this object; items get provider copies.
+            message = projections.decoded(entry)
             if self._is_pending_delivery_metadata(message.metadata):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_ROLE] += 1
@@ -1455,9 +1459,7 @@ class ContextAssembler(ContextMarkerMixin):
             if excluded is not None and (notifications := staged_notification_ids(message.metadata)):
                 excluded[Decision.NOTIFICATION_INCLUDED] += len(notifications)
             items.append(
-                _ContextItem(
-                    entry, without_client_delivery_marker(message), count_source=entry
-                )
+                _ContextItem(entry, projections.provider_message(entry), count_source=entry)
             )
         for marker in valid_markers:
             if marker.id not in emitted_marker_ids:
@@ -1467,8 +1469,10 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
+                        cache=projections,
                     )
                 )
+        projections.retain(entries)
         return with_interrupted_results(items, entries)
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:

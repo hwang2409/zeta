@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Mapping
 
 from ...protocol.types import Message
 from ...storage_format import (
@@ -26,38 +27,24 @@ def validate_approval_reason(decision: str, reason: str | None) -> None:
 
 
 class _ApprovalValidationOverlay:
-    """Operation-scoped approval relations for authoritative row validation."""
+    """Operation-scoped approval relations for authoritative row validation.
 
-    def __init__(self, relations: dict[str, str | None] | None = None) -> None:
-        relations = relations or {}
-        self.requests = set(relations)
-        self.resolutions = {
-            request_id for request_id, decision in relations.items() if decision is not None
-        }
+    ``committed`` is the validated active branch's request id -> decision map
+    (an installed fold's, never mutated); this operation's rows are kept apart,
+    so seeding costs O(1) however many approvals the branch holds.
+    """
 
-    @staticmethod
-    def touched(entries: list[ConversationEntry]) -> set[str]:
-        request_ids: set[str] = set()
-        for entry in entries:
-            if entry.type == "message":
-                request_ids.update(
-                    request["request_id"]
-                    for request in entry.data.get("approval_requests", ())
-                    if isinstance(request, dict)
-                    and isinstance(request.get("request_id"), str)
-                )
-            elif entry.type == "approval_resolution":
-                request_id = entry.data.get("request_id")
-                if isinstance(request_id, str):
-                    request_ids.add(request_id)
-        return request_ids
+    def __init__(self, committed: Mapping[str, str | None] | None = None) -> None:
+        self._committed = committed or {}
+        self.requests: set[str] = set()
+        self.resolutions: set[str] = set()
 
     def record(self, entry: ConversationEntry) -> None:
         if entry.type == "message":
             for request in entry.data.get("approval_requests", ()):
                 request_id = request.get("request_id")
                 if type(request_id) is str and request_id:
-                    if request_id in self.requests:
+                    if request_id in self.requests or request_id in self._committed:
                         raise ConversationIntegrityError(
                             f"duplicate approval request: {request_id}"
                         )
@@ -68,7 +55,7 @@ class _ApprovalValidationOverlay:
             )
         elif entry.type == "approval_resolution":
             request_id = entry.data.get("request_id")
-            if request_id not in self.requests:
+            if request_id not in self.requests and request_id not in self._committed:
                 raise ConversationIntegrityError(
                     f"approval resolution is not linked to request: {request_id}"
                 )
@@ -79,7 +66,10 @@ class _ApprovalValidationOverlay:
                 or reason not in APPROVAL_RESOLUTION_REASONS
             ):
                 raise ConversationIntegrityError("invalid approval resolution reason")
-            if request_id in self.resolutions:
+            if (
+                request_id in self.resolutions
+                or self._committed.get(request_id) is not None
+            ):
                 raise ConversationIntegrityError(
                     f"duplicate approval resolution: {request_id}"
                 )
@@ -88,28 +78,6 @@ class _ApprovalValidationOverlay:
 
 class IncrementalValidationMixin:
     """Validate linear appended entries without rescanning the full log."""
-
-    def _full_branch_approval_overlay(self) -> _ApprovalValidationOverlay:
-        """Build the active-branch approval relations by one authoritative scan.
-
-        Approval-row validation is independent of the derived sidecar: it reads
-        the resident branch so a stale or absent index can never fail (or pass)
-        an authoritative write. The already-committed branch is known valid, so
-        this collects its request/resolution relations in one tight pass rather
-        than re-running per-entry validation; only the candidate row is checked.
-        """
-        relations: dict[str, str | None] = {}
-        for entry in self.approval_payloads():
-            if entry.type == "message":
-                for request in entry.data.get("approval_requests", ()):
-                    request_id = request.get("request_id")
-                    if isinstance(request_id, str):
-                        relations.setdefault(request_id, None)
-            elif entry.type == "approval_resolution":
-                request_id = entry.data.get("request_id")
-                if isinstance(request_id, str):
-                    relations[request_id] = entry.data.get("decision")
-        return _ApprovalValidationOverlay(relations)
 
     def _reset_incremental_validation_state(self) -> None:
         self._entry_ids: set[str] = set()
@@ -151,11 +119,7 @@ class IncrementalValidationMixin:
         Raises the texts the complete validator raises for these rows; the caller
         already fixed their seq, ids and parents.
         """
-        approvals = (
-            self._full_branch_approval_overlay()
-            if _ApprovalValidationOverlay.touched(entries)
-            else _ApprovalValidationOverlay()
-        )
+        approvals = _ApprovalValidationOverlay(self._delivery_fold.approval_decisions)
         fold = self._delivery_fold.staged()
         for entry in entries:
             fold.apply(entry, approvals)
@@ -174,15 +138,9 @@ class IncrementalValidationMixin:
         staged._delivery_fold = self._delivery_fold.staged()
         staged._task_notification_ids = set(self._task_notification_ids)
         staged._sent_message_receipts = list(self._sent_message_receipts)
-        touched_approvals = _ApprovalValidationOverlay.touched(entries)
-        # An incremental tail that touches an approval row validates against the
-        # authoritative branch overlay (one scan, only when approvals appear),
-        # never a full reload: the sidecar is derived and must not gate authority.
-        approvals = (
-            self._full_branch_approval_overlay()
-            if touched_approvals
-            else _ApprovalValidationOverlay()
-        )
+        # Approval rows validate against the committed fold's relations (the
+        # validated active branch), never the derived sidecar.
+        approvals = _ApprovalValidationOverlay(self._delivery_fold.approval_decisions)
         for index, entry in enumerate(entries):
             # Large off-thread refreshes must release the GIL often enough for
             # the owner event loop to remain responsive.

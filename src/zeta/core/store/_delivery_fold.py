@@ -97,6 +97,8 @@ class DeliveryFold:
         "active_prompts",
         "agent_call_ids",
         "agent_receipts",
+        "approval_decisions",
+        "approval_request_seqs",
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
@@ -121,6 +123,9 @@ class DeliveryFold:
     )
 
     def __init__(self) -> None:
+        # request id -> decision (None while pending), and the request row seq
+        self.approval_decisions: dict[str, str | None] = {}
+        self.approval_request_seqs: dict[str, int] = {}
         self.tool_result_seqs: dict[str, int] = {}
         self.tool_result_receipts: dict[str, tuple[str, str]] = {}
         self.open_tool_calls: set[str] = set()
@@ -178,6 +183,8 @@ class DeliveryFold:
     def staged(self) -> DeliveryFold:
         """Return a mutable working fold with its own containers for one change."""
         new = DeliveryFold.__new__(DeliveryFold)
+        new.approval_decisions = dict(self.approval_decisions)
+        new.approval_request_seqs = dict(self.approval_request_seqs)
         new.tool_result_seqs = dict(self.tool_result_seqs)
         new.tool_result_receipts = dict(self.tool_result_receipts)
         new.open_tool_calls = set(self.open_tool_calls)
@@ -231,7 +238,16 @@ class DeliveryFold:
             self._inbox_delivery = entry
         elif entry_type == "message":
             self._apply_message(entry)
-        elif entry_type in {"approval_request", "approval_resolution"}:
+            for request in entry.data.get("approval_requests", ()):
+                request_id = request.get("request_id") if type(request) is dict else None
+                if type(request_id) is str and request_id:
+                    self.approval_decisions.setdefault(request_id, None)
+                    self.approval_request_seqs.setdefault(request_id, entry.seq)
+        elif entry_type == "approval_resolution":
+            request_id = entry.data.get("request_id")
+            if request_id in self.approval_decisions:
+                self.approval_decisions[request_id] = entry.data.get("decision")
+        elif entry_type == "approval_request":
             pass
         elif entry_type == "notification":
             self._apply_notification(entry)
