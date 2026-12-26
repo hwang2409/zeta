@@ -663,6 +663,7 @@ async def test_custom_resume_recovers_through_real_turns_without_losing_skill_re
             "---\nname: recovered\ndescription: RECOVERED-SKILL\n---\nbody\n",
             encoding="utf-8",
         )
+        assert await app.loop.refresh_live_config() == "skills changed: added recovered"
         await turn("fourth")
         fourth_prompt = backend.calls[-1][0][0].content[0].text
         assert "RECOVERED-SKILL" in fourth_prompt

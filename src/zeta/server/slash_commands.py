@@ -37,7 +37,6 @@ from ..core.slash import (
     build_slash_status,
     compaction_row_text,
     create_slash_registry,
-    refresh_result,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
 from ..mcp.prompt_commands import SlashPromptError
@@ -47,6 +46,7 @@ from ..project_inbox import InboxError, ProjectInbox
 from ..project_memory_commands import run_memory_command
 from ..project_registry import ProjectRegistryError
 from ..resident.health import run_resident_health_slash
+from ..runtime.loop.live_config import refresh_result
 from ..runtime.status import capture_slash_status
 from ..session_retention import (
     disarm_retention,
@@ -447,7 +447,8 @@ class ServerSlashSession:
             return "compact: nothing to compact"
         return f"{row}; tokens after: {loop.context_assembler.display_context_tokens}"
 
-    async def slash_refresh(self) -> str:
+    async def slash_refresh(self, args: str) -> str:
+        del args
         loop = self._runtime.loop
         if loop is None:
             return f"refresh {_UNAVAILABLE_NOTICE}"

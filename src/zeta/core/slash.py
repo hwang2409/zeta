@@ -668,7 +668,7 @@ class SlashSession(Protocol):
 
     async def slash_compact(self) -> str: ...
 
-    async def slash_refresh(self) -> str: ...
+    async def slash_refresh(self, args: str) -> str: ...
 
     async def slash_checkpoint(self, args: str) -> str: ...
 
@@ -1095,18 +1095,6 @@ async def _run_compact(session: SlashSession, args: str) -> str:
     return await session.slash_compact()
 
 
-async def _run_refresh(session: SlashSession, args: str) -> str:
-    if args.strip():
-        return "refresh unchanged: /refresh does not accept arguments"
-    return await session.slash_refresh()
-
-
-def refresh_result(notice: str | None) -> str:
-    """One `/refresh` result line, shared by the TUI and serve sessions."""
-
-    return notice.replace("\n", " · ") if notice else "refresh: no changes"
-
-
 def _run_keys(_session: SlashSession, _args: str) -> str:
     return """ctrl+r search prompt history
 ctrl+f find transcript messages
@@ -1313,15 +1301,9 @@ def _register_builtins(
             reason=native,
         )
     )
-    registry.register(
-        safe(
-            "refresh",
-            _run_refresh,
-            "reload skills and agent profiles",
-            serve=ServeSlash(),
-            reason=native,
-        )
-    )
+    registry.register(safe(
+        "refresh", delegate("slash_refresh"), "reload skills and agent profiles", serve=ServeSlash(), reason=native,
+    ))
     for name, method, description, reason in (
         ("checkpoint", "slash_checkpoint", "save a checkpoint", native),
         ("fork", "slash_fork", "fork from a prior user message or checkpoint", native),

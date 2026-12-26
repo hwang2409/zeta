@@ -5586,6 +5586,7 @@ The shared slash registry has this order and surface availability:
 | `init` | yes | generate or improve project instructions |
 | `paste` | no | paste an image |
 | `compact` | yes | compact the context |
+| `refresh` | yes | reload skills and agent profiles |
 | `checkpoint` | no | save a checkpoint |
 | `fork` | no | fork from a prior user message or checkpoint |
 | `tree` | no | list branches or switch to one |
@@ -5699,7 +5700,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
 | `list_sessions_paging` | none | none | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
 | `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
-| `live_config_changed` | none | none | `/refresh` and `home_instruction_refresh` reloads of skills, agent profiles, and home instructions emit `config_changed` |
+| `live_config_changed` | none | none | live skill, agent-profile, and home-instruction reloads emit `config_changed` |
 | `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
 | `assistant_reset` | none | none | enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt output before replacement deltas |
 | `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |

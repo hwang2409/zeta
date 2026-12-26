@@ -56,6 +56,12 @@ def _home_instruction_change_payload(
     return payload
 
 
+def refresh_result(notice: str | None) -> str:
+    """One `/refresh` result line, shared by the TUI and serve sessions."""
+
+    return notice.replace("\n", " · ") if notice else "refresh: no changes"
+
+
 class LiveConfigMixin:
     """Keep one running loop's catalogs, prompt, schemas, and surfaces atomic."""
 
@@ -390,4 +396,4 @@ class LiveConfigMixin:
         del self._live_config_notices[:count]
 
 
-__all__ = ["HomeInstructionRefreshOutcome", "LiveConfigMixin"]
+__all__ = ["HomeInstructionRefreshOutcome", "LiveConfigMixin", "refresh_result"]

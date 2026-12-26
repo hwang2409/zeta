@@ -25,7 +25,7 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.slash import compaction_row_text, refresh_result
+from ..core.slash import compaction_row_text
 from ..core.store._row_history import NOTIFICATION_MARKERS, settling_marker_ids
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -48,6 +48,7 @@ from ..protocol.types import (
     is_passive_harness_message,
     is_visible_harness_notice,
 )
+from ..runtime.loop.live_config import refresh_result
 from . import theme
 from .cards.base import strip_terminal_controls
 from .render import (
@@ -288,9 +289,10 @@ class CheckpointTranscriptMixin:
             return "compact: nothing to compact"
         return StoredRowEcho(row)
 
-    async def slash_refresh(self) -> str:
+    async def slash_refresh(self, args: str) -> str:
         """Apply skill and agent-profile edits to this session's prompt and tools."""
 
+        del args
         if self.active:
             return "refresh unavailable while a turn is running"
         return refresh_result(await self.loop.refresh_live_config())
