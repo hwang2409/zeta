@@ -92,7 +92,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail, close_owned_app, owned_app
+from tests.support.owned import await_or_fail, close_owned_app, navigate_to, owned_app
 from tests.support.processes import (
     SPAWN_DEADLINE_SECONDS,
     open_pty,
@@ -18165,21 +18165,7 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
             prompt_task = owner.task(asyncio.create_task(session.prompt_async()))
             await wait_until(lambda: session.app.is_running)
             if child_path is not None:
-                navigation = app._agent_navigation
-                navigation.current_path = child_path
-                navigation._path_stack.append(child_path)
-                navigation._breadcrumb_labels.append("long child")
-                navigation.transcript_control.request_sync(
-                    child_path, app._invalidate_prompt
-                )
-                navigation._switch_transcript()
-                child_load = app._agent_navigation.transcript_control._load_task or getattr(
-                    navigation.transcript_control, "_sync_task", None
-                )
-                assert child_load is not None
-                await await_or_fail(
-                    child_load, what="focused child prompt source"
-                )
+                await navigate_to(app, child_path)
                 session.app.layout.focus(session.default_buffer)
                 if journey == "child-down":
                     session.default_buffer.text = "exact child draft"
@@ -18900,17 +18886,7 @@ async def test_root_tui_paging_render_path_table(
             )
             child_store.close()
             navigation = app._agent_navigation
-            navigation.current_path = child_path
-            navigation._path_stack.append(child_path)
-            navigation._breadcrumb_labels.append("search child")
-            navigation.transcript_control.request_sync(
-                child_path, app._invalidate_prompt
-            )
-            navigation._switch_transcript()
-            assert app._agent_navigation.transcript_control._load_task is not None
-            await await_or_fail(
-                app._agent_navigation.transcript_control._load_task, what="focused child search activation"
-            )
+            await navigate_to(app, child_path)
             session = app._make_session()
             app._active_session = session
             app._install_full_screen_layout(session)
@@ -19233,17 +19209,7 @@ async def test_root_tui_paging_render_path_table(
             child_path = child_store.session_dir
             child_store.close()
             navigation = app._agent_navigation
-            navigation.current_path = child_path
-            navigation._path_stack.append(child_path)
-            navigation._breadcrumb_labels.append("running child")
-            navigation.transcript_control.request_sync(
-                child_path, app._invalidate_prompt
-            )
-            navigation._switch_transcript()
-            assert app._agent_navigation.transcript_control._load_task is not None
-            await await_or_fail(
-                app._agent_navigation.transcript_control._load_task, what="running child activation"
-            )
+            await navigate_to(app, child_path)
             await app._agent_navigation.transcript_control.history_pager.reveal(entry_ids[0])
             app._render_active_resident_history()
             child_transcript = navigation.transcript_control.transcript
@@ -19371,15 +19337,7 @@ async def test_root_tui_paging_render_path_table(
             second_path = second.session_dir
             second.close()
             navigation = app._agent_navigation
-            navigation.current_path = first_path
-            navigation._path_stack.append(first_path)
-            navigation._breadcrumb_labels.append("first child")
-            navigation.transcript_control.request_sync(
-                first_path, app._invalidate_prompt
-            )
-            navigation._switch_transcript()
-            assert app._agent_navigation.transcript_control._load_task is not None
-            await await_or_fail(app._agent_navigation.transcript_control._load_task, what="first child activation")
+            await navigate_to(app, first_path)
             assert "first child only" in Text.from_ansi(
                 navigation.transcript_control.transcript.render(120)
             ).plain

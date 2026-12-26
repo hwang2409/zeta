@@ -15,7 +15,7 @@ import pytest
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, close_owned_app, hang_guard
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard, navigate_to
 from tests.support.replay_transport import connect_replay, negotiate
 from tests.support.sockets import short_socket_path
 from zeta import storage_format
@@ -649,8 +649,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         assert "wt feat/wt-alpha" not in parent_bar
 
         # Child view of worktree child shows its own branch, requested base, base SHA, and terminal state.
-        tui._agent_navigation._path_stack = [root_dir, child_dir]
-        tui._agent_navigation.current_path = child_dir
+        await navigate_to(tui, child_dir)
         child_status = await asyncio.to_thread(viewed_session_status, tui)
         expected_label = f"wt feat/wt-alpha origin/main@{base_sha[:12]} (removed)"
         assert expected_label == child_status["worktree_label"]
@@ -660,8 +659,8 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         assert expected_label in child_bar
 
         # Child view of non-worktree sibling does NOT mix in worktree state.
-        tui._agent_navigation._path_stack = [root_dir, sibling_dir]
-        tui._agent_navigation.current_path = sibling_dir
+        await navigate_to(tui, root_dir)
+        await navigate_to(tui, sibling_dir)
         sibling_status = await asyncio.to_thread(viewed_session_status, tui)
         assert sibling_status["worktree_label"] == ""
         sibling_bar = "".join(
