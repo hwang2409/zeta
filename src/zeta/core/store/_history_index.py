@@ -436,6 +436,8 @@ class HistoryIndex:
             fold = AssociationFold(self._session_name)
             group = 0
             tui_group = 0
+            # The indexed active rows, kept for the status projection below.
+            active_entries: list[ConversationEntry] = []
             with connection:
                 count = 0
                 entry_batch: list[tuple[object, ...]] = []
@@ -465,6 +467,12 @@ class HistoryIndex:
                     tui_history_group = tui_group if active else None
                     if active:
                         tui_group += 1
+                        active_entries.append(
+                            ConversationEntry(
+                                seq=seq, id=entry_id, parent_id=parent_id,
+                                lane=lane, type=entry_type, data=public_data,
+                            )
+                        )
                     entry_batch.append(
                         (
                             seq, entry_id, parent_id, lane, entry_type, encoded,
@@ -541,7 +549,9 @@ class HistoryIndex:
                 self._set_meta(
                     connection, source_facts, total=group, tui_total=tui_group
                 )
-                self._status_projection = history_status.write(connection)
+                self._status_projection = history_status.write(
+                    connection, active_entries
+                )
                 connection.execute(
                     "INSERT INTO meta(key,value) VALUES('startup_projection',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -145,9 +145,11 @@ class _FullLoadValidator:
         source: TranscriptStream,
         *,
         active_branch_ids: tuple[str, ...] | None = None,
+        keep_decoded: bool = False,
     ) -> None:
         self.store = store
         self.source = source
+        self._keep_decoded = keep_decoded
         # The resident rows stay a prefix only if the digest at their count matches.
         self.baseline = (len(store._resident_rows.rows), store._entry_prefix_digest)
         self._digest_at_baseline: bytes | None = b"" if not store._resident_rows.rows else None
@@ -301,6 +303,7 @@ class _FullLoadValidator:
         self.state._resident_rows.append_loaded(
             entry, offset=row.byte_offset, length=row.length,
             message_json=message_json,
+            decoded=value if self._keep_decoded else None,
         )
         metadata = (
             entry.data["message"].get("metadata", {})
@@ -1064,6 +1067,15 @@ class ConversationLogMixin:
                     self._history_index.warm_active_ids
                     if self._history_index is not None
                     else None
+                ),
+                # A writable open rebuilds an index that does not match this log
+                # stat from these rows, so it keeps the rows decoded here.
+                keep_decoded=(
+                    self._keep_decoded_for_index
+                    and observation is None
+                    and on_validated_delivery is None
+                    and self._history_index is not None
+                    and self._history_index.warm_active_ids is None
                 ),
             )
             torn_row: _PhysicalRow | None = None
