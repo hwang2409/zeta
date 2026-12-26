@@ -20,6 +20,7 @@ from ...core.session_tree_budget import (
     BudgetConflict,
     BudgetEnableBusy,
     BudgetError,
+    BudgetLedgerFullConflict,
     BudgetLimits,
     BudgetMutationResult,
     BudgetNotConfiguredError,
@@ -225,6 +226,8 @@ class SessionStartupMixin:
                         await self.set_session_tree_budget(
                             uuid.uuid4().hex, BudgetConfig(limits, RESIDENT_WINDOW_POLICY, assignment_limit),
                         )
+                    except BudgetLedgerFullConflict:
+                        return "resident budget conflict: the budget ledger has no room for this change"
                     except BudgetConflict:
                         return "resident budget conflict: today's use is above the default ceiling"
             else:
@@ -235,9 +238,12 @@ class SessionStartupMixin:
                         RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY,
                         assignment_limit=RESIDENT_ASSIGNMENT_LIMIT, busy=busy,
                     )
-                    await self.set_session_tree_budget(
-                        uuid.uuid4().hex, BudgetConfig(limits, RESIDENT_WINDOW_POLICY, assignment_limit),
-                    )
+                    try:
+                        await self.set_session_tree_budget(
+                            uuid.uuid4().hex, BudgetConfig(limits, RESIDENT_WINDOW_POLICY, assignment_limit),
+                        )
+                    except BudgetError as exc:
+                        return f"resident budget enabled with default ceilings; change failed: {exc}"
                 else:
                     owner = await self.configure_session_tree_budget(
                         limits, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=assignment_limit, busy=busy,

@@ -19,6 +19,7 @@ from zeta.core.session_tree_budget import (
     BudgetOperationConflictError,
     BudgetSource,
     SessionTreeBudget,
+    _ledger_bytes,
     resident_limits,
 )
 from zeta.server import resident_budget_wire as wire
@@ -82,17 +83,19 @@ async def test_no_assignment_ceiling_admits_past_200_dedupes_and_round_trips(tmp
 
 
 async def test_capacity_deferral_never_starves_a_foreground_turn(tmp_path: Path) -> None:
-    _root(tmp_path)
-    owner = SessionTreeBudget(tmp_path, _ROOT, _OWNER, clock=_Clock())
-    await _create(owner, assignments=False, tokens=False)
+    root_dir = _root(tmp_path)
+    clock = _Clock()
+    await _create(SessionTreeBudget(tmp_path, _ROOT, _OWNER, clock=clock), assignments=False, tokens=False)
+    # Prefill today's completed ids near the byte limit, so bytes (not the row cap) end admission.
+    ledger_path = root_dir / "session_tree_budget.json"
+    stored = json.loads(ledger_path.read_bytes())
+    stored["windows"][stored["current_window_id"]]["assignment_ids"] = _ids(1, 26_000)
+    ledger_path.write_bytes(_ledger_bytes(stored, canonical=True))
+    owner = SessionTreeBudget(tmp_path, _ROOT, _OWNER, clock=clock)
 
-    deferred = 0
-    start = 1
-    while deferred == 0:
-        batch = await owner.admit_assignments(_ids(start, 4096))
-        start += 4096
-        deferred = sum(item.status == "capacity_deferred" for item in batch.items)
-        assert start < 64 * 4096, "ledger never reached its capacity reserve"
+    batch = await owner.admit_assignments(_ids(100_000, 512))
+    statuses = [item.status for item in batch.items]
+    assert "capacity_deferred" in statuses and statuses.count("admitted") < 512, "row cap, not bytes, deferred"
     # Deferred ids stay out of the ledger: the same id is deferred again, never admitted.
     retry = await owner.admit_assignments([batch.items[-1].assignment_id])
     assert retry.items[0].status == "capacity_deferred"

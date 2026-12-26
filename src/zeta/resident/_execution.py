@@ -769,6 +769,9 @@ class ResidentExecutionOwner:
             if item.message_id not in completed and item.message_id not in in_flight
         ]
         if not filtered:
+            if self.deferred_assignments:
+                self.deferred_assignments = 0
+                self._session._refresh_health()
             return False
         ids = [item.message_id for item in filtered]
         refusal_envelopes = {

@@ -33,6 +33,7 @@ def apply_set_config(
         _MAX_BYTES,
         BudgetConflict,
         BudgetError,
+        BudgetLedgerFullConflict,
         BudgetLimits,
         BudgetMutationResult,
         BudgetNotConfiguredError,
@@ -94,7 +95,7 @@ def apply_set_config(
         # a version-3 root keeps its reservations; refuse before writing any receipt or ledger
         raw, projected = ledger.encode_checked()
         if max(len(raw), projected) > _MAX_BYTES:
-            raise BudgetConflict(prior)
+            raise BudgetLedgerFullConflict(prior)
     else:
         committed = ledger.apply_config(
             request, identity.operation_digest, identity.request_identity_digest, owner._utc_now(),

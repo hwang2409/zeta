@@ -47,6 +47,11 @@ def _canonical_window(window: Any) -> Any:
     return {**window, "assignment_limit": NO_CEILING}
 
 
+def _reads_assignments(features: Collection[str]) -> bool:
+    """The ceiling feature requires resident health, so either one lets a client read ``assignments``."""
+    return _RESIDENT_FEATURE in features or FEATURE in features
+
+
 def _assignments(value: Mapping[str, Any], features: Collection[str]) -> dict[str, Any] | None:
     if value["limit"] != NO_CEILING:
         return dict(value)
@@ -58,7 +63,7 @@ def _assignments(value: Mapping[str, Any], features: Collection[str]) -> dict[st
 def window(value: Mapping[str, Any], features: Collection[str]) -> dict[str, Any]:
     """A budget window that may carry ``assignments``, shaped for one client."""
     shaped = {key: item for key, item in value.items() if key != "assignments"}
-    if "assignments" in value and _RESIDENT_FEATURE in features:
+    if "assignments" in value and _reads_assignments(features):
         assignments = _assignments(value["assignments"], features)
         if assignments is not None:
             shaped["assignments"] = assignments
@@ -75,7 +80,7 @@ def committed(value: Mapping[str, Any], features: Collection[str]) -> dict[str, 
 
 def conflict_window(policy: Mapping[str, Any], assignment_limit: int | None, features: Collection[str]) -> dict:
     """A window-conflict policy, naming the current resident assignment limit when this client can read it."""
-    if assignment_limit is None or _RESIDENT_FEATURE not in features:
+    if assignment_limit is None or not _reads_assignments(features):
         return dict(policy)
     if assignment_limit == NO_CEILING:
         return {**policy, "assignment_limit": None} if FEATURE in features else dict(policy)

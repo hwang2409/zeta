@@ -178,6 +178,10 @@ class BudgetConflict(BudgetError):
         self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
 
 
+class BudgetLedgerFullConflict(BudgetConflict):
+    """A resident ceiling change whose rewritten ledger would exceed the size limit."""
+
+
 class BudgetGenerationRetiredError(BudgetError):
     """A turn admitted before migration outlived the generation that admitted it."""
 
@@ -695,7 +699,7 @@ class _LedgerBox:
 
 
 def _is_resident(ledger: _BudgetLedger | None) -> bool:
-    """A resident version-3 ledger is immutable and excluded from version-4 mutation."""
+    """A resident version-3 ledger changes its ceilings only in place and never becomes version 4."""
     return isinstance(ledger, _WindowLedger) and ledger.version == 3
 
 
