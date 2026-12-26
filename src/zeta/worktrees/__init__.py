@@ -414,9 +414,36 @@ def create(
     return receipt
 
 
-def resolve_worktree_target(cwd: Path, *, name: str, base: str, branch: str) -> ReservedTarget:
+def resolve_repository_root(value: str) -> Repo:
+    """The repository whose main checkout root is exactly `value`; Refused for any other path. Blocks on git."""
+    refused = Refused(f"{value} is not the root of a git checkout", USAGE)
+    try:
+        if not os.path.isabs(value) or os.path.normpath(value) != value or os.path.realpath(value) != value:
+            raise refused
+        if not os.path.isdir(value):
+            raise refused
+    except ValueError:
+        raise refused from None
+    root = Path(value)
+    repo = Repo(root)
+    # Subdirectories and linked worktrees map to another root; a bare repository named `.git` has no toplevel.
+    if repo.root != root:
+        raise refused
+    try:
+        toplevel = git(root, "rev-parse", "--show-toplevel").strip()
+    except (Refused, OSError):
+        raise refused from None
+    if toplevel != value:
+        raise refused
+    try:
+        repo.identity()
+    except WorktreeRecoveryError:
+        raise refused from None
+    return repo
+
+
+def resolve_worktree_target(repo: Repo, *, name: str, base: str, branch: str) -> ReservedTarget:
     """Resolve immutable repository identity, exact path, branch, and base SHA without mutation."""
-    repo = Repo(cwd)
     target_path = repo.path(name)
     git(repo.root, "check-ref-format", "--branch", branch)
     base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()

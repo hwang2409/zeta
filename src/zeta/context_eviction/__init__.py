@@ -39,6 +39,7 @@ from .receipt_constructors import (
 from .receipt_constructors import (
     RECEIPT_KIND_METADATA as RECEIPT_KIND_METADATA,
 )
+from .source_messages import SourceMessages, result_call_ids
 from .token_estimates import estimated_text_tokens, estimated_tokens  # noqa: F401
 from .tool_exchange_fold import fold_consumed_tool_exchanges
 
@@ -137,10 +138,7 @@ def evict_messages(
         target_tokens=target_tokens,
         token_counter=token_counter or estimated_tokens,
         unconsumed_source_seqs=unconsumed_source_seqs,
-        source_messages=source_messages,
-        source_calls=(
-            None if source_messages is None else _tool_calls(source_messages.values())
-        ),
+        sources=None if source_messages is None else SourceMessages.of(source_messages),
     )
 
 
@@ -151,7 +149,7 @@ def _evict_deterministic(
     target_tokens: int,
     token_counter: Callable[[Message], int] = estimated_tokens,
     unconsumed_source_seqs: Collection[int] = (),
-    source_messages: Mapping[int, Message] | None = None,
+    sources: SourceMessages | None = None,
     source_calls: Mapping[str, ToolCall] | None = None,
 ) -> EvictionResult:
     """Replace old re-derivable results with bounded semantic digests.
@@ -160,16 +158,16 @@ def _evict_deterministic(
     after the latest persisted assistant response. The module protects their
     required call records and adds its other workflow protections once, before
     any transformation. Result digests name the active-branch source call, not a
-    persisted call receipt (``source_calls``, built from ``source_messages``).
+    persisted call receipt (``source_calls``, read from ``sources``).
     """
 
     messages = [message for _, message in records]
     before = fixed_tokens + sum(token_counter(message) for message in messages)
     changed: set[int] = set()
     eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
-    if source_messages is not None:
-        records, regenerated = _evict_persisted_records(
-            records, source_messages, source_calls or {}, token_counter, eligibility
+    if sources is not None:
+        records, regenerated, source_calls = _evict_persisted_records(
+            records, sources, token_counter, eligibility
         )
         messages = [message for _, message in records]
         changed.update(regenerated)
@@ -357,7 +355,7 @@ def _evict_deterministic(
         if target_reached():
             return finish(True)
 
-    if source_messages is not None:
+    if sources is not None:
         # Normal per-row eviction can finish a group that persisted regeneration
         # intentionally retained; give the range pass the updated receipt rows.
         records = list(zip((seq for seq, _ in records), messages, strict=True))
@@ -375,7 +373,7 @@ def _evict_deterministic(
             changed.update(range_candidate.coalesced_source_seqs)
             running_total = fixed_tokens + sum(map(token_counter, messages))
 
-    if source_messages is not None and running_total > target_tokens:
+    if sources is not None and running_total > target_tokens:
         # The global fold is only a fallback after ordinary eviction remains over target.
         from .range_receipts import range_receipt_candidate
 
@@ -396,7 +394,7 @@ def _evict_deterministic(
             changed.update(coarse_candidate.coalesced_source_seqs)
             running_total = fixed_tokens + sum(map(token_counter, messages))
 
-    if source_messages is not None and running_total > target_tokens:
+    if sources is not None and running_total > target_tokens:
         records = list(zip((seq for seq, _ in records), messages, strict=True))
         folded, folded_seqs = fold_consumed_tool_exchanges(
             records,
@@ -415,14 +413,15 @@ def _evict_deterministic(
 
 def _evict_persisted_records(
     records: Sequence[tuple[int, Message]],
-    source_messages: Mapping[int, Message],
-    source_calls: Mapping[str, ToolCall],
+    sources: SourceMessages,
     token_counter: Callable[[Message], int],
     eligibility: _EvictionEligibility,
-) -> tuple[list[tuple[int, Message]], set[int]]:
+) -> tuple[list[tuple[int, Message]], set[int], dict[str, ToolCall]]:
     """Rebuild stale persisted receipts from their active-branch sources.
 
-    Raw rows stay for the ordinary ladder, which stops at the target.
+    Raw rows stay for the ordinary ladder, which stops at the target. Returns
+    the source call of every result id in ``records`` and their sources; every
+    later message is derived from those, so later lookups need no other call.
     """
     from . import receipt_constructors as rc
     from .range_receipts import _is_receipt_kind
@@ -439,13 +438,23 @@ def _evict_persisted_records(
             and _is_receipt_kind(message, seq, marker, tool_name=tool_name)
         )
 
-    source_records = [
-        (seq, message if current_receipt(seq, message) else source_messages[seq])
+    source_calls = sources.calls(result_call_ids(message for _, message in records))
+    candidates = [
+        (seq, message)
         for seq, message in records
-        if seq in source_messages and not message.metadata.get("eviction_range")
+        if seq in sources and not message.metadata.get("eviction_range")
+    ]
+    stale = [not current_receipt(seq, message) for seq, message in candidates]
+    originals = sources.many(
+        seq for (seq, _), rebuild in zip(candidates, stale, strict=True) if rebuild
+    )
+    source_calls.update(sources.calls(result_call_ids(originals.values())))
+    source_records = [
+        (seq, originals[seq] if rebuild else message)
+        for (seq, message), rebuild in zip(candidates, stale, strict=True)
     ]
     if not source_records:
-        return list(records), set()
+        return list(records), set(), source_calls
     protected = {seq for seq, _ in records if not eligibility.allows(seq)}
     generated = _evict_deterministic(
         source_records,
@@ -525,7 +534,7 @@ def _evict_persisted_records(
             if _strictly_smaller(token_counter(message), token_counter(replacement)):
                 output[index] = (seq, replacement)
                 regenerated.add(seq)
-    return output, regenerated
+    return output, regenerated, source_calls
 
 
 def valid_eviction_view(
