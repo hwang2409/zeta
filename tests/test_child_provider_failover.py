@@ -209,11 +209,13 @@ class Tree:
         self.loop.account_context = context
         self.loop.tool_registry.account_context = context
         self.wakes = 0
+        self.woke = asyncio.Event()
         self.loop._background_owner.set_wake_callback(self._woke)
         self.child_ended: asyncio.Future[object] | None = None
 
     def _woke(self) -> None:
         self.wakes += 1
+        self.woke.set()
 
     async def start(self) -> list[StreamEvent]:
         events = await await_or_fail(
@@ -306,6 +308,9 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
     async def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         markers.append(tree.opened.store.agent_children()[tree.run_id()]["resume"])
+        # a hold that lands in the root's turn pays its wake at turn end, which can follow this request;
+        # the child cannot complete while this request is open, so every wake counted here is the hold's
+        await await_or_fail(tree.woke.wait(), what="hold wake")
         wakes.append(tree.wakes)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
 
