@@ -194,8 +194,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
     # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
-    # feature/openai-compat's development epoch 25 (port + 8) owns OPENAI_ACCOUNTS
-    # until the port renumbers it.
+    # epoch 25 (port + 8) owns OPENAI_ACCOUNTS.
     assert storage_format.writer_epoch() == port + 8
     feature = storage_format.StorageFeature
     shipped = {

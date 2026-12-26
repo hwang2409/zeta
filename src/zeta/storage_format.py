@@ -72,7 +72,7 @@ class StorageFeature(StrEnum):
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
-    StorageFeature.OPENAI_ACCOUNTS: 25,  # feature/openai-compat development epoch; main+1 at port
+    StorageFeature.OPENAI_ACCOUNTS: 25,  # openai-compat accounts and account.provider 'openai'
     StorageFeature.SESSION_INCARNATION: 19,
     StorageFeature.HISTORY_FIDELITY: 2,
     StorageFeature.TRANSCRIPT_REPAIR: 4,
