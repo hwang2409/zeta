@@ -2571,13 +2571,27 @@ def _seed_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in _UNRELATED_ENV_FIXTURES.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("ZETA_HOME", "/tmp/zeta-private-home")
+    # A large unrelated variable (CI's PLATFORM_INCLUDE held 419 paths) must
+    # not push the variables under test out of bounded tool output.
+    monkeypatch.setenv("ZETA_TEST_LARGE_ENV", "/opt/large/env/path:" * 3_000)
 
 
-def _assert_env_dump_is_scrubbed(dump: str) -> None:
+_PROBED_ENV_NAMES = (
+    *_CREDENTIAL_ENV_FIXTURES, *_UNRELATED_ENV_FIXTURES, "PATH", "HOME", "ZETA_HOME"
+)
+# Print only the names under test that the child sees, so the output stays
+# small whatever else the environment holds.
+_ENV_PROBE_COMMAND = (
+    f"for n in {' '.join(_PROBED_ENV_NAMES)}; do "
+    'if printenv "$n" >/dev/null; then echo "present:$n"; fi; done'
+)
+
+
+def _assert_env_probe_is_scrubbed(output: str) -> None:
     names = {
-        line.split("=", 1)[0]
-        for line in dump.splitlines()
-        if "=" in line
+        line.removeprefix("present:")
+        for line in output.splitlines()
+        if line.startswith("present:")
     }
     for credential in _CREDENTIAL_ENV_FIXTURES:
         assert credential not in names, (
@@ -2690,7 +2704,7 @@ async def test_bash_tool_subprocess_sets_tool_marker(
     assert "ZETA_TOOL_SUBPROCESS=1" in result["structuredContent"]["stdout"]
 
     started = await registry.execute(
-        ToolCall("bg-marker", "run_background", {"command": "/usr/bin/env"})
+        ToolCall("bg-marker", "run_background", {"command": "/usr/bin/env | grep '^ZETA_TOOL_SUBPROCESS='"})
     )
     task_id = started["structuredContent"]["task_id"]
     await asyncio.wait_for(registry.background_tasks.wait(task_id), timeout=15)
@@ -3020,11 +3034,11 @@ async def test_bash_scrubs_credentials_from_child_env(
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
     result = await registry.execute(
-        ToolCall("bash-env-dump", "bash", {"cmd": "/usr/bin/env"})
+        ToolCall("bash-env-probe", "bash", {"cmd": _ENV_PROBE_COMMAND})
     )
 
     assert result["isError"] is False
-    _assert_env_dump_is_scrubbed(result["structuredContent"]["stdout"])
+    _assert_env_probe_is_scrubbed(result["structuredContent"]["stdout"])
 
 
 @pytest.mark.asyncio
@@ -3035,11 +3049,11 @@ async def test_bash_content_scrubs_credentials_from_child_env(
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
     result = await registry.execute(
-        ToolCall("bash-env-dump", "bash", {"command": "/usr/bin/env"})
+        ToolCall("bash-env-probe", "bash", {"command": _ENV_PROBE_COMMAND})
     )
 
     assert result["isError"] is False
-    _assert_env_dump_is_scrubbed(result["content"][0]["text"])
+    _assert_env_probe_is_scrubbed(result["content"][0]["text"])
 
 
 @pytest.mark.asyncio
@@ -3051,9 +3065,9 @@ async def test_run_background_scrubs_credentials_from_child_env(
 
     started = await registry.execute(
         ToolCall(
-            "bg-env-dump",
+            "bg-env-probe",
             "run_background",
-            {"command": "/usr/bin/env"},
+            {"command": _ENV_PROBE_COMMAND},
         )
     )
     task_id = started["structuredContent"]["task_id"]
@@ -3062,7 +3076,7 @@ async def test_run_background_scrubs_credentials_from_child_env(
         ToolCall("bg-env-read", "task_output", {"task_id": task_id})
     )
 
-    _assert_env_dump_is_scrubbed(output["structuredContent"]["output"])
+    _assert_env_probe_is_scrubbed(output["structuredContent"]["output"])
     await registry.close()
 
 
