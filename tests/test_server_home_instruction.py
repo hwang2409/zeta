@@ -1228,6 +1228,11 @@ async def test_surfaces_negotiation_event_projection_frame_codec_and_tui_render(
             "active_revision": _sha(v1),
         }
 
+        # A skill added while the session runs is applied by the home refresh and reported
+        skill = home / "skills" / "fresh.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text("---\nname: fresh\ndescription: fresh skill\n---\nbody\n", encoding="utf-8")
+
         # Write v2 and refresh
         await _request(
             ctrl_r,
@@ -1270,7 +1275,7 @@ async def test_surfaces_negotiation_event_projection_frame_codec_and_tui_render(
         expected_data = {
             "changes": {
                 "skills": {
-                    "added_count": 0, "added": [],
+                    "added_count": 1, "added": ["fresh"],
                     "removed_count": 0, "removed": [],
                     "updated_count": 0, "updated": [],
                 },
@@ -1282,7 +1287,7 @@ async def test_surfaces_negotiation_event_projection_frame_codec_and_tui_render(
                 "home_instruction": {"active_revision": _sha(v2)},
             },
             "diagnostics": [],
-            "message": "home instructions refreshed",
+            "message": "home instructions refreshed · skills changed: added fresh",
         }
         assert ctrl_event["params"]["data"] == expected_data
         assert obs_new_event["params"]["data"] == expected_data
@@ -1290,7 +1295,7 @@ async def test_surfaces_negotiation_event_projection_frame_codec_and_tui_render(
         # Non-negotiated client (live_config_changed only) has home_instruction stripped
         assert "home_instruction" not in obs_old_event["params"]["data"]["changes"]
         assert set(obs_old_event["params"]["data"]["changes"].keys()) == {"skills", "agents"}
-        assert obs_old_event["params"]["data"]["message"] == "home instructions refreshed"
+        assert obs_old_event["params"]["data"]["message"] == expected_data["message"]
 
         # FrameCodec round-trip produces valid bounded notification frame
         encoded = FrameCodec().notification(
@@ -1304,7 +1309,7 @@ async def test_surfaces_negotiation_event_projection_frame_codec_and_tui_render(
             StreamEvent(StreamEventType.CONFIG_CHANGED, data=ctrl_event["params"]["data"])
         )
         assert isinstance(rendered, Text)
-        assert rendered.plain == "home instructions refreshed"
+        assert rendered.plain == "home instructions refreshed · skills changed: added fresh"
 
         # Secret-bearing AGENTS.md: refresh succeeds with active_revision while read stays redacted and event leaks nothing
         secret_token = "sk_refresh_secret_value_54321"

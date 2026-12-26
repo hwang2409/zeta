@@ -20,7 +20,6 @@ import os
 import pstats
 import re
 import selectors
-import shutil
 import signal
 import statistics
 import struct
@@ -35,10 +34,6 @@ from typing import Any
 from replay_attestation import ReplayAttestationError, validate_replay_home
 
 HERE = Path(__file__).resolve().parents[2]
-DEFAULTS = {
-    "phoebe": "7897c1aed2e5444caba907f462306b10",
-    "orchestrator": "86e3d775a40b42ceaa76ca571e27ff1b",
-}
 PROMPT = " \u203a ".encode()  # the composer prompt the TUI tests wait for
 ANSI = re.compile(
     rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]"
@@ -66,7 +61,7 @@ if _prefix:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(epilog=(
+    parser = argparse.ArgumentParser(allow_abbrev=False, epilog=(
         "telemetry-v1 runs only through replay_session.py. Prepare one new receipt "
         "per run, and give all runs the same intended summary path. For each of "
         "two sessions use orders 1–10: off/on, on/off, off/on, on/off, off/on. "
@@ -75,7 +70,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--replay-home",
         action="store_true",
-        help="validate a wrapper-attested replay ZETA_HOME without copying",
+        help=(
+            "validate a wrapper-attested replay ZETA_HOME without copying; with --probe, "
+            "run the probes on --session-id in place (without it, probes use a fresh session)"
+        ),
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--score-telemetry-pairs", action="store_true")
@@ -96,7 +94,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--head",
         help="exact 40-char git HEAD commit SHA required in --replay-home mode",
     )
-    parser.add_argument("--session", action="append", choices=[*DEFAULTS, "fresh"])
     parser.add_argument(
         "--probe",
         action="append",
@@ -117,8 +114,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--replay-home requires --session-id")
         if not args.head:
             parser.error("--replay-home requires --head")
-        if args.session or args.probe:
-            parser.error("--replay-home cannot be combined with exploratory --session or --probe")
+        if args.probe and any((args.workload, args.preflight_telemetry_v1)):
+            parser.error("--probe cannot be combined with a telemetry evidence mode")
     _validate_evidence_mode(parser, args)
     return args
 
@@ -131,7 +128,7 @@ def _validate_evidence_mode(parser: argparse.ArgumentParser, args: argparse.Name
     checks: tuple[tuple[bool, str], ...]
     if args.score_telemetry_pairs:
         checks = (
-            (any((args.replay_home, args.workload, args.session, args.probe, run_option_count)),
+            (any((args.replay_home, args.workload, args.probe, run_option_count)),
              "scoring reads receipts only"),
             (not all((args.head, receipt_count, args.output, preflight_count == 2)),
              "scoring requires --head, two --preflight inputs, --receipt and --output"),
@@ -159,18 +156,17 @@ def _validate_evidence_mode(parser: argparse.ArgumentParser, args: argparse.Name
             parser.error(error)
 
 
-# Populated only by exploratory mode; --replay-home never imports sandbox/copy helpers.
+# Populated only by exploratory mode; --replay-home without --probe never imports sandbox.
 ARGS: Any = None
-SOURCE_HOME: Path
 PROFILE_DIR: Path
 TREE_SRC: Path = HERE / "src"
 STUB_MODEL: Any = None
 STUB_PROVIDER: Any = None
 Sandbox: Any = None
 StubOllama: Any = None
-copy_replay_home: Any = None
+RowCut: Any = None
+adopt_replay_session: Any = None
 load1: Any = None
-pin_stub_provider: Any = None
 summary: Any = None
 timed: Any = None
 zeta: Any = None
@@ -181,13 +177,12 @@ advance: Any = None
 
 
 def _init_exploratory(args: argparse.Namespace) -> None:
-    global ARGS, PROFILE_DIR, SOURCE_HOME, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
-    global copy_replay_home, load1, pin_stub_provider, summary, timed
+    global ARGS, PROFILE_DIR, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
+    global RowCut, adopt_replay_session, load1, summary, timed
     global zeta, ContextAssembler, SessionManager, ZetaServer, advance
 
     ARGS = args
-    SOURCE_HOME = Path.home() / ".zeta"
-    PROFILE_DIR = SOURCE_HOME / "scratch/perf/profiles"
+    PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
     TREE_SRC = args.tree.resolve() / "src"
     if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
         # Re-exec so the in-process probes import the measured tree, not an editable install.
@@ -207,9 +202,9 @@ def _init_exploratory(args: argparse.Namespace) -> None:
     STUB_PROVIDER = _sandbox_mod.STUB_PROVIDER
     Sandbox = _sandbox_mod.Sandbox
     StubOllama = _sandbox_mod.StubOllama
-    copy_replay_home = _sandbox_mod.copy_replay_home
+    RowCut = _sandbox_mod.RowCut
+    adopt_replay_session = _sandbox_mod.adopt_replay_session
     load1 = _sandbox_mod.load1
-    pin_stub_provider = _sandbox_mod.pin_stub_provider
     summary = _sandbox_mod.summary
     timed = _sandbox_mod.timed
     zeta = _zeta
@@ -279,15 +274,6 @@ def conversation_stats(session: Path) -> tuple[int, int]:
     with path.open("rb") as handle:
         rows = sum(1 for _ in handle)
     return rows, path.stat().st_size
-
-
-def truncate(target: Path, fraction: float) -> None:
-    conversation = target / "conversation.jsonl"
-    lines = conversation.read_bytes().splitlines(keepends=True)
-    conversation.write_bytes(b"".join(lines[: max(1, int(len(lines) * fraction))]))
-    # Derived indexes and reconciliation ledgers must not describe removed rows.
-    for path in target.rglob("*.sqlite*"):
-        path.unlink(missing_ok=True)
 
 
 def store_probe(home: Path, sid: str, name: str, repeats: int = 10) -> dict[str, Any]:
@@ -891,17 +877,14 @@ def tui_probe(
 
 
 def scaling_probe(box: Sandbox, home: Path, sid: str, name: str) -> dict[str, Any]:
+    """Cut the replayed session in place, largest fraction first (runs last)."""
     curves = {}
-    for fraction in (0.1, 0.5, 1.0):
-        scaled_home = box.root / f"scaled-{name}-{fraction}"
-        try:
-            copy_replay_home(home, scaled_home, [sid])
-            scaled = scaled_home / "sessions" / sid
-            truncate(scaled, fraction)
-            scaled_rows, scaled_bytes = conversation_stats(scaled)
-            store = store_probe(scaled_home, sid, f"{name}-{fraction}")
-        finally:
-            shutil.rmtree(scaled_home, ignore_errors=True)
+    session = home / "sessions" / sid
+    rows = RowCut(session)
+    for fraction in (1.0, 0.5, 0.1):
+        rows.cut(fraction)
+        scaled_rows, scaled_bytes = conversation_stats(session)
+        store = store_probe(home, sid, f"{name}-{fraction}")
         # Report both per-MB and per-row cost: bytes per row differ between sessions.
         curves[str(fraction)] = {
             "rows_in_file": scaled_rows,
@@ -932,34 +915,26 @@ PROBES: dict[str, Callable[..., dict[str, Any]]] = {
 }
 
 
-def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, Any]]:
-    """Copy the named sessions (and create `fresh`) in the sandbox; return sid and cwd."""
-    home = box.root / "home"
-    retained = [DEFAULTS[n] for n in names if n != "fresh"]
-    if retained:
-        copy_replay_home(SOURCE_HOME, home, retained)
-        for sid in retained:
-            pin_stub_provider(home / "sessions" / sid)
+def probed_session(box: Sandbox, attestation: Any) -> tuple[Path, str, str, Path]:
+    """Return (home, sid, name, cwd): the attested session in place, or a fresh one."""
+    if attestation is not None:
+        home = attestation.home
     else:
+        home = box.root / "home"
         home.mkdir(mode=0o700)
         (home / "sessions").mkdir()
         advance(home, expected_epoch=0)
     (home / "settings.toml").write_text(
         'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'
     )
-    sessions: dict[str, tuple[str, Path]] = {}
-    for name in names:
-        if name == "fresh":
-            opened = SessionManager(home).create(
-                provider=STUB_PROVIDER, model=STUB_MODEL, cwd=HERE, auto_project=False
-            )
-            sessions[name] = (opened.metadata.session_id, HERE)
-            opened.store.close()
-        else:
-            sid = DEFAULTS[name]
-            meta = json.loads((home / "sessions" / sid / "meta.json").read_text())
-            sessions[name] = (sid, Path(meta["cwd"]))
-    return home, sessions
+    if attestation is not None:
+        meta = json.loads((attestation.session_dir / "meta.json").read_text())
+        return home, attestation.session_id, attestation.session_id, Path(meta["cwd"])
+    opened = SessionManager(home).create(
+        provider=STUB_PROVIDER, model=STUB_MODEL, cwd=HERE, auto_project=False
+    )
+    opened.store.close()
+    return home, opened.metadata.session_id, "fresh", HERE
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -980,10 +955,16 @@ def main(argv: list[str] | None = None) -> int:
         from replay_workload import run
 
         return run(args, list(sys.argv if argv is None else [str(Path(__file__)), *argv]), Tui)
-    if args.replay_home:
+    if args.replay_home and not args.probe:
         return run_replay_home(args)
     _init_exploratory(args)
-    names = ARGS.session or ["fresh", "phoebe", "orchestrator"]
+    attestation = None
+    if args.replay_home:
+        try:
+            attestation = adopt_replay_session(args.session_id, worktree=args.tree, head=args.head)
+        except ReplayAttestationError as exc:
+            print(f"replay-home refused: {exc}", file=sys.stderr)
+            return 1
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with Sandbox("sandbox-bench") as box:
@@ -1003,23 +984,22 @@ def main(argv: list[str] | None = None) -> int:
             "child_zeta_file": child_zeta,
         }
         print(f"zeta: {zeta.__file__}; child: {child_zeta}", file=sys.stderr)
-        home, sessions = sandbox_sessions(box, names)
+        home, sid, name, cwd = probed_session(box, attestation)
         box.use_home(home)
         box.check_stubbed(home)
-        for name, (sid, cwd) in sessions.items():
-            rows, size = conversation_stats(home / "sessions" / sid)
-            agents = home / "sessions" / sid / "agents"
-            children = len(list(agents.iterdir())) if agents.is_dir() else 0
-            result: dict[str, Any] = {
-                "scale": {"rows": rows, "bytes": size, "children": children},
-                "load_average": load(),
-            }
-            for probe, run in PROBES.items():
-                if probe in selected and not (probe == "scaling" and name == "fresh"):
-                    result[probe] = run(box, home, sid, name, cwd)
-            result["load_average_after"] = load()
-            results[name] = result
-            print(json.dumps({name: result}, indent=2), flush=True)
+        rows, size = conversation_stats(home / "sessions" / sid)
+        agents = home / "sessions" / sid / "agents"
+        children = len(list(agents.iterdir())) if agents.is_dir() else 0
+        result: dict[str, Any] = {
+            "scale": {"rows": rows, "bytes": size, "children": children},
+            "load_average": load(),
+        }
+        for probe, run in PROBES.items():
+            if probe in selected and not (probe == "scaling" and name == "fresh"):
+                result[probe] = run(box, home, sid, name, cwd)
+        result["load_average_after"] = load()
+        results[name] = result
+        print(json.dumps({name: result}, indent=2), flush=True)
         meta = {k: results[k] for k in ("generated_at", "zeta_file", "child_zeta_file")}
         print(json.dumps({"meta": meta}), flush=True)
     return 0

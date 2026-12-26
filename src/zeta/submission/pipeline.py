@@ -469,7 +469,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                     self._host._print_system(f"submission failed: {exc}")
 
     async def _on_submit(self, message: _Submit) -> None:
-        await self._host.loop.refresh_live_config()
         entry = _Entry(message.submission)
         entry.acknowledged = message.acknowledged
         self._entries[entry.submission.id] = entry

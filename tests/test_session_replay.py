@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import hang_guard
+from tests.support.replay_worktree import make_clean_worktree
 from zeta.core.session import SessionManager
 from zeta.project_registry import ProjectRegistry
 from zeta.storage_format import advance
@@ -48,46 +50,44 @@ raise AssertionError('expected open failure')
 """
 
 
-def test_session_replay_copy_uses_independent_inodes_and_cleans_up_on_open_failure(
-    tmp_path: Path,
-) -> None:
-    source, sid = _session(tmp_path, with_project=True)
-    meta = source / "sessions" / sid / "meta.json"
-    project_id = json.loads(meta.read_text())["project_id"]
-    excluded = f"projects/{project_id}/auth.json"
-    (source / excluded).write_text("fake project credential")
+def _store_probe_open(sid: str) -> list[str]:
+    return [sys.executable, str(BENCH / "store_probes.py"), "open", "--replay-home",
+            "--session-id", sid, "-n", "1", "--fractions", "1.0"]
+
+
+@pytest.mark.platform
+def test_store_probes_refuse_an_ordinary_home_before_any_write(tmp_path: Path) -> None:
+    source, sid = _session(tmp_path)
+    before = _tree_snapshot(source)
     result = subprocess.run(
-        [sys.executable, "-c", """
-import shutil, sys
-from pathlib import Path
-from types import SimpleNamespace
-
-bench, source, sid, open_code = sys.argv[1:]
-sys.path.insert(0, bench)
-import sandbox
-import store_probes
-
-# A read-only store open never uses Ollama. Do not start a server or resolve a hostname.
-sandbox.StubOllama = lambda: SimpleNamespace(url='http://127.0.0.1:0', close=lambda: None)
-shutil.disk_usage = lambda _: shutil._ntuple_diskusage(0, 0, 20 * 1024**3)
-store_probes.SOURCES['fixture'] = Path(source) / 'sessions' / sid
-with store_probes.Sandbox('fixture-replay') as store_probes.BOX:
-    _, copied = store_probes.make_home('fixture')
-    sys.argv = ['-c', copied]
-    exec(open_code, {'__name__': '__main__'})
-""", str(BENCH), str(source), sid, OPEN],
+        _store_probe_open(sid),
         env={**os.environ, "HOME": str(tmp_path), "ZETA_HOME": str(source)},
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+        capture_output=True, text=True, timeout=hang_guard(60), check=False,
     )
-    assert result.returncode == 42, result.stderr
-    home, inode, nlink, files = json.loads(result.stdout)
-    assert not Path(home).exists()
-    assert inode != meta.stat().st_ino
-    assert nlink == meta.stat().st_nlink == 1
-    assert excluded not in files, f"copied unallowlisted project credential: {excluded}"
+    assert result.returncode == 1, result.stderr
+    assert "replay-home refused" in result.stderr
+    assert _tree_snapshot(source) == before
+    assert not (tmp_path / ".zeta" / "scratch").exists()
+
+
+@pytest.mark.platform
+def test_store_probes_run_in_place_in_the_attested_replay_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], runner
+) -> None:
+    source, sid = _session(tmp_path / "src-home")
+    wt, head = make_clean_worktree(tmp_path)
+    before = _tree_snapshot(source)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(wt / "src"))
+    status = _replay(monkeypatch, source, sid, _store_probe_open(sid))
+    captured = capfd.readouterr()
+    assert status == 0, captured.err
+    result = json.loads(captured.out)
+    assert result["head"] == head
+    assert result["1.0"]["open_ops"]["json_loads"] >= 1
+    assert _tree_snapshot(source) == before
+    # The probe's sandbox is removed on exit.
+    assert not list((tmp_path / ".zeta/scratch/perf").glob("sandbox-*"))
 
 
 def test_replay_command_selects_allowlisted_data_and_cleans_up_on_open_failure(
@@ -304,37 +304,6 @@ def _tree_snapshot(root: Path) -> list[tuple[str, str, str | None, int, int, int
     return entries
 
 
-def _make_clean_worktree(tmp_path: Path) -> tuple[Path, str]:
-    """Create a tiny clean git worktree whose src/zeta delegates submodules to the repo."""
-    repo_root = Path(__file__).resolve().parents[1]
-    wt = tmp_path / "clean-worktree"
-    pkg = wt / "src" / "zeta"
-    pkg.mkdir(parents=True)
-    real_pkg = str((repo_root / "src" / "zeta").resolve())
-    (wt / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
-    (pkg / "__init__.py").write_text(f"__path__ = [{real_pkg!r}]\n", encoding="utf-8")
-    git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "test",
-               "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "test",
-               "GIT_COMMITTER_EMAIL": "test@example.com"}
-    subprocess.run(
-        ["git", "init", "-q", "-b", "main", str(wt)],
-        env=git_env, check=True, capture_output=True, text=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(wt), "add", ".gitignore", "src/zeta/__init__.py"],
-        env=git_env, check=True, capture_output=True, text=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(wt), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
-        env=git_env, check=True, capture_output=True, text=True,
-    )
-    head = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "--verify", "HEAD"],
-        env=git_env, check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    return wt, head
-
-
 def _write_test_attestation(
     home: Path,
     run_id: str,
@@ -427,7 +396,7 @@ def test_direct_replay_mode_refuses_ordinary_home_before_open_and_leaves_source_
 ) -> None:
     """Group 2: direct --replay-home against ordinary home refuses before SessionManager.open; tree unchanged."""
     source, sid = _session(tmp_path, with_project=True)
-    wt, head = _make_clean_worktree(tmp_path)
+    wt, head = make_clean_worktree(tmp_path)
     before = _tree_snapshot(source)
 
     open_calls: list[tuple] = []
@@ -443,7 +412,7 @@ def test_direct_replay_mode_refuses_ordinary_home_before_open_and_leaves_source_
     assert status == 1
     assert "replay-home refused" in err
     assert open_calls == []
-    assert bench.copy_replay_home is None
+    assert not hasattr(bench, "copy_replay_home")
     assert "sandbox" not in sys.modules
     assert _tree_snapshot(source) == before
 
@@ -453,7 +422,7 @@ def test_replay_attestation_refuses_mismatch_symlinks_permissions_and_path_escap
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Group 3: id/session mismatch, symlinked attestation/session, bad mode, and path escape refuse before open."""
-    wt, head = _make_clean_worktree(tmp_path)
+    wt, head = make_clean_worktree(tmp_path)
     run_id = "a" * 32
     open_calls: list[tuple] = []
     monkeypatch.setattr(SessionManager, "open", lambda *a, **kw: open_calls.append((a, kw)))
@@ -547,7 +516,7 @@ def test_replay_attestation_refuses_head_mismatch_dirty_tree_and_wrong_import_be
 ) -> None:
     """Group 4: requested head mismatch, dirty tree, and imported-zeta outside worktree refuse before open."""
     home, sid = _session(tmp_path / "home")
-    wt, head = _make_clean_worktree(tmp_path)
+    wt, head = make_clean_worktree(tmp_path)
     run_id = "c" * 32
     _write_test_attestation(home, run_id, [sid])
 
@@ -602,7 +571,7 @@ def test_replay_valid_attestation_succeeds_cleans_up_and_preserves_single_links(
 ) -> None:
     """Group 5: valid wrapper-attested replay succeeds, cleans up copy, and preserves link count 1."""
     source, sid = _session(tmp_path / "src-home", with_project=True)
-    wt, head = _make_clean_worktree(tmp_path)
+    wt, head = make_clean_worktree(tmp_path)
     before = _tree_snapshot(source)
 
     # Child script verifies destination link counts, runs bench.py --replay-home
@@ -623,7 +592,7 @@ dest_links = [
 import bench
 code = bench.main(["--replay-home", "--session-id", sid, "--head", head, "--tree", wt])
 assert code == 0, f"expected 0, got {code}"
-assert bench.copy_replay_home is None
+assert not hasattr(bench, "copy_replay_home")
 assert "sandbox" not in sys.modules
 print(json.dumps({"home": str(home), "dest_links": dest_links}), flush=True)
 """

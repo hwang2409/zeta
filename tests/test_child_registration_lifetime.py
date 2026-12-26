@@ -111,16 +111,16 @@ async def test_sequential_foreground_children_release_their_delivery_flow(tmp_pa
 @pytest.mark.asyncio
 async def test_foreground_construction_failure_releases_the_built_flow(tmp_path, monkeypatch, registry):
     failed = []
-    original = AgentLoop.refresh_live_config
+    original = AgentLoop._ensure_step_delivery
 
-    async def refresh(self, *args, **kwargs):
+    async def ensure(self, *args, **kwargs):
         if self.agent_depth == 0:
             return await original(self, *args, **kwargs)
         failed.append(self)
-        raise RuntimeError("live config unavailable")
+        raise RuntimeError("step delivery unavailable")
 
     # test-contract: seam fail construction after the child AgentLoop exists.
-    monkeypatch.setattr(AgentLoop, "refresh_live_config", refresh)
+    monkeypatch.setattr(AgentLoop, "_ensure_step_delivery", ensure)
     turns = [
         ScriptedTurn(tool_calls=[ToolCall("agent-1", "agent", {"prompt": "p", "description": "d"})]),
         ScriptedTurn([TextContent("parent done")]),
