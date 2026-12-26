@@ -30,7 +30,7 @@ from zeta.protocol.types import (
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.tui import render
+from zeta.tui import layout, render
 from zeta.tui.app import TUIApp
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -411,4 +411,43 @@ async def test_tui_renders_an_idle_compaction_once_and_returns_to_idle(tmp_path:
             assert app._loop_state == "streaming"
             assert app._transcript.render(120).count("compacted entries") == 1
         finally:
+            await close_owned_app(app)
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_step_does_not_bring_back_an_ended_idle_run_in_the_footer(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path, session_id="root") as store:
+        seed(store, 40)
+        loop, _backend, _events = _loop(store)
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), force_terminal=False))
+        app._active_session = app._make_session()
+        parked = ParkedPlan(loop.context_assembler)
+
+        def footer() -> str:
+            return "".join(text for _style, text in layout.status_toolbar(app, 120))
+
+        try:
+            loop.set_background_event_sink(app._handle_background_event)
+            assert loop.idle_compaction.request()["state"] == "started"
+            await parked.wait_entered()
+            assert render.IDLE_COMPACTING in footer()
+            shown: list[str] = []
+
+            async def restore() -> str:
+                shown.append(footer())
+                # the restore's store mutation stops the idle run; its end arrives during the step
+                await loop.context_assembler.preempt_idle_compaction()
+                return "restored"
+
+            result = await await_or_fail(
+                app._await_committed_branch_operation(restore(), progress="restoring workspace"),
+                what="workspace step",
+            )
+            assert result == "restored"
+            assert "restoring workspace" in shown[0]
+            assert loop.idle_compaction._task.cancelled()
+            assert app._loop_state == "idle"
+            assert "compacting" not in footer()
+        finally:
+            parked.release.set()
             await close_owned_app(app)
