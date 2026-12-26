@@ -137,6 +137,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
 from .nested_tools import LoopNestedToolExecutor, describe_code
@@ -272,6 +273,7 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
+        self.idle_compaction = IdleCompaction(self)
         self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._notification_hold = _NotificationHold()
@@ -583,6 +585,7 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
+        await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
             try:

@@ -172,6 +172,18 @@ class StreamEventMixin:
             return
         if event.data.get("agent_instance_id") is not None:
             return
+        if event.type is StreamEventType.COMPACTION_START:
+            # an idle compaction runs between turns; a turn already streaming keeps its state
+            if self._loop_state == "idle":
+                self._loop_state = render.IDLE_COMPACTING
+                self._invalidate_background_prompt()
+            return
+        if event.type is StreamEventType.COMPACTION_END:
+            if self._loop_state == render.IDLE_COMPACTING:
+                self._loop_state = "idle"
+            self._echo_new_compaction_marker()
+            self._invalidate_background_prompt()
+            return
         if event.type in {
             StreamEventType.TOOL_EXECUTION_START,
             StreamEventType.TOOL_EXECUTION_UPDATE,

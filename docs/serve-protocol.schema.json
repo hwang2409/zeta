@@ -9052,7 +9052,14 @@
       "access": "read",
       "destination": "session",
       "features": [],
-      "field_features": {},
+      "field_features": {
+        "cause": [
+          "session_compact_v1"
+        ],
+        "outcome": [
+          "session_compact_v1"
+        ]
+      },
       "legacy_observers": false,
       "params": {
         "allOf": [
@@ -9063,6 +9070,20 @@
         "properties": {
           "data": {
             "properties": {
+              "cause": {
+                "enum": [
+                  "idle",
+                  "request"
+                ]
+              },
+              "outcome": {
+                "enum": [
+                  "committed",
+                  "floor_above_target",
+                  "cancelled",
+                  "stale"
+                ]
+              },
               "token_count": {
                 "type": "integer"
               },
@@ -9091,7 +9112,11 @@
       "access": "read",
       "destination": "session",
       "features": [],
-      "field_features": {},
+      "field_features": {
+        "cause": [
+          "session_compact_v1"
+        ]
+      },
       "legacy_observers": false,
       "params": {
         "allOf": [
@@ -9102,6 +9127,12 @@
         "properties": {
           "data": {
             "properties": {
+              "cause": {
+                "enum": [
+                  "idle",
+                  "request"
+                ]
+              },
               "turn": {
                 "type": "integer"
               }
@@ -11588,6 +11619,10 @@
       "requires": []
     },
     "served_turn_end": {
+      "implies": [],
+      "requires": []
+    },
+    "session_compact_v1": {
       "implies": [],
       "requires": []
     },
@@ -16682,6 +16717,65 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "session_compact": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "session_compact_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "disabled"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "enum": [
+                  "started",
+                  "queued",
+                  "running",
+                  "not_needed"
+                ]
+              },
+              "target_tokens": {
+                "type": "integer"
+              },
+              "token_count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "state",
+              "target_tokens",
+              "token_count"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.2"
     },
     "session_grants": {
       "access": "read",
