@@ -11,7 +11,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.notification_fixtures import bind_notice_owner
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
@@ -21,7 +21,7 @@ from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore, ObserverSnapshotChanged
 from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
-from zeta.server import ZetaServer
+from zeta.server import ZetaServer, connections
 from zeta.server.handlers import history
 
 
@@ -49,7 +49,7 @@ async def _open(tmp_path: Path, features: list[str]):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["child_run_history", "child_run_events", "missing_replacement"])
-async def test_child_reader_survives_replacement(tmp_path, monkeypatch, case):
+async def test_reads_of_different_children_do_not_wait(tmp_path, monkeypatch, case):
     features = ("child_run_history", "child_run_events", "child_runs")
     server, _, writer, session_id = await _open(tmp_path, list(features))
     observer = None
@@ -92,41 +92,29 @@ async def test_child_reader_survives_replacement(tmp_path, monkeypatch, case):
             await negotiate(other, observer=True, extra=features, protocol_version="1.2")
             in_page = asyncio.Event()
             loop = asyncio.get_running_loop()
-            first_worker = None
+            held_store = None
             read_page = history.history
-            # test-contract: seam observes cache contention without sleeps or changing exclusion.
-            lock = server.connections._child_reader_lock
-
-            class ObservedLock:
-                def __enter__(self):
-                    if first_worker is not None and threading.get_ident() != first_worker:
-                        if lock.acquire(blocking=False):
-                            return
-                        resume_page.set()
-                    lock.acquire()
-
-                def __exit__(self, *_exc):
-                    lock.release()
-                    if first_worker is not None and threading.get_ident() != first_worker:
-                        resume_page.set()
 
             def gated_page(runtime, *args, **kwargs):
-                nonlocal first_worker
+                nonlocal held_store
                 store = runtime.opened.store
-                if store.session_id == "1" and first_worker is None:
-                    first_worker = threading.get_ident()
+                if store.session_id == "1" and held_store is None:
+                    held_store = store
                     loop.call_soon_threadsafe(in_page.set)
-                    assert resume_page.wait(10), "second worker did not reach the cache"
-                    assert not store.closed, "selected child reader closed before its page read"
+                    assert resume_page.wait(hang_guard()), "first child page was not released"
+                    assert not store.closed, "held child reader closed before its page read"
                 return read_page(runtime, *args, **kwargs)
 
-            # test-contract: seam uses the real lock to observe the competing worker.
-            monkeypatch.setattr(server.connections, "_child_reader_lock", ObservedLock())
-            # test-contract: seam pauses the real page read after the producer selects the store.
+            # test-contract: seam pauses the real page read while it holds child 1's reader.
             monkeypatch.setattr(history, "history", gated_page)
             first_read = asyncio.create_task(read(2, "1", case))
             await await_or_fail(in_page.wait(), what="first child selected")
-            check_page(await read(2, "2", peer=other), "2")
+            # child 2 is served while the read of child 1 still holds its reader.
+            check_page(
+                await await_or_fail(read(2, "2", peer=other), what="second child page"), "2"
+            )
+            assert not first_read.done()
+            resume_page.set()
             first = await await_or_fail(first_read, what="first child page")
             check_page(first, "1")
             if case == "child_run_events":
@@ -141,6 +129,90 @@ async def test_child_reader_survives_replacement(tmp_path, monkeypatch, case):
                 asyncio.gather(first_read, return_exceptions=True), what="first observer read cleanup"
             )
         await close_serve(server, writer, *([observer.writer] if observer else []))
+
+
+@pytest.mark.asyncio
+async def test_alternating_child_reads_open_each_child_once_and_shutdown_closes_them(
+    tmp_path, monkeypatch
+):
+    features = ("child_run_history",)
+    server, _, writer, session_id = await _open(tmp_path, list(features))
+    observer = None
+    opened: list[ConversationStore] = []
+    real_store = connections.ConversationStore
+
+    def counting_store(*args, **kwargs):
+        store = real_store(*args, **kwargs)
+        opened.append(store)
+        return store
+
+    try:
+        root = server.controllers.attached().runtime.opened.store
+        for segment in ("1", "2"):
+            with await asyncio.to_thread(
+                ConversationStore, root.session_dir / "agents",
+                session_id=segment, _storage_lease=root._storage_lease,
+            ) as child:
+                child.start_agent_lifecycle(
+                    model="offline", handle=f"{session_id}:{segment}", started_at="2026-01-01T00:00:00+00:00",
+                    depth=1, agent_type="worker", description=segment,
+                )
+                child.append_message(Message(MessageRole.ASSISTANT, [TextContent(segment)]))
+        observer = await connect_replay(server, "unix")
+        await negotiate(observer, observer=True, extra=features, protocol_version="1.2")
+        # test-contract: seam counts the real child reader opens.
+        monkeypatch.setattr(connections, "ConversationStore", counting_store)
+        for req_id, segment in enumerate(("1", "2", "1", "2"), start=2):
+            reply = await observer.request(req_id, "child_run_history", {
+                "session_id": session_id, "run_id": f"{session_id}:{segment}",
+            })
+            assert reply["result"]["messages"][0]["content"][0]["text"] == segment, reply
+        assert [store.session_id for store in opened] == ["1", "2"]
+        assert not any(store.closed for store in opened)
+    finally:
+        await close_serve(server, writer, *([observer.writer] if observer else []))
+    assert all(store.closed for store in opened)
+
+
+class _FakeReader:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _read(readers, key: str) -> _FakeReader:
+    with readers.hold(("s", key)) as slot:
+        slot.reader = slot.reader or _FakeReader()
+        return slot.reader
+
+
+def test_child_reader_lru_closes_least_recent_idle_reader_and_never_one_in_use():
+    readers = connections._ChildReaders(2)
+    with readers.hold(("s", "a")) as held:
+        held.reader = a = _FakeReader()
+        b = _read(readers, "b")
+        c = _read(readers, "c")
+        # a is least recent but in use, so the idle b is evicted instead.
+        assert (a.closed, b.closed, c.closed) == (False, True, False)
+        d = _read(readers, "d")
+        assert (a.closed, c.closed, d.closed) == (False, True, False)
+    assert not a.closed
+    assert _read(readers, "a") is a
+    readers.close_all()
+    assert a.closed and d.closed
+
+
+def test_close_all_closes_a_held_reader_when_its_read_ends():
+    readers = connections._ChildReaders(2)
+    idle = _read(readers, "idle")
+    with readers.hold(("s", "busy")) as held:
+        held.reader = busy = _FakeReader()
+        readers.close_all()
+        assert idle.closed and not busy.closed
+    assert busy.closed
+    assert _read(readers, "busy") is not busy
 
 
 @pytest.mark.asyncio
