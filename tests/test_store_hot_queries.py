@@ -294,6 +294,23 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
     assert store.is_agent_notification_presented_to_tui(notification.id)
 
 
+def _approval_states(branch: list) -> dict[str, tuple[ToolCall, str | None]]:
+    """Replay the active branch's approval rows: the reference for the indexes."""
+    states: dict[str, tuple[ToolCall, str | None]] = {}
+    for entry in branch:
+        if entry.type == "message":
+            for request in entry.data.get("approval_requests", []):
+                states[request["request_id"]] = (
+                    ToolCall.from_dict(request["tool_call"]),
+                    None,
+                )
+        elif entry.type == "approval_resolution":
+            request_id = entry.data["request_id"]
+            if request_id in states:
+                states[request_id] = (states[request_id][0], entry.data["decision"])
+    return states
+
+
 def test_index_parity_with_replay(tmp_path: Path) -> None:
     root = tmp_path / "sessions"
     store = ConversationStore(root, session_id="parity")
@@ -305,7 +322,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
             for request_id, tool_call in indexed_page.items
         ]
         branch = branch_entries(store)
-        approval_states = store._approval_states_from_branch(branch)
+        approval_states = _approval_states(branch)
         expected_pending = [
             (request_id, call)
             for request_id, (call, decision) in approval_states.items()
