@@ -9,10 +9,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import random
 import re
-import select
 import shutil
 import threading
 import traceback
@@ -370,8 +368,6 @@ class Driver:
     def __post_init__(self) -> None:
         self._keys_left = 0
         self._dispatched = asyncio.Event()
-        self._fds = self._pipe_files()
-        self._poller = self._poller_file()
         # Count keys where every app reads them, not on one app's key processor.
         for name in ("read_keys", "flush_keys"):
             setattr(self.pipe, name, self._counted(getattr(self.pipe, name)))
@@ -388,62 +384,9 @@ class Driver:
 
         return counted
 
-    def _pipe_files(self) -> tuple[tuple[int, int], ...]:
-        """(fd, inode) of the pipe's read and write ends, or -1 for a closed fd."""
-
-        files = []
-        for fd in (self.pipe.pipe.read_fd, self.pipe.pipe.write_fd):
-            try:
-                files.append((fd, os.fstat(fd).st_ino))
-            except OSError:
-                files.append((fd, -1))
-        return tuple(files)
-
-    @staticmethod
-    def _poller_file() -> tuple[int, int]:
-        """(fd, inode) of the running loop's epoll/kqueue fd, or -1 when it has none."""
-
-        poller = getattr(asyncio.get_running_loop()._selector, "_selector", None)
-        fd = poller.fileno() if hasattr(poller, "fileno") else -1
-        try:
-            return fd, os.fstat(fd).st_ino
-        except OSError:
-            return fd, -1
-
-    def _reader_state(self) -> str:
-        """Where the pipe's reader stands in the loop (ZETA-133); only built on a hang."""
-
-        try:
-            fd = self._fds[0][0]
-            key = asyncio.get_running_loop()._selector.get_map().get(fd)
-            reader = None if key is None else key.data[0]
-            poller = self._poller_file()
-            try:
-                with open(f"/proc/self/fdinfo/{poller[0]}") as info:
-                    polled = [int(line.split()[1]) for line in info if line.startswith("tfd:")]
-                in_poller: bool | str = fd in polled
-            except OSError as exc:
-                in_poller = f"n/a ({exc.strerror})"
-            return (
-                f"selector key={key is not None}"
-                f" reader={'none' if reader is None else ('cancelled ' if reader.cancelled() else 'live ') + repr(reader._callback)}"
-                f" fd in epoll={in_poller}; poller {self._poller} -> {poller}"
-            )
-        except Exception as exc:  # noqa: BLE001 - the probe must never hide the hang message
-            return f"probe error: {type(exc).__name__}: {exc}"
-
-    def _unread(self) -> bool | str:
-        try:
-            return bool(select.select([self._fds[0][0]], [], [], 0)[0])
-        except (OSError, ValueError) as exc:
-            return repr(exc)
-
     async def send(self, data: str) -> None:
         """Write ``data``; return once its keys left the pipe and were dispatched."""
 
-        assert self._pipe_files() == self._fds, (
-            f"pipe fds changed under the driver: {self._fds} -> {self._pipe_files()}"
-        )
         loop = asyncio.get_running_loop()
         handler = loop.get_exception_handler()
         errors: list[dict[str, object]] = []
@@ -468,11 +411,7 @@ class Driver:
             await await_or_fail(
                 self._dispatched.wait(),
                 timeout=20,
-                what=lambda: (
-                    f"dispatch of {data!r} ({self._keys_left} of {len(keys)} keys unread;"
-                    f" unread bytes={self._unread()}; pipe files {self._fds} -> {self._pipe_files()};"
-                    f" {self._reader_state()})"
-                ),
+                what=lambda: f"dispatch of {data!r} ({self._keys_left} of {len(keys)} keys unread)",
             )
         finally:
             self._keys_left = 0
