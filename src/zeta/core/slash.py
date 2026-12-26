@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..model_input import ModelInputEnvelope
+from ..models.catalog import ModelPricing, openai_model_metadata, openai_model_pricing
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -170,15 +171,6 @@ class CompactionSummary:
     entries_folded: int
     tokens_saved: int
 
-@dataclass(frozen=True, slots=True)
-class ModelPricing:
-    """USD price per million tokens for one model."""
-
-    input: float
-    output: float
-    cache_read: float
-    cache_write: float | None
-
 
 # Unknown models remain valid and show no cost estimate. Prices are standard
 # USD per million tokens. Claude cache-write estimates use the 1-hour TTL;
@@ -261,13 +253,13 @@ Keep the file concise. Record useful commands, an architecture map, and project 
 
 def context_window(provider: str, model: str) -> int | None:
     """Return a model's published context window, or None when unknown."""
-
+    if provider == "openai":
+        return openai_model_metadata(model).window
     return MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model)
 
 
 def budget_for_model(provider: str, model: str) -> int:
     """Return the compaction budget to use for one model."""
-
     window = context_window(provider, model)
     if window is not None:
         return window
@@ -278,9 +270,8 @@ def budget_for_model(provider: str, model: str) -> int:
 
 def effective_budget_for_model(provider: str, model: str, budget: int) -> int:
     """Return the one budget used by persistence, compaction, and transport."""
-
     window = context_window(provider, model)
-    if provider == "ollama" and window is not None:
+    if provider in {"ollama", "openai"} and window is not None:
         return min(budget, window)
     return budget
 
@@ -291,20 +282,21 @@ def resolve_session_budget(
     provider: str,
     model: str,
     override: int | None,
+    *, openai_window: int | None = None,
 ) -> tuple[int, bool]:
     """Choose a session's effective budget and whether the choice is pinned.
 
     An explicit --token-budget pins the requested value so later model changes
-    do not increase it. Ollama sessions additionally cap that request to the
-    selected model's context window before any consumer receives the budget.
+    do not increase it. Ollama and OpenAI sessions cap it to the model's window.
     """
-
     if override is not None and override > 0:
         budget, pinned = override, True
     elif stored_pin:
         budget, pinned = stored_budget, True
     else:
-        budget, pinned = budget_for_model(provider, model), False
+        budget, pinned = openai_window or budget_for_model(provider, model), False
+    if openai_window is not None:
+        return min(budget, openai_window), pinned
     return effective_budget_for_model(provider, model, budget), pinned
 
 
@@ -313,7 +305,6 @@ def context_fill_percent(
     model_window: int | None,
 ) -> int | None:
     """Return a bounded, whole-number context fill percentage."""
-
     if token_count is None or model_window is None or model_window <= 0:
         return None
     return max(0, min(100, round(token_count * 100 / model_window)))
@@ -479,10 +470,14 @@ LONG_CONTEXT_MODELS = frozenset(
 )
 
 
+def _model_pricing(provider: str, model: str) -> ModelPricing | None:
+    return openai_model_pricing(model) if provider == "openai" else MODEL_PRICES.get(provider, {}).get(model)
+
+
 def _snapshot_cost(provider: str, snapshot: UsageSnapshot) -> float | None:
     if snapshot.model is None:
         return None
-    pricing = MODEL_PRICES.get(provider, {}).get(snapshot.model)
+    pricing = _model_pricing(provider, snapshot.model)
     if pricing is None:
         return None
     multiplier = (
@@ -1020,7 +1015,7 @@ def _format_estimated_cost(status: SlashStatus) -> str:
 
     usage = status.usage_cost_by_model or status.usage_history
     if not usage:
-        if MODEL_PRICES.get(status.provider, {}).get(status.model) is None:
+        if _model_pricing(status.provider, status.model) is None:
             return f"unavailable (unknown model: {status.model})"
         return "unavailable (model attribution unavailable)"
     if status.usage_cost_by_model and all(
@@ -1036,7 +1031,7 @@ def _format_estimated_cost(status: SlashStatus) -> str:
     for snapshot in usage:
         if snapshot.model is None:
             return "unavailable (model attribution unavailable)"
-        pricing = MODEL_PRICES.get(status.provider, {}).get(snapshot.model)
+        pricing = _model_pricing(status.provider, snapshot.model)
         if pricing is None:
             return f"unavailable (unknown model: {snapshot.model})"
         if snapshot.cache_creation_input_tokens and pricing.cache_write is None:

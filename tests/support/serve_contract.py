@@ -155,12 +155,15 @@ class ServeClient:
                 return raw
             self._events.append(reply)
 
-    async def event(self, name: str) -> dict[str, Any]:
+    async def event(self, name: str, *, collect: bool = False) -> dict[str, Any]:
+        events = []
         while True:
             frame = self._events.popleft() if self._events else await self._receive()
             params = frame.get("params", {})
+            if collect:
+                events.append(params)
             if params.get("event") == name:
-                return params
+                return {"events": events} if collect else params
 
     async def close(self) -> None:
         if self._websocket is not None:
@@ -216,7 +219,11 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex", env_home_override: str | None = None) -> ServeContract:
+    async def start(
+        cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True,
+        provider: str | None = "codex", env_home_override: str | None = None,
+        model: str | None = None, settings: str | None = None,
+    ) -> ServeContract:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         socket_path = short_socket_path(root)
         home = root / "home" if env_home_override is None else root / Path(env_home_override).expanduser()
@@ -228,6 +235,9 @@ class ServeContract:
             environment.pop("ZETA_TEST_SCRIPTED_PROVIDER", None)
         # a readiness abort (SIGABRT) then dumps where serve was stuck to its stderr
         environment["PYTHONFAULTHANDLER"] = "1"
+        if settings is not None:
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (home / "settings.toml").write_text(settings)
         entrypoint = Path(sys.executable).with_name("zeta")
         assert entrypoint.is_file(), (
             f"zeta entrypoint not found beside {sys.executable}"
@@ -243,6 +253,7 @@ class ServeContract:
             "--ws",
             "0",
             *(["--provider", provider] if provider else []),
+            *(["--model", model] if model is not None else []),
             "--cwd",
             str(root),
             "--no-auto-memory",

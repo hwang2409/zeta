@@ -34,6 +34,7 @@ from . import (
     settings,
     validation,
 )
+from .resources import account_list as account_list_resource
 from .resources import interaction, notification_context, session_grants
 from .run_work import cancel_background_task, list_run_work
 from .state import (
@@ -216,6 +217,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
     ("login_callback_submit_v1", "login_complete"): _O,
+    # openai_account_import_v1
+    ("openai_account_import_v1", "account_import_key"): _O,
 
     # project_init_v1
     ("project_init_v1", "project_init"): _O,
@@ -454,6 +457,7 @@ async def session_settings(client, request_id, params, controller):
         include_plan_mode=True,
         include_relay_assignment_senders="relay_assignment_senders_v1" in client.features,
         telemetry=settings.telemetry(client),
+        include_openai_metadata="openai_model_metadata" in client.features,
     )
 
 
@@ -549,6 +553,7 @@ async def set_settings(client, request_id, params, controller):
         runtime,
         include_relay_assignment_senders=include_senders,
         telemetry=settings.telemetry(client),
+        include_openai_metadata="openai_model_metadata" in client.features,
     )
 
 
@@ -644,11 +649,15 @@ async def login_start(client, request_id, params, controller):
 
 
 async def login_status(client, request_id, params, controller):
-    return await client.logins.login_status(params)
+    return await client.logins.login_status(
+        params, openai_allowed=account_list_resource.FEATURE in client.features,
+    )
 
 
 async def login_cancel(client, request_id, params, controller):
-    return await client.logins.login_cancel(params)
+    return await client.logins.login_cancel(
+        params, openai_allowed=account_list_resource.FEATURE in client.features,
+    )
 
 
 async def login_providers(client, request_id, params, controller):

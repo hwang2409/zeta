@@ -81,6 +81,8 @@ _RAW_PUBLICATION = {
     ("core/store/_history_index.py", "_rebuild", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
+    # Rebuildable model metadata cache, not stored session state.
+    ("providers/openai_catalog.py", "_write_cache", "os.replace"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "os.replace"),
     ("memory/reconciliation_state.py", "_write_receipt_archive", "os.replace"),
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
@@ -143,6 +145,8 @@ _RAW_DELETION = {
     ("resident/health.py", "write_resident_health", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
+    # Removes only the metadata cache's unpublished temporary file.
+    ("providers/openai_catalog.py", "_write_cache", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
     ("core/checkpoints/workspace.py", "_materialise_tree", "unlink"),
     ("core/checkpoints/workspace.py", "_prune_stale_entries", "unlink"),

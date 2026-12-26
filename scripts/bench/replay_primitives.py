@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 STUB_PROVIDER = "ollama"
 STUB_MODEL = "bench-stub"
@@ -178,6 +179,17 @@ class StubOllama:
                     return sum(msg["role"] == "user" and msg["content"] == prompt for msg in messages) == 1
                 except (KeyError, TypeError, ValueError):
                     return False
+
+            def do_GET(self) -> None:
+                # The OpenAI-compatible catalog for eviction replay windows.
+                if urlsplit(self.path).path != "/v1/models":
+                    self.send_error(404)
+                    return
+                reply = b'{"data":[{"id":"known","context_length":32768}]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
 
             def do_POST(self) -> None:
                 arrived = time.perf_counter_ns()

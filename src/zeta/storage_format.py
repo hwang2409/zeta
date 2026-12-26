@@ -27,12 +27,13 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 24
+WRITER_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
 
 class StorageFeature(StrEnum):
+    OPENAI_ACCOUNTS = "openai_accounts"
     SESSION_INCARNATION = "session_incarnation"
     HISTORY_FIDELITY = "history_fidelity"
     TRANSCRIPT_REPAIR = "transcript_repair"
@@ -71,6 +72,7 @@ class StorageFeature(StrEnum):
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
+    StorageFeature.OPENAI_ACCOUNTS: 25,  # openai-compat accounts and account.provider 'openai'
     StorageFeature.SESSION_INCARNATION: 19,
     StorageFeature.HISTORY_FIDELITY: 2,
     StorageFeature.TRANSCRIPT_REPAIR: 4,
@@ -145,12 +147,8 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
     if home_epoch >= WRITER_EPOCH:
         return None
     # GOOGLE_ACCOUNT has no writer, so an older home loses nothing by not having it.
-    off = tuple(
-        feature for feature in StorageFeature
-        if feature is not StorageFeature.GOOGLE_ACCOUNT
-        and FEATURE_EPOCHS[feature] <= WRITER_EPOCH
-        and not feature_enabled(home_epoch, feature)
-    )
+    off = tuple(f for f in StorageFeature if f is not StorageFeature.GOOGLE_ACCOUNT
+                and FEATURE_EPOCHS[f] <= WRITER_EPOCH and not feature_enabled(home_epoch, f))
     return StorageUpgrade(home_epoch, WRITER_EPOCH, off) if off else None
 
 
@@ -194,7 +192,7 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
         "zeta.project_registry projects and legacy lanes, zeta.memory, and zeta.project_inbox",
     ),
     ("accounts.json", "zeta.accounts.store"),
-    ("accounts", "zeta.accounts.store OAuth credentials"),
+    ("accounts", "zeta.accounts.store credentials"),
     ("anthropic-oauth.json", "zeta.accounts.store legacy OAuth credentials"),
     ("codex-oauth.json", "zeta.accounts.store legacy OAuth credentials"),
     ("mcp-tokens", "zeta.mcp.oauth_store"),
@@ -422,7 +420,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
     "attention.unverified_via": frozenset({"inbox", "relay"}),
-    "account.provider": frozenset({"anthropic", "codex", "google"}),
+    "account.provider": frozenset({"anthropic", "codex", "google", "openai"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google.version": frozenset({1}),
     "oauth.google.access_mode": frozenset({"antigravity"}),

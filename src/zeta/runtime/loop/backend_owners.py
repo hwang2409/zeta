@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from ...models.catalog import OpenAIModelMetadata
 from ...protocol.types import (
     CompletionBackend,
     OwnedCompletionBackend,
@@ -19,6 +20,7 @@ from ..backend_state import (
 
 class BackendOwnerMixin:
     _backend_owners: list[OwnedCompletionBackend]
+    openai_metadata: OpenAIModelMetadata | None = None
 
     def _init_backend_owners(self, backend: CompletionBackend) -> None:
         self._backend_owners = []
@@ -34,7 +36,7 @@ class BackendOwnerMixin:
         return prepare_backend_state(self, backend)
 
     def current_backend_state(self) -> PreparedBackendState:
-        return PreparedBackendState(self.backend, self.context_assembler.token_budget)
+        return PreparedBackendState(self.backend, self.context_assembler.token_budget, self.openai_metadata)
 
     def apply_backend_state(
         self, state: PreparedBackendState

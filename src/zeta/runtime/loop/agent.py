@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
+from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
@@ -433,7 +434,10 @@ class AgentLoop(
         return [account_safe_message(message, provider, sequence) for message in messages]
     def set_token_budget(self, token_budget: int) -> None:
         """Align compaction and provider-side context budgets."""
-        token_budget = effective_backend_budget(self.backend, token_budget)
+        if self.openai_metadata is not None:
+            token_budget = min(token_budget, self.openai_metadata.window)
+        else:
+            token_budget = effective_backend_budget(self.backend, token_budget)
         self.context_assembler.update_token_budget(token_budget)
         if self.step_delivery is not None:
             self.step_delivery.capacity_changed()
@@ -1262,7 +1266,7 @@ class AgentLoop(
             if provider_started and has_active_delivery:
                 await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                 wake_acknowledged = True
-            if completion_succeeded and isinstance(attempt_credentials, AccountCredentials):
+            if completion_succeeded and isinstance(attempt_credentials, (AccountCredentials, StaticCredentials)):
                 self._account_succeeded(attempt_credentials.account)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 
+from ..accounts.static import StaticCredentials
 from ..accounts.store import AccountCredentials
 from ..accounts.usage import (
     AccountUsage,
@@ -37,7 +38,8 @@ class Readiness(Enum):
 
 def recovery_account(backend):
     credentials = getattr(backend, "token_store", None)
-    if isinstance(credentials, AccountCredentials):
+    # one owner per named account: two accounts on one endpoint never share a probe
+    if isinstance(credentials, (AccountCredentials, StaticCredentials)):
         return credentials.account
     if isinstance(credentials, AnthropicApiKeyCredential):
         return "anthropic", hashlib.sha256(credentials.api_key.encode()).digest()

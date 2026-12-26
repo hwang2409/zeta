@@ -20,6 +20,7 @@ import os
 import pstats
 import re
 import selectors
+import shutil
 import signal
 import statistics
 import struct
@@ -28,6 +29,7 @@ import sys
 import termios
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -97,10 +99,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--probe",
         action="append",
-        choices=["store", "scaling", "context", "serve", "tui"],
+        choices=["store", "scaling", "context", "serve", "tui", "eviction"],
     )
     parser.add_argument(
         "--tree", type=Path, default=HERE, help="zeta checkout whose src/ is measured"
+    )
+    parser.add_argument(
+        "--eviction-window", action="append", metavar="LABEL=INTEGER",
+        help="eviction only: known context window (at least 8192 tokens); repeat to replace the default matrix",
     )
     parser.add_argument("--idle-seconds", type=int, default=60)
     parser.add_argument(
@@ -117,6 +123,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.probe and any((args.workload, args.preflight_telemetry_v1)):
             parser.error("--probe cannot be combined with a telemetry evidence mode")
     _validate_evidence_mode(parser, args)
+    windows: dict[str, int] = {}
+    if args.eviction_window and args.probe != ["eviction"]:
+        parser.error("--eviction-window requires --probe eviction alone")
+    for entry in args.eviction_window or ():
+        match = re.fullmatch(r"([a-zA-Z0-9_-]{1,64})=(-?[0-9]+)", entry)
+        if match is None:
+            parser.error("--eviction-window: expected LABEL=INTEGER (1–64 letters, digits, _ or - in labels)")
+        label, value = match.groups()
+        try:
+            window = int(value)
+        except ValueError:
+            parser.error(f"--eviction-window: invalid integer for {label!r}")
+        if label in windows:
+            parser.error(f"--eviction-window: duplicate label {label!r}")
+        if window < 8_192:
+            parser.error(f"--eviction-window: {label!r} must be at least 8192 tokens")
+        windows[label] = window
+    args.eviction_window = windows
+    if "eviction" in (args.probe or ()) and (args.probe != ["eviction"] or not args.replay_home):
+        parser.error("eviction needs --replay-home --session-id and no other probes")
     return args
 
 
@@ -319,6 +345,167 @@ def context_probe(home: Path, sid: str) -> dict[str, Any]:
         return {"context_assembly": summary([timed(assemble)[1] for _ in range(10)])}
     finally:
         store.close()
+
+
+async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list[dict[str, Any]]:
+    import httpx
+
+    from zeta.context_eviction import EVICTION_KIND
+    from zeta.context_eviction._fact_floor import FACT_FLOOR_CHAR_CAP
+    from zeta.core.store.eviction_view import eviction_view_items
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        ToolCall,
+        ToolResult,
+        ToolUseContent,
+        with_message_origin,
+    )
+    from zeta.providers.ollama import OllamaBackend
+    from zeta.runtime.project_registry_state import ProjectRegistryState
+
+    # This is a top-level transcript replay, not a project or child-link repair.
+    opened = await asyncio.to_thread(
+        lambda: SessionManager(home, project_registry_state=ProjectRegistryState(None)).open(sid)
+    )
+    store = opened.store
+    async with AsyncExitStack() as resources:
+        resources.push_async_callback(asyncio.to_thread, store.close)
+        # Ignore proxy settings: compaction may only send copied context to this stub.
+        client = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
+        backend = OllamaBackend(
+            model=STUB_MODEL, base_url=stub_url, client=client, token_budget=budget,
+            model_context_window=budget,
+        )
+        assembler = ContextAssembler(
+            store, token_budget=budget, retained_tail=opened.metadata.retained_tail,
+            system_prompt=opened.metadata.system_prompt, backend=backend,
+        )
+        reports = []
+        for repeat in range(3):
+            # Pressure the window with completed tool exchanges, which are
+            # eligible for deterministic eviction.
+            for turn in range(20):
+                call_id = f"bench-replay-{repeat}-{turn}"
+                messages = (
+                    with_message_origin(Message(MessageRole.USER, [TextContent("replay continuation")]), MessageOrigin.USER),
+                    Message(MessageRole.ASSISTANT, [ToolUseContent(ToolCall(call_id, "read", {"path": "fixture"}))]),
+                    Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call_id, "word " * (budget // 10))),
+                    Message(MessageRole.ASSISTANT, [TextContent("done")]),
+                )
+                for message in messages:
+                    await store.append_message_async(message)
+            before = store.compaction_marker_count()
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            admitted = await assembler.admit_request(context.messages, [])
+            marker = store.latest_compaction_marker()
+            kind = marker.data.get("kind", "summary") if marker is not None else None
+            if (
+                not context.compacted or store.compaction_marker_count() <= before
+                or marker is None or kind not in {EVICTION_KIND, "summary"}
+            ):
+                raise RuntimeError(f"no new production eviction at budget {budget}, cycle {repeat + 1}")
+            if admitted.token_budget != budget or admitted.estimated_tokens > budget:
+                raise RuntimeError(f"admission exceeded the selected budget {budget}")
+            floor_chars = sum(
+                len(block.text) for message in context.messages if message.metadata.get("fact_floor")
+                for block in message.content if isinstance(block, TextContent)
+            )
+            if floor_chars > FACT_FLOOR_CHAR_CAP:
+                raise RuntimeError(f"retained fact floor exceeded {FACT_FLOOR_CHAR_CAP} characters")
+            reports.append({
+                "estimated_tokens": admitted.estimated_tokens,
+                "context_messages": len(context.messages),
+                "context_tokens": context.token_count,
+                "source_seq_end": marker.data["source_seq_end"],
+                "compaction_kind": kind,
+                "retained_view_items": len(eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs()))) or ()) if kind == EVICTION_KIND else 0,
+                "fact_floor_chars": floor_chars,
+            })
+        return reports
+
+
+def _source_fingerprint(source_home: Path, sid: str) -> dict[str, Any]:
+    """Fingerprint the top-level files production opens, refusing links like the copy does."""
+    import hashlib
+
+    from sandbox import _directory, _regular_file
+
+    files = {}
+    with _directory(source_home) as root, _directory("sessions", root) as sessions, _directory(sid, sessions) as folder:
+        for name in ("meta.json", "conversation.jsonl", "session_state.json"):
+            try:
+                handle = _regular_file(folder, name)
+            except FileNotFoundError:
+                if name != "session_state.json":
+                    raise
+                continue
+            with handle:
+                info = os.fstat(handle.fileno())
+                files[name] = {
+                    "device": info.st_dev, "inode": info.st_ino, "bytes": info.st_size,
+                    "mtime_ns": info.st_mtime_ns, "sha256": hashlib.file_digest(handle, "sha256").hexdigest(),
+                }
+    return files
+
+
+def eviction_replay(source_home: Path, sid: str, windows: dict[str, int]) -> dict[str, Any]:
+    from sandbox import copy_replay_home
+
+    from zeta.config.settings import validate_home_settings
+    from zeta.runtime.backend_state import prepare_session_budget
+
+    revision = subprocess.check_output(["git", "-C", str(TREE_SRC.parent), "rev-parse", "HEAD"], text=True).strip()
+    original = _source_fingerprint(source_home, sid)
+    result: dict[str, Any] = {"revision": revision, "zeta_file": zeta.__file__, "session": sid,
+                              "source_files": original, "budgets": {}}
+    try:
+        with Sandbox("sandbox-eviction") as box:
+            # Configured models have no catalog entry on the stub, so their
+            # context metadata comes from the same settings as a user profile.
+            models = "".join(
+                f"[openai.endpoints.replay.models.configured-{label}]\ncontext_window = {window}\n"
+                for label, window in windows.items()
+            )
+            settings = validate_home_settings(f'''
+[openai.endpoints.replay]
+base_url = "{box.stub_url}/v1"
+auth = "none"
+catalog = "openrouter"
+{models}'''.encode(), box.root)
+            matrix = (
+                [(label, "openai", f"openai:replay/configured-{label}", window) for label, window in windows.items()]
+                if windows else [
+                    ("baseline", "codex", "gpt-5.6-sol", 200_000),
+                    ("known", "openai", "openai:replay/known", 32_768),
+                    ("unknown", "openai", "openai:replay/unknown", 8_192),
+                ]
+            )
+            for label, provider, model, expected in matrix:
+                home = box.root / "home"
+                # Only the top-level session: eviction replay never opens child trees.
+                copy_replay_home(source_home, home, [sid], children=False)
+                box.use_home(home)
+                budget, _, metadata = prepare_session_budget(
+                    home, settings.openai_endpoints, provider, model,
+                    override=expected if provider == "codex" else None,
+                )
+                window = (metadata.context_window if windows else metadata.window) if metadata else None
+                if budget != expected or (provider == "openai" and window != budget):
+                    raise RuntimeError(f"unexpected {label} replay budget: {budget} (metadata window: {window})")
+                result["budgets"][label] = {
+                    "token_budget": budget, "metadata_window": window,
+                    "cycles": asyncio.run(evict_cycles(home, sid, budget, box.stub_url)),
+                }
+                shutil.rmtree(home)
+        if box.root.exists():
+            raise OSError("replay sandbox was not removed")
+    finally:
+        if _source_fingerprint(source_home, sid) != original:
+            raise OSError("retained source changed during replay")
+    return result | {"source_unchanged": True, "sandbox_removed": True}
 
 
 async def serve_one(
@@ -965,6 +1152,11 @@ def main(argv: list[str] | None = None) -> int:
         except ReplayAttestationError as exc:
             print(f"replay-home refused: {exc}", file=sys.stderr)
             return 1
+    if ARGS.probe == ["eviction"]:
+        # The wrapper's attested copy is the source; each budget gets its own sandbox copy.
+        windows = ARGS.eviction_window
+        print(json.dumps(eviction_replay(attestation.home, attestation.session_id, windows), indent=2))
+        return 0
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with Sandbox("sandbox-bench") as box:

@@ -95,7 +95,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
             loop._child_lineage_publisher = SimpleNamespace(publish=publish)
         if point in {"child_snapshot", "resolve_child_backend"}:
-            def child_snapshot(provider, *, spread=False):
+            def child_snapshot(provider, model=None, *, spread=False):
                 return None
 
             loop.account_context = SimpleNamespace(
@@ -289,7 +289,7 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             opened.append(result)
         return result
 
-    def child_snapshot(provider, *, spread=False):
+    def child_snapshot(provider, model=None, *, spread=False):
         raise AccountError("no codex account")
 
     # test-contract: seam record the setup child store to prove the failed spawn releases it.

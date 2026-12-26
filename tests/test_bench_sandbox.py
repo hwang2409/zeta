@@ -433,3 +433,150 @@ def test_sandbox_setup_failure_removes_root_and_closes_stub(
 
     assert list(perf.iterdir()) == []
     assert [stub.closed for stub in stubs] == ([] if failing == "stub" else [True])
+
+
+@pytest.mark.parametrize(("scenario", "options", "parse_error"), [
+    ("selected", ["--eviction-window", "large=200000", "--eviction-window", "small=32768"], None),
+    ("eviction", [], None),
+    ("fallback", [], None),
+    ("low-disk", [], None),
+    ("symlink", [], None),
+    ("hardlink", [], None),
+    ("wrong-probe", ["--eviction-window", "large=200000"], "requires --probe eviction"),
+    ("malformed", ["--eviction-window", "200000"], "expected LABEL=INTEGER"),
+    ("noninteger", ["--eviction-window", "large=32k"], "expected LABEL=INTEGER"),
+    ("bad-label", ["--eviction-window", "bad.label=32768"], "expected LABEL=INTEGER"),
+    ("duplicate", ["--eviction-window", "same=200000", "--eviction-window", "same=32768"], "duplicate label"),
+    ("zero", ["--eviction-window", "small=0"], "at least 8192"),
+    ("negative", ["--eviction-window", "small=-1"], "at least 8192"),
+    ("too-small", ["--eviction-window", "small=8191"], "at least 8192"),
+])
+def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario, options, parse_error):
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
+
+    fake_home = tmp_path / "replay"
+    home = fake_home / ".zeta"
+    home.mkdir(mode=0o700, parents=True)
+    opened = SessionManager(home).create(provider="ollama", model="fixture", cwd=tmp_path, auto_project=False)
+    sid = opened.metadata.session_id
+    try:
+        if scenario == "fallback":
+            # Eviction protects agent calls that have no durable result.
+            opened.store.append_message(Message(MessageRole.ASSISTANT, [
+                ToolUseContent(ToolCall("interrupted", "agent", {"message": "detail " * 130_000})),
+            ]))
+    finally:
+        opened.store.close()
+    source = home / "sessions" / sid
+    log = source / "conversation.jsonl"
+    if not log.exists():
+        log.touch()
+    child = source / "agents" / "child"
+    child.mkdir(parents=True)
+    (child / "conversation.jsonl").symlink_to("missing-never-follow")
+    if scenario in {"symlink", "hardlink"}:
+        target = tmp_path / "target"
+        log.rename(target)
+        if scenario == "symlink":
+            log.symlink_to(target)
+        else:
+            os.link(target, log)
+    files = {p.name: (p.lstat(), p.read_bytes()) for p in source.iterdir() if p.is_file()}
+
+    wt, head = make_clean_worktree(tmp_path)
+    tree_src = str(wt.resolve() / "src")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ZETA_")}
+    env.update(HOME=str(fake_home), ZETA_HOME=str(home), ZETA_BENCH_TREE=tree_src)
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text('''
+import os, shutil
+from pathlib import Path
+original = shutil.disk_usage
+def disk_usage(path):
+    if Path(path).name == os.environ["REPLAY_SESSION"]:
+        with open(os.environ["REPLAY_CHECKS"], "a") as handle:
+            handle.write("check\\n")
+        return type(original(path))(40 * 2**30, 0, int(os.environ["REPLAY_FREE"]))
+    return original(path)
+shutil.disk_usage = disk_usage
+# Only the attested bench child records constructions, not the replay wrapper.
+if (windows := os.environ.get("REPLAY_WINDOWS")) and os.environ.get("ZETA_REPLAY_SOURCE_HOME"):
+    import atexit, json
+    from unittest.mock import patch
+    from zeta.providers.ollama import OllamaBackend
+
+    constructor = patch.object(
+        OllamaBackend, "__init__", autospec=True, side_effect=OllamaBackend.__init__,
+    ).start()
+    atexit.register(lambda: Path(windows).write_text(json.dumps([
+        call.args[0].model_context_window for call in constructor.call_args_list
+    ])))
+''')
+    record = tmp_path / "disk-checks"
+    windows = tmp_path / "stub-windows.json"
+    if scenario in {"selected", "fallback"}:
+        env["REPLAY_WINDOWS"] = str(windows)
+    env.update(
+        PYTHONPATH=os.pathsep.join([str(site), tree_src]),
+        REPLAY_SESSION=sid, REPLAY_CHECKS=str(record),
+        REPLAY_FREE=str(20 * 2**30 - (scenario == "low-disk")),
+    )
+    probe = "store" if scenario == "wrong-probe" else "eviction"
+    bench = [
+        sys.executable, str(ROOT / "scripts/bench/bench.py"), "--tree", str(wt.resolve()), "--head", head,
+        "--replay-home", "--session-id", sid, "--probe", probe, *options,
+    ]
+    # Parse errors stop before attestation; every run goes through the attested wrapper.
+    command = bench if parse_error else [
+        sys.executable, "-c", REPLAY_WRAPPER, str(ROOT / "scripts/bench/replay_session.py"),
+        "--session", sid, "--", *bench,
+    ]
+    run = subprocess.run(
+        command, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=hang_guard(120), check=False,
+    )
+    assert not list((fake_home / ".zeta" / "scratch" / "perf").glob("sandbox-eviction-*"))
+    for name, (info, data) in files.items():
+        path = source / name
+        after = path.lstat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns, after.st_nlink) == (
+            info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink,
+        )
+        assert path.read_bytes() == data
+    if parse_error:
+        assert run.returncode == 2 and parse_error in run.stderr, run.stderr
+        assert not record.exists() and not (home / "scratch").exists()
+        return
+    if scenario not in {"selected", "eviction", "fallback"}:
+        assert run.returncode != 0
+        error = {
+            "low-disk": "needs at least 20 GiB free",
+            "symlink": "symbolic links",
+            "hardlink": "expected one regular link",
+        }[scenario]
+        assert error in run.stderr
+        return
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert result["source_unchanged"] and result["sandbox_removed"]
+    assert result["session"] == sid and Path(result["zeta_file"]).is_relative_to(wt.resolve() / "src")
+    assert set(result["source_files"]) <= {"meta.json", "conversation.jsonl", "session_state.json"}
+    expected_windows = (
+        {"large": 200_000, "small": 32_768} if scenario == "selected"
+        else {"baseline": 200_000, "known": 32_768, "unknown": 8_192}
+    )
+    assert list(result["budgets"]) == list(expected_windows)
+    # Every copy checks free space before each file it writes into the session.
+    checks = len(record.read_text().splitlines())
+    assert checks and checks % len(expected_windows) == 0
+    if scenario in {"selected", "fallback"}:
+        assert json.loads(windows.read_text()) == list(expected_windows.values())
+    for label, expected in expected_windows.items():
+        budget = result["budgets"][label]
+        assert budget["token_budget"] == expected
+        assert budget["metadata_window"] == (None if label == "baseline" else expected)
+        first, second, third = budget["cycles"]
+        assert first["compaction_kind"] == ("summary" if scenario == "fallback" else "evict")
+        assert first["source_seq_end"] < second["source_seq_end"] < third["source_seq_end"]
+        assert all(row["estimated_tokens"] <= expected for row in budget["cycles"])

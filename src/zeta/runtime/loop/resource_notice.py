@@ -72,7 +72,7 @@ def _read_account(account_context: Any, now: datetime) -> tuple[str | None, Usag
     canonical = account_provider(provider or "")
     if canonical is None or api_key_mode(canonical):
         return None, None
-    account = account_context.snapshot().get(canonical) or account_context.store.default(canonical)
+    account = account_context.selected_accounts().get(canonical) or account_context.store.default(canonical)
     if account is None:
         return None, None
     return str(account), read_usage(account_context.store, account, now=now)

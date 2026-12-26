@@ -104,16 +104,20 @@ def resolve_child_backend(
             return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
-        account_kwargs = context.backend_kwargs(provider) if context is not None else {}
+        account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
     except AccountCredentialLockTimeoutError:
         return None, _credentials_busy()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"agent error: could not start {provider} backend: {exc}"
     try:
         child_budget = effective_budget_for_model(
             provider, model, loop.context_assembler.token_budget
         )
+        if provider == "openai":
+            account_kwargs["require_credentials"] = True
         backend, _ = build_backend(
             provider, model, token_budget=child_budget, **account_kwargs
         )
@@ -143,7 +147,7 @@ def snapshot_child_accounts(
         except ValueError:
             return None, None  # resolve_child_backend names the bad model
     try:
-        return accounts.child_snapshot(provider, spread=spread), None
+        return accounts.child_snapshot(provider, model, spread=spread), None
     except AccountCredentialLockTimeoutError:
         return None, _credentials_busy()
 

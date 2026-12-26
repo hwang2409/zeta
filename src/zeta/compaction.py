@@ -587,7 +587,8 @@ class CompactionPolicy:
             )
         except (RequestBudgetExceeded, SummaryCompletionError) as exc:
             if isinstance(exc, RequestBudgetExceeded):
-                if len(source) < 2:
+                # A refused fixed overhead stays refused for every part: keep the original error.
+                if len(source) < 2 or await self._overhead_exceeds_budget(backend):
                     raise
             elif (
                 getattr(exc, "code", None) == "context_length_exceeded"
@@ -661,6 +662,28 @@ class CompactionPolicy:
                 if on_retry is not None:
                     on_retry()
 
+    def _summary_messages(self, source: str, *, retry: bool) -> list[Message]:
+        instruction = self.summary_prompt
+        if retry:
+            instruction += " Return a non-empty summary."
+        # the session system prompt is agent rules, not summary input: resending
+        # it made it most of every summary request (ZETA-203)
+        return [
+            Message(MessageRole.SYSTEM, [TextContent(SUMMARY_ROLE)]),
+            Message(MessageRole.USER, [TextContent(f"{instruction}\n\n{source}")]),
+        ]
+
+    async def _overhead_exceeds_budget(self, backend: CompletionBackend | None) -> bool:
+        """Whether a summary request with no source is refused, so splitting cannot help."""
+        admission = backend or self.backend
+        if not isinstance(admission, SessionRequestAdmission):
+            return False
+        try:
+            await admission.admit(self._summary_messages("", retry=False), [])
+        except RequestBudgetExceeded:
+            return True
+        return False
+
     async def _complete_source_once(
         self,
         source: str,
@@ -681,19 +704,7 @@ class CompactionPolicy:
         completion_backend = backend or self.backend
         if completion_backend is None:
             raise SummaryCompletionError("compaction requires a completion backend")
-        instruction = self.summary_prompt
-        if retry:
-            instruction += " Return a non-empty summary."
-        prompt = Message(
-            MessageRole.USER,
-            [TextContent(f"{instruction}\n\n{source}")],
-        )
-        # the session system prompt is agent rules, not summary input: resending
-        # it made it most of every summary request (ZETA-203)
-        summary_messages = [
-            Message(MessageRole.SYSTEM, [TextContent(SUMMARY_ROLE)]),
-            prompt,
-        ]
+        summary_messages = self._summary_messages(source, retry=retry)
 
         operation = (self.capture_recorder.begin_operation(Operation(Kind.SUMMARY, parent_id=_compaction_parent.get()))
                      if self.capture_recorder is not None else None)

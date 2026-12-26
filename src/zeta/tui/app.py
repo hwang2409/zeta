@@ -87,6 +87,7 @@ from .slash_handlers.accounts_picker import AccountsPicker
 from .slash_handlers.command_runtime import CommandRuntimeMixin
 from .slash_handlers.decisions_panel import DecisionsMixin
 from .slash_handlers.fork_view import ForkViewMixin
+from .slash_handlers.key_prompt import KeyPrompt
 from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
@@ -341,6 +342,7 @@ class TUIApp(
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
         self._picker_loading_name = ""
+        self._key_prompt = KeyPrompt()
         self._account_switch_task: asyncio.Task[None] | None = None
         self._account_switch_pending = False
         self._account_switch_finished = asyncio.Event()
@@ -668,7 +670,7 @@ class TUIApp(
             message=[("class:prompt", " › ")],
             placeholder=lambda: [("class:placeholder", app._composer_placeholder())],
             history=None,
-            key_bindings=bindings,
+            key_bindings=app._key_prompt.gate(bindings),
             completer=ComposerCompleter(
                 self._slash_commands,
                 self.loop.store.cwd,
@@ -1209,30 +1211,29 @@ class TUIApp(
         """
 
         command = value.strip()
+        account_login = command.split()[:2] == ["/accounts", "login"]
         open_panel = {
             "/tasks": self.open_tasks_panel,
             "/status": self._open_status_panel,
             "/mcp": self.open_mcp_manager,
             "/decisions": self.open_decisions_panel,
-            "/model": lambda: (
-                self._start_model_catalog_load(),
-                self._open_model_picker(self.model_choices(), query=""),
-            ),
+            "/model": self._open_model_command,
             "/accounts": lambda: self._open_loading_picker(
                 "accounts", lambda: self._slash_commands.dispatch_async(self, command)
             ),
             "/remote": lambda: self._open_loading_picker(
                 "remote", lambda: self._slash_commands.dispatch_async(self, command)
             ),
-        }.get(command)
+        }.get(command) or (account_login and (lambda: self._open_account_login(command))) or None
         if (
             open_panel is None
             or not self._full_screen_active()
+            or (account_login and self._picker_loading is not None)
             # A remote view is read only; /remote still picks another session.
             or (self._remote_view is not None and command != "/remote")
             # A picker behind a running slash command waits its turn; a panel
             # only shows information and opens at once.
-            or (self.slash_lock.holder is not None and command in _PICKER_COMMANDS)
+            or (self.slash_lock.holder is not None and (command in _PICKER_COMMANDS or account_login))
             # /model answers that it cannot change the model now.
             or (command == "/model" and (self.active or self.pending_approvals))
         ):
