@@ -106,7 +106,7 @@ def test_eviction_view_with_orphan_tool_result_is_invalid() -> None:
     assert all(item.message.metadata["eviction_view_invalid"] for item in items)
 
 
-def test_legacy_pinned_message_uses_original_source_order() -> None:
+def test_legacy_pinned_message_uses_original_source_order(tmp_path: Path) -> None:
     request = text(MessageRole.USER, "request")
     entries = [
         ConversationEntry(
@@ -141,10 +141,13 @@ def test_legacy_pinned_message_uses_original_source_order() -> None:
         },
     )
 
-    assembler = object.__new__(ContextAssembler)
-    projected = assembler._visible_items(
-        [*entries, marker], active_source_seqs={*(e.seq for e in entries), marker.seq}
-    )
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        projected = ContextAssembler(store)._visible_items(
+            [*entries, marker], active_source_seqs={*(e.seq for e in entries), marker.seq}
+        )
+    finally:
+        store.close()
 
     assert [item.message.content[0].text for item in projected] == [
         "before",
