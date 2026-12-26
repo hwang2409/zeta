@@ -39,7 +39,7 @@ def _root_loop(tmp_path: Path, backend: FakeBackend) -> AgentLoop:
     store = ConversationStore(tmp_path / "session")
     return AgentLoop(
         backend, store, max_turns=1, skill_catalog=SkillCatalog.empty(),
-        agent_catalog=catalog, freeze_live_config=True,
+        agent_catalog=catalog,
     )
 
 

@@ -208,7 +208,6 @@ class AgentLoop(
         usage_sink: Callable[[Mapping[str, Any]], None] | None = None,
         live_config_home: Path | None = None,
         live_config_project_dir: Path | None = None,
-        freeze_live_config: bool = False,
         configured_model: str | None = None,
         child_turn_control: ChildTurnControl | None = None,
         telemetry: Telemetry | None = None,
@@ -364,7 +363,6 @@ class AgentLoop(
             agent_catalog=self.tool_registry.agent_catalog,
             home=live_config_home,
             project_dir=live_config_project_dir,
-            frozen=freeze_live_config,
             runtime_prompt=runtime_prompt,
         )
         self.on_completion_success = on_completion_success
@@ -796,9 +794,9 @@ class AgentLoop(
         self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
-        reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
-        if not reload_child_profile:
-            await self.refresh_live_config()
+        profiled_child = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
+        if self.agent_instance_id is None:
+            await self._announce_pending_live_config()
         if system_message is not None and system_message.role is not MessageRole.SYSTEM:
             raise ValueError("system_message must have the system role")
         await self._await_project_inbox_turn_start()
@@ -827,8 +825,7 @@ class AgentLoop(
             raise ValueError("cannot reuse a user message that is not persisted")
         if system_message is None and persist_user_message:
             await self._append_turn_message(user_message)
-        if not reload_child_profile:
-            await self._flush_live_config_notices()
+        await self._flush_live_config_notices()
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -894,9 +891,6 @@ class AgentLoop(
                 consuming_notifications = False
                 turn_number += 1
                 nudge_turn_pending = False
-                if reload_child_profile:
-                    await self.refresh_live_config()
-                    await self._flush_live_config_notices()
                 await self._append_resource_notice()
                 self.tool_registry.start_batch()
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
@@ -1137,7 +1131,7 @@ class AgentLoop(
                     await completion.aclose()  # type: ignore[union-attr]
                     if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
                         redispatch = "account"
-                    if reload_child_profile:
+                    if profiled_child:
                         redispatch = redispatch or "account"
                     else:
                         self._dispatch_progress.reset()

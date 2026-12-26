@@ -331,11 +331,8 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, monkeypatch
     if state == 'loaded':
         path.write_text('---\nname: sample\ndescription: sample skill\n---\nactual loaded body\n')
 
-    async def refresh(*, force):
-        assert force
-
     catalog = SkillCatalog.empty() if state == 'missing' else SkillCatalog((SkillMeta('sample', 'sample skill', [], path),))
-    registry = SimpleNamespace(skill_catalog=catalog, refresh_live_config=refresh)
+    registry = SimpleNamespace(skill_catalog=catalog)
     if state == 'loaded':
         loop = asyncio.get_running_loop()
         entered = loop.create_future()

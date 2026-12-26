@@ -112,7 +112,9 @@ async def test_skill_tool_loads_and_reports_unknown_name(tmp_path: Path) -> None
     assert loaded["isError"] is False
     assert loaded["content"][0]["text"] == "review body"
     assert unknown["isError"] is True
-    assert "available skills: review" in unknown["content"][0]["text"]
+    assert unknown["content"][0]["text"] == (
+        "unknown skill 'missing'; available skills: review; run /refresh to load new skills"
+    )
 
 
 @pytest.mark.asyncio
@@ -401,7 +403,7 @@ async def test_duplicate_live_skill_retains_catalog_and_reports_once(
 
 
 @pytest.mark.asyncio
-async def test_unknown_skill_tool_refreshes_during_same_turn(tmp_path: Path) -> None:
+async def test_unknown_skill_tool_does_not_change_the_session_catalog(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
@@ -422,14 +424,15 @@ async def test_unknown_skill_tool_refreshes_during_same_turn(tmp_path: Path) -> 
         ToolCall("skill-instant", "skill", {"name": "instant"})
     )
 
-    assert loaded["isError"] is False
-    assert loaded["content"][0]["text"] == "same turn body"
+    assert loaded["isError"] is True
+    assert loaded["content"][0]["text"].endswith("; run /refresh to load new skills")
+    assert loop.tool_registry.skill_catalog is catalog
     loop.store.close()
     await loop.close()
 
 
 @pytest.mark.asyncio
-async def test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent(
+async def test_unknown_skill_tool_keeps_tool_batch_adjacent_and_announces_pending(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
@@ -476,7 +479,10 @@ async def test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent(
         and any(getattr(block, "tool_call", None) == call for block in message.content)
     )
     assert messages[tool_use_index + 1].role is MessageRole.TOOL_RESULT
-    assert messages[tool_use_index + 1].tool_result.content == "same turn body"
+    assert messages[tool_use_index + 1].tool_result.is_error
+    assert messages[tool_use_index + 1].tool_result.content.endswith(
+        "; run /refresh to load new skills"
+    )
     second_payload = json.loads(backend.request_bytes[1])
     assert any(
         block.get("type") == "tool_result"
@@ -500,11 +506,12 @@ async def test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent(
     ]
     assert notices == [
         (
-            "[zeta] skill refresh: skills changed: added instant\n"
+            "[zeta] skill refresh: pending: skills changed: added instant · "
             "skills changed, but this session's prompt predates owned skill spans; "
-            "restart the session to refresh its skill index"
+            "restart the session to refresh its skill index · run /refresh to apply"
         )
     ]
+    await loop.close()
     store.close()
 
 
@@ -527,13 +534,13 @@ async def test_agent_loop_skill_discovery_runs_off_event_loop(tmp_path: Path) ->
     observed: list[int] = []
     original = loop._live_config_watcher.prepare
 
-    def record_thread(base, *, force: bool = False):
+    def record_thread(base):
         observed.append(threading.get_ident())
-        return original(base, force=force)
+        return original(base)
 
     loop._live_config_watcher.prepare = record_thread  # type: ignore[method-assign]
 
-    await loop.refresh_live_config(force=True)
+    await loop.refresh_live_config()
 
     assert observed and observed[0] != event_thread
     store.close()
