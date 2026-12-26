@@ -59,7 +59,7 @@ def reference_items(assembler: ContextAssembler, entries: list[ConversationEntry
     superseded = {replaced for marker in all_markers for replaced in marker.data.get("replaces", [])}
     markers = [entry for entry in all_markers if entry.id not in superseded]
     active = {entry.seq for entry in entries if entry.type in {"message", "compaction"}}
-    markers = [marker for marker in markers if marker.data.get("kind") != "evict" or valid_eviction_view(marker, active)]
+    markers = [marker for marker in markers if marker.data.get("kind") != "evict" or valid_eviction_view(marker, active, entries)]
     ranges = [(marker.data["source_seq_start"], marker.data["source_seq_end"]) for marker in markers]
     by_start = {marker.data["source_seq_start"]: marker for marker in markers}
     items = []

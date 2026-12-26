@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.branch_reads import branch_entries
+from tests.support.branch_reads import branch_entries, marker_view
 from tests.support.notification_fixtures import seed_completion_once
 from zeta.agent._delivery_notifications import _notification_message
 from zeta.context_accounting import message_token_count
@@ -508,12 +508,12 @@ async def test_repeated_real_eviction_keeps_floor_out_of_generic_view(
         active_source_seqs = {
             entry.seq for entry in branch if entry.type in {"message", "compaction"}
         }
-        view = marker.data["view"]
+        view = marker_view(store, marker)
         view_seqs = [item["seq"] for item in view]
 
         assert validate_fact_floor(marker.data.get("fact_floor"))
         assert view_seqs == sorted(set(view_seqs)), view_seqs
-        assert valid_eviction_view(marker, active_source_seqs)
+        assert valid_eviction_view(marker, active_source_seqs, branch)
         assert not any(
             item["message"].get("metadata", {}).get("fact_floor") for item in view
         )
@@ -666,7 +666,7 @@ async def test_repeated_eviction_records_pin_at_its_source_row(tmp_path: Path) -
             and entry.data["message"]["content"][0].get("text") == "continue 0-5"
         )
 
-        view = {item["seq"]: item["message"] for item in marker.data["view"]}
+        view = {item["seq"]: item["message"] for item in marker_view(store, marker)}
         assert {seq: rows[seq].type for seq in view} == dict.fromkeys(view, "message")
         assert view[pin_seq]["content"][0]["text"] == "continue 0-5"
     finally:
@@ -690,13 +690,14 @@ async def test_eviction_records_summary_marker_once_at_its_seq(tmp_path: Path) -
 
         for cycle in range(3):
             context = await _grow_and_assemble(store, assembler, cycle, 6)
-            active = ContextAssembler._active_markers(branch_entries(store))
+            branch = branch_entries(store)
+            active = ContextAssembler._active_markers(branch)
             marker = active[-1]
-            view = marker.data["view"]
+            view = marker_view(store, marker)
 
             assert context.compacted
             assert [entry.data["kind"] for entry in active] == ["evict"]
-            assert valid_eviction_view(marker, store.context_source_seqs())
+            assert valid_eviction_view(marker, store.context_source_seqs(), branch)
             assert context.token_count <= target
             assert marker.data["telemetry"]["fact_floor_tokens"] <= FACT_FLOOR_TOKEN_CAP
             if cycle == 0:
