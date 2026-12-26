@@ -69,8 +69,8 @@ def test_invalid_account_id_is_not_a_path(provider, label):
 
 def test_static_key_refuses_unsafe_storage_and_old_format(tmp_path):
     old = tmp_path / "old"
-    advance(old, expected_epoch=0, target_epoch=23)
-    with pytest.raises(AccountError, match="stored format 24"):
+    advance(old, expected_epoch=0, target_epoch=24)
+    with pytest.raises(AccountError, match="stored format 25"):
         StaticCredentials(AccountStore(old), ACCOUNT).save(secrets.token_hex(32))
     assert not (old / "accounts").exists()
 

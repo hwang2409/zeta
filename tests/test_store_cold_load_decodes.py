@@ -1,17 +1,24 @@
 """A cold load without a fresh history index decodes each row once (ZETA-215).
 
 The full-load validator folds the branch inline while rows extend one linear
-chain; only a forked log reads its selected branch again.
+chain; only a forked log reads its selected branch again. A writable open
+rebuilds a stale index from the rows its full load decoded.
 """
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from tests.support.notification_fixtures import seed_completion
+from zeta.context_accounting import message_token_count
+from zeta.core.checkpoints import ConversationEntry
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from zeta.core.slash import compaction_history
 from zeta.core.store import ConversationStore
 from zeta.core.store import _log as store_log
 from zeta.core.store import _rows as store_rows
@@ -137,3 +144,69 @@ def test_forked_cold_load_folds_the_selected_branch(
     assert cold == expected
     first_three = [row[1] for row in expected["rows"][:3]]
     assert cold["branch"][:3] == first_three and len(cold["branch"]) == 5
+
+
+def _index_tables(store: ConversationStore) -> dict[str, list[tuple[object, ...]]]:
+    with closing(sqlite3.connect(store.session_dir / "history-index.sqlite3")) as connection:
+        names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+        ]
+        return {
+            name: sorted(connection.execute(f"SELECT * FROM {name}"), key=repr)
+            for name in names
+        }
+
+
+def test_stale_index_writable_open_decodes_each_row_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _seed(tmp_path, "stale-index")
+    try:
+        first, last = store.branch_refs()[1].seq, store.branch_refs()[4].seq
+        store.append_compaction_marker("folded", first, last)
+        # The head row is read again for the index facts; it carries no marker.
+        store.append_message(_message("head"))
+    finally:
+        store.close()
+    markers = [f"message {index}" for index in range(6)] + ["after ack"]
+    decodes = dict.fromkeys(markers, 0)
+    original = json.loads
+
+    def counted(source: str | bytes, *args: object, **kwargs: object) -> object:
+        text = source.decode() if isinstance(source, bytes) else source
+        for marker in markers:
+            decodes[marker] += marker in text
+        return original(source, *args, **kwargs)
+
+    _drop_index(store)
+    # test-contract: seam counts every JSON decode of the real open, load, and index rebuild
+    monkeypatch.setattr(json, "loads", counted)
+    opened = ConversationStore(tmp_path, session_id="stale-index")
+    try:
+        monkeypatch.undo()
+        assert decodes == dict.fromkeys(markers, 1), f"row decodes: {decodes}"
+        rebuilt = _index_tables(opened)
+        index = opened._history_index
+        assert index is not None and index.available
+        projection = index.status_projection
+        with closing(
+            sqlite3.connect(opened.session_dir / "history-index.sqlite3")
+        ) as connection:
+            active = tuple(
+                ConversationEntry(seq, entry_id, parent_id, lane, entry_type, json.loads(data))
+                for seq, entry_id, parent_id, lane, entry_type, data in connection.execute(
+                    "SELECT seq,id,parent_id,lane,type,data FROM entries "
+                    "WHERE tui_group IS NOT NULL ORDER BY seq"
+                )
+            )
+        history = compaction_history(active, message_token_count)
+        assert history and projection is not None and projection[2] == history
+        # The same index rebuilt now from the file, as every later rebuild does.
+        _drop_index(opened)
+        opened._sync_history_index(())
+        assert _index_tables(opened) == rebuilt
+    finally:
+        opened.close()

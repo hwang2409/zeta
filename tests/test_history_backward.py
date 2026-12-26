@@ -355,7 +355,7 @@ async def test_real_socket_validatorless_history_retries_concurrent_append(
             )
             followup.append_message(Message(MessageRole.ASSISTANT, [TextContent("child-1")]))
             followup.close()
-            cached = server.connections._child_reader[1]
+            cached = server.connections.child_readers._slots[(session_id, f"{session_id}:1")].reader
             real_refresh = cached.refresh
 
             def racing_refresh() -> None:
