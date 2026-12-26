@@ -26,6 +26,7 @@ from ..providers.login import (
     pkce_values,
 )
 from ..providers.openrouter_login import BASE_URL
+from ..storage_format import StorageFormatError
 from .static import StaticCredentials
 from .store import AccountError, AccountId, AccountStore
 
@@ -40,7 +41,7 @@ def login_failure_message(exc: Exception) -> str:
     """Return a credential-safe cause and recovery action for login failures."""
 
     prefix = "login failed: "
-    if isinstance(exc, LoginPortInUseError | LoginPublicationError):
+    if isinstance(exc, LoginPortInUseError | LoginPublicationError | StorageFormatError):
         return prefix + str(exc)
     if isinstance(exc, AccountError):
         cause = str(exc)
@@ -67,6 +68,42 @@ def login_failure_message(exc: Exception) -> str:
     )
 
 
+@contextmanager
+def named_login(
+    store: AccountStore, account: AccountId, *, replace_existing: bool = False,
+    migrate: bool = False,
+) -> Iterator[AccountId]:
+    """Hold the provider login lock through publication; call off-loop."""
+    with store.provider_login_lock(account.provider):
+        if migrate:
+            store.migrate()
+        existing = store.registered_reference(account)
+        if existing is None:
+            if replace_existing and not migrate:
+                raise AccountError("the account no longer exists; go back and retry")
+            store.refuse_orphaning_registration(account)
+        elif not replace_existing:
+            raise AccountError(f"account {account} already exists; use --replace")
+        yield existing or account
+
+
+def same_identity_warning(home: Path, account: AccountId) -> str | None:
+    """Warn, never refuse, when a new login is another name for an existing provider login."""
+    from .availability import same_identity_accounts
+
+    try:
+        matches = same_identity_accounts(AccountStore(account_home(home)), account)
+    except (AccountError, OSError, ValueError):
+        return None  # the login itself succeeded; a failed check only skips the warning
+    if not matches:
+        return None
+    return (
+        f"warning: {account} signs in to the same provider account as "
+        f"{', '.join(map(str, matches))}; they share one usage limit, so switching "
+        "between them does not help"
+    )
+
+
 def _hidden_api_key() -> str:
     with warnings.catch_warnings():
         # getpass warns before it falls back to a terminal which echoes.
@@ -82,7 +119,6 @@ def _named_account(
     home: Path, provider: str, label: str, *, replace_existing: bool,
     profile: str | None, paste: bool,
 ) -> Iterator[tuple[AccountStore, AccountId]]:
-    account = AccountId(provider, label)
     if provider != "openai" and (profile is not None or paste):
         raise AccountError("a profile and pasted keys are only supported for openai login")
     if provider == "openai" and (profile is not None or not paste):
@@ -95,15 +131,9 @@ def _named_account(
     store = AccountStore(account_home(home))
     if provider == "openai":
         store.require_openai_format()
-    with store.provider_login_lock(provider):
-        store.migrate()
-        try:
-            account = store.resolve_reference(provider, label)
-        except AccountError:
-            store.refuse_orphaning_registration(account)
-        else:
-            if not replace_existing:
-                raise AccountError(f"account {provider}:{label} already exists; use --replace")
+    with named_login(
+        store, AccountId(provider, label), replace_existing=replace_existing, migrate=True,
+    ) as account:
         yield store, account
 
 

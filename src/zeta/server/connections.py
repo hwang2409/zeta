@@ -6,22 +6,23 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
+from ..core.child_runs import child_run_path
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
 from ..core.store._child_runs import (
-    child_run_segments,
     parse_child_run_id,
     run_row_identity,
     verify_child_run_directory,
 )
 from ..core.thread_call import ThreadCallWorkers
+from ..protocol.types import without_tool_timing
 from . import content, event_contract
 from .diagnostics import log_controller_refusal
 from .handlers import history, session, settings, validation
@@ -40,6 +41,7 @@ from .session_replay import (
     DeferredFrame,
     ReplayScopeId,
     SessionReplay,
+    _ReceiptLedger,
     history_features,
     image_echo_handles,
 )
@@ -77,71 +79,6 @@ OUTPUT_OVERFLOW_CLOSE_DEADLINE = 1.0
 # A contended-slot refusal logs once per holder, then at most once per this
 # window per holder, with the suppressed count carried on the next log.
 REFUSAL_LOG_INTERVAL_SECONDS = 30.0
-
-# one owner for feature gates and optional wire fields on every output path
-@dataclass(frozen=True, slots=True)
-class _EventRoute:
-    features: frozenset[str] = frozenset()
-    legacy_observers: bool = False
-    destination: Literal["session", "connection", "global"] = "session"
-
-
-NO_FEATURE = _EventRoute()
-EVENT_FEATURES = {
-    EventDescriptor.AGENT_START: NO_FEATURE,
-    EventDescriptor.TURN_START: NO_FEATURE,
-    EventDescriptor.COMPACTION_START: NO_FEATURE,
-    EventDescriptor.COMPACTION_END: NO_FEATURE,
-    EventDescriptor.MESSAGE_START: NO_FEATURE,
-    EventDescriptor.ASSISTANT_DELTA: NO_FEATURE,
-    EventDescriptor.ASSISTANT_MESSAGE: NO_FEATURE,
-    EventDescriptor.RETRY: NO_FEATURE,
-    EventDescriptor.ASSISTANT_RESET: NO_FEATURE,
-    EventDescriptor.APPROVAL_REQUEST: NO_FEATURE,
-    EventDescriptor.APPROVAL_END: NO_FEATURE,
-    EventDescriptor.TOOL_START: NO_FEATURE,
-    EventDescriptor.TOOL_OUTPUT: NO_FEATURE,
-    EventDescriptor.TOOL_END: NO_FEATURE,
-    EventDescriptor.SUB_AGENT_RECEIPT: NO_FEATURE,
-    EventDescriptor.CHILD_IDLE: NO_FEATURE,
-    EventDescriptor.CHILD_RECOVERED: _EventRoute(frozenset({"child_recovery"})),
-    EventDescriptor.CHILD_SUSPENDED: _EventRoute(frozenset({"child_recovery"})),
-    EventDescriptor.CHILD_HOLD: NO_FEATURE,
-    EventDescriptor.TASK_EXIT_NOTIFICATION: NO_FEATURE,
-    EventDescriptor.PROJECT_INBOX_NOTIFICATION: NO_FEATURE,
-    EventDescriptor.PROJECT_INBOX_HEALTH: NO_FEATURE,
-    EventDescriptor.CHILD_QUESTION: NO_FEATURE,
-    EventDescriptor.CHILD_STARTED: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_PROGRESS: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_ENDED: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_QUESTION_WITHDRAWN: NO_FEATURE,
-    EventDescriptor.CHILD_MESSAGE_DELIVERED: NO_FEATURE,
-    EventDescriptor.ACCOUNT_LIMIT: NO_FEATURE,
-    EventDescriptor.ACCOUNT_STATE_UNKNOWN: NO_FEATURE,
-    EventDescriptor.TURN_END: NO_FEATURE,
-    EventDescriptor.SERVED_TURN_END: NO_FEATURE,
-    EventDescriptor.AGENT_END: NO_FEATURE,
-    EventDescriptor.ERROR: NO_FEATURE,
-    EventDescriptor.DELIVERY_STATUS: _EventRoute(frozenset({"session_history_fidelity"})),
-    EventDescriptor.MEMORY_UPDATED: _EventRoute(frozenset({"memory_updated"})),
-    EventDescriptor.TURN_ABORTED: NO_FEATURE,
-    EventDescriptor.USAGE: NO_FEATURE,
-    EventDescriptor.USER_MESSAGE: _EventRoute(frozenset({"user_message_event"})),
-    EventDescriptor.SESSION_GRANTS_CHANGED: _EventRoute(frozenset({"session_grants"}), legacy_observers=True),
-    EventDescriptor.REPLAY_STREAM_ENDED: _EventRoute(destination="connection"),
-    EventDescriptor.CONFIG_CHANGED: _EventRoute(frozenset({"live_config_changed"})),
-    EventDescriptor.BACKGROUND_TASK_UPDATED: _EventRoute(frozenset({"run_work"})),
-    EventDescriptor.SESSION_RETENTION: _EventRoute(frozenset({"session_retention"}), legacy_observers=True),
-    EventDescriptor.TODO_UPDATED: _EventRoute(frozenset({"run_work"})),
-    EventDescriptor.ZETA_UPDATED: _EventRoute(frozenset({"zeta_updated"}), destination="global"),
-    EventDescriptor.PARKED_SESSION_CHANGED: _EventRoute(frozenset({"session_park"}), destination="connection"),
-}
-OPTIONAL_FIELD_FEATURES = {
-    (EventDescriptor.USER_MESSAGE, "delivery_id"): frozenset(
-        {"delivery_id", "user_message_delivery_id"}
-    ),
-}
-
 
 async def _overflow_deadline_wait() -> None:
     await asyncio.sleep(OUTPUT_OVERFLOW_CLOSE_DEADLINE)
@@ -186,6 +123,8 @@ class _OutputState:
     overflowed: bool = False
     released: bool = False
     drained: asyncio.Event = field(default_factory=asyncio.Event)
+    # set when a shutdown flush deadline expired: shutdown waits on a stalled peer once
+    flush_expired: bool = False
 
 
 @dataclass
@@ -214,7 +153,7 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         self.loop = loop
         self._connections: dict[Any, _Connection] = {}
-        self._receipts: set[tuple[str, str]] = set()
+        self._receipts = _ReceiptLedger()
         # Writers of unregistered clients, held until they finish so shutdown can join them.
         self._retired_writers: set[asyncio.Task[None]] = set()
         # Rate-limit state for the contended-slot refusal log: the holder a
@@ -232,6 +171,7 @@ class ConnectionRegistry(ReplayOutput):
         self._unregister_child_run_sink = register_child_run_sink(self.child_runs.sink)
         self._unsubscribe_child_stream = subscribe_child_stream(self.child_runs.stream)
         self._child_reader: tuple[tuple[str, str], ConversationStore] | None = None
+        # The observer store is mutable: refresh, read, and eviction share this lock.
         self._child_reader_lock = threading.Lock()
         self._reads = ThreadCallWorkers(loop, workers=2, name="zeta-read")
         self.state_reader = ReadCatalog(self.run_blocking)
@@ -253,7 +193,7 @@ class ConnectionRegistry(ReplayOutput):
         if self._closed:
             raise RuntimeError("connection registry is closed")
         if len(self._connections) >= MAX_CONNECTIONS:
-            raise RuntimeError("connection limit reached")
+            raise ProtocolError(ErrorDescriptor.CONNECTION_CAPACITY, "connection limit reached")
         state = _Connection(connection)
         output = _OutputState()
         output.ready = self.loop.create_future()
@@ -270,7 +210,6 @@ class ConnectionRegistry(ReplayOutput):
         protocol_version: str,
         features: frozenset[str],
         *,
-        max_role: str = "controller",
         multi_mode: bool = False,
     ) -> str:
         if requested_role not in {"controller", "observer"}:
@@ -279,10 +218,6 @@ class ConnectionRegistry(ReplayOutput):
                 "role must be 'controller' or 'observer'",
             )
         role = str(requested_role)
-        if max_role == "observer" and role == "controller":
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
-            )
         if role == "observer" and (
             protocol_version == "1.0" or "serve_observers" not in features
         ):
@@ -435,13 +370,14 @@ class ConnectionRegistry(ReplayOutput):
         required_feature: str | None,
         fields: dict[str, object],
     ) -> bool:
-        if event not in EVENT_FEATURES:
-            # fail closed: an event the table does not name is never admitted.
+        if not isinstance(event, EventDescriptor):
+            # fail closed: a name that is not a registered event is never admitted.
             return True
-        required = EVENT_FEATURES[event].features
+        required = event.features
         if required_feature is not None:
             required |= frozenset({required_feature})
-        if not required <= history_features(state.features):
+        features = history_features(state.features)
+        if not required <= features or event.excluded_features & features:
             return True
         return (
             event is EventDescriptor.APPROVAL_END
@@ -459,11 +395,14 @@ class ConnectionRegistry(ReplayOutput):
         for feature, overrides in (feature_fields or {}).items():
             if feature in state.features:
                 shaped.update(overrides)
-        for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
-            if field_event is event and name in shaped and not required <= history_features(
-                state.features
-            ):
-                shaped.pop(name)
+        for name, required in event.field_features.items():
+            if not required <= history_features(state.features):
+                if name in shaped:
+                    shaped.pop(name)
+                elif isinstance(shaped.get("data"), dict) and name in shaped["data"]:
+                    shaped["data"] = {
+                        key: value for key, value in shaped["data"].items() if key != name
+                    }
         return ConnectionRegistry._shape_event_fields(event, shaped, state.features)
 
     @staticmethod
@@ -493,9 +432,23 @@ class ConnectionRegistry(ReplayOutput):
             tool_call = fields.get("tool_call")
             if isinstance(tool_call, dict) and "approval_origin" in tool_call:
                 fields["tool_call"] = {key: value for key, value in tool_call.items() if key != "approval_origin"}
+        if event is EventDescriptor.TOOL_END and "tool_timing_v1" not in features:
+            fields["tool_result"] = without_tool_timing(fields.get("tool_result"))
         if event is EventDescriptor.APPROVAL_END:
             return event_contract.approval_end_for_features(
                 fields, include_restart_reason="approval_restart_reason" in features,
+            )
+        if event is EventDescriptor.SESSION_SETTINGS_CHANGED and "relay_assignment_senders_v1" not in features:
+            data = fields.get("data")
+            if isinstance(data, dict) and ("relay_assignment_senders" in data or "warning" in data):
+                fields["data"] = {
+                    key: value
+                    for key, value in data.items()
+                    if key not in {"relay_assignment_senders", "warning"}
+                }
+        if event is EventDescriptor.CONFIG_CHANGED:
+            return event_contract.config_changed_for_features(
+                fields, include_home_instruction="home_instruction_v1" in features,
             )
         return fields
 
@@ -511,6 +464,7 @@ class ConnectionRegistry(ReplayOutput):
         replay_scope: ReplayScopeId | None = None,
         covers: int | None = None,
         legacy_observers: bool = False,
+        owner_only: bool = False,
         wait_for_write: bool = False,
         keep_admitted: bool = False,
         finalizer: bool = False,
@@ -519,8 +473,7 @@ class ConnectionRegistry(ReplayOutput):
         """Admit once per target. Only the owner may receive a plain frame."""
         if self._closed and not finalizer:
             return Admission("not_writable")
-        route = EVENT_FEATURES.get(event)
-        if route is None or route.destination != "session":
+        if not isinstance(event, EventDescriptor) or event.destination != "session":
             return Admission("feature_rejected")
         receipt = self._receipt_key(event, session_id, fields)
         if receipt is not None and receipt in self._receipts:
@@ -528,11 +481,11 @@ class ConnectionRegistry(ReplayOutput):
         coverage = (self._replay_covers(event, session_id, fields, replay_row, required_feature)
                     if replay_scope is None else covers)
         state = self._connections.get(owner)
-        if not isinstance(coverage, DeferredFrame):
+        if not owner_only and not isinstance(coverage, DeferredFrame):
             self._publish_replay_subscribers(
                 event, session_id, required_feature, fields, coverage, replay_row,
                 exclude=owner, scope=replay_scope, feature_fields=feature_fields,
-                legacy_observers=legacy_observers and route.legacy_observers,
+                legacy_observers=legacy_observers and event.legacy_observers,
             )
         outcome, frame, output = self._event_preflight(
             state, event, session_id, required_feature=required_feature,
@@ -543,11 +496,15 @@ class ConnectionRegistry(ReplayOutput):
         if isinstance(coverage, DeferredFrame):
             if self.replay.scope_for(owner) == ReplayScopeId.top(coverage.session_id):
                 return outcome
-        elif self._publish_replay(
+        elif replayed := self._publish_replay(
             state, event, session_id,
             self._fields_for_connection(state, event, fields, feature_fields=feature_fields),
             coverage, scope=replay_scope, replay_row=replay_row, receipt=receipt,
+            wait_for_write=wait_for_write,
         ):
+            if isinstance(replayed, _OutputFrame) and replayed.future is not None:
+                # the frame holds a stream seq: a canceled publisher must not withdraw it
+                return Admission("admitted", owner, self._await_frame(output, replayed, keep_admitted=True))
             return outcome
         return self._publish_local(
             state, output, frame, wait_for_write=wait_for_write,
@@ -711,10 +668,23 @@ class ConnectionRegistry(ReplayOutput):
         timeout: float = CONNECTION_FLUSH_DEADLINE_SECONDS,
     ) -> None:
         state = self._connections.get(connection)
-        if state is None or state.output is None:
+        if state is None or state.output is None or state.output.flush_expired:
             return
-        with contextlib.suppress(TimeoutError):
+        try:
             await asyncio.wait_for(state.output.drained.wait(), timeout)
+        except TimeoutError:
+            if self._closed:
+                state.output.flush_expired = True
+
+    async def flush_all(self, connections: Iterable[Any]) -> None:
+        """Flush each peer once, concurrently, so stalled peers share one deadline."""
+        peers = tuple(dict.fromkeys(connections))
+        results = await asyncio.gather(*(self.flush(peer) for peer in peers), return_exceptions=True)
+        failures = [result for result in results if isinstance(result, BaseException)]
+        for failure in failures[1:]:
+            logger.error("serve connection flush failed", exc_info=failure)
+        if failures:
+            raise failures[0]
 
     async def wait_until_settled(self, connection: Any) -> None:
         state = self._connections.get(connection)
@@ -743,8 +713,7 @@ class ConnectionRegistry(ReplayOutput):
         self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True
     ) -> None:
         output.drained.clear()
-        if frame.receipt is not None:
-            self._receipts.add(frame.receipt)
+        self._receipts.hold(frame.receipt)
         output.queue.append(frame)
         self._charge(output, frame)
         if wake:
@@ -977,14 +946,13 @@ class ConnectionRegistry(ReplayOutput):
     def _finish_frame_accounting(
         self, output: _OutputState, item: _OutputFrame, *, written: bool = False,
     ) -> None:
-        if not written and item.receipt is not None:
-            self._receipts.discard(item.receipt)
+        self._receipts.settle(item.receipt, written=written)
         output.retained_bytes -= len(item.payload)
         output.retained_frames -= 1
         assert output.retained_bytes >= 0
         assert output.retained_frames >= 0
-        if item.replay_scope is not None and item.replay_size:
-            self.replay.release(item.replay_scope, item.replay_size)
+        if item.replay_stream_id is not None and item.replay_size:
+            self.replay.release(item.replay_stream_id, item.replay_size)
 
     @staticmethod
     def _assert_retained_accounting(output: _OutputState) -> None:
@@ -1130,6 +1098,10 @@ class ConnectionRegistry(ReplayOutput):
                     content_read="content_read" in features,
                     served_turn_end="served_turn_end" in features,
                     approval_origin="tool_approval_origin" in features,
+                    delivery_policy="delivery_tool_policy_v1" in features,
+                    window_budget="session_tree_budget_windows_v1" in features,
+                    notification_context="notification_context_v1" in features,
+                    terminal_association="notification_context_terminal_association_v1" in features,
                 ),
                 selected,
             )
@@ -1156,7 +1128,7 @@ class ConnectionRegistry(ReplayOutput):
 
     async def read_catalog(self, connection: Any, controller: SessionUse) -> object:
         runtime = controller.runtime
-        include_metadata = "openai_model_metadata" in connection.features
+        include_metadata = "openai_model_metadata" in self._connections[connection].features
         return await self.run_read(
             connection,
             lambda: settings.catalog(runtime, include_openai_metadata=include_metadata),
@@ -1170,12 +1142,19 @@ class ConnectionRegistry(ReplayOutput):
         runtime = controller.runtime
         validation.active(runtime, params)
         telemetry = settings.telemetry(connection)
-        include_metadata = "openai_model_metadata" in connection.features
+        features = self._connections[connection].features
+        include_senders = "relay_assignment_senders_v1" in features
+        include_metadata = "openai_model_metadata" in features
         return await self.run_read(
             connection,
-            lambda: settings.settings(runtime, telemetry=telemetry, include_openai_metadata=include_metadata),
+            lambda: settings.settings(
+                runtime,
+                include_relay_assignment_senders=include_senders,
+                telemetry=telemetry,
+                include_openai_metadata=include_metadata,
+            ),
             controller,
-            fence=False
+            fence=False,
         )
 
     async def read_child_run_history(
@@ -1195,18 +1174,19 @@ class ConnectionRegistry(ReplayOutput):
             if runtime.opened is None or params["session_id"] != runtime.session_id:
                 raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
             features = self._connections[connection].features
-            target = (runtime.session_id, runtime.opened.store)
-            result = await self.run_read(
-                connection,
-                lambda: perform_child_history_read(
-                    target,
-                    params,
-                    registry=self,
-                    fidelity="session_history_fidelity" in features,
-                    approval_origin="tool_approval_origin" in features,
-                ),
-                selected,
-            )
+            root_store = runtime.opened.store
+
+            def read():
+                with self._child_reader_lock:
+                    return self._read_child_history_locked(
+                        root_store, params,
+                        fidelity="session_history_fidelity" in features,
+                        approval_origin="tool_approval_origin" in features,
+                        delivery_policy="delivery_tool_policy_v1" in features,
+                        notification_context="notification_context_v1" in features,
+                    )
+
+            result = await self.run_read(connection, read, selected)
         return self._shape_history_for_features(connection, result)
 
     async def read_child_run_events(
@@ -1217,87 +1197,135 @@ class ConnectionRegistry(ReplayOutput):
         if runtime.opened is None or params["session_id"] != runtime.session_id:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         features = self._connections[connection].features
-        target = (runtime.session_id, runtime.opened.store)
+        root_store = runtime.opened.store
+
+        from ..core.agent_state import LoadedAgentLifecycle
+        from ..core.child_runs import (
+            child_run_marker,
+            project_agent_status,
+            project_child_run_row,
+            read_child_lifecycle,
+        )
+
         def read():
-            result = perform_child_history_read(
-                target,
-                params,
-                registry=self,
-                fidelity="session_history_fidelity" in features,
-                approval_origin="tool_approval_origin" in features,
-            )
-            from ..core.agent_state import LoadedAgentLifecycle
-            from ..core.child_runs import project_child_run_row, read_child_lifecycle
-            reader = self._child_reader_for(target[1], params["run_id"])
-            lifecycle, _ = read_child_lifecycle(target[1], reader.session_dir.absolute())
+            with self._child_reader_lock:
+                result = self._read_child_history_locked(
+                    root_store, params,
+                    fidelity="session_history_fidelity" in features,
+                    approval_origin="tool_approval_origin" in features,
+                    delivery_policy="delivery_tool_policy_v1" in features,
+                    notification_context="notification_context_v1" in features,
+                )
+                reader = self._child_reader_for_locked(root_store, params["run_id"])
+                lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
+                marker = child_run_marker(root_store, params["run_id"])
+
             item = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
-            if item is not None:
-                item = {"handle": item.get("handle"), "description": item.get("description", ""), "agent_type": item.get("agent_type", "general"), "state": item.get("state", "running"), "turns_used": item.get("turns_used", 0), "tool_calls": item.get("tool_calls", 0), "current_step": item.get("current_step", ""), "started_at": item.get("started_at"), "finished_at": item.get("finished_at"), "elapsed": item.get("elapsed", 0.0), "account_status": item.get("account_status")}
             row = None
             if item is not None:
+                item = project_agent_status(
+                    item, params["run_id"], notifications=(),
+                    latest_update=root_store.agent_latest_updates().get(params["run_id"]),
+                )
                 session_id, parent_run_id = run_row_identity(params["run_id"])
-                row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
+                row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=marker.get("accepts_follow_ups") is True)
             if row is None:
                 raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found")
             return result, row
+
         result = await self.run_read(connection, read, controller)
         return result[0], 0, result[1]
 
-    def _child_reader_for(
+    def _read_child_history_locked(
+        self,
+        root_store: ConversationStore,
+        params: dict[str, Any],
+        *,
+        fidelity: bool,
+        approval_origin: bool,
+        delivery_policy: bool,
+        notification_context: bool,
+    ) -> dict:
+        try:
+            parse_child_run_id(root_store.session_id, params["run_id"])
+        except ValueError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid child run id") from exc
+        history_params = {key: value for key, value in params.items() if key != "run_id"}
+        history_params.setdefault("before", None)
+
+        def produce(final: bool) -> object:
+            try:
+                return self._child_reader_for_locked(
+                    root_store, params["run_id"], allow_stale=final
+                )
+            except (FileNotFoundError, OSError) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found"
+                ) from exc
+
+        try:
+            return history.child_history(
+                produce,
+                history_params,
+                fidelity=fidelity,
+                approval_origin=approval_origin,
+                delivery_policy=delivery_policy,
+                notification_context=notification_context,
+            )
+        except ObserverSnapshotChanged as exc:
+            raise ProtocolError(
+                ErrorDescriptor.HISTORY_SNAPSHOT_STALE,
+                "child history source changed during read",
+            ) from exc
+
+    def _child_reader_for_locked(
         self, root_store: ConversationStore, run_id: str, *, allow_stale: bool = False
     ) -> ConversationStore:
-        parse_child_run_id(root_store.session_id, run_id)
-        segments = child_run_segments(root_store.session_id, run_id)
+        path = child_run_path(root_store.session_dir, run_id)
         key = (root_store.session_id, run_id)
-        with self._child_reader_lock:
-            if self._child_reader is not None and self._child_reader[0] == key:
-                reader = self._child_reader[1]
-                if not allow_stale:
-                    reader.refresh()
-                return reader
-            if self._child_reader is not None:
-                self._child_reader[1].close()
-            with ExitStack() as cleanup:
-                directory_fd = root_store.directory_fd
-                components = tuple(
-                    component
-                    for segment in segments
-                    for component in ("agents", str(segment))
-                )
-                directory_fd = cleanup.enter_context(
-                    descend_directory(directory_fd, components)
-                )
-                try:
-                    verify_child_run_directory(directory_fd, run_id)
-                except (FileNotFoundError, OSError, ValueError) as exc:
-                    raise ProtocolError(
-                        ErrorDescriptor.CHILD_RUN_NOT_FOUND,
-                        "child run was not found",
-                    ) from exc
-            parent = root_store.session_dir
-            for segment in segments[:-1]:
-                parent = parent / "agents" / str(segment)
-            try:
-                reader = ConversationStore(
-                    parent / "agents",
-                    session_id=str(segments[-1]),
-                    _read_only=True,
-                    _observer_snapshot=True,
-                    _must_exist=True,
-                    _storage_lease=root_store._storage_lease,
-                )
-            except TranscriptLoadError as exc:
-                exc.session_id = root_store.session_id
-                raise
-            reader._child_history_reader = True
-            self._child_reader = (key, reader)
+        if self._child_reader is not None and self._child_reader[0] == key:
+            reader = self._child_reader[1]
+            if not allow_stale:
+                reader.refresh()
             return reader
+        self._clear_child_reader_locked()
+        with ExitStack() as cleanup:
+            directory_fd = root_store.directory_fd
+            components = path.relative_to(root_store.session_dir).parts
+            directory_fd = cleanup.enter_context(
+                descend_directory(directory_fd, components)
+            )
+            try:
+                verify_child_run_directory(directory_fd, run_id)
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.CHILD_RUN_NOT_FOUND,
+                    "child run was not found",
+                ) from exc
+        try:
+            reader = ConversationStore(
+                path.parent,
+                session_id=path.name,
+                _read_only=True,
+                _observer_snapshot=True,
+                _must_exist=True,
+                _storage_lease=root_store._storage_lease,
+            )
+        except TranscriptLoadError as exc:
+            exc.session_id = root_store.session_id
+            raise
+        reader._child_history_reader = True
+        self._child_reader = (key, reader)
+        return reader
+
+    def _clear_child_reader_locked(self) -> None:
+        cached, self._child_reader = self._child_reader, None
+        if cached is not None:
+            cached[1].close()
 
     def close_child_reader(self) -> None:
         with self._child_reader_lock:
-            if self._child_reader is not None:
-                self._child_reader[1].close()
-                self._child_reader = None
+            self._clear_child_reader_locked()
 
     # merge-resolution: src/zeta/server/connections.py pr-lines ConnectionRegistry.read_status@9bb4d2bb8ef9 -> keep the shared status method after adding child history reads
     async def read_status(
@@ -1326,18 +1354,24 @@ class ConnectionRegistry(ReplayOutput):
             self._reads.close()
 
     async def drain_record_events(self, record: SessionController) -> None:
-        """Settle replay output while its record is still readable."""
-        async def drain(client: Any) -> None:
-            try:
-                await self.flush(client)
-            finally:
-                self.invalidate_replay_connection(client)
+        """Settle replay output while its record is still readable.
 
-        clients = tuple(client for client in self.clients() if self.replay.controller_for(client) is record)
-        results = await asyncio.gather(*(drain(client) for client in clients), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        A resident record closing under live peers replaces their session; at
+        shutdown the connections close too, so they get no end event.
+        """
+        await self.end_replay(
+            (client for client in self.clients() if self.replay.controller_for(client) is record),
+            reason=None if self.frozen else "session_replaced",
+        )
+
+    async def end_replay(self, connections: Iterable[Any], *, reason: str | None = None) -> None:
+        """Flush the peers' queued replay frames, then end their replay streams."""
+        peers = tuple(connections)
+        try:
+            await self.flush_all(peers)
+        finally:
+            for peer in peers:
+                self.invalidate_replay_connection(peer, reason=reason)
 
     async def stop_workers(self, clients: tuple[Any, ...]) -> None:
         """Drain the frozen peers without owning their physical lifetime."""
@@ -1379,47 +1413,6 @@ class ConnectionRegistry(ReplayOutput):
                 await self.stop_reads()
             finally:
                 await self.stop_workers(self.clients())
-
-
-def perform_child_history_read(
-    target: tuple[str | None, object],
-    params: dict[str, Any],
-    *,
-    registry: ConnectionRegistry,
-    fidelity: bool,
-    approval_origin: bool,
-) -> object:
-    root_store = target[1]
-    try:
-        parse_child_run_id(root_store.session_id, params["run_id"])
-    except ValueError as exc:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid child run id") from exc
-    history_params = {key: value for key, value in params.items() if key != "run_id"}
-    history_params.setdefault("before", None)
-
-    def produce(final: bool) -> object:
-        try:
-            return registry._child_reader_for(
-                root_store, params["run_id"], allow_stale=final
-            )
-        except (FileNotFoundError, OSError) as exc:
-            raise ProtocolError(
-                ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found"
-            ) from exc
-
-    try:
-        return history.child_history(
-            produce,
-            history_params,
-            fidelity=fidelity,
-            approval_origin=approval_origin,
-        )
-    except ObserverSnapshotChanged as exc:
-        raise ProtocolError(
-            ErrorDescriptor.HISTORY_SNAPSHOT_STALE,
-            "child history source changed during read",
-        ) from exc
-
 
 def project_status(target: object, *, served_turn_end: bool = False) -> dict[str, Any]:
     status = dict(target)

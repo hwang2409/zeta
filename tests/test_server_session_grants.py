@@ -7,6 +7,7 @@ import ast
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -18,11 +19,17 @@ from websockets.asyncio.client import connect
 
 import zeta.agent.pending_delivery as pending_delivery_module
 from tests.support import server_client
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
-from tests.support.server_client import _buffer, approve_and_collect_grant, read
+from tests.support.server_client import (
+    _buffer,
+    approve_and_collect_grant,
+    read,
+    read_until,
+)
 from tests.test_server import (
     TIMEOUT,
     _connect,
@@ -43,6 +50,7 @@ from tests.test_server_websocket import (
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import MessageRole, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
+from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer, approval_lifecycle, approval_settlement
 from zeta.server.protocol import EventDescriptor
 from zeta.tui.app import TUIApp
@@ -51,7 +59,7 @@ FEATURES = ["session_grants"]
 PRECEDENCE = ["deny", "ask", "allow", "default"]
 
 
-class _DelegatedBackend:
+class _DelegatedBackend(OfflineBackend):
     def __init__(self) -> None:
         self.child_one_ready = asyncio.Event()
         self.release_child_one = asyncio.Event()
@@ -376,6 +384,76 @@ async def test_session_grant_list_revoke_and_next_call_asks_over_stream_transpor
         await _request(reader, writer, 7, "deny", {"request_id": "call-2"})
         await _frames_until_event(reader, "turn_end")
     finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_always_grant_covers_a_later_call_from_the_same_reply(
+    tmp_path: Path,
+) -> None:
+    # ZETA-491: call-2's request row is stored with the reply, before call-1's
+    # /always answer; serve shares the core path the TUI uses.
+    first = ToolCall("call-1", "bash", {"command": "printf first"})
+    second = ToolCall("call-2", "bash", {"command": "printf second"})
+    backend = FakeBackend(
+        [ScriptedTurn(tool_calls=[first, second]), ScriptedTurn([TextContent("done")])]
+    )
+    server = ZetaServer(
+        home=tmp_path,
+        socket_path=_socket_path(tmp_path),
+        provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    observer_writer = None
+    try:
+        _, session_id = await _hello_and_create(reader, writer)
+        await _request(reader, writer, 3, "send", {"text": "first"})
+        assert (await _event(reader, "approval_request"))["request_id"] == "call-1"
+        # A client that joins while call-1 waits sees call-2 pending from its stored row.
+        observer_reader, observer_writer = await _observer(
+            server, 10, ["serve_observers", "approval_reconnect", "session_replay_seq"]
+        )
+        joined = (
+            await _request(
+                observer_reader, observer_writer, 11,
+                "session_history_and_subscribe", {"session_id": session_id},
+            )
+        )[-1]["result"]
+        pending = [row["request_id"] for row in joined["status"]["pending_approvals"]]
+        assert pending == ["call-1", "call-2"]
+        await approve_and_collect_grant(
+            reader, writer, 4, "call-1", "always_tool", ["bash"]
+        )
+        # The first of these two events decides: on the old code call-2 asked.
+        decisive = {"approval_request", "turn_end"}
+        frames = await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") in decisive,
+            what="call-2's approval request or the turn end",
+        )
+        decided = next(f["params"] for f in frames if f.get("params", {}).get("event") in decisive)
+        assert decided["event"] == "turn_end", (
+            f"a call covered by the always grant asked again: {decided}"
+        )
+        store = server.controllers.attached().runtime.loop.store
+        assert store.approval_state_now("call-2") == (second, "allow")
+        observed = await read_until(
+            observer_reader,
+            lambda frame: frame.get("params", {}).get("event") == "turn_end",
+            what="the observer's turn end",
+        )
+        ends = {
+            f["params"]["request_id"]: f["params"]["data"]["decision"]
+            for f in observed if f.get("params", {}).get("event") == "approval_end"
+        }
+        assert ends == {"call-1": "allow", "call-2": "allow"}, (
+            f"the joined client kept a settled call pending: {ends}"
+        )
+    finally:
+        if observer_writer is not None:
+            observer_writer.close()
+            await observer_writer.wait_closed()
         await close_serve(server, writer)
 
 
@@ -981,7 +1059,7 @@ async def test_session_grant_exactness_noops_feature_gate_and_fifo_sentinels(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         '[approval]\nallow = ["bash"]\n', encoding="utf-8"
     )
@@ -1469,7 +1547,7 @@ async def test_duplicate_grant_emits_no_event_before_positive_fifo_sentinel(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     calls = [
         ToolCall("call-1", "bash", {"command": "printf one"}),
         ToolCall("call-2", "bash", {"command": "printf two"}),
@@ -1496,7 +1574,7 @@ async def test_duplicate_grant_emits_no_event_before_positive_fifo_sentinel(
         )
         await _frames_until_event(reader, "turn_end")
         assert server.controllers.attached().runtime.opened is not None
-        server.controllers.attached().runtime.opened.store.append_approval_request("call-2", calls[1])
+        seed_approval_request(server.controllers.attached().runtime.opened.store, "call-2", calls[1])
         await _request(
             reader,
             writer,
@@ -1733,33 +1811,25 @@ async def test_turn_end_send_ready_orders(
     notification_run_started = asyncio.Event()
     release_notification_run = asyncio.Event()
     original_event = server.controllers.attached().control._event
-    original_run_notification_turn = server.turn_contexts.run_notification_turn
+    original_run_notification_turn = AgentLoop.run_notification_turn
 
     async def gated_notification_turn(
-        session_id: str, loop: object, emit: object, **kwargs: object
+        loop: AgentLoop, **kwargs: Any
     ) -> object:
         # the produce below wakes this turn at once, so hold it before setup in both orders
         notification_run_started.set()
         await await_or_fail(
             release_notification_run.wait(), what="notification turn scheduling"
         )
-        async def gated_emit(event: object, **emit_kwargs: object) -> object:
-            result = await emit(event, **emit_kwargs)  # type: ignore[misc]
-            if (
-                order == "notification_first"
-                and getattr(event, "type", None) is StreamEventType.TURN_START
-            ):
-                notification_start_ready.set()
-                await await_or_fail(
-                    release_notification_start.wait(), what="notification start write"
-                )
-            return result
-        return await original_run_notification_turn(
-            session_id, loop, gated_emit, **kwargs
-        )
+        async with aclosing(original_run_notification_turn(loop, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     async def gated_event(event: object, *args: object, **kwargs: object) -> None:
         await original_event(event, *args, **kwargs)  # type: ignore[arg-type]
+        if order == "notification_first" and getattr(event, "type", None) is StreamEventType.TURN_START and notification_run_started.is_set():
+            notification_start_ready.set()
+            await await_or_fail(release_notification_start.wait(), what="notification start write")
         if (
             getattr(event, "type", None) is StreamEventType.TURN_END
             and not turn_end_published.is_set()
@@ -1770,7 +1840,7 @@ async def test_turn_end_send_ready_orders(
     # test-contract: seam gate the real notification wake before turn_start publication
     monkeypatch.setattr(server.controllers.attached().control, "_event", gated_event)
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )
     try:
         await request(1, "hello", {"protocol_version": "1.2"})
@@ -2777,8 +2847,10 @@ async def test_session_grant_lifecycle_table_over_real_transports(
                     duplicate_call = ToolCall(
                         "call-2", "bash", {"command": "true"}
                     )
-                    server.controllers.attached().runtime.opened.store.append_approval_request(
-                        "call-2", duplicate_call
+                    seed_approval_request(
+                        server.controllers.attached().runtime.opened.store,
+                        "call-2",
+                        duplicate_call,
                     )
                     before = (await request(5, "session_grants", {}))[-1]
                     assert before["result"]["session_grants"] == ["bash"]

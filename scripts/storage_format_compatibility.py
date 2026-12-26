@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from zeta._unix_permissions import private_temp_parent
 from zeta.core.store._history_index import HistoryIndex
 from zeta.storage_format import WRITER_EPOCH, StorageFormatError, compare_registry_dumps
 
@@ -199,7 +200,7 @@ def _roundtrip_command(
 
 def _run_roundtrips(source: Path, predecessor_epoch: int) -> None:
     with (
-        tempfile.TemporaryDirectory(prefix="storage-format-roundtrip-") as temporary,
+        tempfile.TemporaryDirectory(prefix="storage-format-roundtrip-", dir=private_temp_parent()) as temporary,
         tempfile.TemporaryDirectory(prefix="storage-format-uv-cache-") as cache,
     ):
         home = Path(temporary)
@@ -357,7 +358,7 @@ def main() -> int:
     bootstrap = not has_probe(predecessor)
     if bootstrap and any(has_probe(commit) for commit in earlier[1:] if qualifying(commit)):
         raise RuntimeError(f"selected predecessor {predecessor} is missing the compatibility probe")
-    with tempfile.TemporaryDirectory(prefix="storage-format-predecessor-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="storage-format-predecessor-", dir=private_temp_parent()) as temporary:
         source = Path(temporary)
         _run_phase(
             ("tar", "xf", str(output / "predecessor.tar"), "-C", str(source)),

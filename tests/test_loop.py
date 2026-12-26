@@ -18,9 +18,15 @@ import zeta.agent.runner as agent_runner_module
 import zeta.providers.anthropic as anthropic_module
 import zeta.providers.codex as codex_module
 import zeta.providers.completion as completion_module
-from tests.support.branch_reads import branch_messages, resident_entries
+import zeta.tools.registry as registry_module
+from tests.support.branch_reads import (
+    branch_messages,
+    ends_between_turns,
+    resident_entries,
+)
 from tests.support.completion import completion_control
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError
 from zeta.agent.finish_gate import finish_gate_message
@@ -29,8 +35,10 @@ from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.context import AssembledContext, ContextAssembler
 from zeta.core.store import ConversationStore
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.prompts import load_identity
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     ErrorInfo,
     Message,
@@ -47,7 +55,6 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import _messages as ollama_messages
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.agent import _validated_tool_result
 from zeta.runtime.loop.empty_turn import (
@@ -68,6 +75,10 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
         assembler.system_prompt = prompt
     else:
         update(prompt)
+
+
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
 
 
 @pytest.mark.asyncio
@@ -482,7 +493,7 @@ class AttemptBackend(CompletionBackend):
         raise RetryableProviderFailure()
 
 
-class ParallelChildFailureBackend(CompletionBackend):
+class ParallelChildFailureBackend(OfflineBackend):
     @owned_completion
     async def complete(
         self,
@@ -553,7 +564,6 @@ async def test_runtime_prepares_context_once_without_sync_preflight(
     backend = FakeBackend([ScriptedTurn([TextContent("hello")])])
     store = ConversationStore(tmp_path)
     calls = 0
-    preflight_calls = 0
     real_prepare = ContextAssembler._prepare_assembly
 
     def observed_prepare(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -561,20 +571,13 @@ async def test_runtime_prepares_context_once_without_sync_preflight(
         calls += 1
         return real_prepare(self, *args, **kwargs)
 
-    def unexpected_preflight(*args, **kwargs):  # type: ignore[no-untyped-def]
-        nonlocal preflight_calls
-        preflight_calls += 1
-        return False
-
     # test-contract: seam instrumentation verifies one runtime preparation.
     monkeypatch.setattr(ContextAssembler, "_prepare_assembly", observed_prepare)
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
-    monkeypatch.setattr(loop.context_assembler, "needs_compaction", unexpected_preflight)
 
     await collect(loop.run_turn("hi", origin=MessageOrigin.USER))
 
     assert calls == 1
-    assert preflight_calls == 0
     assert loop.context_assembler.last_context is not None
     assert backend.calls[0][0] == loop.context_assembler.last_context.messages
     await loop.close()
@@ -741,7 +744,7 @@ async def test_user_request_includes_one_child_completion_batch_with_instruction
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
     try:
-        completion = store.append_agent_notification(
+        completion = seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="background work",
@@ -1337,6 +1340,11 @@ async def test_streamed_message_log_is_cadence_stable(tmp_path: Path) -> None:
             for entry in resident_entries(store)
             if entry.type == "message"
         ]
+        for message in messages:
+            # wall-clock request and tool timing differ between any two runs
+            message.get("metadata", {}).pop("request_timing", None)
+            for key in ("started_at", "ended_at"):
+                (message.get("tool_result") or {}).pop(key, None)
         return json.dumps(messages, sort_keys=True, separators=(",", ":"))
 
     small_chunks = await run("small", tmp_path / "small")
@@ -1491,6 +1499,49 @@ async def test_parallel_cancellation_persists_resolved_results(tmp_path: Path) -
     assert results[second_call.id].content == "two"
     assert not results[first_call.id].is_error
     assert not results[second_call.id].is_error
+
+
+@pytest.mark.asyncio
+async def test_parallel_dispatch_does_not_copy_tool_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+
+    async def echo(arguments: dict[str, object]) -> str:
+        return str(arguments["value"])
+
+    registry.register("echo", echo, parallel_safe=True)
+    loop = AgentLoop(FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty())
+    copies = 0
+    copy_definition = registry_module._copy_definition
+
+    def counted_copy(*args: object) -> object:
+        nonlocal copies
+        copies += 1
+        return copy_definition(*args)
+
+    # test-contract: seam a schema deep copy per call shows only as time; count the copy seam.
+    monkeypatch.setattr(registry_module, "_copy_definition", counted_copy)
+    calls = [ToolCall(f"call-{index}", "echo", {"value": index}) for index in range(3)]
+    try:
+        events = [
+            event
+            async for event in dispatch_tool_calls(
+                ToolBatchOutcome(loop, calls, _validated_tool_result)
+            )
+        ]
+    finally:
+        await loop.close()
+        store.close()
+
+    results = [
+        event.tool_result.content
+        for event in events
+        if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None
+    ]
+    assert sorted(results) == ["0", "1", "2"]
+    assert copies == 0, "tool dispatch copied a tool definition"
 
 
 @pytest.mark.parametrize(
@@ -2053,10 +2104,12 @@ async def test_truncated_stream_persists_stop_reason_metadata(tmp_path: Path) ->
             raise ConnectionError("stream disconnected")
 
     store = ConversationStore(tmp_path)
+    backend = TruncatedBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
-            TruncatedBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -2090,9 +2143,11 @@ async def test_discarded_partial_is_not_finalized_when_stream_then_ends(
             yield StreamEvent(StreamEventType.ASSISTANT_RESET)
 
     store = ConversationStore(tmp_path)
+    backend = PartialOnlyRetryBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
         AgentLoop(
-            PartialOnlyRetryBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -2318,9 +2373,10 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
     child_backend = codex_module.CodexBackend(
         client=client, token_store=TokenStore(), diagnostics_path=None
     )
+    child_backend._completion_wait = _retry_now
     resolved_off_loop = False
 
-    def resolve_child_backend(_loop, _model):
+    def resolve_child_backend(_loop, _model, *, pinned_context=None):
         nonlocal resolved_off_loop
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
@@ -2337,7 +2393,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
         skill_catalog=SkillCatalog.empty(),
     )
     loop.account_context = SimpleNamespace(
-        child_snapshot=lambda _provider: None, spawn_hold_refusal=lambda _provider: None
+        child_snapshot=lambda _provider, _model=None, spread=False: None, spawn_hold_refusal=lambda _provider: None
     )
     call = ToolCall(
         "agent-1",
@@ -2485,6 +2541,7 @@ async def test_retry_after_codex_stream_error_retryable(tmp_path: Path) -> None:
             )
 
     backend = RetryingCodexBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
@@ -2995,7 +3052,7 @@ async def test_child_agent_survives_transient_provider_error(tmp_path: Path) -> 
         {"prompt": "child work", "description": "retrying child"},
     )
 
-    class RetryingChildBackend(CompletionBackend):
+    class RetryingChildBackend(OfflineBackend):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -3225,14 +3282,16 @@ async def test_no_output_failure_closes_turn_and_persists_marker(tmp_path: Path)
     messages = branch_messages(store)
     assert messages[-1].content == []
     assert messages[-1].metadata["turn_failed"] is True
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
 
 @pytest.mark.asyncio
 async def test_failed_child_returns_error_and_sibling_survives(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
+    backend = ParallelChildFailureBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
-        AgentLoop(ParallelChildFailureBackend(), store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
     )
 
     assert events[-1].type is StreamEventType.AGENT_END
@@ -3300,7 +3359,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
     assert backend.model_result_ids == ["child-dies", "child-lives"]
     child_path = Path(results["child-dies"].structured_content["child_session_path"])
     child_store = ConversationStore(child_path.parent, session_id=child_path.name)
-    assert child_store.turn_in_flight() is False
+    assert ends_between_turns(child_store)
 
 
 @pytest.mark.asyncio
@@ -3324,7 +3383,7 @@ async def test_thinking_only_nudge_runs_even_at_max_turns(tmp_path: Path) -> Non
 
     assert len(backend.calls) == 2
     assert events[-1].type is StreamEventType.AGENT_END
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
     messages = branch_messages(store)
     nudge_index = next(
         index
@@ -3357,7 +3416,7 @@ async def test_thinking_only_nudge_runs_even_at_max_turns(tmp_path: Path) -> Non
 
     assert len(still_empty.calls) == 2
     assert empty_events[-1].type is StreamEventType.AGENT_END
-    assert empty_store.turn_in_flight() is False
+    assert ends_between_turns(empty_store)
 
 
 @pytest.mark.asyncio

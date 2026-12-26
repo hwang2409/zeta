@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import math
 import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
+from contextlib import suppress
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
 from ..core.abort import AbortSignal
+from ..core.checkpoints import ConversationEntry
+from ..core.http_privacy import response_from_error
+from ..core.session_tree_budget import AttemptLease, BudgetUsageError, TurnLease
+from ..core.thread_call import run_must_complete_thread_call
+from ..oauth import ProviderLoginRequiredError
 from ..protocol.types import (
     Message,
     StreamEvent,
@@ -25,6 +32,21 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from ..runtime._async_close import is_control_exception, merge_exception
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+    RetryReason,
+    RetryStage,
+    open_provider_code,
+)
+from ..telemetry.final_body import current_logical_call, use_logical_call
 from .must_complete_close import (
     DeadlineClock,
     MonotonicDeadlineClock,
@@ -34,6 +56,7 @@ from .must_complete_close import (
 from .rate_limit_hold import (
     RATE_LIMIT_CREDENTIAL_POLL_SECONDS,
     RATE_LIMIT_PROBE_SECONDS,
+    HeldAttempts,
     credential_fingerprint,
     is_rate_limit_hold,
     rate_limit_hold_text,
@@ -143,6 +166,20 @@ class CompletionRetryBudget:
     excluded_account_lock_seconds: float = 0.0
     attempt_started_at: float | None = None
     committed: bool = False
+    # False: a subscription limit ends the turn instead of holding it (root notification turns)
+    hold_subscription_limit: bool = True
+    # False: a long rate limit ends the turn as exhausted and records its Retry-After here
+    hold_rate_limit: bool = True
+    refused_retry_after: float | None = None
+    # the current hold episode, until the attempt answers, another plan follows, or a writer takes it
+    held: HeldAttempts | None = None
+    # the one record each hold reason keeps in ``records``: hold probes are outside the attempt bound
+    hold_record_index: dict[str, int] = field(default_factory=dict)
+
+    def take_held(self) -> HeldAttempts | None:
+        """Return the hold episode for one durable record and forget it."""
+        held, self.held = self.held, None
+        return held
 
     def _attempt_limit_reached(self) -> bool:
         # lock waits have their own bound in _plan_account_lock
@@ -191,8 +228,8 @@ class CompletionRetryBudget:
         assert self.first_failure_at is not None
         self.failure_elapsed = max(0.0, now - self.first_failure_at)
         limit = getattr(source, "subscription_limit", None)
-        if limit is not None and not self.exhausted:
-            wait = subscription_limit_wait(limit.resets_at.timestamp(), time.time())
+        if limit is not None and not self.exhausted and self.hold_subscription_limit:
+            wait = subscription_limit_wait(limit.hold_until.timestamp(), time.time())
             return RetryPlan(
                 attempt=self.attempts,
                 reason="subscription_limit",
@@ -252,13 +289,16 @@ class CompletionRetryBudget:
             is_rate_limit_hold(source, explicit_retry_after)
             and elapsed + delay > MAX_PROVIDER_RETRY_SECONDS
         ):
-            return RetryPlan(
-                attempt=self.attempts,
-                reason=retry_reason(source),
-                delay=min(delay, RATE_LIMIT_PROBE_SECONDS),
-                is_rate_limit_hold=True,
-                retry_after=explicit_retry_after,
-            )
+            if self.hold_rate_limit:
+                return RetryPlan(
+                    attempt=self.attempts,
+                    reason=retry_reason(source),
+                    delay=min(delay, RATE_LIMIT_PROBE_SECONDS),
+                    is_rate_limit_hold=True,
+                    retry_after=explicit_retry_after,
+                )
+            # refused: the exhausted branch below has the same condition and ends the turn
+            self.refused_retry_after = explicit_retry_after
         if (not is_stall or has_stall_duration) and elapsed + delay > MAX_PROVIDER_RETRY_SECONDS:
             self.exhausted = True
             record: dict[str, object] = {"decision": "budget-exhausted"}
@@ -302,14 +342,20 @@ class CompletionRetryBudget:
 
     def record_retry(self, plan: RetryPlan) -> None:
         self.retry_wait_seconds += plan.delay
-        self.records.append(
-            {
-                "attempt": plan.attempt,
-                "reason": plan.reason,
-                "delay": plan.delay,
-                "decision": "retried",
-            }
-        )
+        record: dict[str, object] = {
+            "attempt": plan.attempt,
+            "reason": plan.reason,
+            "delay": plan.delay,
+            "decision": "retried",
+        }
+        # a hold can probe for days: its latest probe replaces the reason's one record
+        index = self.hold_record_index.get(plan.reason) if plan.is_rate_limit_hold else None
+        if index is not None:
+            self.records[index] = record
+            return
+        if plan.is_rate_limit_hold:
+            self.hold_record_index[plan.reason] = len(self.records)
+        self.records.append(record)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +368,7 @@ class CompletionControl:
     account_generation: Callable[[], object] | None = None
     # records a subscription limit and returns the user's recovery suggestion, if any
     account_limit: Callable[[object], Awaitable[dict[str, object] | None]] | None = None
+    session_tree_turn: TurnLease | None = None
 
 
 class ProviderAttempt(Protocol):
@@ -400,7 +447,6 @@ class IteratorProviderAttempt:
         self._queue.put_nowait(AttemptSignal(activity))
 
     async def _produce(self) -> None:
-        token = _ACTIVITY_REPORTER.set(self._report)
         try:
             while True:
                 # test-contract: seam the owner cancels the attempt producer
@@ -410,16 +456,28 @@ class IteratorProviderAttempt:
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
-        except BaseException as error:  # noqa: BLE001 - forward control exceptions
+        except BaseException as error:  # forward control exceptions too
+            if isinstance(error, GeneratorExit) and not self._in_producer_task():
+                # the task was destroyed pending because its owner dropped the
+                # attempt unclosed: nobody reads the queue, and a close never waits.
+                raise
             self._producer_error = error
             await self._queue.put(error)
-        finally:
-            _ACTIVITY_REPORTER.reset(token)
-            await self._queue.put(_ATTEMPT_END)
+        await self._queue.put(_ATTEMPT_END)
+
+    def _in_producer_task(self) -> bool:
+        try:
+            return asyncio.current_task() is self._producer
+        except RuntimeError:  # a garbage-collected close runs with no loop
+            return False
 
     async def __anext__(self) -> AttemptSignal:
         if self._producer is None:
-            self._producer = asyncio.create_task(self._produce())
+            # the reporter lives only in the producer's own context, so no
+            # exit path (not even a garbage-collected close) has to reset it.
+            context = copy_context()
+            context.run(_ACTIVITY_REPORTER.set, self._report)
+            self._producer = asyncio.create_task(self._produce(), context=context)
         if self._resume_after_event:
             self._resume_after_event = False
             self._resume.set()
@@ -584,6 +642,8 @@ class PrematureCompletionError(RuntimeError):
 class CompletionCleanupError(RuntimeError):
     """Closing a successful provider attempt failed."""
 
+    provider_error = True  # the provider stream failed to close; not a local harness failure
+
 
 class ProviderAccountSwitched(Exception):
     """The session switched accounts during a hold; redispatch through the new backend."""
@@ -605,6 +665,13 @@ class ProviderStallError(RuntimeError):
 
 
 _ABANDONED = object()
+
+
+def commit_assistant(completion: CompletionRun, entry: ConversationEntry, child_run_id: str | None) -> None:
+    """Commit the completion and offer the append result, never a reconstructed link."""
+    completion.commit()
+    if isinstance(completion, CompletionRun):
+        completion._link_transcript(entry, child_run_id)
 
 
 class CompletionRun(AsyncIterator[StreamEvent]):
@@ -631,11 +698,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._transport_idle = transport_idle
         self._model_idle = model_idle
         self._attempt: ProviderAttempt | None = None
+        self._lease: AttemptLease | None = None
+        self._observed_usage: Mapping[str, Any] | None = None
         self._token: str | None = None
         self._refreshed = False
         self._committed = False
         self._emitted = False
         self._closed = False
+        self._turn_retired = False
         self._attempt_salvaged = False
         self._pending: deque[StreamEvent] = deque()
         self._pending_retry: RetryPlan | None = None
@@ -646,6 +716,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._retry_usage: dict[str, Any] | None = None
         self._rate_limit_hold = False
         self._rate_limit_state: object | None = None
+        self._logical_call = current_logical_call()
 
     def __aiter__(self) -> CompletionRun:
         return self
@@ -653,6 +724,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     def commit(self) -> None:
         self._committed = True
         self._control.budget.committed = True
+
+    def _link_transcript(self, entry: ConversationEntry, child_run_id: str | None) -> None:
+        if self._logical_call is not None and self._logical_call.output is not None:
+            self._logical_call.output.link_transcript(entry, child_run_id)
 
     async def __anext__(self) -> StreamEvent:
         while True:
@@ -663,18 +738,17 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if self._pending_retry is not None:
                 plan = self._pending_retry
                 self._pending_retry = None
-                await self._wait_for_retry(plan.delay)
+                await self._wait_for_retry(plan)
                 self._control.budget.record_retry(plan)
-            if self._attempt is None and not self._open_attempt():
-                self._closed = True
+            if self._attempt is None and not await self._open_attempt():
+                await self._terminate()
                 raise RuntimeError("provider retry budget exhausted")
             assert self._attempt is not None
             try:
                 signal = await self._read_signal(self._attempt)
             except StopAsyncIteration:
                 if self._attempt_salvaged:
-                    await self._finish_attempt()
-                    self._closed = True
+                    await self._terminate()
                     raise
                 error = PrematureCompletionError(
                     "provider stream ended before completion"
@@ -682,20 +756,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(error)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(error)
                 raise error
             except BaseException as error:
                 if isinstance(error, asyncio.CancelledError):
-                    deadline = self._control.task_deadline
-                    if deadline is not None and self._clock.now() >= deadline:
-                        current = asyncio.current_task()
-                        if current is not None:
-                            current.uncancel()
-                        error = TaskDeadlineExceeded(
-                            "finish-gate task safety bound expired"
-                        )
-                    await self._finish_attempt(error)
-                    self._closed = True
+                    # the canceller owns the outcome: the finish gate's timeout_at
+                    # turns its own cancel into TimeoutError, an outside cancel stays
+                    self._fact(Decision.CANCEL, result=Result.CANCELLED)
+                    await self._terminate(error)
                     raise
                 context = getattr(error, "diagnostic_context", None)
                 if isinstance(context, dict):
@@ -703,7 +771,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(error)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(error)
                 raise
             now = self._clock.now()
             self._transport_deadline = now + self._transport_idle
@@ -720,6 +788,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             event = signal.event
             if event is None:
                 continue
+            if event.type is not StreamEventType.ERROR:
+                # the provider answered: the hold, if any, is over
+                self._control.budget.held = None
             # an untruncated MESSAGE_END is the provider completion sentinel:
             # publish it and close the attempt without another read. a
             # truncated one is a salvage: it stands only if the attempt then
@@ -734,26 +805,46 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(event.error, event.data)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(event.error)
             self._observe(event)
             if terminal_event:
-                await self._finish_attempt()
-                self._closed = True
+                await self._terminate()
             return event
 
-    def _open_attempt(self) -> bool:
+    def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
+              before: int | None = None, after: int | None = None,
+              on_unavailable: Callable[[], None] | None = None) -> None:
+        if (call := self._logical_call) is not None:
+            decision(call.recorder, Kind.MODEL, trigger, result=result, before=before, after=after,
+                     link=LinkFact('call', call.group_id), socket_path=call.socket_path, on_unavailable=on_unavailable)
+
+    async def _open_attempt(self) -> bool:
         now = self._clock.now()
-        if not self._control.budget.start_attempt(
+        if self._closed or not self._control.budget.start_attempt(
             self._adapter.provider,
             now,
             is_rate_limit_hold=self._rate_limit_hold,
         ):
+            self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             return False
-        self._rate_limit_hold = False
-        self._attempt_salvaged = False
-        self._attempt = self._adapter.create_attempt(
-            self._messages, self._tool_schemas, self._token
-        )
+        turn = self._control.session_tree_turn
+        try:
+            if turn is not None:
+                self._check_auth_replay_control()
+                self._lease = await turn.admit_attempt()
+                self._check_auth_replay_control()
+            if (call := self._logical_call) is not None:
+                self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
+                           before=self._control.budget.attempts, on_unavailable=call.open_budget_attempt())
+            self._rate_limit_hold = False
+            self._attempt_salvaged = False
+            with use_logical_call(self._logical_call):
+                self._attempt = self._adapter.create_attempt(
+                    self._messages, self._tool_schemas, self._token
+                )
+        except BaseException as error:
+            await self._terminate(error)
+            raise
         self._transport_deadline = None
         return True
 
@@ -787,14 +878,27 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 else self._transport_idle
             )
             deadline_error = ProviderStallError(kind, seconds)
-        return await self._await_step(
-            attempt.__anext__(),
-            deadline=deadline,
-            deadline_error=deadline_error,
-            deadline_wins_tie=(
-                task_deadline is not None and task_deadline == deadline
-            ),
-        )
+        with use_logical_call(self._logical_call):
+            return await self._await_step(
+                self._read_observed_signal(attempt) if self._lease is not None else attempt.__anext__(),
+                deadline=deadline,
+                deadline_error=deadline_error,
+                deadline_wins_tie=(
+                    task_deadline is not None and task_deadline == deadline
+                ),
+            )
+
+    async def _read_observed_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
+        signal = await anext(attempt)
+        event = signal.event
+        if event is not None:
+            usage = event.data.get("usage")
+            if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
+                self._observed_usage = dict(usage)
+            elif is_completion_sentinel(event) and self._observed_usage is None:
+                # A successful completion must have a complete observation.
+                self._observed_usage = {}
+        return signal
 
     def _observe(self, event: StreamEvent) -> None:
         public_output = (
@@ -829,7 +933,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._is_unauthorized(error):
             return await self._retry_unauthorized(error)
         try:
-            return self._retry_allowed(error) and await self._retry(error, event_data)
+            if not await self._retry_allowed(error):
+                self._control.budget.held = None  # this error ends the run: no hold continues
+                return False
+            return await self._retry(error, event_data)
         finally:
             await self._finish_attempt(error)
 
@@ -837,7 +944,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         try:
             try:
                 if (
-                    not self._retry_allowed(error)
+                    not await self._retry_allowed(error)
                     or self._refreshed
                     or self._control.budget._attempt_limit_reached()
                     or not isinstance(self._attempt, AuthCapableProviderAttempt)
@@ -857,13 +964,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 await self._finish_attempt(error)
             self._check_auth_replay_control()
             # Admission must succeed before the reset discards visible output.
-            if not self._open_attempt():
+            if not await self._open_attempt():
                 return False
             self._retry_usage = None
             self._reset_emitted_output()
             return True
-        except BaseException:
-            self._closed = True
+        except BaseException as exc:
+            await self._terminate(exc)
             raise
 
     def _check_auth_replay_control(self) -> None:
@@ -873,7 +980,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._control.abort and self._control.abort.is_set():
             raise asyncio.CancelledError
 
-    def _retry_allowed(self, error: object) -> bool:
+    async def _retry_allowed(self, error: object) -> bool:
         if self._committed or self._control.budget.committed:
             self._control.budget.records.append(
                 {
@@ -881,13 +988,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     "reason": "tool_call_completed",
                 }
             )
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         if self._control.abort and self._control.abort.is_set():
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         return True
 
@@ -900,8 +1007,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         plan = self._control.budget.plan(
             error, self._clock.now(), event_data=event_data
         )
-        self._record_failure_decision(error, will_retry=plan is not None)
+        if plan is not None and (selected := self._observe_retry(plan, RetryStage.SELECTED)) is not None:
+            selected.finish(OperationOutcome(Kind.MODEL, Result.SUCCESS))
+        await self._record_failure_decision(error, will_retry=plan is not None)
+        budget = self._control.budget
+        budget.held = HeldAttempts.after(budget.held, plan, error, time.time())
         if plan is None:
+            if self._control.budget.exhausted:
+                self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             if retryable:
                 record_exhausted = getattr(
                     self._adapter, "_record_retry_exhausted", None
@@ -931,6 +1044,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     def _reset_emitted_output(self) -> None:
         if self._emitted:
+            if self._logical_call is not None:
+                self._logical_call.note_assistant_reset()
+                self._fact(Decision.RESET)
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
@@ -941,11 +1057,41 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             account() if account is not None else None,
         )
 
-    async def _wait_for_retry(self, delay: float) -> None:
-        if self._rate_limit_hold:
-            await self._wait_for_rate_limit_hold(delay)
-            return
-        await self._wait_step(delay)
+    def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
+        call = self._logical_call
+        operation = call.recorder.begin_operation(Operation(Kind.MODEL), socket_path=call.socket_path) if call else None
+        if operation is not None:
+            operation.link(LinkFact('call', call.group_id))
+            trigger = Decision.HOLD if plan.is_rate_limit_hold else Decision.STALL if plan.is_stall else Decision.RETRY
+            try:
+                reason = RetryReason(plan.reason)
+            except ValueError:
+                reason = RetryReason.OTHER
+            milliseconds = plan.delay * 1000
+            if math.isfinite(milliseconds) and 0 <= milliseconds <= 2**31 - 1:
+                operation.decision(DecisionFact(
+                    trigger, retry_reason=reason, delay_ms=round(milliseconds), retry_stage=stage,
+                    provider_code=open_provider_code(plan.reason) if reason is RetryReason.OTHER else None,
+                ))
+        return operation
+
+    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+        operation = self._observe_retry(plan, RetryStage.WAIT)
+        if operation is not None:
+            start = operation.offset_ns()
+        result = Result.SUCCESS
+        try:
+            if self._rate_limit_hold:
+                await self._wait_for_rate_limit_hold(plan.delay)
+            else:
+                await self._wait_step(plan.delay)
+        except BaseException as exc:
+            result = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+            raise
+        finally:
+            if operation is not None:
+                operation.phase(PhaseFact('wait', start, operation.offset_ns()))
+                operation.finish(OperationOutcome(Kind.MODEL, result))
 
     async def _wait_for_rate_limit_hold(self, delay: float) -> None:
         """Wait out a hold; a re-login wakes it, an account switch ends this run."""
@@ -960,10 +1106,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
                 self._closed = True
+                self._fact(Decision.ACCOUNT_SWITCH)
                 raise ProviderAccountSwitched("session account changed during rate-limit hold")
             if credential != initial[0]:
+                # a re-login replaces any token this run refreshed before the hold
+                self._token = None
+                self._refreshed = False
+                self._fact(Decision.RESUME)
                 return
             remaining -= step
+        self._fact(Decision.HOLD_OUTWAITED)
 
     async def _wait_step(self, delay: float) -> None:
         await self._await_step(
@@ -1015,7 +1167,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             # test-contract: seam every losing step task must drain fully
             await self._drain_preserving_cancellation(*tasks)
 
-    def _record_failure_decision(self, error: object, *, will_retry: bool) -> None:
+    async def _record_failure_decision(self, error: object, *, will_retry: bool) -> None:
         if getattr(error, "stream_diagnostic", None) is None:
             return
         diagnostic = error.stream_diagnostic
@@ -1023,11 +1175,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             error.stream_diagnostic = (*diagnostic[:3], self._control.budget.attempts)
         from .stream_diagnostics import StreamDiagnostics
 
-        StreamDiagnostics.record_failure_decision(
+        await run_must_complete_thread_call(partial(
+            StreamDiagnostics.record_failure_decision,
             error,
             provider=self._adapter.provider,
             will_retry=will_retry,
-        )
+        ))
 
     def _retry_notice(self, plan: RetryPlan, error: object) -> StreamEvent:
         if plan.is_rate_limit_hold:
@@ -1035,6 +1188,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             limit = plan.subscription_limit
             data: dict[str, Any] = {
                 "kind": "provider_rate_limit_hold",
+                "status_code": getattr(error, "status_code", None),
                 "limit": "rate" if limit is None else "subscription",
                 "delay": plan.delay,
                 "retry_after": plan.retry_after,
@@ -1043,18 +1197,22 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 "attempt": plan.attempt,
                 "reason": plan.reason,
             }
+            # without an account generation an account switch cannot wake the hold
+            pinned = self._control.account_generation is None
             if limit is not None:
-                data["until"] = limit.resets_at.timestamp()
+                data["until"] = limit.hold_until.timestamp()
                 data["account"] = str(limit.account)
-                data["text"] = f"{limit.account} {rate_limit_hold_text(data)}"
+                # false: the provider gave no reset, so `until` is only the next check
+                data["reset_known"] = limit.resets_at is not None
+                data["text"] = f"{limit.account} {rate_limit_hold_text(data, pinned=pinned)}"
                 if limit.detail:
                     data["text"] += f" ({limit.detail})"
-                return StreamEvent(StreamEventType.RETRY, data=data)
+                return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
-                "(log in again or switch account to resume sooner)"
+                f"(log in again{'' if pinned else ' or switch account'} to resume sooner)"
             )
-            return StreamEvent(StreamEventType.RETRY, data=data)
+            return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
         if plan.is_account_lock:
             return StreamEvent(
                 StreamEventType.RETRY,
@@ -1122,6 +1280,24 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             raise asyncio.CancelledError
 
     async def _finish_attempt(self, primary: BaseException | object | None = None) -> None:
+        lease, self._lease = self._lease, None
+        usage, self._observed_usage = self._observed_usage, None
+        try:
+            await self._finish_transport(primary)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            if lease is not None:
+                try:
+                    await lease.settle(usage)
+                except BudgetUsageError:
+                    # An invalid observation must not replace a provider failure
+                    # or cancellation that already owns the outcome.
+                    if primary is None:
+                        raise
+
+    async def _finish_transport(self, primary: BaseException | object | None) -> None:
         attempt, self._attempt = self._attempt, None
         if attempt is None:
             return
@@ -1187,17 +1363,29 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             ),
         )
 
-    async def aclose(self) -> None:
-        if self._closed and self._attempt is None:
-            return
+    async def _terminate(self, primary: BaseException | object | None = None) -> None:
         self._closed = True
-        # the caller abandoned an unfinished attempt: an ordinary cleanup
-        # failure is reported, a control exception still propagates.
-        await self._finish_attempt(_ABANDONED)
+        try:
+            await self._finish_attempt(primary)
+        finally:
+            if not self._turn_retired:
+                self._turn_retired = True
+                if (turn := self._control.session_tree_turn) is not None:
+                    from ..core.session_tree_budget import BudgetError
+                    with suppress(BudgetError):
+                        await turn.retire()
+
+    async def aclose(self) -> None:
+        if self._closed and self._attempt is None and self._lease is None and self._turn_retired:
+            return
+        await self._terminate(_ABANDONED)
 
     @staticmethod
     def _is_unauthorized(error: object) -> bool:
-        return getattr(error, "status_code", None) == 401
+        # a failed refresh already asks for a login; refreshing again cannot help
+        return getattr(error, "status_code", None) == 401 and not isinstance(
+            error, ProviderLoginRequiredError
+        )
 
 
 def complete(

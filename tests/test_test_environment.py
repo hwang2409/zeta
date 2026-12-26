@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.owned import hang_guard
+
 COLLECTION_HOME = Path.home()
 
 
@@ -32,48 +34,109 @@ def test_teardown_guard_defaults_to_collection_home(live_home_write_guard) -> No
 
 
 @pytest.mark.parametrize(
-    ("leak_path", "during_collection"),
-    [(None, False), ("unexpected", False), (".zeta/history", False), ("import-leak", True)],
+    ("name", "directory", "inside"),
+    [("HOME", "home", True), ("ZETA_HOME", "zeta", False), ("TMUX_TMPDIR", "tmux", True)],
 )
-def test_session_home_guard_ignores_external_writes_and_catches_home_leaks(
-    tmp_path: Path, leak_path: str | None, during_collection: bool
+def test_root_pytest_refuses_bootstrap_home_inside_passwd_home(
+    tmp_path: Path, name: str, directory: str, inside: bool
 ) -> None:
-    # Run the actual session hooks and teardown in a child pytest process so
-    # intentional leaks fail that session without contaminating this one.
-    probe = tmp_path / "probe"
-    probe.mkdir()
-    external_home = tmp_path / "external-home"
-    external_home.mkdir()
-    for name in ("conftest.py", "sitecustomize.py"):
-        shutil.copyfile(Path(__file__).with_name(name), probe / name)
-    (probe / "test_probe.py").write_text(
-        "from pathlib import Path\n"
-        "COLLECTED_HOME = Path.home()\n"
-        f"assert COLLECTED_HOME != Path({str(external_home)!r})\n"
-        + (
-            "(COLLECTED_HOME / 'import-leak').write_text('collection leak')\n"
-            if during_collection
-            else ""
-        )
-        + "def test_probe():\n"
-        "    assert Path.home() == COLLECTED_HOME\n"
-        f"    external = Path({str(external_home)!r}) / '.zeta/run/serve.sock'\n"
-        "    external.parent.mkdir(parents=True)\n"
-        "    external.write_text('external writer')\n"
-        + (
-            f"    leaked = Path.home() / {leak_path!r}\n"
-            "    leaked.parent.mkdir(parents=True, exist_ok=True)\n"
-            "    leaked.write_text('ignored ZETA_HOME')\n"
-            if leak_path is not None and not during_collection
-            else ""
-        ),
+    login = tmp_path / "login"
+    login.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    alias = scratch / directory
+    target = login / "child" if inside else login
+    if inside:
+        target.mkdir()
+    alias.symlink_to(target, target_is_directory=True)
+    repo = Path(__file__).resolve().parents[1]
+    (tmp_path / "conftest.py").write_text(
+        (repo / "conftest.py").read_text(encoding="utf-8")
+        + "\nfrom contextlib import nullcontext\n"
+        "from types import SimpleNamespace\n"
+        "import pwd\n"
+        "pytest.register_assert_rewrite('tests.support.home_guard')\n"
+        "from tests.support import home_guard\n"
+        f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(login)!r})\n"
+        f"home_guard.TemporaryDirectory = lambda **kw: nullcontext({str(scratch)!r})\n",
         encoding="utf-8",
     )
-    environment = os.environ.copy()
-    environment["HOME"] = str(external_home)
+    probe = tmp_path / "test_probe.py"
+    marker = tmp_path / "collected"
+    probe.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "def test_probe():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(probe)],
-        cwd=probe,
+        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(tmp_path), str(probe)],
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": str(repo), "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert f"{name} resolves inside the login home" in output, output
+    assert not marker.exists()
+    assert list(login.iterdir()) == ([target] if inside else [])
+    assert not list(target.iterdir())
+    assert list(scratch.iterdir()) == [alias]
+
+
+@pytest.mark.parametrize(
+    "mode", ["clean", "collection", "nested-watch", "ci-shard", "xdist"]
+)
+def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: str) -> None:
+    # The guarded HOME stands in for the operator home; all paths here are temporary.
+    source = tmp_path / "src"
+    source.mkdir()
+    repo = Path(__file__).resolve().parents[1]
+    conftest = tmp_path / "conftest.py"
+    shutil.copyfile(repo / "conftest.py", conftest)
+    options = []
+    if mode == "ci-shard":
+        # Both files are untimed, so their path hashes place them: test_probe.py on shard 1,
+        # test_other.py on shard 2, which must skip it before import.
+        options = ["--ci-shard", "1/2"]
+        (source / "test_other.py").write_text("raise AssertionError('imported off-shard file')\n", encoding="utf-8")
+    elif mode == "xdist":
+        options = ["-n", "2", "--dist", "worksteal"]
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    (source / "test_probe.py").write_text(
+        "from pathlib import Path\n"
+        "import os\n"
+        "from zeta.core.session import env_home\n"
+        "HOME = Path.home()\n"
+        "ZETA_HOME = env_home()\n"
+        "PROTECTED = HOME / '.zeta/storage-format.json'\n"
+        "def plant():\n"
+        "    PROTECTED.parent.mkdir(exist_ok=True)\n"
+        "    PROTECTED.write_text('temporary planted write')\n"
+        + ("plant()\n" if mode == "collection" else "")
+        + "def test_probe(request, tmp_path):\n"
+        f"    assert HOME != Path({str(ambient)!r})\n"
+        f"    assert ZETA_HOME != Path({str(ambient / '.zeta')!r})\n"
+        "    assert ZETA_HOME == Path(os.environ['ZETA_HOME'])\n"
+        "    assert ZETA_HOME != HOME / '.zeta'\n"
+        + ("    plant()\n" if mode in {"nested-watch", "ci-shard", "xdist"} else "")
+        + ("    request.getfixturevalue('watch_home')(tmp_path)\n" if mode == "nested-watch" else ""),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "HOME": str(ambient),
+        "ZETA_HOME": str(ambient / ".zeta"),
+        "PYTHONPATH": str(repo),
+        "PYTEST_ADDOPTS": "",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(tmp_path), *options, str(source)],
+        cwd=tmp_path,
         env=environment,
         capture_output=True,
         text=True,
@@ -81,15 +144,26 @@ def test_session_home_guard_ignores_external_writes_and_catches_home_leaks(
         check=False,
     )
     output = result.stdout + result.stderr
+    assert result.returncode == (0 if mode == "clean" else 1), output
+    assert "1 passed" in output, output
+    if mode == "ci-shard":
+        assert "ci-shard 1/2: selected 1;" in output, output
+        assert "off-shard" not in output, output
+    if mode != "clean":
+        assert "tests wrote to live zeta home" in output, output
+        assert ".zeta/storage-format.json" in output, output
+    assert not list(ambient.iterdir())
 
-    if leak_path is None:
-        assert result.returncode == 0, output
-        assert "1 passed" in output
-    else:
-        assert result.returncode == 1, output
-        assert "1 passed, 1 error" in output
-        assert "tests wrote to live zeta home" in output
-        assert leak_path in output
+
+@pytest.mark.parametrize("missing", ["ZETA_HOME", "ZETA_TEST_LIVE_HOME"])
+def test_home_resolution_without_pytest_override_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    from zeta.core.session import env_home
+
+    monkeypatch.delenv(missing)
+    with pytest.raises(RuntimeError, match="pytest must set an isolated ZETA_HOME"):
+        env_home()
 
 
 def test_fd_guard_attributes_outer_hook_teardown_to_the_test(tmp_path: Path) -> None:
@@ -336,323 +410,288 @@ def test_path_home_follows_home_environment(
 
 
 def test_teardown_guard_allows_external_live_history_writer(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"external\n"
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "from pathlib import Path; "
-                    "Path(__import__('sys').argv[1]).open('a').write('external\\n')"
-                ),
-                str(history),
-            ],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    live_home_write_guard.declare_external_append(history, b"external\n")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "Path(__import__('sys').argv[1]).open('a').write('external\\n')"
+            ),
+            str(history),
+        ],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_two_appends_for_one_declaration(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"first\n"
-        )
-        append_command = (
-            "from pathlib import Path; "
-            "Path(__import__('sys').argv[1]).open('a').write(__import__('sys').argv[2])"
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history), "first\n"],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history), "second\n"],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    live_home_write_guard.declare_external_append(history, b"first\n")
+    append_command = (
+        "from pathlib import Path; "
+        "Path(__import__('sys').argv[1]).open('a').write(__import__('sys').argv[2])"
+    )
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history), "first\n"],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history), "second\n"],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_allows_declared_append_creating_file(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
-    live_home.mkdir()
-    live_home_write_guard.watch(live_home)
+    live_home.mkdir(mode=0o700)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"external\n"
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "from pathlib import Path; "
-                    "Path(__import__('sys').argv[1]).open('a').write('external\\n')"
-                ),
-                str(history),
-            ],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    live_home_write_guard.declare_external_append(history, b"external\n")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "Path(__import__('sys').argv[1]).open('a').write('external\\n')"
+            ),
+            str(history),
+        ],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_allows_two_sequential_declared_appends(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        append_command = (
-            "from pathlib import Path; "
-            "Path(__import__('sys').argv[1]).open('a').write(__import__('sys').argv[2])"
-        )
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"first\n"
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history), "first\n"],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"second\n"
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history), "second\n"],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    append_command = (
+        "from pathlib import Path; "
+        "Path(__import__('sys').argv[1]).open('a').write(__import__('sys').argv[2])"
+    )
+    live_home_write_guard.declare_external_append(history, b"first\n")
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history), "first\n"],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
+    live_home_write_guard.declare_external_append(history, b"second\n")
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history), "second\n"],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_wrong_declared_append_content(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"external\n"
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "from pathlib import Path; "
-                    "Path(__import__('sys').argv[1]).open('a').write('different\\n')"
-                ),
-                str(history),
-            ],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    live_home_write_guard.declare_external_append(history, b"external\n")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "Path(__import__('sys').argv[1]).open('a').write('different\\n')"
+            ),
+            str(history),
+        ],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_declared_test_process_write(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"test-owned\n"
-        )
-        with history.open("a", encoding="utf-8") as stream:
-            stream.write("test-owned\n")
+    live_home_write_guard.declare_external_append(history, b"test-owned\n")
+    with history.open("a", encoding="utf-8") as stream:
+        stream.write("test-owned\n")
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_undeclared_external_live_history_writer(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "from pathlib import Path; "
-                    "Path(__import__('sys').argv[1]).open('a').write('external' + chr(92) + 'n')"
-                ),
-                str(history),
-            ],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "Path(__import__('sys').argv[1]).open('a').write('external' + chr(92) + 'n')"
+            ),
+            str(history),
+        ],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_unattributed_append_before_external_append(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
     history.write_text("before\n", encoding="utf-8")
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        append_command = (
-            "from pathlib import Path; "
-            "Path(__import__('sys').argv[1]).open('a').write('external' + chr(92) + 'n')"
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history)],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    append_command = (
+        "from pathlib import Path; "
+        "Path(__import__('sys').argv[1]).open('a').write('external' + chr(92) + 'n')"
+    )
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history)],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        live_home_write_guard.declare_external_mutation(
-            history, kind="append", expected=b"external\n"
-        )
-        subprocess.run(
-            [sys.executable, "-c", append_command, str(history)],
-            env={},
-            start_new_session=True,
-            check=True,
-        )
+    live_home_write_guard.declare_external_append(history, b"external\n")
+    subprocess.run(
+        [sys.executable, "-c", append_command, str(history)],
+        env={},
+        start_new_session=True,
+        check=True,
+    )
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_test_process_live_home_write(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
     history.parent.mkdir()
-    live_home_write_guard.watch(live_home)
+    live_home_write_guard = watch_home(live_home)
 
-    try:
-        history.write_text("leak\n", encoding="utf-8")
+    history.write_text("leak\n", encoding="utf-8")
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 def test_teardown_guard_rejects_stripped_home_child(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "home" / ".zeta"
-    live_home_write_guard.watch(live_home)
+    live_home.parent.mkdir(mode=0o700, exist_ok=True)
+    live_home_write_guard = watch_home(live_home)
     child_env = os.environ.copy()
     child_env.pop("ZETA_HOME")
     child_env["HOME"] = str(live_home.parent)
 
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "from zeta.core.session import SessionManager; "
-                    "SessionManager().create(provider='codex', model='fake')"
-                ),
-            ],
-            check=True,
-            env=child_env,
-            start_new_session=True,
-        )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from zeta.core.session import SessionManager; "
+                "SessionManager().create(provider='codex', model='fake')"
+            ),
+        ],
+        check=True,
+        env=child_env,
+        start_new_session=True,
+    )
 
-        with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
-            live_home_write_guard.assert_clean()
-    finally:
-        live_home_write_guard.reset()
+    with pytest.raises(AssertionError, match="tests wrote to live zeta home"):
+        live_home_write_guard.assert_clean()
+
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
 def test_teardown_guard_rejects_tmux_pane_without_home(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
-    live_home.mkdir()
-    live_home_write_guard.watch(live_home)
+    live_home.mkdir(mode=0o700)
+    live_home_write_guard = watch_home(live_home)
     socket = f"zeta-test-{os.getpid()}"
     session = f"zeta-guard-{os.getpid()}"
 
@@ -690,16 +729,15 @@ def test_teardown_guard_rejects_tmux_pane_without_home(
             ["tmux", "-L", socket, "kill-session", "-t", session],
             check=False,
         )
-        live_home_write_guard.reset()
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
 def test_teardown_guard_rejects_tmux_session_manager_child(
-    tmp_path: Path, live_home_write_guard
+    tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "home" / ".zeta"
-    live_home.mkdir(parents=True)
-    live_home_write_guard.watch(live_home)
+    live_home.mkdir(mode=0o700, parents=True)
+    live_home_write_guard = watch_home(live_home)
     socket = f"zeta-test-session-manager-{os.getpid()}"
     session = f"zeta-guard-session-manager-{os.getpid()}"
     child_env = os.environ.copy()
@@ -744,7 +782,6 @@ def test_teardown_guard_rejects_tmux_session_manager_child(
             ["tmux", "-L", socket, "kill-session", "-t", session],
             check=False,
         )
-        live_home_write_guard.reset()
 
 
 def test_zeta_configuration_environment_is_isolated(tmp_path: Path) -> None:
@@ -794,7 +831,7 @@ def test_environment_was_sanitized():
             "-p",
             "no:cacheprovider",
             "-p",
-            "tests.conftest",
+            "tests.support.home_guard",
             str(probe),
         ],
         cwd=repo_root,
@@ -831,3 +868,104 @@ def test_fd_guard_tolerates_crashed_xdist_worker(tmp_path: Path) -> None:
     assert "INTERNALERROR" not in output, output
     assert result.returncode == 1, output
     assert "test_probe.py::test_crash" in output
+
+
+@pytest.mark.platform
+def test_tcc_guard_preserves_os_probe_capabilities(tmp_path: Path) -> None:
+    probe = """
+import os
+
+assert os.environ.get('ZETA_TEST_TCC_GUARD') == '1'
+for name in ('stat', 'lstat', 'access', 'readlink'):
+    guarded = getattr(os, name)
+    for capability in ('supports_dir_fd', 'supports_fd', 'supports_follow_symlinks'):
+        supported = getattr(os, capability)
+        assert (guarded in supported) == (guarded.__wrapped__ in supported), (
+            f'wrapping os.{name} changed os.{capability} membership'
+        )
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=hang_guard(30),
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.platform
+def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) -> None:
+    """Pure-Python TCC guard aborts reads, metadata probes, symlinks, and subprocess path args.
+
+    Unavoidable limit of a pure-Python guard: non-Python subprocesses (e.g. sh, git, native
+    binaries) do not load ``tests/sitecustomize.py`` or Python audit hooks, so once spawned with
+    safe executable/cwd/direct arguments their internal OS syscalls cannot be intercepted here.
+    """
+    synthetic_root = (tmp_path / "synthetic-tcc" / "Desktop").resolve()
+    synthetic_root.mkdir(parents=True)
+    secret_file = synthetic_root / "do-not-read.txt"
+    secret_file.write_text("sentinel", encoding="utf-8")
+    symlink_to_tcc = tmp_path / "escape-link"
+    symlink_to_tcc.symlink_to(synthetic_root, target_is_directory=True)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+
+    probe = (
+        "import glob, os, pwd, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "assert os.environ.get('ZETA_TEST_TCC_GUARD') == '1'\n"
+        "assert getattr(sys, '_zeta_test_sitecustomize_state', {}).get('installed') is True\n"
+        "login_home = Path(pwd.getpwuid(os.getuid()).pw_dir)\n"
+        f"synthetic = Path({str(synthetic_root)!r})\n"
+        f"secret_file = Path({str(secret_file)!r})\n"
+        f"escape_link = Path({str(symlink_to_tcc)!r})\n"
+        f"sibling = Path({str(sibling)!r})\n"
+        "for pattern, root_dir in [('*', synthetic), ('*', escape_link),\n"
+        "                          ('../escape-link/*', sibling)]:\n"
+        "    try:\n"
+        "        glob.glob(pattern, root_dir=root_dir)\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'blocked glob.glob/2' in str(exc), (pattern, root_dir, exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'glob accepted {pattern!r} at {root_dir}')\n"
+        "cases = [\n"
+        "    ('volumes-open', lambda: open('/Volumes/blocked-probe')),\n"
+        "    ('network-listdir', lambda: os.listdir('/Network')),\n"
+        "    ('desktop-exists', lambda: (login_home / 'Desktop').exists()),\n"
+        "    ('documents-stat', lambda: os.stat(login_home / 'Documents')),\n"
+        "    ('downloads-scandir', lambda: list(os.scandir(login_home / 'Downloads'))),\n"
+        "    ('dotdot-traversal', lambda: os.stat('/Volumes/../tmp')),\n"
+        "    ('synthetic-open', lambda: open(secret_file)),\n"
+        "    ('synthetic-stat', lambda: secret_file.exists()),\n"
+        "    ('synthetic-listdir', lambda: os.listdir(synthetic)),\n"
+        "    ('synthetic-symlink-open', lambda: open(escape_link / 'do-not-read.txt')),\n"
+        "    ('synthetic-symlink-stat', lambda: (escape_link / 'do-not-read.txt').exists()),\n"
+        "    ('subprocess-arg', lambda: subprocess.run([sys.executable, '/Volumes/x'])),\n"
+        "    ('subprocess-cwd', lambda: subprocess.run([sys.executable], cwd=str(synthetic))),\n"
+        "    ('subprocess-opt-arg', lambda: subprocess.run([sys.executable, f'--dir={synthetic}'])),\n"
+        "]\n"
+        "for label, fn in cases:\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'test TCC guard blocked' in str(exc), (label, exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'{label} was not blocked by TCC guard')\n"
+        "# Allowed path outside protected roots still works normally.\n"
+        "(sibling / 'ok.txt').write_text('ok', encoding='utf-8')\n"
+        "assert (sibling / 'ok.txt').read_text(encoding='utf-8') == 'ok'\n"
+        "assert glob.glob('*', root_dir=sibling) == ['ok.txt']\n"
+    )
+    child_env = os.environ | {"ZETA_TEST_TCC_EXTRA_ROOTS": str(synthetic_root)}
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=hang_guard(30),
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

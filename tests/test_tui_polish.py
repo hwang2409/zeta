@@ -28,6 +28,7 @@ from zeta.protocol.types import (
 )
 from zeta.tui import theme
 from zeta.tui.cards.agent import AgentCard
+from zeta.tui.cards.base import Fold
 from zeta.tui.layout import (
     CONTENT_MARGIN,
     QueuedPanel,
@@ -65,7 +66,8 @@ def test_gruvbox_fills_user_and_tool_surfaces() -> None:
             )
         )
         assert rendered is not None
-        assert str(rendered.style) == theme.READ_BG
+        assert isinstance(rendered, Fold)
+        assert str(rendered.full.style) == theme.READ_BG
     finally:
         theme.set_active_palette(previous)
 
@@ -227,9 +229,10 @@ def test_queued_lines_list_each_message_on_one_truncated_row() -> None:
         panel = QueuedPanel(label, messages, main)
         return "".join(text for _style, text in queued_lines(panel, width)).split("\n")
 
-    assert rows(("fix the\nbuild",)) == ["  queued · main · 1", "  › fix the build"]
+    hint = " · /steer or shift+enter to steer"
+    assert rows(("fix the\nbuild",)) == [f"  queued · main · 1{hint}", "  › fix the build"]
     many = rows(("a", "b", "c", "a much longer message that cannot fit on one row"))
-    assert many == ["  queued · main · 4", "  › a", "  › b", "  › c", "    +1 more"]
+    assert many == [f"  queued · main · 4{hint}", "  › a", "  › b", "  › c", "    +1 more"]
     child = rows(("go on",), label="root:worker", main=2)
     assert child == ["  queued · root:worker · 1", "  › go on", "  main · 2 queued"]
     assert rows((), label="root:worker", main=1) == ["  main · 1 queued"]
@@ -311,10 +314,12 @@ def test_todo_and_skill_cards_show_useful_summaries() -> None:
             tool_result=ToolResult(skill.id, "long skill prompt"),
         )
     )
-    assert todo_card is not None and skill_card is not None
-    assert "test the solver" in _plain(todo_card)
-    assert "skill review" in _plain(skill_card)
-    assert "long skill prompt" not in _plain(skill_card)
+    assert isinstance(todo_card, Fold) and isinstance(skill_card, Fold)
+    assert _plain(todo_card).strip() == "⏺ todo · 1 active · 1 pending · 2 done"
+    assert _plain(skill_card).strip() == "⏺ skill review"
+    assert "test the solver" in _plain(todo_card.full)
+    assert "skill review" in _plain(skill_card.full)
+    assert "long skill prompt" not in _plain(skill_card.full)
 
 
 def test_expanded_agent_shows_tool_status_without_raw_result(tmp_path) -> None:
@@ -368,6 +373,7 @@ def test_gruvbox_transcript_stays_readable_at_narrow_widths() -> None:
                 )
             )
         )
+        assert transcript.toggle_all_folds()
         for width in (40, 80):
             ansi = transcript.render(width)
             plain = Text.from_ansi(ansi).plain

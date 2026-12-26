@@ -50,7 +50,8 @@ def validate_tool_result(result: object) -> StructuredToolResult:
         _validate_structured_content(structured_content)
 
     normalized_content = [
-        validate_tool_content_block(index, block) for index, block in enumerate(content)
+        validate_tool_content_block(index, block, allow_transient_meta=True)
+        for index, block in enumerate(content)
     ]
     return {**result, "content": normalized_content}
 

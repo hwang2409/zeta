@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.memory.entry_store import (
     MAX_ENTRY_TEXT_BYTES,
     MemoryEntry,
@@ -47,10 +48,6 @@ def _plan(contents: dict[str, str], *, automatic_files: frozenset[str] = frozens
 
 def _contents(**overrides: str) -> dict[str, str]:
     return {name: overrides.get(name, "") for name in LEGACY_FILES}
-
-
-def _normalized(text: str) -> str:
-    return " ".join(text.split())
 
 
 def test_migration_splits_lists_paragraphs_and_sections() -> None:
@@ -120,6 +117,14 @@ def test_migration_splits_overlong_blocks_at_paragraph_boundaries() -> None:
     assert all(not entry.text.startswith("#") for entry in entries)
 
 
+def test_migration_splits_an_indented_overlong_token() -> None:
+    plan = _plan(_contents(**{"brief.md": "# Brief\n\n  " + "x" * 5000 + "\n"}))
+
+    texts = [entry.text for entry in active_entries(plan.state, kind="brief")]
+    assert "".join(texts) == "x" * 5000
+    assert all(0 < len(text.encode()) <= MAX_ENTRY_TEXT_BYTES for text in texts)
+
+
 @pytest.mark.parametrize(
     ("lead_in", "item"),
     (
@@ -139,7 +144,7 @@ split_memory_document({source!r}, {MAX_ENTRY_TEXT_BYTES})
     subprocess.run(
         [sys.executable, "-c", code],
         check=True,
-        timeout=2,
+        timeout=SPAWN_DEADLINE_SECONDS,
     )
     restored = state_from_bytes(
         canonical_state_bytes(_plan(_contents(**{"state.md": source})).state)

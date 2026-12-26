@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-import errno
-import fcntl
 import logging
-import os
+import secrets
 import socket
-import stat
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -17,9 +15,10 @@ from types import MappingProxyType, TracebackType
 from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
+from ..accounts.home import keep_request_admission
+from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
-from ..locking import socket_lock
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -32,8 +31,10 @@ from ..storage_format import (
     drain_releases,
     feature_enabled,
     pending_releases,
+    storage_upgrade,
 )
 from ..telemetry import Telemetry, TelemetryError
+from ..tools.code._guest import missing_runtime_notice
 from . import (
     accounts,
     login,
@@ -49,14 +50,14 @@ from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
+from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
-    CHILD_RUN_EVENTS_PREREQUISITES,
-    FEATURES,
     MAX_FRAME_BYTES,
     ErrorDescriptor,
     EventDescriptor,
+    FeatureDescriptor,
     FrameCodec,
     FrameWriteOwner,
     MethodDescriptor,
@@ -64,19 +65,22 @@ from .protocol import (
     _Frame,
     hello_result,
     negotiate_protocol_version,
+    negotiated_features,
     resource_error,
+    storage_gated_off,
+    storage_upgrade_signal,
 )
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
+    ResidentReleasePolicy,
     SessionController,
     SessionControllers,
     SessionUse,
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import TcpDiscovery, WebSocketServer, token_matches
-from .turn_context import PendingTurnContexts
+from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
 
 logger = logging.getLogger(__name__)
 
@@ -105,103 +109,6 @@ async def _drain_released_leases() -> None:
             await asyncio.to_thread(drain_releases)
         except Exception:  # a failed drain must not stop serve
             logger.exception("draining released leases failed")
-
-
-class ServerAlreadyListeningError(RuntimeError):
-    def __init__(self, path: Path) -> None:
-        super().__init__(f"a server is already listening on {path}")
-
-
-class _UnixSocketListener:
-    def __init__(
-        self,
-        path: Path,
-        server: asyncio.AbstractServer,
-        lock_fd: int,
-        identity: tuple[int, int],
-    ) -> None:
-        self.path = path
-        self.server = server
-        self._lock_fd = lock_fd
-        self._identity = identity
-
-    @classmethod
-    async def start(
-        cls,
-        path: Path,
-        accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
-    ) -> _UnixSocketListener:
-        await asyncio.to_thread(prepare_socket_directory, path.parent)
-        lock_fd = os.open(
-            f"{path}.lock",
-            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
-            0o600,
-        )
-        try:
-            try:
-                with socket_lock():
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ServerAlreadyListeningError(path) from exc
-            cls._prepare_path(path)
-            unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            identity: tuple[int, int] | None = None
-            try:
-                unix_socket.bind(str(path))
-                socket_stat = path.lstat()
-                identity = (socket_stat.st_dev, socket_stat.st_ino)
-                os.chmod(path, 0o600)
-                server = await asyncio.start_unix_server(
-                    accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
-                )
-                return cls(path, server, lock_fd, identity)
-            except BaseException:
-                unix_socket.close()
-                if identity is not None:
-                    cls._unlink_if_owned(path, identity)
-                raise
-        except BaseException:
-            os.close(lock_fd)
-            raise
-
-    async def close(self) -> None:
-        try:
-            self.server.close()
-            await self.server.wait_closed()
-            self._unlink_if_owned(self.path, self._identity)
-        finally:
-            os.close(self._lock_fd)
-
-    @classmethod
-    def _prepare_path(cls, path: Path) -> None:
-        try:
-            path_stat = path.lstat()
-        except FileNotFoundError:
-            return
-        if not stat.S_ISSOCK(path_stat.st_mode):
-            raise RuntimeError(f"refusing to replace non-socket path: {path}")
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.settimeout(0.2)
-            probe.connect(str(path))
-        except OSError as exc:
-            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
-                raise RuntimeError(f"could not inspect socket: {path}") from exc
-        else:
-            raise ServerAlreadyListeningError(path)
-        finally:
-            probe.close()
-        cls._unlink_if_owned(path, (path_stat.st_dev, path_stat.st_ino))
-
-    @staticmethod
-    def _unlink_if_owned(path: Path, identity: tuple[int, int]) -> None:
-        try:
-            path_stat = path.lstat()
-        except FileNotFoundError:
-            return
-        if (path_stat.st_dev, path_stat.st_ino) == identity:
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
 
 
 class ZetaServer:
@@ -246,15 +153,19 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser().resolve() if home is not None else _home()
+        self.home = Path(home).expanduser() if home is not None else _home()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
             else self.home / "run" / "serve.sock"
         )
         self.port = port
+        # in memory only: a client that sees another id talks to a different server start
+        self.instance_id = secrets.token_hex(16)
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
+        # a client that finished hello but never attached is a leaked tab or reconnect bug once idle this long
+        self.unattached_idle_timeout = 300.0
         self._connection_warnings: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
@@ -279,6 +190,8 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
         )
+        self._enforce_approvals = runtime.enforce_approvals
+        self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
         self._mcp_auth = MCPAuth()
         self._max_role = max_role
         self._foreground_event_publisher = foreground_event_publisher
@@ -310,6 +223,7 @@ class ZetaServer:
                 lock_path=discovery_lock_path,
                 secure_parent=ws_discovery is None,
                 accept=self._accept,
+                instance_id=self.instance_id,
             )
             if ws_port is not None
             else None
@@ -342,7 +256,6 @@ class ZetaServer:
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
         self._close_task: CloseOnce | None = None
-        self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
@@ -518,9 +431,16 @@ class ZetaServer:
             return f"127.0.0.1:{self.port}"
         return str(self.socket_path)
 
+    async def commit_home_settings(self, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        assert self.connections is not None
+        return await self._home_approval.commit(self.connections, call)
+
+    async def refresh_home_settings(self) -> dict[str, Any]:
+        return await self.commit_home_settings(lambda: home_settings.get(self.home))
+
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:
-            # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
+            # Prove the socket directory before starting any serve owners.
             await asyncio.to_thread(prepare_socket_directory, self.socket_path.parent)
         if not self._borrowed and not self.telemetry.enabled():
             try:
@@ -544,6 +464,8 @@ class ZetaServer:
         self.connections = ConnectionRegistry(
             asyncio.get_running_loop(), self._publish_child_event
         )
+        if (await self.refresh_home_settings())["settings_malformed"]:
+            raise SessionError("settings.toml is malformed")
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -561,7 +483,7 @@ class ZetaServer:
                     "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
                 )
                 self.port = int(self._server.sockets[0].getsockname()[1])
-                self._tcp_discovery = TcpDiscovery(self.home, self.port)
+                self._tcp_discovery = TcpDiscovery(self.home, self.port, self.instance_id, self._warn_connection)
                 await self._tcp_discovery.start(self._server)
             except BaseException:
                 await self.close()
@@ -609,11 +531,19 @@ class ZetaServer:
         # Freeze every admission owner before taking either generation snapshot.
         registry = self.connections
         if registry is not None:
+            # queued before admission freezes; the bounded flush below sends it, no extra wait
+            for client in registry.clients():
+                registry.publish_connection(
+                    client, EventDescriptor.SERVER_CLOSING, None,
+                    data={"reason": "shutdown", "instance_id": self.instance_id},
+                )
             registry.stop_admission()
+        if self._tcp_discovery is not None:
+            self._tcp_discovery.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
-            self._account_homes.freeze()
+            self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         clients = () if registry is None else registry.clients()
         records = self.controllers.records()
         if registry is not None:
@@ -632,9 +562,7 @@ class ZetaServer:
                 if not task.cancelled():
                     await attempt(task)
 
-        handlers = tuple(
-            client._run_task for client in clients if client._run_task is not None
-        )
+        handlers = tuple(task for client in clients for task in (client._run_task, *client._control) if task)
         releases = tuple(asyncio.create_task(client.release_controller()) for client in clients)
         logins = tuple(asyncio.create_task(client.logins.close()) for client in clients)
         await drain(logins)
@@ -645,14 +573,15 @@ class ZetaServer:
         await drain(handlers)
         await drain(releases)
         await attempt(self.account_operations.drain())
+        if registry is not None:
+            await attempt(registry.end_replay(self.controllers.interaction_connections()))
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
         if self._account_homes is not None:
             await attempt(self._account_homes.close())
         if registry is not None:
-            for client in clients:
-                await attempt(registry.flush(client))
+            await attempt(registry.flush_all(clients))
             await attempt(registry.stop_workers(clients))
         for client in clients:
             await attempt(client.close())
@@ -700,16 +629,25 @@ class ZetaServer:
         if registry is None:
             writer.close()
             return
-        client = _Client(self, reader, writer, tcp=tcp)
+        client = _Client(self, reader, writer)
+        discovery = self._tcp_discovery if tcp else None  # the registry admits TCP only after its token hello
+        hello = None if discovery is None else await discovery.handshake(client, self.hello_timeout)
+        if discovery is not None and hello is None:
+            return
         try:
             registry.register(client)
+        except ProtocolError as exc:
+            self._warn_connection("refusing serve connection: %s", exc)
+            request_id = None if hello is None else hello["id"]
+            await client.refuse(ProtocolError(exc.descriptor, exc.message, request_id=request_id))
+            return
         except RuntimeError as exc:
             self._warn_connection("refusing serve connection: %s", exc)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
             return
-        await client.run()
+        await client.run(hello)
 
 
 @dataclass(frozen=True)
@@ -728,10 +666,7 @@ class _Client:
         server: ZetaServer,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        *,
-        tcp: bool = False,
     ) -> None:
-        self._tcp = tcp
         self.server = server
         self.reader = reader
         self.writer = writer
@@ -744,6 +679,8 @@ class _Client:
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
         self.handshaken = False
+        # sticky: a legacy hello, the controller role, or a subscription exempts it from the unattached idle deadline
+        self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
         self.protocol_version = "1.0"
@@ -753,7 +690,7 @@ class _Client:
         self._closed = False
         self._local_close = False
         self._controller_release: asyncio.Future[object] | None = None
-        self._transport_failed = False
+        self._transport_failed = False  # the peer or a write failed: close skips the flush
         self._read_buffer = bytearray()
         # the request this connection runs now (method, id, monotonic start), its
         # handler task, and the one pending socket read; used to detect loss
@@ -763,7 +700,12 @@ class _Client:
         # holder and the refused connection (no behavior change).
         self._request: tuple[str, str | int, float] | None = None
         self._run_task: asyncio.Task[object] | None = None
+        self._resume_wake: ServeControl | None = None
+        self._resume_scope = contextlib.ExitStack()
         self._chunk_read: asyncio.Task[bytes] | None = None
+        # read while an ordinary request runs: running control-lane tasks, and the rest in wire order
+        self._control: set[asyncio.Task[bool]] = set()
+        self._pending: collections.deque[tuple[dict[str, Any] | ProtocolError, int]] = collections.deque()
         self._peer = capture_peer_identity(reader, writer)
         self._connected_at = time.monotonic()
         self._last_frame_at = self._connected_at
@@ -779,92 +721,97 @@ class _Client:
             return self._mcp_auth_connection
         return None
 
-    def _authenticate_tcp_hello(self, line: bytes) -> dict[str, Any]:
+    async def run(self, hello: dict[str, Any] | None = None) -> None:
         try:
-            request = self.codec.parse_request(line)
-        except ProtocolError:
-            pass
-        else:
-            discovery = self.server._tcp_discovery
-            if request["method"] == "hello" and discovery is not None and token_matches(
-                request["params"].pop("token", None), discovery.token
-            ):
-                return request
-        raise ProtocolError(
-            ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-        )
-
-    async def run(self) -> None:
-        graceful = True
-        try:
-            while not self.connections.frozen and not (
-                self._local_close and "multi_controller" in self.features
-            ):
-                try:
-                    async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
-                        line = await self._read_frame()
-                except TimeoutError:
-                    if self.handshaken:
-                        raise
-                    self.server._warn_connection("closing serve connection: hello deadline expired")
-                    graceful = False
+            while True:  # _next_request ends the loop once the connection stops accepting
+                request = hello if hello is not None else await self._next_request()
+                hello = None
+                if request is None:
                     break
-                if self.connections.frozen:
-                    break
-                if not line:
-                    self._release_dead_connection()
-                    graceful = False
-                    break
-                self._last_frame_at = time.monotonic()
-                try:
-                    if self._tcp and not self.handshaken:
-                        request = self._authenticate_tcp_hello(line)
-                    else:
-                        request = self.codec.parse_request(line)
-                except ProtocolError as exc:
-                    await self._write(
-                        self.codec.error_response(
-                            exc.request_id, exc.descriptor, exc.message, exc.data
-                        )
-                    )
-                    if not self.handshaken:
-                        break
-                    continue
+                self._request = (request["method"], request["id"], time.monotonic())
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):
                     await self._handle_loss(handling)
-                    graceful = False
+                    self._transport_failed = True
                     break
-                self._run_task = None
+                self._run_task = self._request = None
                 if not self.handshaken and not handling.result():
                     break
         finally:
             # a cancel of the connection task (server teardown) must also stop an
             # in-flight handler; the EOF-loss path already awaited it to done.
             handler = self._run_task
-            if not self.connections.frozen and handler is not None and not handler.done():
-                handler.cancel()
-                with contextlib.suppress(BaseException):
-                    await handler
+            for task in (handler, *self._control) if not self.connections.frozen else ():
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
             self._cancel_pending_read()
             if not self.connections.frozen:
-                await self.close(graceful=graceful and not self._transport_failed)
+                await self.close(graceful=not self._transport_failed)
+
+    async def _next_request(self) -> dict[str, Any] | None:
+        """Read and parse the next request; None ends the connection."""
+        while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
+            if self._pending:
+                request = self._pending.popleft()[0]
+                if isinstance(request, dict):
+                    return request
+                await self._write(self.codec.error_response(request.request_id, request.descriptor, request.message, request.data))
+                continue
+            line = await self._read_line()
+            if self.connections.frozen or line is None:
+                return None
+            if not line:
+                self._release_dead_connection()
+                self._transport_failed = True
+                return None
+            self._last_frame_at = time.monotonic()
+            try:
+                return self.codec.parse_request(line)
+            except ProtocolError as exc:
+                await self._write(self.codec.error_response(exc.request_id, exc.descriptor, exc.message, exc.data))
+                if not self.handshaken:
+                    return None
+        return None
+
+    async def _read_line(self) -> bytes | None:
+        """The next frame, b"" at EOF; None when the hello or unattached idle deadline ends the connection."""
+        if not self.handshaken:
+            line = await self.read_frame_before(self.server.hello_timeout, "hello")
+            if line is None:
+                self._transport_failed = True
+            return line
+        if not self._attached:
+            self._attached = self._claims_attachment()
+        if self._attached:
+            return await self._read_frame() or b""
+        line = await self.read_frame_before(self.server.unattached_idle_timeout, "unattached idle")
+        if line is None and not self.connections.frozen:
+            await self._write(self.codec.error_response(
+                None, ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT, "unattached connection idle deadline expired"
+            ))
+        return line
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
-        """Run one request to completion while reading the socket ahead.
+        """Run one ordinary request, and the control requests read meanwhile, to
+        completion while reading the socket ahead.
 
-        Dispatch stays serial: the next request is not parsed until this one
-        ends. Only the socket read runs concurrently so a peer that closes mid
-        request is seen at once. Return ``True`` if the peer closed (EOF).
+        Ordinary requests stay serial in wire order and never overtake an
+        earlier control request; a control-lane request read meanwhile starts at
+        once (``_take_ahead``). A peer that closes mid request is seen at once.
+        Return ``True`` if the peer closed (EOF).
         """
-        while not handling.done():
-            if len(self._read_buffer) > MAX_FRAME_BYTES:
-                # read-ahead bound reached (one max frame); wait for the handler.
-                await asyncio.wait({handling})
+        while not handling.done() or self._control:
+            self._take_ahead()
+            running = set(self._control) if handling.done() else {handling, *self._control}
+            if len(self._read_buffer) + sum(size for _, size in self._pending) > MAX_FRAME_BYTES:
+                # read-ahead bound reached (one max frame); wait for the handlers.
+                await asyncio.wait(running)
                 break
             chunk = self._ensure_chunk_read()
-            await asyncio.wait({handling, chunk}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({*running, chunk}, return_when=asyncio.FIRST_COMPLETED)
             if chunk.done():
                 self._chunk_read = None
                 data = chunk.result()
@@ -874,10 +821,32 @@ class _Client:
         await handling
         return False
 
+    def _take_ahead(self) -> None:
+        """Start each control-lane request read while an ordinary one (not hello) runs;
+        queue the rest in wire order. An oversized line is left to the serial reader."""
+        stopped = self.connections.frozen or self._local_close  # shutdown owns the tasks started before
+        if stopped or not self.handshaken or self._request is None or self._request[0] == "hello":
+            return
+        while 0 < (end := self._read_buffer.find(b"\n") + 1) <= MAX_FRAME_BYTES:
+            line = bytes(self._read_buffer[:end])
+            del self._read_buffer[:end]
+            self._last_frame_at = time.monotonic()
+            try:
+                request: dict[str, Any] | ProtocolError = self.codec.parse_request(line)
+            except ProtocolError as exc:
+                request = exc
+            descriptor = MethodDescriptor.for_wire(request["method"]) if isinstance(request, dict) else None
+            if descriptor is not None and descriptor.control_lane:
+                task = asyncio.create_task(self._handle(request))
+                self._control.add(task)
+                task.add_done_callback(self._control.discard)
+            else:
+                self._pending.append((request, end))
+
     async def _handle_loss(self, handling: asyncio.Task[bool]) -> None:
         """Peer EOF while a request runs: start no new request, hold the slot
-        until the handler ends, and cancel it only once another controller
-        contends for the slot."""
+        until the handler and the control requests sent before EOF end, and
+        cancel them only once another controller contends for the slot."""
         if self.connections.frozen:
             return
         if self._local_close:
@@ -891,33 +860,35 @@ class _Client:
             # Discovery can be pending before start returns its launch URL.
             await self.server._mcp_auth.close_connection(self._mcp_auth_connection)
         contended = self.connections.mark_lost(self)
+        # a control request sent before EOF keeps its effect; none starts after EOF
+        held = asyncio.gather(handling, *self._control, return_exceptions=True)
         if contended is None:
             with contextlib.suppress(BaseException):
-                await handling
+                await held
             return
         contended_wait = asyncio.create_task(contended.wait())
         try:
             await asyncio.wait(
-                {handling, contended_wait}, return_when=asyncio.FIRST_COMPLETED
+                {held, contended_wait}, return_when=asyncio.FIRST_COMPLETED
             )
-            if not handling.done():
+            if not held.done():
                 # a controller hello is waiting: drain briefly so a handler that
                 # is about to finish keeps its side effects, then cancel.
                 await asyncio.wait(
-                    {handling}, timeout=self.server.lost_request_contended_drain
+                    {held}, timeout=self.server.lost_request_contended_drain
                 )
-                if not self.connections.frozen and not handling.done():
-                    handling.cancel()
-                    await self._await_handler_held(handling)
+                if not self.connections.frozen and not held.done():
+                    held.cancel()
+                    await self._await_handler_held(held)
         finally:
             contended_wait.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await contended_wait
         with contextlib.suppress(BaseException):
-            await handling
+            await held
         self._release_dead_connection()
 
-    async def _await_handler_held(self, handling: asyncio.Task[bool]) -> None:
+    async def _await_handler_held(self, handling: asyncio.Future[Any]) -> None:
         """Hold the slot until the cancelled handler ends; dump the stuck holder
         at each cancel-bound interval so a swallowed cancel stays visible."""
         while True:
@@ -935,14 +906,23 @@ class _Client:
     async def _handle(self, request: dict[str, Any]) -> bool:
         """Return whether a rejected hello may be retried on this socket."""
         with request_settlement() as settlement:
-            return await self._handle_request(request, settlement)
+            if request["method"] != "resume":
+                return await self._handle_request(request, settlement)
+            with self._resume_scope:
+                try:
+                    return await self._handle_request(request, settlement)
+                finally:
+                    self._resume_wake = None
+
+    def hold_resume_wake(self, control: ServeControl) -> None:
+        self._resume_scope.enter_context(control.hold_wake_attach(self))
+        self._resume_wake = control
 
     async def _handle_request(
         self, request: dict[str, Any], settlement: RequestSettlement,
     ) -> bool:
         retry_hello = False
         request_id = request["id"]
-        self._request = (request["method"], request_id, time.monotonic())
         await self.connections.wait_until_settled(self)
         try:
             with self._traced(request):
@@ -958,24 +938,28 @@ class _Client:
                 # Don't promote the output queue to ready on a refused hello.
                 retry_hello = await self._write_physical(frame)
             else:
-                await self._reply_error(settlement, frame)
+                await self._reply_error(request, settlement, frame)
                 if not self.handshaken:
                     self.connections.release(self)
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
             frame, unexpected = request_error_frame(self.codec, request_id, exc)
-            await self._reply_error(settlement, frame, internal=exc if unexpected else None)
+            await self._reply_error(request, settlement, frame, internal=exc if unexpected else None)
         else:
-            if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
-                baseline_builder = (
-                    lambda result: self.connections._shape_history_for_features(self, self.connections.child_runs.with_baseline(result))
-                    if request["method"] in {"session_history_and_subscribe", "child_run_events"}
-                    else None
-                )
+            if request["method"] in {"session_history_and_subscribe", "session_interaction_join", "child_run_events"}:
+                def baseline_builder(result):
+                    return self.connections._shape_history_for_features(
+                        self, self.connections.child_runs.with_baseline(result)
+                    )
                 written = await self.connections.admit_join_response(
                     self, request_id, result, baseline_builder
                 )
             else:
                 written = await self._write(self.codec.response(request_id, result))
+            if (
+                written and request["method"] == "resume" and self._resume_wake is not None
+                and isinstance(result, dict) and result.get("attached") == "live_turn"
+            ):
+                self._resume_wake.replay_wake_start(self)
             if (
                 written
                 and request["method"] == "hello"
@@ -990,16 +974,15 @@ class _Client:
                 else:
                     for control in self.server.controls():
                         await control.controller_ready(reconnect=True)
-        self._request = None
         return retry_hello
 
     async def _reply_error(
-        self, settlement: RequestSettlement, frame: _Frame, *, internal: Exception | None = None,
+        self, request: dict[str, Any], settlement: RequestSettlement, frame: _Frame,
+        *, internal: Exception | None = None,
     ) -> None:
         if not await self._write(frame):
             return
-        assert self._request is not None
-        method, request_id, _ = self._request
+        method, request_id = request["method"], request["id"]
         message = "serve request failed: %s id=%r"
         if (failure := settlement.failure) is not None:
             assert failure.request_disposition is not None
@@ -1063,6 +1046,36 @@ class _Client:
                 return line
             self._read_buffer.extend(chunk)
 
+    async def read_frame_before(self, timeout: float, deadline: str) -> bytes | None:
+        """Read a frame before ``deadline`` expires: b"" at EOF, None when it expires."""
+        try:
+            async with asyncio.timeout(timeout):
+                line = await self._read_frame() or b""
+        except TimeoutError:
+            self.server._warn_connection(f"closing serve connection: {deadline} deadline expired")
+            return None
+        if line:
+            self._last_frame_at = time.monotonic()
+        return line
+
+    async def refuse(self, error: ProtocolError | None) -> None:
+        """Close a connection that never entered the registry, sending ``error`` first when given."""
+        with contextlib.suppress(OSError):
+            if error is not None:
+                await self._write_physical(self.codec.error_response(error.request_id, error.descriptor, error.message))
+        self._cancel_pending_read()
+        self.writer.close()
+        with contextlib.suppress(OSError):
+            await self.writer.wait_closed()
+
+    def _claims_attachment(self) -> bool:
+        """A legacy hello binds the server's one session; in multi mode the controller role or a subscription is a claim."""
+        return (
+            self.server.controllers.controller_mode != "multi"
+            or self.role == "controller"
+            or self.connections.replay.scope_for(self) is not None
+        )
+
     def _ensure_chunk_read(self) -> asyncio.Task[bytes]:
         """One pending socket read, shared by the run loop and read-ahead so a
         single reader never has two concurrent reads."""
@@ -1112,6 +1125,13 @@ class _Client:
             self._read_buffer.extend(chunk[newline + 1 :])
             return prefix + b"\n"
 
+    @property
+    def resident_release_policy(self) -> ResidentReleasePolicy:
+        return ResidentReleasePolicy(
+            reconnect="approval_reconnect" in self.features,
+            keep_turn="turn_reconnect" in self.features,
+        )
+
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
         if self._controller_release is not None:
             return self._controller_release
@@ -1120,13 +1140,11 @@ class _Client:
             and self._hello_admission is not None
             and self.connections.is_controller(self)
         ):
-            reconnect = "approval_reconnect" in self.features and not self.connections.frozen
-            keep_turn = "turn_reconnect" in self.features
             if self.server.controllers.controller_mode == "multi":
-                self._controller_release = self.server.controllers.begin_controller_release(
-                    self, reconnect=reconnect, keep_turn=keep_turn
-                )
+                self._controller_release = self.server.controllers.begin_controller_release(self)
             else:
+                reconnect = "approval_reconnect" in self.features and not self.connections.frozen
+                keep_turn = "turn_reconnect" in self.features
                 self._controller_release = asyncio.gather(*(
                     control.begin_controller_release(
                         reconnect=reconnect, keep_turn=keep_turn
@@ -1214,13 +1232,12 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
+        hello = self._negotiate_hello(params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
-        if params.get("role", "controller") == "controller":
+        if hello.role == "controller":
             start = time.monotonic()
             await self.connections.wait_for_lost_controller(deadline)
             deadline = max(0.0, deadline - (time.monotonic() - start))
-
-        hello = self._negotiate_hello(params)
         self.protocol_version = hello.protocol_version
         self._client_version = hello.client_version
         self.features = frozenset(hello.features)
@@ -1228,7 +1245,7 @@ class _Client:
         acquisition = None
         try:
             admission = self._admit_controller_hello(hello)
-            multi = admission is not None and admission.mode == "multi" and self.max_role != "observer"
+            multi = admission is not None and admission.mode == "multi"
             # Multi must refuse a conflicting hello before claiming its output queue.
             role = "controller" if multi else self._claim_hello_role(hello)
             result = self._hello_result(hello, role)
@@ -1239,7 +1256,8 @@ class _Client:
                     acquisition = controller.acquisition
                     if multi:
                         self._claim_hello_role(hello)
-                    await self._setup_controller_hello(params, deadline, controller)
+                    with controller.control.hold_wake_start():
+                        await self._setup_controller_hello(params, deadline, controller)
             elif "mcp_bindings" in params:
                 raise ProtocolError(
                     ErrorDescriptor.INVALID_PARAMS,
@@ -1248,14 +1266,16 @@ class _Client:
             if admission is not None:
                 self.server.controllers.commit_hello(admission)
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
             self.handshaken = True
         except BaseException:
-            if acquisition is not None:
-                closed = self.server.controllers.abort_session(acquisition)
-                if closed is not None:
-                    await asyncio.shield(closed)
-            await self._rollback_hello(admission)
+            try:
+                if acquisition is not None:
+                    released = self.server.controllers.abort_session(acquisition)
+                    if released is not None:
+                        await asyncio.shield(released)
+            finally:
+                await self._rollback_hello(admission)
             raise
         return True, result
 
@@ -1280,7 +1300,6 @@ class _Client:
             hello.role,
             self.protocol_version,
             self.features,
-            max_role=self.max_role,
             multi_mode=self.server.controllers.controller_mode == "multi",
         )
 
@@ -1382,41 +1401,32 @@ class _Client:
                 ErrorDescriptor.INVALID_PARAMS, "features must be an array of strings"
             )
         extended = protocol_version != "1.0"
-        accepted = (
-            [
-                item
-                for item in FEATURES
-                if item in (requested or ())
-            ]
-            if extended
-            else []
-        )
-        if "state_read_v1" in accepted and not state_read_available():
-            accepted.remove("state_read_v1")
+        offered = set(requested or ()) if extended else set()
+        # features this server cannot serve; the registry then drops their dependents
+        if "state_read_v1" in offered and not state_read_available():
+            offered.discard("state_read_v1")
         if self.server.projects is None:
-            accepted = [item for item in accepted if not item.startswith("projects")]
-        if "projects-memory-v2" in accepted and "projects" not in accepted:
-            accepted.remove("projects-memory-v2")
-        if "turn_reconnect" in accepted and "approval_reconnect" not in accepted:
-            accepted.remove("turn_reconnect")
-        if "in_flight_replay" in accepted and "session_replay_seq" not in accepted:
-            accepted.remove("in_flight_replay")
-        if "session_park" in accepted and (
-            "resume_attach" not in accepted or self.server._borrowed
-        ):
-            accepted.remove("session_park")
-        if (
-            "child_run_events" in accepted
-            and not CHILD_RUN_EVENTS_PREREQUISITES <= set(accepted)
-        ):
-            accepted.remove("child_run_events")
-        if "child_recovery" in accepted and "child_runs" not in accepted:
-            accepted.remove("child_recovery")
+            offered = {item for item in offered if not item.startswith("projects")}
+        if self.server._borrowed:
+            offered.discard("session_park")
+        offered.difference_update(storage_gated_off(self.server.manager.observed_storage_epoch))
+        if protocol_version == "1.1":
+            offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
+        if protocol_version != "1.2":
+            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1)
+            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1)
+            offered.discard(FeatureDescriptor.RESIDENT_HEALTH_V1)
+        accepted = negotiated_features(offered)
+        role = params.get("role", "controller")
+        if role == "controller" and self.max_role == "observer":
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
+            )
         return _HelloNegotiation(
             protocol_version,
             client_version,
             tuple(accepted),
-            params.get("role", "controller"),
+            role,
             extended,
             requested is not None,
         )
@@ -1427,8 +1437,6 @@ class _Client:
         requests = MethodDescriptor.advertised(
             hello.protocol_version, self.features, role
         )
-        if hello.extended:
-            self.server.turn_contexts.add_request(requests, self.features)
         capabilities: dict[str, object] = {
             "requests": requests,
             "notifications": ["event"],
@@ -1441,10 +1449,22 @@ class _Client:
             capabilities,
             unavailable.warning if unavailable is not None else None,
         )
-        if self.server._account_warnings:
+        snapshot = self.server._home_approval.snapshot
+        result.update(
+            instance_id=self.server.instance_id,
+            enforce_approvals=self.server._enforce_approvals,
+            default_approval_mode=snapshot.effective_default,
+            persistent_approval_grants_allowed=not self.server._enforce_approvals,
+        )
+        startup_notices = [*self.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
+        upgrade = storage_upgrade(self.server.manager.observed_storage_epoch)
+        if upgrade is not None:
+            result["storage_upgrade"] = storage_upgrade_signal(upgrade)
+            startup_notices.append(upgrade.notice())
+        if startup_notices:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)
-            notices.extend(self.server._account_warnings)
+            notices.extend(startup_notices)
         return result
 
     async def _write(self, payload: _Frame) -> bool:
@@ -1465,7 +1485,7 @@ class _Client:
 def _home() -> Path:
     from ..core.session import env_home
 
-    return env_home().expanduser().resolve()
+    return env_home()
 
 
 __all__ = ["ZetaServer"]

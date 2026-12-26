@@ -33,7 +33,7 @@ from .client import (
     safe_close,
     unavailable_result as _unavailable_result,
 )
-from .config import MCPServerConfig, mcp_log_path, tool_prefix
+from .config import MCPServerConfig, mcp_log_path
 from .envelope import MCPCallLimits, _format_deadline
 from .definition_publisher import MCPDefinitionPublisher
 from .server_status import (
@@ -78,7 +78,6 @@ from .actors.prompt import (
     get_prompt as _get_prompt,
     handle_prompt as _handle_prompt,
     handle_prompt_finished as _handle_prompt_finished,
-    prompt_unavailable,
     resolve_prompt_message,
     set_result as _set_result,
 )
@@ -195,7 +194,6 @@ class MCPServerActor(MCPDefinitionPublisher):
         self._prompts: tuple[MCPPrompt, ...] = ()
         self._generation = 0
         self._failure_count = 0
-        self._manual_recovery_probe = False
         # suspended because its session binding left; cleared by any later status.
         self._binding_detached = False
         # calls made while detached wait in _requests (no task) until this ends.
@@ -405,7 +403,7 @@ class MCPServerActor(MCPDefinitionPublisher):
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            if self._task is not None and not self._task.done():
+            if not self.is_terminal:
                 acknowledged: asyncio.Future[None] = (
                     asyncio.get_running_loop().create_future()
                 )
@@ -478,17 +476,6 @@ class MCPServerActor(MCPDefinitionPublisher):
                 )
             if message.waiter is not None:
                 _set_result(message.waiter.result, _unavailable_result(self.name))
-            return
-        if (
-            message.kind == "manual"
-            and self._manual_recovery_probe
-            and self._status.state == "degraded"
-        ):
-            self._manual_recovery_probe = False
-            if message.request is not None:
-                _set_result(message.request, self._status)
-            if message.waiter is not None:
-                _set_result(message.waiter.result, self._status)
             return
         if message.kind == "initial" and self._operation is not None:
             if message.request is not None:
@@ -709,7 +696,6 @@ class MCPServerActor(MCPDefinitionPublisher):
             self._prompts = outcome.prompts
             self._generation = operation.generation
             self._failure_count = 0
-            self._manual_recovery_probe = False
             self._set_status(
                 MCPServerStatus(
                     self.name,
@@ -758,7 +744,6 @@ class MCPServerActor(MCPDefinitionPublisher):
             return
         if operation.kind == "auto":
             self._failure_count += 1
-            self._manual_recovery_probe = True
             exponent = min(max(self._failure_count - 1, 0), 30)
             delay = min(
                 self._auto_max_delay,
@@ -1447,6 +1432,7 @@ class MCPServerActor(MCPDefinitionPublisher):
             "server close at shutdown",
         )
         self._children.clear()
+        self._drain_queue()
 
     def _drain_queue(self) -> None:
         while True:

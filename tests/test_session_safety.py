@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import io
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,11 +15,21 @@ from threading import Event
 
 import pytest
 
-from tests.support.server_client import tcp_token
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, readline_ready
+from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp, request, tcp_token
+from tests.support.telemetry_deletion import (
+    STATES,
+    assert_observations,
+    deletion_environment,
+    seed_observation,
+)
 from zeta.cli.main import main
 from zeta.core import session as session_module
 from zeta.core.session import SessionError, SessionInUseError, SessionManager
 from zeta.core.store import ConversationStore, TranscriptLoadError
+from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -24,6 +37,8 @@ from zeta.protocol.types import (
     TextContent,
     with_message_origin,
 )
+from zeta.server import ZetaServer
+from zeta.transcript_search.index import TranscriptIndex
 
 
 def closed_session(tmp_path):
@@ -74,6 +89,112 @@ def test_rename_refuses_aberrant_files(tmp_path, name, kind):
     with pytest.raises(SessionError):
         manager.rename(sid, "changed")
     assert sentinel.read_text() == "keep"
+
+
+def project_sessions(home, cwd, count):
+    project_id = ProjectRegistry(home / "projects").create_project("demo", "demo", str(cwd)).project_id
+    sids = []
+    for _ in range(count):
+        opened = SessionManager(home).create(
+            provider="codex", model="offline", cwd=cwd, project_id=project_id, auto_project=False,
+        )
+        opened.store.close()
+        sids.append(opened.metadata.session_id)
+    return project_id, sids
+
+
+def locked_index(self, session_id):
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
+def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
+    tmp_path, monkeypatch, capsys, telemetry_state
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    manager = SessionManager(home)
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+
+    def unlink_fails(*_args, **_kwargs):
+        raise OSError("registry unwritable")
+
+    monkeypatch.setattr(ProjectRegistry, "remove_session_links", unlink_fails)
+    original = seed_observation(home, sid)
+    unrelated = seed_observation(home, kept)
+    with deletion_environment(home, telemetry_state, monkeypatch):
+        index_repair = manager.delete(sid)
+    assert_observations(home, original, deleted=True)
+    assert_observations(home, unrelated, deleted=False)
+    assert not (manager.sessions_dir / sid).exists()
+    assert index_repair is not None, "derived index failure must be reported"
+    assert f"project {project_id} still links deleted session {sid}" in index_repair
+    assert sid in index_repair and f"zeta project index {project_id} rebuild" in index_repair
+    # A retry after the commit point removes nothing more and says why.
+    with pytest.raises(SessionError, match="not found"):
+        manager.delete(sid)
+    assert (manager.sessions_dir / kept).exists()
+    # The CLI reports success, then the repair warning.
+    with deletion_environment(home, telemetry_state, monkeypatch):
+        assert main(["session", "delete", kept, "--force"]) == 0
+    assert_observations(home, unrelated, deleted=True)
+    out, err = capsys.readouterr()
+    assert f"deleted {kept}" in out
+    assert "warning:" in err and "rebuild" in err
+    assert not (manager.sessions_dir / kept).exists()
+
+
+def test_delete_unlinks_project_session_so_index_rebuild_succeeds(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    registry = ProjectRegistry(home / "projects")
+    assert main(["session", "delete", sid, "--force"]) == 0
+    linked = {link["session_id"] for link in registry.list_session_links(project_id)}
+    assert linked == {kept}, "delete must remove the deleted session's project link"
+    capsys.readouterr()
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (gone, _) = project_sessions(home, tmp_path, 2)
+    # A stale link, as left by deletes made before delete removed links.
+    shutil.rmtree(home / "sessions" / gone)
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("telemetry_state", STATES)
+async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch, telemetry_state):
+    home = tmp_path / "home"
+    project_id, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
+    original = await asyncio.to_thread(seed_observation, home, sid)
+    monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
+    await asyncio.wait_for(server.start(), 10)
+    reader, writer = await asyncio.wait_for(open_serve_tcp(server), 10)
+    try:
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
+        with deletion_environment(home, telemetry_state, monkeypatch):
+            result = (await request(reader, writer, 2, "delete_session", {"session_id": sid}))[-1]["result"]
+        await asyncio.to_thread(assert_observations, home, original, deleted=True)
+        assert result["session_id"] == sid
+        assert "rebuild" in result["index_repair"]
+        assert not (home / "sessions" / sid).exists()
+        registry = ProjectRegistry(home / "projects")
+        assert await asyncio.to_thread(registry.list_session_links, project_id) == []
+        retry = (await request(reader, writer, 3, "delete_session", {"session_id": sid}))[-1]
+        assert "not found" in retry["error"]["message"]
+    finally:
+        await close_serve(server, writer)
 
 
 def test_delete_refuses_every_open_store_until_last_close(tmp_path, monkeypatch):
@@ -173,7 +294,8 @@ def test_directory_deleted_before_lease_acquisition_stays_deleted(tmp_path, monk
         nonlocal deleted
         if not deleted and operation == fcntl.LOCK_SH | fcntl.LOCK_NB:
             deleted = True
-            manager.delete(sid)
+            with ThreadPoolExecutor(max_workers=1) as deleter:
+                deleter.submit(manager.delete, sid).result(timeout=hang_guard(10))
         return flock(fd, operation)
 
     monkeypatch.setattr(fcntl, "flock", delete_before_shared_lease)
@@ -183,13 +305,19 @@ def test_directory_deleted_before_lease_acquisition_stays_deleted(tmp_path, monk
 
 
 def test_resume_racing_delete_never_recreates_directory(tmp_path, monkeypatch):
+    from zeta.core.session_publication import SessionPublicationInProgressError
+
     manager, sid = closed_session(tmp_path)
 
     def delete_before_store_open(*args, **kwargs):
-        manager.delete(sid)
+        with pytest.raises(SessionPublicationInProgressError):
+            manager.delete(sid)
         return ConversationStore(*args, **kwargs)
 
     monkeypatch.setattr(session_module, "ConversationStore", delete_before_store_open)
+    with manager.open(sid).store, pytest.raises(SessionInUseError):
+        manager.delete(sid)
+    manager.delete(sid)
     with pytest.raises(SessionError):
         manager.open(sid)
     assert not (manager.sessions_dir / sid).exists()
@@ -249,7 +377,7 @@ def test_export_refuses_external_conversation_symlink(tmp_path):
     path.unlink()
     path.symlink_to(sentinel)
     with pytest.raises(SessionError):
-        manager.export(sid)
+        manager.export(sid, io.StringIO())
     assert sentinel.read_bytes() == b'{"secret":"outside"}\n'
 
 
@@ -408,7 +536,7 @@ asyncio.run(main(ZetaServer(home=sys.argv[1], port=0, provider='codex')))
     )
     writer = None
     try:
-        port_line = await asyncio.wait_for(server.stdout.readline(), 10)
+        port_line = await readline_ready(server.stdout, what="serve port")
         assert port_line, (await server.stderr.read()).decode()
         port = int(port_line)
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -425,7 +553,7 @@ asyncio.run(main(ZetaServer(home=sys.argv[1], port=0, provider='codex')))
                 sys.executable, "-c", "from zeta.cli.main import main; raise SystemExit(main())", "session", "delete", sid, "--force",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
             )
-            stdout, stderr = await asyncio.wait_for(cli.communicate(), 10)
+            stdout, stderr = await asyncio.wait_for(cli.communicate(), SPAWN_DEADLINE_SECONDS)
             return cli.returncode, stdout + stderr
 
         code, output = await delete_cli()
@@ -484,7 +612,9 @@ def test_storage_operations_never_pass_full_session_paths_to_os(tmp_path, monkey
         store._write_agent_lifecycle()
         store._load_session_state()
         assert manager.rename(sid, "renamed").name == "renamed"
-        assert "saved" in manager.export(sid)
+        exported = io.StringIO()
+        manager.export(sid, exported)
+        assert "saved" in exported.getvalue()
         assert [item.session_id for item in manager.list_sessions()] == [sid]
         store.close()
         manager.delete(sid)
@@ -541,8 +671,12 @@ def test_read_rejects_hardlinked_session_file(tmp_path):
     os.link(outside, directory / "state.json")
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(SessionError, match="regular, unshared file"):
+        with pytest.raises(SessionError) as failure:
             read_session_file(directory_fd, "state.json")
+        assert str(failure.value) == (
+            "session file state.json has link count 2: another hard link to this file exists. "
+            "Remove that copy, never the session's own file."
+        )
     finally:
         os.close(directory_fd)
 
@@ -659,7 +793,7 @@ async def test_session_lifecycle_has_no_absolute_session_file_operations(tmp_pat
         assert any(event.type == StreamEventType.MESSAGE_UPDATE for event in turn)
         tasks = runtime.loop.tool_registry.background_tasks
         task_id, _ = await tasks.start("printf background", tmp_path, log_path=store.session_dir / "background.log")
-        await tasks.wait(task_id)
+        await await_or_fail(tasks.wait(task_id), what="background task finished")
         runtime.policy.always_allow = ("bash(printf foreground)",)
         result = await run_shell_macro(
             runtime.loop.tool_registry,
@@ -687,7 +821,7 @@ async def test_session_lifecycle_has_no_absolute_session_file_operations(tmp_pat
         await runtime.resume_session(sid)
         assert runtime.loop.tool_registry.background_tasks.records[0].task_id == task_id
         await runtime.close()
-        runtime.manager.delete(sid)
+        await runtime.manager.delete_async(sid)
     finally:
         if runtime is not None:
             await runtime.close()
@@ -734,10 +868,10 @@ async def test_background_descriptor_keeps_lease_until_registry_close(tmp_path):
     store.close()
     try:
         with pytest.raises(SessionInUseError):
-            manager.delete(store.session_id)
+            await manager.delete_async(store.session_id)
     finally:
         await tasks.close()
-    manager.delete(store.session_id)
+    await manager.delete_async(store.session_id)
 
 
 def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
@@ -748,7 +882,7 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
     from zeta.runtime.loop import AgentLoop
     from zeta.runtime.loop.persistence import DraftPersistence
     from zeta.skills import SkillCatalog
-    from zeta.tui import composer
+    from zeta.tui import _attachments
     from zeta.tui.app import TUIApp
 
     png = bytes.fromhex(
@@ -761,8 +895,8 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
     pinned = tmp_path / "pinned"
     store.session_dir.rename(pinned)
     store.session_dir.symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "pngpaste")
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "pngpaste")
     real_subprocess_run = subprocess.run
 
     def clipboard(command, **kwargs):
@@ -771,7 +905,7 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
         Path(command[1]).write_bytes(png)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", clipboard)
+    monkeypatch.setattr(_attachments.subprocess, "run", clipboard)
     try:
         draft = DraftPersistence(
             store.session_dir / "draft",
@@ -784,9 +918,9 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
         assert (pinned / "draft").is_file()
         draft.clear()
         assert not (pinned / "draft").exists()
-        path = composer.paste_image(store.session_dir, directory_fd=store.directory_fd)
+        path = _attachments.paste_image(store.session_dir, directory_fd=store.directory_fd)
         assert (pinned / path.name).read_bytes() == png
-        message = composer.build_user_message("image", tmp_path, (path,), session_store=store)
+        message = _attachments.build_user_message("image", tmp_path, (path,), session_store=store)
         assert message.content[1].mime_type == "image/png"
         async def delete_staged_attachment() -> None:
             app = TUIApp(
@@ -806,7 +940,6 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
 
 
 def test_child_transcript_reads_use_parent_descriptor(tmp_path):
-    from zeta.tools.agent import _read_child_file
     from zeta.tui.cards.agent_sync import AgentTranscriptSource
 
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
@@ -820,9 +953,62 @@ def test_child_transcript_reads_use_parent_descriptor(tmp_path):
     store.session_dir.rename(pinned)
     store.session_dir.symlink_to(outside, target_is_directory=True)
     try:
-        assert b"pinned child" in _read_child_file(store, child.session_dir, "conversation.jsonl")
         with pytest.raises((OSError, SessionError, ValueError)):
             AgentTranscriptSource(child.session_dir).refresh(recursive=True)
         assert list(outside.iterdir()) == []
     finally:
         store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
+def test_failed_create_deletes_claimed_session(tmp_path, monkeypatch, telemetry_state):
+    manager = SessionManager(tmp_path)
+    claimed = []
+
+    def fail_publication(opened):
+        claimed.append(opened.metadata.session_id)
+        assert (manager.sessions_dir / claimed[-1]).is_dir()
+        raise OSError("create publication failed")
+
+    with (
+        deletion_environment(tmp_path, telemetry_state, monkeypatch),
+        pytest.raises(OSError, match="^create publication failed$"),
+    ):
+        manager.create(
+            provider="codex", model="offline", cwd=tmp_path,
+            auto_project=False, _before_reference_publication=fail_publication,
+        )
+    assert len(claimed) == 1
+    assert not (manager.sessions_dir / claimed[0]).exists()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("failure", ["matching", "partial-matching", "partial-absent", "absent"])
+def test_removal_failure_follows_exact_owner_not_delete_result(tmp_path, monkeypatch, failure):
+    from zeta.session_incarnation import SIDECAR
+
+    manager, sid = closed_session(tmp_path)
+    original = seed_observation(manager.home, sid)
+    root = manager.sessions_dir / sid
+    sibling = root / "fixture-child"
+    sibling.write_text("payload")
+    remove = shutil.rmtree
+
+    def interrupted(path, *args, **kwargs):
+        if path != sid:
+            return remove(path, *args, **kwargs)
+        if failure.startswith("partial"):
+            sibling.unlink()
+            if failure == "partial-absent":
+                (root / SIDECAR).unlink()
+        if failure == "absent":
+            remove(path, *args, **kwargs)
+        raise OSError("injected remove failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted)
+        with pytest.raises(SessionError, match=f"session {sid} could not be deleted: injected remove failure"):
+            manager.delete(sid)
+    assert root.exists() == (failure != "absent")
+    assert_observations(manager.home, original, deleted=failure.endswith("absent"))

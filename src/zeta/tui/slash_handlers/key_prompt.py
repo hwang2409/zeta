@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding import (
+    ConditionalKeyBindings,
+    KeyBindings,
+    KeyBindingsBase,
+)
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout
 from prompt_toolkit.widgets import Dialog, Label, TextArea
@@ -67,6 +71,10 @@ class KeyPrompt:
     @property
     def active(self) -> bool:
         return self.result is not None and not self.result.done()
+
+    def gate(self, bindings: KeyBindingsBase) -> ConditionalKeyBindings:
+        """Disable composer bindings while the masked prompt owns input."""
+        return ConditionalKeyBindings(bindings, Condition(lambda: not self.active))
 
     def open(self, layout: Layout) -> asyncio.Future[str | None]:
         self.result = asyncio.get_running_loop().create_future()

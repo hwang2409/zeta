@@ -14,17 +14,20 @@ import stat
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from .core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     atomic_publish_file,
     child_directory,
     open_session_file,
+    read_session_file,
     reference_publication,
+    write_session_file_if_absent,
 )
 from .project_errors import ProjectNotFoundError, ProjectRegistryBusyError
 from .project_inbox_provenance import decorate, delegation_enabled, is_trusted
@@ -35,6 +38,7 @@ from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
 from .session_liveness import session_is_live
+from .state_snapshot import timestamp_ns
 from .storage_format import (
     CLOSED_VARIANTS,
     FEATURE_EPOCHS,
@@ -202,11 +206,13 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
 
 
 def _spilled_body(bodies_fd: int, message_id: str, *, resolve: bool = True, cap: int | None = None) -> tuple[str, bool]:
-    with os.fdopen(open_session_file(bodies_fd, f"{message_id}.txt", os.O_RDONLY), "rb") as stream:
+    name = f"{message_id}.txt"
+    if resolve and cap is None:
+        return read_session_file(bodies_fd, name).decode("utf-8"), False
+    with os.fdopen(open_session_file(bodies_fd, name, os.O_RDONLY), "rb") as stream:
         if not resolve:
             return "", False
-        if cap is None:
-            return stream.read().decode("utf-8"), False
+        assert cap is not None
         data = stream.read(cap + 1)
     truncated = len(data) > cap
     return codecs.getincrementaldecoder("utf-8")().decode(data[:cap], final=not truncated), truncated
@@ -317,8 +323,22 @@ class ProjectInbox:
         if not parts:
             return json.dumps(self.list(project), indent=2, sort_keys=True)
         if parts[0] == "send":
+            in_reply_to = None
+            if parts[1:2] == ["--in-reply-to"] and len(parts) > 2:
+                in_reply_to = _id(parts[2], "in_reply_to")
+                del parts[1:3]
             if body is None or from_session is None or len(parts) != 4:
-                raise InboxError("usage: /inbox send <recipient-project> <kind> <title> -- <body>")
+                raise InboxError(
+                    "usage: /inbox send [--in-reply-to <attention-id>] <recipient-project> <kind> <title> -- <body>"
+                )
+            to_session = None
+            if in_reply_to is not None:
+                from .attention_decisions import live_item_owner
+
+                # Address only a live owner, so only it wakes; otherwise any session may claim the reply.
+                to_session = live_item_owner(
+                    self.sessions_root.parent, self._resolve_project(parts[1]).project_id, in_reply_to
+                )
             message_id = self.send_user(
                 from_project=project,
                 from_session=from_session,
@@ -326,6 +346,8 @@ class ProjectInbox:
                 kind=parts[2],
                 title=parts[3],
                 body=body,
+                in_reply_to=in_reply_to,
+                to_session=to_session,
             )
             return f"inbox message sent: {message_id}"
         if parts[0] not in {"delegate", "revoke", "delegations"}:
@@ -361,6 +383,8 @@ class ProjectInbox:
                 value = json.load(stream)
         except FileNotFoundError:
             return set()
+        except ValueError as exc:
+            raise InboxError("invalid inbox delegations") from exc
         if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
             raise InboxError("invalid inbox delegations")
         if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
@@ -740,7 +764,7 @@ class ProjectInbox:
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
-        from .state_snapshot import BODY_BYTES, clip, timestamp_ns
+        from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
             _id(message_id)
@@ -785,6 +809,26 @@ class ProjectInbox:
         except _InboxNotFound:
             return [] if message_id is None else None
 
+    def message(
+        self, project: str, message_id: str, *, resolve_body: bool = True
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Find one message of a project id in new, claimed, or done; None once it is gone."""
+        name = f"{_id(message_id)}.json"
+        with _storage_errors(), self._lock(project, exclusive=False) as project_fd:
+            try:
+                with self._directory_handles(project_fd, create=False) as dirs:
+                    for index, status in enumerate(("new", "claimed", "done")):
+                        try:
+                            record = self._read_record(
+                                dirs[index], name, dirs[3], resolve_body=resolve_body
+                            )
+                        except FileNotFoundError:
+                            continue
+                        return status, record
+            except _InboxNotFound:
+                pass
+        return None
+
     def _read_tracked_message(
         self,
         source_project: str,
@@ -792,67 +836,22 @@ class ProjectInbox:
         target_project: str,
         message_id: str,
     ) -> tuple[str, dict[str, Any]] | None:
-        name = f"{_id(message_id)}.json"
-
-        def read(project_fd: int) -> tuple[str, dict[str, Any]] | None:
-            try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    for index, status in enumerate(("new", "claimed", "done")):
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=False
-                            )
-                        except FileNotFoundError:
-                            continue
-                        sender = record.get("from")
-                        if not isinstance(sender, dict) or sender != {
-                            "project": source_project,
-                            "session": source_session,
-                        }:
-                            raise InboxError("tracked sent message has another sender")
-                        return status, record
-                    return None
-            except _InboxNotFound:
-                return None
-
-        with _storage_errors(), self._lock(target_project, exclusive=False) as project_fd:
-            return read(project_fd)
+        found = self.message(target_project, message_id, resolve_body=False)
+        if found is not None and found[1].get("from") != {
+            "project": source_project,
+            "session": source_session,
+        }:
+            raise InboxError("tracked sent message has another sender")
+        return found
 
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        return tuple(message["message_id"] for message in self.new_message_senders(
-            project, session_id=session_id
-        ))
+        from .project_inbox_replies import poll_snapshot
 
-    def new_message_senders(
-        self, project: str, *, session_id: str | None = None
-    ) -> tuple[InboxMessageSender, ...]:
-        """Snapshot new-message identities without loading spilled bodies."""
-        target = self._resolve_project(project)
-        self._ensure_directories(target.project_id)
-        invalid: list[dict[str, str]] = []
-        with self._directories(target.project_id, create=True) as dirs:
-            self._recover_stale(
-                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
-            )
-            records = self._read_directory(
-                dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
-            )
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
-            records = [
-                record
-                for record in records
-                if record.get("to_session") in {None, session_id}
-            ]
         return tuple(
-            {"message_id": record["id"], "sender": {
-                "project": record["from"]["project"], "session": record["from"]["session"],
-            }}
-            for record in records
+            message["message_id"]
+            for message in poll_snapshot(self, project, session_id=session_id).messages
         )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:
@@ -1099,6 +1098,93 @@ class ProjectInbox:
             )
         return completed, sent_outcome
 
+    def claim_resident_replies(
+        self, project_id: str, session_id: str, outcomes: Mapping[str, str],
+    ) -> frozenset[str]:
+        """Claim durable terminal intents; return IDs with an exact existing done record."""
+        session_id = _id(session_id, "session id")
+        with reference_publication(
+            self.registry.root.parent,
+            self.registry._storage_lease,
+            referenced_ids=(session_id,),
+        ), self._directories(project_id, create=True) as dirs:
+            records = self._resident_reply_records(dirs, session_id, outcomes)
+            pending = {
+                name: dict(record, claimer_session=session_id, claimed_at=_now())
+                for name, (status, record) in records.items() if status == "new"
+            }
+            if pending:
+                self.generation.advance(dirs[5])
+                self._publish_and_move(dirs[0], dirs[1], pending)
+            return frozenset(name[:-5] for name, (status, _) in records.items() if status == "done")
+
+    def complete_resident_replies(
+        self, project_id: str, session_id: str, outcomes: Mapping[str, str],
+    ) -> None:
+        """Make a bounded batch of accepted relay replies durable before ledger retirement."""
+        session_id = _id(session_id, "session id")
+        with self._directories(project_id, create=True) as dirs:
+            records = self._resident_reply_records(dirs, session_id, outcomes)
+            if any(status == "new" for status, _ in records.values()):
+                raise InboxError("accepted resident reply has no claimed or done record")
+            pending = {
+                name: dict(record, outcome=outcomes[name[:-5]], reply=None, reply_id=None, done_at=_now())
+                for name, (status, record) in records.items() if status == "claimed"
+            }
+            _, claimed_fd, done_fd, bodies_fd = dirs[:4]
+            if pending:
+                self.generation.advance(dirs[5])
+                self._publish_and_move(claimed_fd, done_fd, pending)
+            else:
+                # An earlier batch might have stopped between rename and fsync.
+                os.fsync(done_fd)
+                os.fsync(claimed_fd)
+            # This chunk can restart with every member still in the ledger.
+            # Never prune its proof, even if a clock change aged a done row.
+            self._prune_done(done_fd, bodies_fd, keep=set(records))
+
+    def _resident_reply_records(
+        self, dirs: tuple[int, int, int, int, int, int], session_id: str, outcomes: Mapping[str, str],
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        if not 0 < len(outcomes) <= DONE_HISTORY_LIMIT:
+            raise ValueError("resident reply batch exceeds inbox history capacity")
+        records = {}
+        for aid, outcome in outcomes.items():
+            name = f"{_id(aid)}.json"
+            for fd, status in zip(dirs[:3], ("new", "claimed", "done"), strict=True):
+                try:
+                    record = self._read_record(fd, name, dirs[3], resolve_body=False)
+                except FileNotFoundError:
+                    continue
+                if record["origin"] != RELAY_ORIGIN or record.get("to_session") != session_id:
+                    raise InboxError("resident reply has conflicting origin or target")
+                if status != "new" and record.get("claimer_session") != session_id:
+                    raise InboxError("resident reply has conflicting claimer")
+                if status == "done" and (
+                    record.get("outcome") != outcome
+                    or record.get("reply") is not None
+                    or record.get("reply_id") is not None
+                ):
+                    raise InboxError("resident reply has conflicting completed result")
+                records[name] = (status, record)
+                break
+            else:
+                raise InboxError("resident reply is missing from inbox")
+        return records
+
+    def _publish_and_move(
+        self, src_fd: int, dst_fd: int, records: Mapping[str, dict[str, Any]],
+    ) -> None:
+        for name, record in records.items():
+            self._publish_record(src_fd, name, record, sync_directory=False)
+        # Each replacement fsyncs its file. Make all source entries durable
+        # before moving them, and persist the destination before the removals.
+        os.fsync(src_fd)
+        for name in records:
+            os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        os.fsync(dst_fd)
+        os.fsync(src_fd)
+
     def _resolve_project(self, value: str) -> Project:
         _text(value, "project")
         try:
@@ -1187,36 +1273,23 @@ class ProjectInbox:
         record: dict[str, Any],
         *,
         delete: Iterable[str] = (),
+        sync_directory: bool = True,
     ) -> None:
         self.registry._writer_lease().publish_json(
             directory_fd,
             name,
             mapping_mutations(record, delete=delete),
             lambda fd, filename, data: atomic_publish_file(
-                fd, filename, data, sync_directory=True
+                fd, filename, data, sync_directory=sync_directory
             ),
         )
 
     @staticmethod
     def _publish_once(directory_fd: int, name: str, data: bytes) -> None:
-        try:
-            fd = open_session_file(
-                directory_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            )
-        except FileExistsError:
-            with os.fdopen(
-                open_session_file(directory_fd, name, os.O_RDONLY), "rb"
-            ) as stream:
-                if stream.read() != data:
-                    raise InboxError(
-                        "existing inbox file has different content"
-                    ) from None
+        if write_session_file_if_absent(directory_fd, name, data):
             return
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.fsync(directory_fd)
+        if read_session_file(directory_fd, name) != data:
+            raise InboxError("existing inbox file has different content")
 
     def _read_record(
         self,
@@ -1248,13 +1321,10 @@ class ProjectInbox:
         *,
         resolve_body: bool,
     ) -> dict[str, Any]:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
-        with os.fdopen(fd, "rb") as stream:
-            if os.fstat(stream.fileno()).st_size > _MAX_FILE_BYTES:
-                raise InboxError(f"inbox message is too large: {name}")
-            data = stream.read(_MAX_FILE_BYTES + 1)
-        if len(data) > _MAX_FILE_BYTES:
-            raise InboxError(f"inbox message is too large: {name}")
+        try:
+            data = read_session_file(directory_fd, name, limit=_MAX_FILE_BYTES)
+        except SessionFileTooLarge as exc:
+            raise InboxError(f"inbox message is too large: {name}") from exc
         return validate_inbox_record(
             json.loads(data), name, bodies_fd=bodies_fd, resolve_body=resolve_body
         )
@@ -1385,7 +1455,9 @@ class ProjectInbox:
             os.rename(name, name, src_dir_fd=claimed_fd, dst_dir_fd=new_fd)
             os.fsync(new_fd)
 
-    def _prune_done(self, done_fd: int, bodies_fd: int) -> None:
+    def _prune_done(
+        self, done_fd: int, bodies_fd: int, *, keep: set[str] | None = None,
+    ) -> None:
         invalid: list[dict[str, str]] = []
         valid_names = []
         for name in os.listdir(done_fd):
@@ -1400,7 +1472,8 @@ class ProjectInbox:
         names = sorted(
             valid_names,
             key=lambda name: (
-                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns
+                keep is not None and name in keep,
+                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns,
             ),
             reverse=True,
         )

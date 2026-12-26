@@ -22,7 +22,7 @@ from ..skills.catalog import (
     discover_session_skills,
     skill_roots_signature,
 )
-from ..tools.agent import agent_tool_schema
+from ..tools.agent import agent_model_policy
 from ..tools.registry import ToolDefinition
 
 _FileStat = tuple[int, int, int, int]
@@ -81,7 +81,6 @@ class LiveConfigCandidate:
     """A complete worker-built state transition ready for constant-time commit."""
 
     base: LiveConfigBase
-    manifest: _Manifest
     skill_catalog: SkillCatalog
     agent_catalog: AgentCatalog
     agent_definition: ToolDefinition | None
@@ -364,8 +363,10 @@ def _prepared_agent_definition(
     schemas = base.tool_schemas
     if definition is None or not changed:
         return definition, schemas
-    description, parameters = agent_tool_schema(agents)
-    definition = replace(definition, description=description, parameters=parameters)
+    policy = agent_model_policy(agents)
+    definition = replace(
+        definition, description=policy.registered_description, parameters=policy.registered_parameters,
+    )
     if base.explicit_tool_schemas:
         schemas = _replace_agent_schema(schemas, definition.schema())
     return definition, schemas
@@ -382,17 +383,27 @@ class LiveConfigWatcher:
         agent_catalog: AgentCatalog,
     ) -> None:
         self.scope = scope
-        self.manifest: _Manifest | None = None
+        self.announced_manifest: _Manifest | None = None
         self.skill_catalog = skill_catalog
         self.agent_catalog = agent_catalog
         self.legacy_skill_notice_emitted = False
 
-    def prepare(
-        self, base: LiveConfigBase, *, force: bool = False
-    ) -> LiveConfigCandidate | None:
+    def pending(self, base: LiveConfigBase) -> str | None:
+        """Describe disk changes the session has not applied; announce each manifest once."""
+
         manifest = _manifest(self.scope)
-        if not force and manifest == self.manifest:
+        if manifest == self.announced_manifest:
             return None
+        candidate = self.prepare(base)
+        self.announced_manifest = manifest
+        if not candidate.changed or candidate.payload is None:
+            return None
+        message = str(candidate.payload["message"])
+        if candidate.skills.changed or candidate.agents.changed:
+            return f"pending: {message} · run /refresh to apply"
+        return message
+
+    def prepare(self, base: LiveConfigBase) -> LiveConfigCandidate:
         skills, skill_diagnostics = _discover_skills(self.scope, base)
         agents, agent_diagnostics = _discover_agents(self.scope, base)
         skill_delta = _delta(base.skill_catalog.skills, skills.skills)
@@ -405,7 +416,6 @@ class LiveConfigWatcher:
         if not changed:
             return LiveConfigCandidate(
                 base=base,
-                manifest=manifest,
                 skill_catalog=base.skill_catalog,
                 agent_catalog=base.agent_catalog,
                 agent_definition=base.agent_definition,
@@ -434,7 +444,6 @@ class LiveConfigWatcher:
         )
         return LiveConfigCandidate(
             base=base,
-            manifest=manifest,
             skill_catalog=skills,
             agent_catalog=agents,
             agent_definition=definition,
@@ -470,7 +479,6 @@ class LiveConfigWatcher:
         )
 
     def commit(self, candidate: LiveConfigCandidate) -> None:
-        self.manifest = candidate.manifest
         self.skill_catalog = candidate.skill_catalog
         self.agent_catalog = candidate.agent_catalog
         if candidate.legacy_skill_notice:

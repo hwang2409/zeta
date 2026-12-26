@@ -61,11 +61,18 @@ class EmptyTurnRecoveryState:
     tool_result_episode: int = 0
     last_tool_call: Any = None
     last_tool_result: Any = None
+    last_successful_tool_visible_response: bool = False
 
     def record_tool_result(self, tool_call: Any, tool_result: Any) -> None:
         self.last_tool_call = tool_call
         self.last_tool_result = tool_result
         self.tool_result_episode += 1
+        if (
+            tool_result is not None
+            and tool_result.is_error is False
+            and tool_result.is_canceled is False
+        ):
+            self.last_successful_tool_visible_response = tool_result.visible_response
 
     def record_event(self, event: Any) -> None:
         if event.type is StreamEventType.TOOL_EXECUTION_END:
@@ -91,6 +98,9 @@ async def toolless_transition(
                 recovery_state.nudge_episode == recovery_state.tool_result_episode
             ),
             nudge_count=recovery_state.nudge_count,
+            visible_response_already_delivered=(
+                recovery_state.last_successful_tool_visible_response
+            ),
         )
     )
     consume_pending = step_delivery.has_pending_edge and not notification_turn
@@ -256,7 +266,7 @@ class DispatchProgress:
             prepared.prompt_id,
             prepared.notification_ids,
         )
-        if retry or prepared.steering is not None or mark != self._mark:
+        if retry or prepared.has_steering or mark != self._mark:
             self._mark = mark
             self._repeats = 0
             return "dispatch"
@@ -264,7 +274,7 @@ class DispatchProgress:
         if self._repeats <= MAX_REPEATED_DISPATCHES:
             return "dispatch"
         self.reset()
-        flow.release_active()
+        flow.release_active(stopped=True)
         # keep the input durable but stop it from waking the model again; the
         # next new input carries it into the following request.
         stopped = prepared.notification_ids + (
@@ -348,17 +358,20 @@ def should_nudge_empty_turn(
     already_nudged: bool,
     nudge_count: int = 0,
     max_nudges: int = MAX_EMPTY_TURN_NUDGES,
+    visible_response_already_delivered: bool = False,
 ) -> bool:
     """Whether a turn with no tool calls should be nudged once to recover.
 
     Skip notification turns (silence is fine), turns that already produced
-    visible output, turns truncated at the output-token limit (surfaced
+    visible output or delivered a visible response through a qualifying MCP
+    tool result, turns truncated at the output-token limit (surfaced
     separately), and any turn already nudged this user turn.
     """
 
     return (
         not notification_turn
         and not already_nudged
+        and not visible_response_already_delivered
         and nudge_count < max_nudges
         and stop_reason not in {"max_tokens", "refusal", "content_filter"}
         and not has_visible_output(message)
@@ -397,6 +410,7 @@ def empty_turn_recovery_error(
         notification_turn
         or consuming_notifications
         or should_nudge
+        or recovery_state.last_successful_tool_visible_response
         or has_visible_output(message)
         or recovery_state.tool_result_episode == 0
         or recovery_state.last_tool_call is None

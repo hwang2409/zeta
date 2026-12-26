@@ -103,20 +103,10 @@ def test_child_run_started_reader_rejects_out_of_bound_rows(change: dict[str, st
         validate_child_run_started_data(data)
 
 
-def test_start_row_is_durable_before_child_execution_and_published(tmp_path: Path) -> None:
+def test_start_row_is_durable_before_child_execution(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path, session_id="session")
-    milestones: list[str] = []
-    callback_thread: list[int] = []
     fsync_thread: list[int] = []
     loop_thread = threading.get_ident()
-
-    def installed(rows: object) -> None:
-        milestones.append("installed")
-        callback_thread.append(threading.get_ident())
-        assert rows != "reset"
-        assert resident_entries(store)[-1].type == "child_run_started"
-
-    store.on_entries_installed = installed
 
     async def run() -> None:
         original_fsync = os.fsync
@@ -142,7 +132,6 @@ def test_start_row_is_durable_before_child_execution_and_published(tmp_path: Pat
                 ticks += 1
                 await asyncio.wait_for(asyncio.sleep(0), 10)
             assert ticks > 1
-            milestones.append("fsync-held")
             release.set()
             await asyncio.wait_for(task, 2)
         finally:
@@ -151,8 +140,6 @@ def test_start_row_is_durable_before_child_execution_and_published(tmp_path: Pat
     try:
         asyncio.run(run())
         assert fsync_thread and fsync_thread[0] != loop_thread
-        assert callback_thread
-        assert milestones == ["fsync-held", "installed"]
         assert resident_entries(store)[-1].type == "child_run_started"
     finally:
         store.close()

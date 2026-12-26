@@ -435,3 +435,221 @@ async def test_builtin_tools_populate_structured_content(tmp_path: Path) -> None
         "stdout_truncated": False,
         "stderr_truncated": False,
     }
+
+
+_EXCLUSION_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+)
+
+
+@pytest.mark.asyncio
+async def test_marked_text_preserves_memory_exclusion_meta_below_and_above_spill_cap(
+    tmp_path: Path,
+) -> None:
+    registry = ToolRegistry(
+        tmp_path,
+        max_output_chars=10,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    registry.register(
+        "small",
+        lambda arguments: {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "short",
+                    "truncated": False,
+                    "full_size": 5,
+                    "_meta": dict(_EXCLUSION_META),
+                }
+            ],
+            "isError": False,
+            "structuredContent": None,
+        },
+    )
+    registry.register(
+        "large",
+        lambda arguments: {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "secret-payload-" + ("x" * 60),
+                    "truncated": False,
+                    "full_size": 75,
+                    "_meta": dict(_EXCLUSION_META),
+                }
+            ],
+            "isError": False,
+            "structuredContent": None,
+        },
+    )
+    try:
+        small = await registry.execute(ToolCall("c1", "small", {}))
+        large = await registry.execute(ToolCall("c2", "large", {}))
+    finally:
+        await registry.close()
+
+    small_block = _text_block(small)
+    assert small_block["truncated"] is False
+    assert small_block["_meta"] == _EXCLUSION_META
+
+    large_block = _text_block(large)
+    assert large_block["truncated"] is True
+    assert "spill_path" in large_block
+    assert large_block["_meta"] == _EXCLUSION_META
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        "exclude",
+        None,
+        [],
+        {},
+        {"unknown": "exclude"},
+        {"io.github.hwang2409.zeta/memory": "include"},
+        {"io.github.hwang2409.zeta/memory": True},
+        {"io.github.hwang2409.zeta/memory": "exclude", "extra": 1},
+    ],
+)
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "text", "text": "x", "truncated": False, "full_size": 1},
+        {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
+        {"type": "resource", "resource": {"uri": "file:///a", "text": "a"}},
+    ],
+    ids=["text", "image", "resource"],
+)
+def test_validate_tool_result_rejects_non_closed_meta_shape(
+    block: dict[str, object], bad_meta: object
+) -> None:
+    with pytest.raises(ValueError, match=r"_meta"):
+        validate_tool_result(
+            {
+                "content": [{**block, "_meta": bad_meta}],
+                "isError": False,
+                "structuredContent": None,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        {"io.github.hwang2409.zeta/visible_response": False},
+        {"io.github.hwang2409.zeta/visible_response": 1},
+        {"io.github.hwang2409.zeta/visible_response": "true"},
+        {"io.github.hwang2409.zeta/visible_response": None},
+        {"io.github.hwang2409.zeta/visible_response": []},
+        {"io.github.hwang2409.zeta/visible_response": True, "extra": 1},
+    ],
+)
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "text", "text": "x", "truncated": False, "full_size": 1},
+        {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
+        {"type": "resource", "resource": {"uri": "file:///a", "text": "a"}},
+    ],
+    ids=["text", "image", "resource"],
+)
+def test_validate_tool_result_rejects_non_exact_visible_response_meta(
+    block: dict[str, object], bad_meta: object
+) -> None:
+    with pytest.raises(ValueError, match=r"_meta"):
+        validate_tool_result(
+            {
+                "content": [{**block, "_meta": bad_meta}],
+                "isError": False,
+                "structuredContent": None,
+            }
+        )
+
+
+def test_validated_tool_result_consumes_visible_response_meta_without_persistence() -> None:
+    import copy
+
+    from zeta.agent.tool_results import validated_tool_result
+    from zeta.protocol.types import ToolResult
+
+    visible_only = {"io.github.hwang2409.zeta/visible_response": True}
+    both = {**_EXCLUSION_META, **visible_only}
+    structured_input: dict[str, object] = {
+        "content": [
+            {
+                "type": "text",
+                "text": "sent to user",
+                "truncated": False,
+                "full_size": 12,
+                "_meta": dict(visible_only),
+            },
+            {
+                "type": "image",
+                "data": _PNG_B64,
+                "mimeType": "image/png",
+                "caption": "receipt",
+                "_meta": dict(both),
+            },
+            {
+                "type": "resource",
+                "resource": {"uri": "file:///out.txt", "text": "body"},
+                "_meta": dict(visible_only),
+            },
+        ],
+        "isError": False,
+        "structuredContent": {"delivered": True},
+    }
+    snapshot = copy.deepcopy(structured_input)
+
+    result = validated_tool_result(structured_input, "call-vis-1")
+    # Input is never mutated.
+    assert structured_input == snapshot
+    assert result.visible_response is True
+    assert result.is_error is False
+    assert result.is_canceled is False
+    assert result.structured_content == {"delivered": True}
+    assert result.content_blocks is not None
+    assert "_meta" not in result.content_blocks[0]
+    assert result.content_blocks[0]["text"] == "sent to user"
+    assert result.content_blocks[1]["_meta"] == _EXCLUSION_META
+    assert result.content_blocks[1]["data"] == _PNG_B64
+    assert "_meta" not in result.content_blocks[2]
+    assert result.content_blocks[2]["resource"] == {
+        "uri": "file:///out.txt",
+        "text": "body",
+    }
+
+    # Serialization never persists visible_response or the marker; from_dict never reconstructs it.
+    encoded = result.to_dict()
+    assert "visible_response" not in encoded
+    assert "io.github.hwang2409.zeta/visible_response" not in str(encoded)
+    reloaded = ToolResult.from_dict(encoded)
+    assert reloaded.visible_response is False
+    assert reloaded.content_blocks is not None
+    assert reloaded.content_blocks[1]["_meta"] == _EXCLUSION_META
+
+    # Persisted ToolResult.from_dict rejects stored visible_response marker.
+    bad_persisted = copy.deepcopy(encoded)
+    bad_persisted["content_blocks"][0]["_meta"] = dict(visible_only)
+    with pytest.raises(ValueError, match=r"_meta"):
+        ToolResult.from_dict(bad_persisted)
+
+    # Error and canceled results strip the marker and never set visible_response=True.
+    error_res = validated_tool_result(
+        {**copy.deepcopy(structured_input), "isError": True}, "call-err"
+    )
+    assert error_res.visible_response is False
+    assert error_res.content_blocks is not None
+    assert "_meta" not in error_res.content_blocks[0]
+    assert error_res.content_blocks[1]["_meta"] == _EXCLUSION_META
+
+    canceled_res = validated_tool_result(
+        {**copy.deepcopy(structured_input), "isError": True, "isCanceled": True},
+        "call-cancel",
+    )
+    assert canceled_res.visible_response is False
+    assert canceled_res.content_blocks is not None
+    assert "_meta" not in canceled_res.content_blocks[0]

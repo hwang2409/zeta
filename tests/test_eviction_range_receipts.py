@@ -10,7 +10,6 @@ from zeta.context_eviction import (
 )
 from zeta.context_eviction import (
     _collapsed_assistant_receipt,
-    _notification_receipt_from_fields,
     _semantic_result_receipt,
     _structured_result_receipt,
     evict_messages,
@@ -23,6 +22,7 @@ from zeta.context_eviction.range_receipts import (
 )
 from zeta.context_eviction.receipt_constructors import _tool_call_receipt
 from zeta.core.store import ConversationStore
+from zeta.protocol import host_context
 from zeta.protocol.types import (
     ImageContent,
     Message,
@@ -44,15 +44,6 @@ from zeta.tools import ToolRegistry
 
 def _assistant_receipt(seq: int, kind: str = "assistant text") -> Message:
     return build_assistant_receipt(seq, kind)
-
-
-def _notification_receipt(seq: int) -> Message:
-    return _notification_receipt_from_fields(
-        role=MessageRole.SYSTEM,
-        seq=seq,
-        payload={"notifications": [], "original_chars": 2, "sha256": "0" * 16},
-        content_digest="0" * 64,
-    )
 
 
 def _tool_receipt_pair(seq: int, name: str, call_id: str) -> list[tuple[int, Message]]:
@@ -89,7 +80,6 @@ def _range_text(message: Message) -> str:
         (build_assistant_receipt(1, "assistant reasoning"), "assistant", None),
         (_collapsed_assistant_receipt(1, 9, older_read=True), "assistant", None),
         (_collapsed_assistant_receipt(1, 9, older_read=False), "assistant", None),
-        (_notification_receipt(1), "notification", None),
         (
             _tool_call_receipt(
                 Message(
@@ -155,13 +145,13 @@ def test_receipts_round_trip_through_constructors(
 
 def test_range_receipt_coalesces_runs_of_old_receipts() -> None:
     records = [
-        (10, _notification_receipt(10)),
-        (11, _notification_receipt(11)),
+        (10, _assistant_receipt(10)),
+        (11, _assistant_receipt(11)),
         (12, _assistant_receipt(12, "assistant reasoning")),
         *_tool_receipt_pair(13, "read", "read-1"),
-        (15, _notification_receipt(15)),
-        (16, _notification_receipt(16)),
-        (17, _notification_receipt(17)),
+        (15, _assistant_receipt(15)),
+        (16, _assistant_receipt(16)),
+        (17, _assistant_receipt(17)),
         *_tool_receipt_pair(18, "bash", "bash-1"),
     ]
 
@@ -174,8 +164,7 @@ def test_range_receipt_coalesces_runs_of_old_receipts() -> None:
     receipt = _range_text(ranges[0])
     assert "[evicted range] seq 10-17:" in receipt
     assert "1 tool result (read 1)" in receipt
-    assert "5 notifications" in receipt
-    assert "1 assistant note" in receipt
+    assert "6 assistant notes" in receipt
     assert receipt.endswith("recall_history seq_start=10, seq_end=17 for exact content")
     assert "bash" not in receipt  # Protected bash-call tail remains outside the range.
 
@@ -787,6 +776,26 @@ def test_coarse_receipt_user_summary_is_transitive_across_passes() -> None:
     )
 
 
+def test_coarse_fold_drops_host_context_with_its_user_message() -> None:
+    context = host_context.validate({"label": "ticket", "data": {"secret_marker": "NM-174 body"}})
+    asked = host_context.attach(Message(MessageRole.USER, [TextContent("first request")]), context)
+    assert "NM-174 body" in json.dumps(build_responses_payload([asked], [], model="m")["input"])
+    folded = range_receipt_candidate(
+        [(1, asked), (2, _assistant_receipt(2)), (3, Message(MessageRole.USER, [TextContent("later")]))],
+        allows=lambda seq: seq != 3,
+        is_smaller=lambda _records, _messages: True,
+        coarse=True,
+    )
+
+    receipt = folded.records[0][1]
+    assert "first request" in _range_text(receipt)
+    assert host_context.HOST_CONTEXT_METADATA not in receipt.metadata
+    messages = [message for _seq, message in folded.records]
+    payload = build_responses_payload(messages, [], model="m")
+    assert "NM-174 body" not in json.dumps(payload)
+    assert "client-supplied host context" not in json.dumps(payload)
+
+
 def test_transitive_user_excerpts_stay_within_cap() -> None:
     first = range_receipt_candidate(
         [
@@ -1270,6 +1279,71 @@ def test_persisted_raw_call_eviction_respects_protection() -> None:
     )
 
 
+@pytest.mark.parametrize("stale_result", [False, True])
+def test_persisted_result_digest_names_the_source_call_path(stale_result: bool) -> None:
+    call = Message(
+        MessageRole.ASSISTANT,
+        [ToolUseContent(ToolCall("r1", "read", {"path": "src/deep/module.py"}))],
+    )
+    source = {
+        1: call,
+        2: Message(
+            MessageRole.TOOL_RESULT, tool_result=ToolResult("r1", "line of code\n" * 60)
+        ),
+        3: Message(MessageRole.ASSISTANT, [TextContent("ok")]),
+    }
+    # An earlier pass evicted the call row, and left the result raw or as an
+    # older-format receipt that the persisted pass must rebuild.
+    result_row = (
+        Message(
+            MessageRole.TOOL_RESULT,
+            tool_result=ToolResult("r1", "[old result receipt] " + "line of code\n" * 60),
+            metadata={"context_evicted": True, "source_seq": 2},
+        )
+        if stale_result
+        else source[2]
+    )
+    persisted = [(1, _tool_call_receipt(call, 1)), (2, result_row), (3, source[3])]
+
+    result = evict_messages(
+        persisted, fixed_tokens=0, target_tokens=200, source_messages=source
+    )
+
+    digest = result.messages[1].tool_result
+    assert digest is not None and result.messages[1].metadata.get("context_evicted")
+    assert "read src/deep/module.py;" in digest.content
+
+
+def test_persisted_raw_rows_stay_when_context_is_below_target() -> None:
+    records = [
+        (
+            1,
+            Message(
+                MessageRole.ASSISTANT,
+                [ToolUseContent(ToolCall("r1", "read", {"path": "a.py"}))],
+            ),
+        ),
+        (
+            2,
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=ToolResult("r1", "line of code\n" * 120),
+            ),
+        ),
+        (3, Message(MessageRole.ASSISTANT, [TextContent("My analysis: " * 50)])),
+        (4, Message(MessageRole.ASSISTANT, [TextContent("ok")])),
+    ]
+
+    result = evict_messages(
+        records, fixed_tokens=0, target_tokens=100_000, source_messages=dict(records)
+    )
+
+    assert [message.to_dict() for message in result.messages] == [
+        message.to_dict() for _, message in records
+    ]
+    assert result.items_evicted == 0
+
+
 def _persisted_hybrid(
     seq: int = 1, *, metadata: dict[str, object] | None = None, tool_result=None
 ) -> Message:
@@ -1291,7 +1365,10 @@ def test_unmarked_assistant_ending_in_marker_is_not_canonicalized() -> None:
     result = evict_messages(
         [(1, message)], fixed_tokens=0, target_tokens=1, source_messages={1: message}
     )
-    assert result.messages[0].to_dict() == message.to_dict()
+    # Unmarked text is ordinary assistant text: it gets a plain text receipt.
+    assert [block.to_dict() for block in result.messages[0].content] == [
+        {"type": "text", "text": "[assistant text evicted · seq 1]"}
+    ]
 
 
 def test_hybrid_with_mismatched_source_seq_is_not_canonicalized() -> None:
@@ -1583,3 +1660,126 @@ def test_persisted_reasoning_tool_call_is_canonicalized_then_coarsely_folded() -
     assert result.reached_target is True
     assert len(result.messages) == 1
     assert result.messages[0].metadata.get("eviction_range") is True
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        TextContent("Detailed explanation " * 40),
+        TextContent("Let me read it."),
+        ThinkingContent("reasoning " * 40, "sig"),
+    ],
+    ids=["text", "short-text", "thinking"],
+)
+def test_consumed_calls_with_text_or_thinking_fold_across_evictions(
+    prefix: TextContent | ThinkingContent,
+) -> None:
+    # MEM-001: Claude puts text or thinking and tool_use in one assistant message.
+    records: list[tuple[int, Message]] = [
+        (1, Message(MessageRole.USER, [TextContent("start")]))
+    ]
+    for exchange in range(20):
+        seq = exchange * 2 + 2
+        call = ToolCall(f"c{exchange}", "read", {"path": f"f{exchange}.py"})
+        records.append(
+            (seq, Message(MessageRole.ASSISTANT, [prefix, ToolUseContent(call)]))
+        )
+        records.append(
+            (
+                seq + 1,
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    tool_result=ToolResult(call.id, "line\n" * 200),
+                ),
+            )
+        )
+    records.append((42, Message(MessageRole.ASSISTANT, [TextContent("done")])))
+    source = dict(records)
+
+    results = []
+    current = records
+    for _ in range(3):
+        result = evict_messages(
+            current, fixed_tokens=0, target_tokens=100, source_messages=source
+        )
+        results.append(result)
+        current = list(zip(result.source_seqs, result.messages, strict=True))
+
+    assert [result.reached_target for result in results] == [True, True, True]
+    assert all(len(result.messages) <= 2 for result in results)
+    assert results[2].tokens_after == results[0].tokens_after
+    assert all(
+        message.tool_result is None
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
+        for message in results[2].messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_short_assistant_replies_stay_bounded_across_evictions(
+    tmp_path: Path,
+) -> None:
+    # ZETA-261: "done" is smaller than its own receipt, so only the coarse fold can retire it.
+    store = ConversationStore(tmp_path / "sessions")
+    registry = ToolRegistry(
+        tmp_path, session_store=store, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        source: dict[int, Message] = {}
+        view: list[tuple[int, Message]] = []
+        view_sizes: list[int] = []
+        for turn in range(12):
+            call = ToolCall(f"read-{turn}", "read", {"path": "a.txt"})
+            for message in (
+                with_message_origin(
+                    Message(MessageRole.USER, [TextContent(f"request {turn}")]),
+                    MessageOrigin.USER,
+                ),
+                Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    tool_result=ToolResult(call.id, "line\n" * 400),
+                ),
+                Message(MessageRole.ASSISTANT, [TextContent("done")]),
+            ):
+                seq = store.append_message(message).seq
+                source[seq] = message
+                view.append((seq, message))
+            result = evict_messages(
+                view, fixed_tokens=0, target_tokens=1, source_messages=source
+            )
+            view = list(zip(result.source_seqs, result.messages, strict=True))
+            view_sizes.append(len(view))
+
+        assert len(set(view_sizes[2:])) == 1, view_sizes
+        assert [seq for seq, _ in view] == sorted({seq for seq, _ in view})
+        calls = {
+            block.tool_call.id
+            for _, message in view
+            for block in message.content
+            if isinstance(block, ToolUseContent)
+        }
+        assert calls == {
+            message.tool_result.tool_call_id
+            for _, message in view
+            if message.tool_result is not None
+        }
+        first, last = min(source), max(source)
+        store.append_compaction_marker(
+            "evicted", first, last, kind="evict",
+            view=[{"seq": seq, "message": m.to_dict()} for seq, m in view],
+        )
+        done_seq = first + 3
+        assert any(
+            message.metadata.get("eviction_range")
+            and seq <= done_seq <= message.metadata["range_seq_end"]
+            for seq, message in view
+        )
+        recall = ToolCall(
+            "recall", "recall_history", {"seq_start": done_seq, "seq_end": done_seq}
+        )
+        recalled = validated_tool_result(await registry.execute(recall), recall.id)
+        assert '"text":"done"' in recalled.content
+    finally:
+        await registry.close()
+        store.close()

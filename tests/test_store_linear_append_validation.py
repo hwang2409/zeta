@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import itertools
 import os
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from zeta.core import checkpoints
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
@@ -25,9 +27,11 @@ from zeta.protocol.types import (
     MessageRole,
     TextContent,
     ToolCall,
+    ToolResult,
     ToolUseContent,
     with_message_origin,
 )
+from zeta.storage_format import StorageFormatError, advance, open_writer
 
 
 def _user(text: str) -> Message:
@@ -74,10 +78,9 @@ def _spans(store: ConversationStore) -> list[tuple[object, ...]]:
     """Every resident row with its absolute byte span and the bytes it reads."""
     rows = store._resident_rows
     data = store.path.read_bytes()
-    header = data.find(b"\n") + 1 if rows.relative_offsets else 0
     out = []
     for ref in rows.rows:
-        start = ref.offset + header
+        start = ref.offset
         raw = data[start : start + ref.length]
         assert raw.endswith(b"\n"), (ref.seq, raw[:60])
         out.append(
@@ -195,7 +198,7 @@ def _rule_cases() -> Iterator[
     def notification(
         store: ConversationStore, ack: bool = False, shown: bool = False
     ) -> str:
-        entry = store.append_agent_notification(
+        entry = seed_completion(store,
             "child-a",
             child_session_path="/c/a",
             description="a",
@@ -287,6 +290,18 @@ def _rule_cases() -> Iterator[
     )
 
 
+def _append_unlocked(store: ConversationStore, rows: list[tuple[str, dict]]) -> None:
+    with store._append_lock():
+        store._append_many_unlocked(rows)
+
+
+_APPENDS = {
+    "commit": lambda store, rows: store.append_many(rows),
+    "unlocked": _append_unlocked,
+}
+
+
+@pytest.mark.parametrize("append", sorted(_APPENDS))
 @pytest.mark.parametrize(
     ("rows_for", "expected"),
     [case[1:] for case in _rule_cases()],
@@ -297,6 +312,7 @@ def test_linear_append_raises_the_full_validator_errors(
     monkeypatch: pytest.MonkeyPatch,
     rows_for: Callable[[ConversationStore], list[tuple[str, dict]]],
     expected: str,
+    append: str,
 ) -> None:
     def run(root: Path) -> tuple[str | None, bytes, bytes]:
         store = ConversationStore(root, session_id="rules")
@@ -304,7 +320,7 @@ def test_linear_append_raises_the_full_validator_errors(
             store.append_message(_user("start"))
             rows = rows_for(store)
             before = store.path.read_bytes()
-            error = _error(lambda: store.append_many(rows))
+            error = _error(lambda: _APPENDS[append](store, rows))
             return error, before, store.path.read_bytes()
         finally:
             store.close()
@@ -372,6 +388,61 @@ def test_linear_append_and_reload_decode_no_prior_rows(
         external.close()
 
 
+def test_unlocked_batch_append_decodes_no_prior_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="batch-decodes")
+    try:
+        store.append_message(_user("one"))
+        checkpoint = store.append_checkpoint("cp")
+        store.append_many(
+            [
+                ("message", {"message": _assistant(f"row {i}").to_dict()})
+                for i in range(500)
+            ]
+        )
+        # rows left behind on the old branch are not resident; a rescan reads them
+        store.append_fork(str(checkpoint.seq))
+        decodes = _count_decodes(monkeypatch)
+        _append_unlocked(
+            store,
+            [
+                ("message", {"message": _assistant("a").to_dict()}),
+                ("message", {"message": _user("b").to_dict()}),
+            ],
+        )
+        assert decodes[0] == 0, "a linear batch append must not re-read the log"
+        fresh = ConversationStore(tmp_path, session_id="batch-decodes")
+        try:
+            assert _spans(store) == _spans(fresh)
+        finally:
+            fresh.close()
+    finally:
+        store.close()
+
+
+def test_unlocked_batch_id_collision_is_rejected_before_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="unlocked-collision")
+    try:
+        prior = store.append_message(_user("one"))
+        before = store.path.read_bytes()
+        ids = iter([uuid.UUID(prior.id), uuid.UUID(int=1), uuid.UUID(int=1)])
+        # test-contract: seam a scripted id source repeats a prior id, then a batch id
+        monkeypatch.setattr(uuid, "uuid4", lambda: next(ids))
+        rows = [("message", {"message": _assistant("a").to_dict()})]
+        assert _error(lambda: _append_unlocked(store, rows)) == (
+            f"ConversationIntegrityError: duplicate conversation id: {prior.id}"
+        )
+        assert _error(lambda: _append_unlocked(store, rows * 2)) == (
+            f"ConversationIntegrityError: duplicate conversation id: {'0' * 31}1"
+        )
+        assert store.path.read_bytes() == before
+    finally:
+        store.close()
+
+
 def test_non_linear_append_keeps_the_full_validator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -408,7 +479,7 @@ def test_fork_batch_relation_is_checked_against_its_own_branch(
     store = ConversationStore(tmp_path, session_id="fork-relation")
     try:
         first = store.append_message(_user("one"))
-        notice = store.append_agent_notification(
+        notice = seed_completion(store,
             "child-a",
             child_session_path="/c/a",
             description="a",
@@ -432,6 +503,46 @@ def test_fork_batch_relation_is_checked_against_its_own_branch(
         assert store.path.read_bytes() == before, "a rejected fork must not write"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("fork", [False, True], ids=["linear", "fork"])
+def test_single_row_relation_is_rejected_before_the_write(
+    tmp_path: Path, fork: bool
+) -> None:
+    store = ConversationStore(tmp_path, session_id="single-row-relation")
+    try:
+        first = store.append_message(_user("one"))
+        notice = seed_completion(store,
+            "child-a",
+            child_session_path="/c/a",
+            description="a",
+            status="completed",
+            text="done",
+        )
+        # linear: an unknown id; fork: a notification that is not on first's branch
+        notification_id = notice.id if fork else "missing"
+        before = store.path.read_bytes()
+        with store._append_lock():
+            error = _error(
+                lambda: store._append_row_unlocked(
+                    "notification_ack",
+                    {"notification_id": notification_id},
+                    first.id if fork else None,
+                )
+            )
+        assert error == (
+            "ConversationIntegrityError: notification acknowledgement is not "
+            f"linked: {notification_id}"
+        )
+        assert store.path.read_bytes() == before, "a rejected append must not write"
+        store.append_message(_assistant("after"))
+    finally:
+        store.close()
+    reopened = ConversationStore(tmp_path, session_id="single-row-relation")
+    try:
+        assert reopened.entry(reopened.branch_refs()[-1]).type == "message"
+    finally:
+        reopened.close()
 
 
 def test_writable_reload_of_unterminated_row_matches_a_fresh_reopen(
@@ -486,3 +597,287 @@ def test_in_batch_id_collision_is_rejected_before_the_write(
         assert store.path.read_bytes() == before
     finally:
         store.close()
+
+
+@pytest.mark.platform
+def test_mcp_memory_exclusion_epoch_gate_in_single_and_batch_append(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    advance(home, expected_epoch=0, target_epoch=20)
+    sessions_root = home / "sessions"
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+    )
+
+    unmarked_single = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("plain-single")],
+        tool_result=ToolResult(
+            "call-plain-1",
+            "plain-single",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "plain-single",
+                    "truncated": False,
+                    "full_size": 12,
+                }
+            ],
+        ),
+    )
+    unmarked_batch = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("plain-batch")],
+        tool_result=ToolResult(
+            "call-plain-2",
+            "plain-batch",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "plain-batch",
+                    "truncated": False,
+                    "full_size": 11,
+                }
+            ],
+        ),
+    )
+    marked_single = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("secret-single")],
+        tool_result=ToolResult(
+            "call-marked-1",
+            "secret-single",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "secret-single",
+                    "truncated": False,
+                    "full_size": 13,
+                    "_meta": dict(meta),
+                }
+            ],
+        ),
+    )
+    marked_batch = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("secret-batch")],
+        tool_result=ToolResult(
+            "call-marked-2",
+            "secret-batch",
+            content_blocks=[
+                {
+                    "type": "image",
+                    "data": png_b64,
+                    "mimeType": "image/png",
+                    "caption": "secret-img",
+                    "_meta": dict(meta),
+                },
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///secret/r.txt", "text": "secret-res"},
+                    "_meta": dict(meta),
+                },
+            ],
+        ),
+    )
+
+    # At observed epoch 20: unmarked appends pass; marked single and batch appends
+    # fail with StorageFormatError before any bytes or rows are published.
+    # Own the lease explicitly; the repository fixture otherwise keeps a writer
+    # open until test teardown even after the store closes.
+    with (
+        open_writer(home) as lease,
+        ConversationStore(
+            sessions_root, session_id="epoch-gate", _storage_lease=lease
+        ) as store_20,
+    ):
+        store_20.append_message(_user("start"))
+        store_20.append_message(unmarked_single)
+        store_20.append_many([("message", {"message": unmarked_batch.to_dict()})])
+        before_bytes = store_20.path.read_bytes()
+        before_refs = [ref.id for ref in store_20.branch_refs()]
+
+        with pytest.raises(
+            StorageFormatError,
+            match="MCP memory exclusion requires an advanced storage epoch",
+        ):
+            store_20.append_message(marked_single)
+        assert store_20.path.read_bytes() == before_bytes
+        assert [ref.id for ref in store_20.branch_refs()] == before_refs
+
+        with pytest.raises(
+            StorageFormatError,
+            match="MCP memory exclusion requires an advanced storage epoch",
+        ):
+            store_20.append_many(
+                [
+                    ("message", {"message": _assistant("paired").to_dict()}),
+                    ("message", {"message": marked_batch.to_dict()}),
+                ]
+            )
+        assert store_20.path.read_bytes() == before_bytes
+        assert [ref.id for ref in store_20.branch_refs()] == before_refs
+
+    # After advancing the observed home to epoch 21, both single and batch marked
+    # appends succeed and survive close/reopen intact.
+    advance(home, expected_epoch=20, target_epoch=21)
+    store_21 = ConversationStore(sessions_root, session_id="epoch-gate")
+    try:
+        store_21.append_message(marked_single)
+        store_21.append_many(
+            [
+                ("message", {"message": _assistant("paired").to_dict()}),
+                ("message", {"message": marked_batch.to_dict()}),
+            ]
+        )
+    finally:
+        store_21.close()
+
+    reopened = ConversationStore(sessions_root, session_id="epoch-gate")
+    try:
+        tool_results = [
+            Message.from_dict(reopened.entry(ref).data["message"]).tool_result
+            for ref in reopened.branch_refs()
+            if reopened.entry(ref).type == "message"
+        ]
+        results = [tr for tr in tool_results if tr is not None]
+        assert [tr.tool_call_id for tr in results] == [
+            "call-plain-1",
+            "call-plain-2",
+            "call-marked-1",
+            "call-marked-2",
+        ]
+        assert results[2].content_blocks is not None
+        assert results[2].content_blocks[0]["_meta"] == meta
+        assert results[2].content_blocks[0]["text"] == "secret-single"
+        assert results[3].content_blocks is not None
+        assert results[3].content_blocks[0]["_meta"] == meta
+        assert results[3].content_blocks[0]["data"] == png_b64
+        assert results[3].content_blocks[1]["_meta"] == meta
+        assert results[3].content_blocks[1]["resource"]["text"] == "secret-res"
+    finally:
+        reopened.close()
+
+
+def _request(store: ConversationStore, request_id: str, *, answered: bool = False) -> None:
+    call = ToolCall(request_id, "bash", {"cmd": "pwd"})
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    if answered:
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent("ok")],
+                tool_result=ToolResult(request_id, "ok"),
+            )
+        )
+
+
+def _count_approval_row_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count payload reads (decode or resident copy) of approval-bearing rows."""
+    count = [0]
+    original = ResidentRows.entry
+
+    def counted(self: ResidentRows, ref: object) -> object:
+        if ref.type == "approval_resolution" or (
+            ref.type == "message" and ref.facts.approval_request_ids
+        ):
+            count[0] += 1
+        return original(self, ref)
+
+    # test-contract: complexity approval row reads are the O(approvals) cost this pins
+    monkeypatch.setattr(ResidentRows, "entry", counted)
+    return count
+
+
+def test_kth_approval_append_reads_no_prior_approval_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="approval-reads")
+    reads = _count_approval_row_reads(monkeypatch)
+    counted: list[int] = []
+    try:
+        store.append_message(_user("start"))
+        for index in range(60):
+            measured = index in {10, 59}
+            before = reads[0]
+            _request(store, f"call-{index}")
+            store.append_approval_resolution(f"call-{index}", "allow")
+            with store._append_lock():
+                store._append_many_unlocked(
+                    [("message", {"message": _assistant(f"after {index}").to_dict()})]
+                )
+            if measured:
+                counted.append(reads[0] - before)
+
+        # only the tip row is read (the history index facts), never the prior approvals
+        assert counted[0] == counted[1] <= 3, counted
+    finally:
+        store.close()
+
+
+def _approval_index(store: ConversationStore) -> tuple[object, ...]:
+    fold = store._delivery_fold
+    return (dict(fold.approval_decisions), dict(fold.approval_request_seqs))
+
+
+def test_approval_index_matches_a_fresh_load_across_appends_and_forks(
+    tmp_path: Path,
+) -> None:
+    owner = ConversationStore(tmp_path, session_id="approval-index")
+    external = ConversationStore(tmp_path, session_id="approval-index")
+
+    def assert_matches_fresh_load() -> None:
+        fresh = ConversationStore(tmp_path, session_id="approval-index")
+        try:
+            assert _approval_index(owner) == _approval_index(fresh)
+        finally:
+            fresh.close()
+
+    try:
+        owner.append_message(_user("start"))
+        for index in range(12):
+            _request(owner, f"call-{index}", answered=True)
+            if index % 3 == 0:
+                owner.append_approval_resolution(f"call-{index}", "allow")
+            elif index % 3 == 1:
+                owner.append_many(
+                    [("approval_resolution", {"request_id": f"call-{index}", "decision": "deny"})]
+                )
+        checkpoint = owner.append_checkpoint("cp")
+        # an external tail reaches the owner through the incremental reload
+        external.refresh()
+        _request(external, "call-external", answered=True)
+        external.append_approval_resolution("call-external", "abort")
+        reloads = owner._full_reload_count
+        owner.refresh()
+        assert owner._full_reload_count == reloads
+        decisions, seqs = _approval_index(owner)
+        assert decisions["call-external"] == "abort"
+        assert decisions["call-2"] is None and decisions["call-1"] == "deny"
+        assert len(seqs) == 13
+        assert_matches_fresh_load()
+
+        # the fork drops every request after the checkpoint from the branch
+        _request(owner, "call-late", answered=True)
+        owner.append_fork(str(checkpoint.seq))
+        assert "call-late" not in owner._delivery_fold.approval_decisions
+        assert "call-external" not in owner._delivery_fold.approval_decisions
+        assert_matches_fresh_load()
+        assert not owner.resolve_approval("call-late", "allow")
+        before = owner.path.read_bytes()
+        assert _error(
+            lambda: owner.append_many(
+                [("approval_resolution", {"request_id": "call-late", "decision": "allow"})]
+            )
+        ) == "ConversationIntegrityError: approval resolution is not linked to request: call-late"
+        assert owner.path.read_bytes() == before
+        assert owner.resolve_approval("call-2", "allow")
+        assert_matches_fresh_load()
+    finally:
+        owner.close()
+        external.close()

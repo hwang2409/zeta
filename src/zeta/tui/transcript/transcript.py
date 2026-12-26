@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
+from dataclasses import dataclass
 from io import StringIO
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.dimension import AnyDimension, Dimension
@@ -28,12 +28,16 @@ from ...protocol.types import (
 )
 from .. import theme
 from ..agent_card import AgentCard
-from ..cards.agent_sync import refresh_agent_cards
+from ..cards.base import Fold
+from ..hyperlinks import ansi_lines
+from ..cards.agent_sync import AgentTranscriptSource, refresh_agent_cards
 from ..render import render_tool_progress
 from ..theme import RICH_THEME
 from ..user import mark_band, mark_bands
+from .root_history_source import shown_entry_id
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
+from .transcript_fold import TranscriptFoldMixin
 from .transcript_virtual import TranscriptVirtualMixin
 from .transcript_search import (
     HighlightCache,
@@ -43,6 +47,7 @@ from .transcript_search import (
 
 if TYPE_CHECKING:
     from .message_finder import MessageFinder
+    from .paged_history import TUIHistoryUnit
     from .transcript_finder import _FinderRestore
 
 
@@ -98,9 +103,7 @@ class _ToolUnit:
         start_event: StreamEvent | None = None,
     ) -> None:
         self.call = call
-        parent = start_event.data.get("code_parent_id") if start_event is not None else None
-        self.code_parent_id = parent if isinstance(parent, str) else None
-        self.output: list[str] = []
+        self.output = ""
         self.finished = False
         self.revision = 0
         self.card = AgentCard(call)
@@ -116,16 +119,13 @@ class _ToolUnit:
     def update(
         self, rendered: RenderableType, event: StreamEvent | None = None
     ) -> None:
-        text = getattr(rendered, "plain", None)
-        if isinstance(text, str):
-            self.output.append(text)
-            output = "".join(self.output)
-            if len(output) > MAX_TOOL_TAIL_CHARS:
-                self.output = [output[-MAX_TOOL_TAIL_CHARS:]]
+        if event is not None and event.delta is not None:
+            # Raw deltas: pipe chunks are not line aligned.
+            self.output = (self.output + event.delta)[-MAX_TOOL_TAIL_CHARS:]
         if not self.finished:
             self.search_renderable = rendered
             self.renderable = self.card.update(rendered, event) or render_tool_progress(
-                self.call, "\n".join(self.output)
+                self.call, self.output
             )
         self.revision += 1
 
@@ -137,38 +137,12 @@ class _ToolUnit:
             self.revision += 1
 
     def finish(
-        self,
-        rendered: RenderableType,
-        event: StreamEvent | None = None,
-        *,
-        compact: bool = True,
-        on_final_tail: Callable[[], None] | None = None,
+        self, rendered: RenderableType, event: StreamEvent | None = None
     ) -> None:
-        # Replayed approval cards can learn their code parent only at completion.
-        parent = event.data.get("code_parent_id") if event is not None else None
-        if isinstance(parent, str):
-            self.code_parent_id = parent
         self.finished = True
-        self.search_renderable = rendered
-        self.renderable = (
-            self.card.finish(event, rendered) if compact else self.card.finish(event)
-        ) or rendered
+        self.search_renderable = rendered.full if isinstance(rendered, Fold) else rendered
+        self.renderable = self.card.finish(event) or rendered
         self.revision += 1
-        if self.card.final_tail_pending:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            async def publish_final_tail() -> None:
-                terminal = await self.card.finish_tail()
-                if terminal is None:
-                    return
-                self.search_renderable = terminal
-                self.renderable = terminal
-                self.revision += 1
-                if on_final_tail is not None:
-                    on_final_tail()
-            loop.create_task(publish_final_tail())
 
     def toggle(self) -> bool:
         rendered = self.card.toggle()
@@ -183,19 +157,23 @@ class _StreamingText(StreamingText):
     """Internal alias retained for presenter and transcript type checks."""
 
 
+@dataclass(eq=False)
 class _TranscriptUnit:
-    def __init__(
-        self,
-        key: int,
-        value: RenderableType | _ToolUnit | None,
-        history_identity: tuple[str, int] | None = None,
-    ) -> None:
-        self.key = key
-        self.value = value
-        self.history_identity = history_identity
+    key: int
+    value: RenderableType | _ToolUnit | None
+    # The pager unit this row shows: a printed ``live:`` id becomes its stored row's (``relabel``).
+    pager_identity: tuple[str, int] | None = None
+
+    @property
+    def history_identity(self) -> tuple[str, int] | None:
+        """The stored row this unit shows: a provisional ``live:`` row names none."""
+        identity = self.pager_identity
+        return None if identity is None or identity[0].startswith("live:") else identity
 
 
-class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl):
+class TranscriptWidget(
+    TranscriptVirtualMixin, TranscriptFinderMixin, TranscriptFoldMixin, UIControl
+):
     """Render logical transcript units at the current width and stay at the bottom."""
 
     def __init__(
@@ -203,10 +181,17 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         *,
         max_lines: int | None = None,
     ) -> None:
-        self._units: list[_TranscriptUnit | None] = []
+        self._units: list[_TranscriptUnit] = []
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
+        # The user's fold choices by card key. View state: nothing clears it, so
+        # a choice survives repaint, paging, and child re-render; one entry per toggle.
+        self._fold_open: dict[Hashable, bool] = {}
+        self.invalidate_child_tails: Callable[[], None] | None = None
+        self._pending_child_tails: set[Path | None] = set()
+        self._child_tail_task: asyncio.Task[None] | None = None
+        self._final_tail_tasks: set[asyncio.Task[None]] = set()
         self._render_cache: dict[int, tuple[int, int, str]] = {}
         self._parsed_cache: OrderedDict[int, list[list[tuple[str, str]]]] = (
             OrderedDict()
@@ -257,7 +242,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._virtual_revision = -1
         self._virtual_unit_count = 0
         self._virtual_start_needs_clamp = False
-        self._unit_heights: dict[tuple[int, int, int], int] = {}
         self._height_indexes: dict[int, object] = {}
         self._virtual_stream_lines = {}
         self._pending_virtual_scroll = 0
@@ -282,16 +266,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def has_active_agent(self) -> bool:
         return any(unit.active_card for unit in self._tools.values())
 
-    @property
-    def _agent_units(self) -> dict[ToolLifecycleKey, _ToolUnit]:
-        """Keep the old diagnostic view while card selection stays generic."""
-
-        return {
-            call_id: unit
-            for call_id, unit in self._card_units.items()
-            if unit.card.supported
-        }
-
     def _bump_revision(self) -> None:
         self._revision += 1
         self._parsed_cache.clear()
@@ -300,11 +274,11 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._highlight_cache = None
 
     def _append_unit(self, value: RenderableType | _ToolUnit | None) -> _TranscriptUnit:
-        history_identity = None
+        pager_identity = None
         if self._history_entry_id is not None and value is not None:
-            history_identity = (self._history_entry_id, self._history_unit_ordinal)
+            pager_identity = (self._history_entry_id, self._history_unit_ordinal)
             self._history_unit_ordinal += 1
-        unit = _TranscriptUnit(self._next_key, value, history_identity)
+        unit = _TranscriptUnit(self._next_key, value, pager_identity)
         self._units.append(unit)
         self._unit_set.add(unit)
         self._next_key += 1
@@ -326,15 +300,21 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def append(self, renderable: RenderableType) -> _TranscriptUnit:
         return self._append_unit(renderable)
 
-    def begin_history_entry(self, entry_id: str) -> None:
+    def begin_history_entry(self, entry_id: str, unit_ordinal: int = 0) -> None:
         """Tag rendered units with one durable history identity."""
 
         self._history_entry_id = entry_id
-        self._history_unit_ordinal = 0
+        self._history_unit_ordinal = unit_ordinal
 
     def end_history_entry(self) -> None:
         self._history_entry_id = None
         self._history_unit_ordinal = 0
+
+    def relabel(self, printed: set[tuple[str, int]], stored: tuple[str, int]) -> None:
+        """The units showing the ``printed`` pager units now show the stored row ``stored``."""
+        for unit in self._units:
+            if unit.pager_identity in printed:
+                unit.pager_identity = stored
 
     def adopt_units(
         self, units: Sequence[RenderableType | _ToolUnit | None]
@@ -343,12 +323,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
 
         adopted = tuple(self._append_unit(value) for value in units)
         return adopted
-
-    def remove_units(self, units: Sequence[_TranscriptUnit]) -> None:
-        """Remove a page in one caller-visible operation."""
-
-        for unit in tuple(units):
-            self.remove(unit)
 
     def replace(
         self, unit: _TranscriptUnit, renderable: RenderableType
@@ -367,12 +341,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._render_cache.pop(unit.key, None)
         self._bump_revision()
         self._prime_search_unit(unit)
-
-    def touch_renderable(self, renderable: RenderableType) -> None:
-        for unit in reversed(self._units):
-            if unit is not None and unit.value is renderable:
-                self.touch(unit)
-                return
 
     def remove(self, unit: _TranscriptUnit, *, leading_blank: bool = False) -> None:
         if unit not in self._unit_set:
@@ -401,11 +369,18 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def append_blank(self) -> None:
         self._append_unit(None)
 
+    def release_card_sources(self) -> None:
+        for unit in self._card_units.values():
+            unit.card.release_transcript_source()
+
     def clear(self) -> None:
         """Remove all rendered transcript units and release child sources."""
 
         for unit in self._card_units.values():
-            unit.card.release_transcript_source()
+            # Scheduled final tails close their own sources, even before they start.
+            if not unit.card.final_tail_pending:
+                unit.card.release_transcript_source()
+        self._pending_child_tails.clear()
         self._units.clear()
         self._unit_set.clear()
         self._tools.clear()
@@ -418,6 +393,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._unit_search_cache.clear()
         self._unit_search_widths.clear()
         self._height_indexes.clear()
+        self._virtual_stream_lines.clear()
         self._line_locations.clear()
         self._locations_cache.clear()
         self._anchor = None
@@ -472,10 +448,19 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         start_event: StreamEvent | None = None,
     ) -> None:
         unit = _ToolUnit(call, renderable, start_event)
+        self._apply_fold_choice(unit)
         lifecycle_key = _tool_lifecycle_key(call_id, start_event)
         self._append_unit(unit)
         self._tools[lifecycle_key] = unit
         self._card_units[lifecycle_key] = unit
+
+    def _apply_fold_choice(self, unit: _ToolUnit) -> None:
+        """Give a recreated or finished agent card the user's recorded fold choice."""
+
+        if unit.card.foldable and self._fold_open.get(
+            ("tool", unit.call.id), unit.card.expanded
+        ) != unit.card.expanded:
+            unit.toggle()
 
     def update_tool(
         self,
@@ -485,7 +470,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     ) -> None:
         unit = self._tools.get(_tool_lifecycle_key(call_id, event))
         if unit is not None:
+            previous = unit.card.transcript_source
             unit.update(rendered, event)
+            self._request_visible_child_tail(unit, previous)
             self._bump_revision()
             self._prime_search_value(unit)
 
@@ -502,15 +489,51 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if refreshed:
             self._bump_revision()
 
+    def _request_visible_child_tail(
+        self, unit: _ToolUnit, previous: AgentTranscriptSource | None = None
+    ) -> None:
+        source = unit.card.transcript_source
+        if (
+            self.invalidate_child_tails is not None
+            and source is not None
+            and source is not previous
+            and unit.card.refresh_eligible
+        ):
+            self.request_child_tail(source.path.absolute())
+
+    def request_child_tail(self, path: Path | None) -> asyncio.Task[None]:
+        """Coalesce child refreshes; None requests the periodic fallback for all cards."""
+        self._pending_child_tails.add(path)
+        if self._child_tail_task is None:
+            self._child_tail_task = asyncio.create_task(self._refresh_child_tails())
+        return self._child_tail_task
+
     async def refresh_agent_transcripts(self) -> None:
-        """Read active expanded child tails off-loop, then invalidate once."""
-        units = list(self._tools.values())
-        refreshed = await refresh_agent_cards(unit.card for unit in units)
-        for unit, changed in zip(units, refreshed):
-            if changed:
-                unit.refresh()
-        if any(refreshed):
-            self._bump_revision()
+        """Run the periodic fallback without cancelling shared reads when the spinner stops."""
+        await asyncio.shield(self.request_child_tail(None))
+
+    async def _refresh_child_tails(self) -> None:
+        try:
+            while self._pending_child_tails:
+                # A commit during an in-flight read needs a later snapshot.
+                paths, self._pending_child_tails = self._pending_child_tails, set()
+                units = [
+                    unit for unit in self._tools.values()
+                    if None in paths or (
+                        (source := unit.card.transcript_source) is not None
+                        and source.path.absolute() in paths
+                    )
+                ]
+                refreshed = await refresh_agent_cards(unit.card for unit in units)
+                if any(refreshed):
+                    for unit, changed in zip(units, refreshed):
+                        if changed:
+                            unit.refresh()
+                    self._bump_revision()
+                    if self.invalidate_child_tails is not None:
+                        self.invalidate_child_tails()
+        finally:
+            self._child_tail_task = None
 
     def finish_tool(
         self,
@@ -521,18 +544,56 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         lifecycle_key = _tool_lifecycle_key(call_id, event)
         unit = self._tools.pop(lifecycle_key, None)
         if unit is not None:
-            unit.finish(
-                rendered,
-                event,
-                on_final_tail=lambda: (
-                    self._bump_revision(), self._prime_search_value(unit)
-                ),
+            unit.finish(rendered, event)
+            self._apply_fold_choice(unit)
+
+            def publish() -> None:
+                self._bump_revision()
+                self._prime_search_value(unit)
+
+            self._schedule_final_tail(
+                unit, lambda: self._card_units.get(lifecycle_key) is unit, publish,
             )
             self._bump_revision()
             self._prime_search_value(unit)
         else:
             self.append(rendered)
         self._background_tools.discard(lifecycle_key)
+
+    def _schedule_final_tail(
+        self,
+        unit: _ToolUnit,
+        is_resident: Callable[[], bool],
+        invalidate: Callable[[], None],
+    ) -> None:
+        if not unit.card.final_tail_pending:
+            return
+
+        async def publish() -> None:
+            terminal = await unit.card.finish_tail()
+            if terminal is not None and is_resident():
+                unit.search_renderable = terminal
+                unit.renderable = terminal
+                unit.revision += 1
+                invalidate()
+
+        task = asyncio.create_task(publish())
+        self._final_tail_tasks.add(task)
+        task.add_done_callback(self._final_tail_done)
+
+    def _final_tail_done(self, task: asyncio.Task[None]) -> None:
+        self._final_tail_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({
+                "message": "Transcript final-tail task failed",
+                "exception": error,
+                "task": task,
+            })
+
+    async def drain_final_tails(self) -> None:
+        """Wait for started refreshes and source closes without cancelling them."""
+        while self._final_tail_tasks:
+            await asyncio.wait(tuple(self._final_tail_tasks))
 
     def mark_tool_background(self, call_id: str | ToolLifecycleKey) -> None:
         """Keep a running child card after its parent tool call returns."""
@@ -546,10 +607,72 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     ) -> None:
         unit = self._tools.get(_tool_lifecycle_key(call_id))
         if unit is not None:
+            previous = unit.card.transcript_source
             unit.card.set_child_session_path(path)
+            self._request_visible_child_tail(unit, previous)
             unit.refresh()
             self._bump_revision()
             self._prime_search_value(unit)
+
+    def card_units_for(self, child_session_path: str) -> list[_ToolUnit]:
+        """The resident agent cards of one child session."""
+        return [
+            unit
+            for unit in self._card_units.values()
+            if unit.card.child_session_path == child_session_path
+        ]
+
+    def drop_older_than(self, front_units: Sequence[TUIHistoryUnit]) -> None:
+        """Drop the units older than the pager's oldest resident segment ``front_units``.
+
+        The pager owns what is resident; a scroll-up reloads what this drops.
+        Running tool cards stay. Only at the tail, with no search or finder open:
+        a skipped drop is caught up by the next one.
+        """
+
+        if not self._follow_tail or self._search_active or self.finder_active:
+            return
+        # A dependency unit matches the widget row of the entry it shows (ZETA-366).
+        ids = {(shown_entry_id(unit.entry_id), unit.unit_ordinal) for unit in front_units}
+        values = {id(unit.value) for unit in front_units if unit.value is not None}
+        start = next(
+            (index for index, unit in enumerate(self._units)
+             if unit.pager_identity in ids or id(unit.value) in values),
+            0,
+        )
+        if not start:
+            return
+        running = {id(unit) for unit in self._tools.values()}
+        dropped = [
+            unit for unit in self._units[:start] if id(unit.value) not in running
+        ]
+        if not dropped:
+            return
+        self._units[:start] = [
+            unit for unit in self._units[:start] if id(unit.value) in running
+        ]
+        dropped_values = {id(unit.value) for unit in dropped}
+        for lifecycle_key, card in list(self._card_units.items()):
+            if id(card) in dropped_values:
+                del self._card_units[lifecycle_key]
+                # Scheduled final tails close their own sources, as in clear().
+                if not card.card.final_tail_pending:
+                    card.card.release_transcript_source()
+        self._unit_set.difference_update(dropped)
+        self._user_units[:] = [unit for unit in self._user_units if unit in self._unit_set]
+        self._user_unit_set.intersection_update(self._unit_set)
+        for unit in dropped:
+            for cache in (
+                self._render_cache,
+                self._unit_lines_cache,
+                self._unit_locations_cache,
+                self._unit_search_cache,
+                self._virtual_stream_lines,
+            ):
+                cache.pop(unit.key, None)
+        self._height_indexes.clear()
+        self._virtual_start = None
+        self._bump_revision()
 
     def discard_tools(self) -> None:
         if not self._tools:
@@ -595,19 +718,29 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         }
         self._bump_revision()
 
-    def toggle_latest_agent(self) -> bool:
-        """Toggle the newest card, treating each code cell as one card."""
+    def _fold_state(self, unit: _TranscriptUnit | None) -> tuple[Hashable, bool] | None:
+        """Return a foldable unit's key and whether it shows open now."""
 
-        for (session_id, _), unit in reversed(self._card_units.items()):
-            if unit.code_parent_id is not None:
-                parent = self._card_units.get((session_id, unit.code_parent_id))
-                if parent is not None and parent.call.name == "code":
-                    unit = parent
-            if unit.toggle():
-                self._bump_revision()
-                self._prime_search_value(unit)
-                return True
-        return False
+        value = unit.value if unit is not None else None
+        if isinstance(value, _ToolUnit):
+            if value.card.supported:
+                return (("tool", value.call.id), value.card.expanded) if value.card.foldable else None
+            value = value.renderable
+        if isinstance(value, Fold):
+            return value.key, self._fold_open.get(value.key, value.default_open)
+        return None
+
+    def _set_fold(self, unit: _TranscriptUnit, key: Hashable, is_open: bool) -> None:
+        self._fold_open[key] = is_open
+        value = unit.value
+        if (
+            isinstance(value, _ToolUnit)
+            and value.card.supported
+            and value.card.expanded != is_open
+        ):
+            value.toggle()
+            self._request_visible_child_tail(value)
+        self._render_cache.pop(unit.key, None)
 
     @property
     def follow_tail(self) -> bool:
@@ -666,6 +799,11 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._virtual_start = None
         self._pending_virtual_scroll = 0
         self._bump_revision()
+        if not self._uses_virtual_history():
+            # The status row reads the offset before the next frame resolves the anchor.
+            index = self._anchor_index(self._locations(self._content_width), self._anchor)
+            if index is not None:
+                self._scroll_offset = index
 
     def restore_durable_scroll_anchor(
         self, anchor: tuple[str, int, int]
@@ -690,10 +828,17 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         line_count = len(self._parsed_lines(self._content_width))
         tail = max(0, line_count - self._viewport_height)
         self._scroll_offset = min(max(0, value), tail)
-        self._follow_tail = allow_follow_tail and self._scroll_offset >= tail
+        self._set_follow_tail(allow_follow_tail and self._scroll_offset >= tail)
         locations = self._locations(self._content_width)
-        if locations:
+        if locations and not self._follow_tail:
             self._anchor = locations[min(self._scroll_offset, len(locations) - 1)]
+
+    def _set_follow_tail(self, value: bool) -> None:
+        # A view that follows the tail has no anchor: a rebuild would restore
+        # an old tail top and leave the newest rows hidden (ZETA-356).
+        self._follow_tail = value
+        if value:
+            self._anchor = None
 
     def _scroll_by(self, amount: int) -> None:
         if self._follow_tail and amount >= 0:
@@ -740,11 +885,23 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return
         self._set_scroll_offset(0, allow_follow_tail=False)
 
+    def stop_following_tail(self) -> None:
+        """Anchor the top row shown now, so rows added below do not move the view."""
+
+        if not self._follow_tail:
+            return
+        if self._uses_virtual_history():
+            if self._line_locations:
+                self._follow_tail = False
+                self._anchor = self._line_locations[0]
+            return
+        self._materialize_for_interaction()
+        self._set_scroll_offset(self._scroll_offset, allow_follow_tail=False)
+
     def scroll_to_bottom(self) -> None:
         """Resume following the live transcript tail."""
 
-        self._follow_tail = True
-        self._anchor = None
+        self._set_follow_tail(True)
         self._pending_virtual_scroll = 0
         self._virtual_start = None
         if not self._uses_virtual_history():
@@ -767,6 +924,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._search_anchor_key = anchor_key
         self._render_cache.clear()
         self._parsed_cache.clear()
+        # Search shows folds open, so their rows map to other lines than outside it.
+        self._locations_cache.clear()
         self._search_cache.clear()
         self._highlight_cache = None
 
@@ -778,12 +937,19 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._focus_search_match()
 
     def end_search(self) -> None:
+        # The match the user stopped on stays open when its fold closes the view.
+        if self._search_query and self._search_matches():
+            index = self._search_match_unit_index(self._search_index)
+            unit = self._units[index] if index is not None else None
+            state = self._fold_state(unit)
+            if unit is not None and state is not None and not state[1]:
+                self._set_fold(unit, state[0], True)
         self._transition_search(active=False, query="", anchor_key=None)
         if self._uses_virtual_history():
             return
         line_count = len(self._parsed_lines(self._content_width))
         tail = max(0, line_count - self._viewport_height)
-        self._follow_tail = self._scroll_offset >= tail
+        self._set_follow_tail(self._scroll_offset >= tail)
 
     def _base_render(self, width: int) -> str:
         rendered_units: list[str] = []
@@ -852,8 +1018,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             if width != self._content_width:
                 del self._parsed_cache[width]
         for line in cache[1].changed_lines:
-            fragments = to_formatted_text(ANSI(cache[1].fragments[line]))
-            updated = list(split_lines(fragments)) or [[]]
+            updated = ansi_lines(cache[1].fragments[line]) or [[]]
             if len(updated) != 1:
                 self._parsed_cache.clear()
                 return
@@ -1001,9 +1166,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         value = unit.value
         if value is None:
             return ""
-        revision = (
-            value.revision if isinstance(value, (_StreamingText, _ToolUnit)) else 0
-        )
+        revision = self._unit_revision(unit)
         key = unit.key
         cached = self._render_cache.get(key)
         if cached is not None and cached[0] == width and cached[1] == revision:
@@ -1023,7 +1186,14 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             )
         else:
             renderable = value
-        console.print(renderable)
+        if isinstance(renderable, Fold):
+            renderable = (
+                renderable.full
+                if self._search_active
+                or self._fold_open.get(renderable.key, renderable.default_open)
+                else renderable.summary
+            )
+        self._print_fitting(console, output, renderable)
         rendered = "\n".join(
             line.rstrip(" ") for line in output.getvalue().splitlines()
         )
@@ -1046,7 +1216,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if cached is not None and cached[0] is rendered:
             return cached[1]
         lines = (
-            list(split_lines(to_formatted_text(ANSI(rendered)))) if rendered else [[]]
+            ansi_lines(rendered) if rendered else [[]]
         )
         if unit in self._user_unit_set:
             lines = [mark_band(line) for line in lines]
@@ -1084,8 +1254,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return cached
         if self._search_active and self._search_query:
             # Search highlights restyle matched lines across the whole render.
-            fragments = to_formatted_text(ANSI(self.render(width)))
-            lines = list(split_lines(fragments)) or [[]]
+            lines = ansi_lines(self.render(width)) or [[]]
             lines = mark_bands(lines, self._locations(width), self._user_unit_set)
         else:
             lines = self._assembled_lines(width)
@@ -1200,7 +1369,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         width = max(1, width)
         height = max(1, height or 1)
         self._content_width = max(1, width)
-        self._viewport_height = height
+        self._set_viewport_height(height)
         if self._uses_virtual_history():
             return self._virtual_content(width, height)
         # Line-limited transcripts must apply the omission marker on their first
@@ -1259,7 +1428,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             and not self._follow_tail
             and self._scroll_offset >= tail
         ):
-            self._follow_tail = True
+            self._set_follow_tail(True)
         if self._follow_tail:
             self._scroll_offset = tail
         if need_locations:
@@ -1290,8 +1459,15 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         return 0 if self._uses_virtual_history() else self._scroll_offset
 
     def mouse_handler(self, mouse_event: MouseEvent):
-        """Scroll on the wheel and leave other mouse events to the terminal."""
+        """Scroll on the wheel, toggle a fold on click, and leave the rest to the terminal."""
 
+        if mouse_event.event_type is MouseEventType.MOUSE_UP:
+            # No button check: X10/urxvt encodings report a release as an
+            # unknown button. (0, 0) is also prompt-toolkit's fallback for a
+            # click on an empty row, so it cannot name a unit.
+            if mouse_event.position != Point(0, 0) and self._click_fold(mouse_event.position):
+                return None
+            return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
             MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN
         ):

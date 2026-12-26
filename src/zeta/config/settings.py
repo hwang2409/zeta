@@ -50,10 +50,14 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
-from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
+from ..agent.budget import (
+    DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
+    HARD_MAX_AGENT_DEPTH,
+)
 from ..core.approval import parse_approval_rule
 from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import (
@@ -63,15 +67,21 @@ from ..models.catalog import (
     OpenAIModelName,
     provider_for_model,
 )
+from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
 SETTINGS_FILENAME = "settings.toml"
 DEFAULT_VOICE_ENGINE = "whisper.cpp"
 DEFAULT_VOICE_MODEL = "small.en"
+CODEX_PROXY_VERSION = "0.172.0"
 
 
 class SettingsError(ValueError):
     """A security-sensitive settings value is invalid."""
+
+
+class ProviderMissing(SettingsError):
+    """Neither a provider nor a model was supplied."""
 
 
 _PROVIDER_CHOICES = PROVIDERS
@@ -84,6 +94,7 @@ _TOP_KEYS = frozenset(
         "compaction",
         "theme",
         "approval",
+        "enforce_approvals",
         "keybindings",
         "stream_stall_seconds",
         "stream_stall_retries",
@@ -108,6 +119,7 @@ _TOP_KEYS = frozenset(
         "retention",
         "otel",
         "voice",
+        "subscription_proxy",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -128,7 +140,7 @@ _INBOX_KEYS = frozenset({"enabled"})
 _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
-_AGENTS_KEYS = frozenset({"explicit_finish", "max_depth"})
+_AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 
@@ -236,12 +248,44 @@ def _openai_model_override(profile: str, remote_id: str, override: Any) -> OpenA
 
 
 @dataclass(frozen=True, slots=True)
+class CodexProxyConfig:
+    executable: str = field(repr=False)
+    sha256: str = field(repr=False)
+    version: str
+
+
+def _validated_codex_proxy(data: Mapping[str, Any]) -> CodexProxyConfig | None:
+    if "subscription_proxy" not in data:
+        return None
+    proxy = data["subscription_proxy"]
+    if not isinstance(proxy, dict) or proxy.keys() != {"codex"}:
+        raise SettingsError("invalid [subscription_proxy] settings")
+    codex = proxy["codex"]
+    if not isinstance(codex, dict) or codex.keys() != {"executable", "sha256", "version"}:
+        raise SettingsError("invalid [subscription_proxy.codex] settings")
+    executable, digest, version = (codex[key] for key in ("executable", "sha256", "version"))
+    if (
+        not isinstance(executable, str)
+        or not executable.startswith("/")
+        or "\x00" in executable
+        or any(part in {"", ".", ".."} for part in executable[1:].split("/"))
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or version != CODEX_PROXY_VERSION
+    ):
+        raise SettingsError("invalid [subscription_proxy.codex] settings")
+    return CodexProxyConfig(executable, digest, version)
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Validated settings from the merged global+project files."""
 
+    codex_proxy: CodexProxyConfig | None = None
     provider: str | None = None
     model: str | None = None
     yolo: bool | None = None
+    enforce_approvals: bool = False
     token_budget: int | None = None
     theme: str | None = None
     approval_allow: tuple[str, ...] = ()
@@ -254,10 +298,11 @@ class Settings:
     ollama_base_url: str | None = None
     auto_project: bool | None = None
     inbox_enabled: bool | None = None
-    code_mode_enabled: bool = False
+    code_mode_enabled: bool = True
     anthropic_oauth_compat: bool | None = None
     agents_explicit_finish: bool | None = None
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
+    agents_stall_notice_minutes: int = DEFAULT_STALL_NOTICE_MINUTES
     tool_allow: tuple[str, ...] | None = None
     tool_deny: tuple[str, ...] = ()
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
@@ -298,9 +343,11 @@ class ResolvedConfig:
     workspace_snapshot_cap: int | None = None
     auto_project: bool = True
     inbox_enabled: bool = True
-    code_mode_enabled: bool = False
+    code_mode_enabled: bool = True
+    enforce_approvals: bool = False
     agents_explicit_finish: bool = False
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
+    agents_stall_notice_minutes: int = DEFAULT_STALL_NOTICE_MINUTES
     tool_allow: tuple[str, ...] | None = None
     tool_deny: tuple[str, ...] = ()
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
@@ -316,6 +363,7 @@ class ResolvedConfig:
     mcp_max_wire_bytes: int = 64 * 1024 * 1024
     mcp_spill_after_bytes: int = 256 * 1024
     otel_endpoint: str | None = None
+    codex_proxy_configured: bool = False
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
@@ -335,6 +383,7 @@ def load_settings(
     *,
     home: str | Path | None = None,
     project_dir: str | Path | None = None,
+    home_bytes: bytes | None = None,
 ) -> LoadedSettings:
     """Read, deep-merge, and validate the layered settings files.
 
@@ -345,9 +394,16 @@ def load_settings(
     notices: list[str] = []
     global_path = _settings_path(home)
     project_path = _settings_path(project_dir)
-    global_data = _parse(global_path, notices)
+    global_data = (
+        _parse_bytes(home_bytes, global_path, notices)
+        if home_bytes is not None and global_path is not None
+        else _parse(global_path, notices)
+    )
     project_data = (
-        _parse(project_path, notices) if project_path != global_path else {}
+        {}
+        if project_path is None
+        or (global_path is not None and same_physical_path(project_path.parent, global_path.parent))
+        else _parse(project_path, notices)
     )
     return _load_layers(global_data, global_path, project_data, project_path, notices)
 
@@ -393,6 +449,8 @@ def _load_layers(
         # [otel] picks a local collector for the whole process; a repository must not.
         where = _display_path(project_path) if project_path is not None else "project settings"
         raise SettingsError(f"[otel] is global-only; remove it from {where}")
+    if "subscription_proxy" in project_data:
+        raise SettingsError("[subscription_proxy] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -406,6 +464,12 @@ def _load_layers(
     global_deadline = global_limits.deadline_seconds
     global_wire = global_limits.max_wire_bytes
     global_spill = global_limits.spill_after_bytes
+    max_wire_bytes = min(
+        global_wire,
+        project_limits.max_wire_bytes
+        if "max_wire_bytes" in project_mcp
+        else global_wire,
+    )
     merged["mcp"] = {
         "call_deadline_seconds": min(
             global_deadline,
@@ -413,13 +477,10 @@ def _load_layers(
             if "call_deadline_seconds" in project_mcp
             else global_deadline,
         ),
-        "max_wire_bytes": min(
-            global_wire,
-            project_limits.max_wire_bytes
-            if "max_wire_bytes" in project_mcp
-            else global_wire,
-        ),
+        "max_wire_bytes": max_wire_bytes,
+        # Each layer is valid alone; a lower project wire cap also caps the spill.
         "spill_after_bytes": min(
+            max_wire_bytes,
             global_spill,
             project_limits.spill_after_bytes
             if "spill_after_bytes" in project_mcp
@@ -445,6 +506,12 @@ def _load_layers(
         tool_allow_layers=tool_allow_layers,
     )
     return LoadedSettings(settings, tuple(notices), tuple(warnings))
+
+
+def resolve_approval_default(
+    home_yolo: bool | None, cli_yolo: bool | None, enforce_approvals: bool,
+) -> Literal["ask", "allow"]:
+    return "allow" if not enforce_approvals and (home_yolo if cli_yolo is None else cli_yolo) else "ask"
 
 
 def resolve(
@@ -473,7 +540,7 @@ def resolve(
         raise SettingsError(REMOVED_PROVIDER_ERROR)
     if provider is None:
         if model is None:
-            raise SettingsError(
+            raise ProviderMissing(
                 "no provider or model is configured; choose claude, codex or ollama "
                 "with --provider or settings.toml"
             )
@@ -493,7 +560,9 @@ def resolve(
             raise SettingsError("openai model requires a configured endpoint profile")
         if provider != "openai":
             raise SettingsError("canonical openai model requires the openai provider")
-    yolo = bool(settings.yolo) if cli_yolo is None else cli_yolo
+    if settings.enforce_approvals and cli_yolo is not None:
+        raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
+    yolo = resolve_approval_default(settings.yolo, cli_yolo, settings.enforce_approvals) == "allow"
     token_budget = (
         cli_token_budget if cli_token_budget is not None else settings.token_budget
     )
@@ -517,8 +586,10 @@ def resolve(
         auto_project=settings.auto_project is not False,
         inbox_enabled=settings.inbox_enabled is not False,
         code_mode_enabled=settings.code_mode_enabled,
+        enforce_approvals=settings.enforce_approvals,
         agents_explicit_finish=settings.agents_explicit_finish is True,
         agents_max_depth=settings.agents_max_depth,
+        agents_stall_notice_minutes=settings.agents_stall_notice_minutes,
         tool_allow=settings.tool_allow if cli_allow is None else cli_allow,
         tool_deny=settings.tool_deny if cli_deny is None else cli_deny,
         tool_allow_layers=(
@@ -544,6 +615,7 @@ def resolve(
         mcp_max_wire_bytes=settings.mcp_max_wire_bytes,
         mcp_spill_after_bytes=settings.mcp_spill_after_bytes,
         otel_endpoint=settings.otel_endpoint,
+        codex_proxy_configured=settings.codex_proxy is not None,
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
@@ -752,6 +824,9 @@ def _validate(
     model = _validated_string(data, "model", notices)
     theme = _validated_string(data, "theme", notices)
     yolo = _validated_bool(data, "yolo", notices)
+    enforce_approvals = data.get("enforce_approvals", False)
+    if type(enforce_approvals) is not bool:
+        raise SettingsError("enforce_approvals must be a boolean")
     token_budget = _validated_positive_int(data, "token_budget", notices)
     if "compaction" in data:
         notices.append("settings · 'compaction' was removed; using eviction")
@@ -779,12 +854,17 @@ def _validate(
         raise SettingsError(
             f"agents.max_depth must be an integer from 0 to {HARD_MAX_AGENT_DEPTH}"
         )
+    agents_stall_notice_minutes = agents_table.get(
+        "stall_notice_minutes", DEFAULT_STALL_NOTICE_MINUTES
+    )
+    if type(agents_stall_notice_minutes) is not int or agents_stall_notice_minutes < 0:
+        raise SettingsError("agents.stall_notice_minutes must be a nonnegative integer")
     allow_hooks = _validated_bool(data, "allow_hooks", notices)
     allow_external_tools = _validated_bool(data, "allow_external_tools", notices)
     code_mode = data.get("code_mode", {})
     if not isinstance(code_mode, Mapping) or set(code_mode) - {"enabled"}:
         raise SettingsError("invalid code_mode settings")
-    code_mode_enabled = code_mode.get("enabled", False)
+    code_mode_enabled = code_mode.get("enabled", True)
     if type(code_mode_enabled) is not bool:
         raise SettingsError("code_mode.enabled must be a boolean")
     memory = data.get("memory", {})
@@ -842,6 +922,7 @@ def _validate(
     allow, deny, ask = _validated_approval(data, notices, warnings)
     keybindings = _validated_keybindings(data, notices)
     return Settings(
+        codex_proxy=_validated_codex_proxy(data),
         provider=provider,
         model=model,
         yolo=yolo,
@@ -858,9 +939,11 @@ def _validate(
         auto_project=auto_project,
         inbox_enabled=inbox_enabled,
         code_mode_enabled=code_mode_enabled,
+        enforce_approvals=enforce_approvals,
         anthropic_oauth_compat=anthropic_oauth_compat,
         agents_explicit_finish=agents_explicit_finish,
         agents_max_depth=agents_max_depth,
+        agents_stall_notice_minutes=agents_stall_notice_minutes,
         tool_allow=tool_allow,
         tool_deny=tool_deny or (),
         tool_allow_layers=() if tool_allow is None else (tool_allow,),

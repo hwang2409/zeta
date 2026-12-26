@@ -8,7 +8,7 @@ import pytest
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta.accounts.registry import AccountError
-from zeta.agent import child_run_owner, runner
+from zeta.agent import child_context, child_run_owner, run_consumer, runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -18,8 +18,8 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 
 SETUP_POINTS = (
-    "lineage", "append_child_start", "start_lifecycle",
-    "build_child_loop", "base_system_prompt", "refresh_live_config", "step_delivery",
+    "lineage", "append_child_run_started_async", "start_lifecycle",
+    "build_child_loop", "base_system_prompt", "step_delivery",
 )
 BEFORE_MARKER = (
     "resolve_cwd", "resolve_child_backend", "ensure_mcp", "open_child_store", "activate_runtime_lease",
@@ -78,7 +78,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
                 if (point, read_count) in {("cancel_read", 1), ("cancel_reread", 2)}:
                     await pause()
             if (point, fn.__name__) in {
-                ("lineage", "publish"), ("child_snapshot", "child_snapshot"),
+                ("lineage", "publish"), ("child_snapshot", "snapshot_child_accounts"),
                 ("base_system_prompt", "_child_base_system_prompt"),
             }:
                 await pause()
@@ -87,6 +87,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
         # test-contract: seam pause at the real owner operation, not a timed race.
         monkeypatch.setattr(runner, "await_joined_offload", offload)
+        monkeypatch.setattr(child_context, "await_joined_offload", offload)
         monkeypatch.setattr(child_run_owner, "await_joined_offload", offload)
         if point == "lineage":
             def publish(link):
@@ -94,14 +95,14 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
             loop._child_lineage_publisher = SimpleNamespace(publish=publish)
         if point in {"child_snapshot", "resolve_child_backend"}:
-            def child_snapshot(provider):
+            def child_snapshot(provider, model=None, *, spread=False):
                 return None
 
             loop.account_context = SimpleNamespace(
                 child_snapshot=child_snapshot, spawn_hold_refusal=lambda provider: None
             )
-        if point == "append_child_start":
-            monkeypatch.setattr(runner, "append_child_start", pause)
+        if point == "append_child_run_started_async":
+            monkeypatch.setattr(store, "append_child_run_started_async", pause)
         if point in {"build_child_loop", "cleanup_cancel"}:
             # test-contract: seam pause loop construction while setup owns the child store.
             monkeypatch.setattr(runner, "_build_child_loop", pause)
@@ -122,8 +123,6 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
                 return await original_persist(*args, **kwargs)
 
             monkeypatch.setattr(ChildRunTransitionOwner, "cancel", persist)
-        if point == "refresh_live_config":
-            monkeypatch.setattr(AgentLoop, "refresh_live_config", pause)
         if point == "step_delivery":
             # test-contract: seam pause step delivery before setup releases ownership.
             monkeypatch.setattr(AgentLoop, "_ensure_step_delivery", pause)
@@ -171,7 +170,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
         try:
             if point.startswith("cancel_") or point == "success":
                 monkeypatch.setattr(runner, "consume_child", consume)
-                monkeypatch.setattr(runner, "consume_run", consume)
+                monkeypatch.setattr(run_consumer, "consume_run", consume)
                 run_id = await asyncio.wait_for(spawn(), 10)
                 await await_or_fail(running.wait(), what="child runs after spawn")
                 assert owner.owns_running(run_id)
@@ -251,6 +250,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             assert lifecycle.value["state"] == "canceled"
             assert lifecycle.value["handle"] == run_id
             assert ownership is None
+            assert not store.agent_children()
             assert not loop._agent_child_stores
             assert not loop._agent_child_turns
             assert not loop._agent_child_types
@@ -259,6 +259,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             assert not owner.project_context_loops
             assert not owner.active_instance_ids
             assert not owner.conversation_channel._wakes
+            assert set(owner.conversation_channel._delivery_targets) <= {None}
             assert not owner._setup_tasks
             assert not owner._stores
             assert not owner._store_close_tasks
@@ -288,7 +289,7 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             opened.append(result)
         return result
 
-    def child_snapshot(provider):
+    def child_snapshot(provider, model=None, *, spread=False):
         raise AccountError("no codex account")
 
     # test-contract: seam record the setup child store to prove the failed spawn releases it.
@@ -308,7 +309,86 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             assert not owner.active_instance_ids
             assert not owner._setup_tasks
             assert not owner._stores
-            assert len(opened) == 1
-            assert opened[0].directory_fd == -1
+            # The snapshot is taken before the backend build, so no child store opened.
+            assert not opened
         finally:
+            await await_or_fail(loop.close(), what="close root after test")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("entry", "point"), [
+    ("tool", "append_child_run_started_async"), ("spawn", "append_child_run_started_async"),
+    ("tool", "failed_state_write"), ("spawn", "build_child_loop"),
+])
+async def test_child_setup_failure_after_marker_records_failed_and_finishes_marker(
+    tmp_path, monkeypatch, entry, point,
+):
+    marker_write = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        owner = loop._background_owner
+        if point == "build_child_loop":
+            original_commit = store._commit_storage_command
+
+            async def commit(command):
+                if type(command).__name__ == "_FinishAgentChildCommand":
+                    marker_write.set()
+                    await await_or_fail(release.wait(), what="release marker finish")
+                return await original_commit(command)
+
+            # test-contract: seam fail loop construction after setup binds the child store.
+            monkeypatch.setattr(runner, "_build_child_loop", fail)
+            # test-contract: seam hold the marker finish so a cancel lands during it.
+            monkeypatch.setattr(store, "_commit_storage_command", commit)
+        else:
+            monkeypatch.setattr(store, "append_child_run_started_async", fail)
+        if point == "failed_state_write":
+            async def fail_cleanup(*args, **kwargs):
+                raise RuntimeError("cleanup write failed")
+
+            monkeypatch.setattr(ChildRunTransitionOwner, "complete_foreground", fail_cleanup)
+        try:
+            if entry == "tool":
+                call = ToolCall("agent-1", "agent", {
+                    "prompt": "inspect the task", "description": "test child", "background": True,
+                })
+                with pytest.raises(OSError, match="disk unavailable"):
+                    await asyncio.wait_for(loop._run_agent_tool(
+                        call, call.arguments, AbortGenerationRegistry().new_generation(), None,
+                    ), 10)
+            elif point == "build_child_loop":
+                task = asyncio.create_task(
+                    runner.spawn_child(loop, agent_type="general", task="test child", cwd=None)
+                )
+                marker = asyncio.create_task(asyncio.wait_for(marker_write.wait(), 10))
+                await asyncio.wait({marker, task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                marker.cancel()
+                assert marker_write.is_set(), "failed spawn did not finish its marker"
+                setup, = owner._setup_tasks
+                setup.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 10)
+            else:
+                with pytest.raises(OSError, match="disk unavailable"):
+                    await asyncio.wait_for(
+                        runner.spawn_child(loop, agent_type="general", task="test child", cwd=None), 10
+                    )
+            assert not owner.active_instance_ids
+            assert not owner._stores, "failed setup kept its child store"
+            if point == "failed_state_write":
+                return
+            assert not store.agent_children(), "failed setup left its child marker"
+            child_dir, = (store.session_dir / "agents").iterdir()
+            lifecycle, _ = read_child_lifecycle(store, child_dir.absolute())
+            assert isinstance(lifecycle, LoadedAgentLifecycle)
+            assert lifecycle.value["state"] == "failed"
+        finally:
+            release.set()
             await await_or_fail(loop.close(), what="close root after test")

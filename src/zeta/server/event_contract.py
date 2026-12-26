@@ -1,12 +1,116 @@
 """Exhaustive runtime-to-wire event ownership for zeta serve."""
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
 
 from ..core.checkpoints import ConversationEntry
-from ..protocol.types import Message, StreamEvent, StreamEventType
+from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.delivery_tool_policy import (
+    PolicyError,
+    PolicyRevision,
+)
+from ..core.session_tree_budget import (
+    BudgetError,
+    BudgetSnapshot,
+    BudgetWindowSnapshot,
+    parse_config_changed,
+    parse_crossing,
+    parse_window_event,
+)
+from ..protocol.types import (
+    Message,
+    StreamEvent,
+    StreamEventType,
+    memory_exclusion_summary,
+    without_tool_timing,
+)
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
+
+
+def delivery_policy_history_row(entry: ConversationEntry) -> dict[str, object] | None:
+    """An acceptance row is the only history owner of a policy change."""
+    data = entry.data
+    outcome = data.get("outcome")
+    if "delivery_tool_policy" not in data or not isinstance(outcome, dict):
+        return None
+    try:
+        revision = PolicyRevision.from_stored(data["delivery_tool_policy"])
+    except PolicyError:
+        return None
+    # An ordinary steer may persist an inherited snapshot without publishing a change.
+    if data.get("policy_request_digest") != revision.policy_request_digest:
+        return None
+    if outcome.get("delivery_tool_policy") != revision.overlay.stored_outcome_summary():
+        return None
+    return {"id": entry.id, "role": "system", "event": EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, "data": revision.summary()}
+
+
+def budget_window_history_row(entry: ConversationEntry) -> dict[str, object]:
+    return {"id": entry.id, "role": "system", "event": EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+            "data": dict(entry.data)}
+
+
+async def publish_budget_event(
+    event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
+) -> bool:
+    """Handle budget frames here, including invalid frames that must not fall through."""
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+        try:
+            snapshot = parse_window_event(event.data)
+        except BudgetError:
+            return True
+        if root == session_id == snapshot.root_session_id and event.row_seq is not None:
+            from .session_replay.rows import RowFacts
+
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, session_id,
+                         data=dict(event.data), replay_row=RowFacts(seq=event.row_seq))
+        return True
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+        try:
+            _state, snapshot = parse_config_changed(event.data)
+        except BudgetError:
+            return True
+        if root == session_id and (snapshot is None or snapshot.root_session_id == root):
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED, session_id, data=dict(event.data))
+        return True
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            _, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return True
+        if root == session_id == snapshot.root_session_id:
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_CHANGED, session_id, data=dict(event.data))
+        return True
+    if (
+        event.type is not StreamEventType.ERROR
+        or event.error is None
+        or event.error.code not in {"session_tree_budget_exhausted", "session_tree_budget_capacity_reserved"}
+    ):
+        return False
+    try:
+        if "session_tree_budget_window" in event.data:
+            field, feature = "session_tree_budget_window", "session_tree_budget_windows_v1"
+            snapshot = BudgetWindowSnapshot.from_wire(event.data[field])
+        else:
+            field, feature = "session_tree_budget", "session_tree_budget_v1"
+            snapshot = BudgetSnapshot.from_wire(event.data.get(field))
+    except BudgetError:
+        return True
+    message = (
+        "session tree budget capacity reserved"
+        if event.error.code == "session_tree_budget_capacity_reserved"
+        else "session tree usage budget exhausted"
+    )
+    if snapshot.root_session_id == root:
+        await notify(
+            EventDescriptor.ERROR, session_id,
+            error={"code": event.error.code, "message": message},
+            feature_fields={feature: {"data": {field: snapshot.to_wire()}}},
+        )
+    return True
 
 
 def delivery_status_row(
@@ -85,6 +189,22 @@ def config_changed_wire_fields(event: StreamEvent) -> dict[str, object]:
     return {"data": event.data}
 
 
+def config_changed_for_features(
+    fields: Mapping[str, object], *, include_home_instruction: bool
+) -> dict[str, object]:
+    """Strip ``data.changes.home_instruction`` unless the connection negotiated ``home_instruction_v1``."""
+    if include_home_instruction:
+        return dict(fields)
+    data = fields.get("data")
+    if not isinstance(data, dict):
+        return dict(fields)
+    changes = data.get("changes")
+    if not isinstance(changes, dict) or "home_instruction" not in changes:
+        return dict(fields)
+    reduced = {key: value for key, value in changes.items() if key != "home_instruction"}
+    return {**fields, "data": {**data, "changes": reduced}}
+
+
 def project_tool_value(value: object) -> tuple[object, bool]:
     """Bound string leaves in tool wire data."""
     if isinstance(value, str):
@@ -116,6 +236,7 @@ NOTIFICATION_WIRE_EVENTS = {
     "child_recovered": EventDescriptor.CHILD_RECOVERED,
     "child_suspended": EventDescriptor.CHILD_SUSPENDED,
     "child_hold": EventDescriptor.CHILD_HOLD,
+    "child_stall": EventDescriptor.CHILD_STALL,
     "task_exited": EventDescriptor.TASK_EXIT_NOTIFICATION,
     "project_inbox": EventDescriptor.PROJECT_INBOX_NOTIFICATION,
     "project_inbox_health": EventDescriptor.PROJECT_INBOX_HEALTH,
@@ -141,7 +262,10 @@ def notification_wire_event(kind: object, protocol_version: str) -> EventDescrip
 def notification_payload(notification: Mapping[str, object]) -> dict[str, object]:
     """Preserve additive durable notification fields on the serve wire."""
 
-    return dict(notification)
+    data = dict(notification)
+    if data.get("kind", "agent_completion") == "agent_completion":
+        data["model"] = resolve_recorded_child_model(data).model
+    return data
 
 
 class AuxiliaryEvent(Enum):
@@ -178,7 +302,13 @@ def assistant_message(event: StreamEvent) -> dict[str, object]:
         return {}
     message = event.message.to_dict()
     message.pop("metadata", None)
-    return {"message": message}
+    fields: dict[str, object] = {"message": message}
+    # a stream that ended early: the reply is cut and incomplete tool calls were dropped
+    if event.data.get("truncated") is True:
+        fields["data"] = {
+            key: event.data[key] for key in ("truncated", "dropped_tool_calls") if key in event.data
+        }
+    return fields
 
 
 def _project_tool_call(tool_call: dict[str, object] | None) -> dict[str, object] | None:
@@ -211,11 +341,15 @@ def tool_start(
     tool_call = _tool_call(event)
     data = dict(event.data)
     origin = data.pop("approval_origin", None)
+    started_at = data.pop("started_at", None)
     if approval_origin and tool_call is not None and origin in {"automatic", "user"}:
         tool_call = {**tool_call, "approval_origin": origin}
     if fidelity:
         tool_call = _project_tool_call(tool_call)
-    return {"tool_call": tool_call, "data": data}
+    fields: dict[str, object] = {"tool_call": tool_call, "data": data}
+    if type(started_at) is str:
+        fields["started_at"] = started_at
+    return fields
 
 
 def tool_output(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
@@ -267,27 +401,76 @@ def approval_end_for_features(
     return shaped
 
 
-def shape_approval_history_rows(
-    rows: list[dict[str, object]], *, include_restart_reason: bool
+def shape_history_rows(
+    rows: list[dict[str, object]], *, include_restart_reason: bool, tool_timing: bool,
+    budget_set: bool = True,
 ) -> list[dict[str, object]]:
-    """Strip ``server_restarted`` from projected ``approval_end`` history rows for
-    a legacy connection. Only removes bytes, so cached page sizes stay safe."""
-    if include_restart_reason:
+    """Strip ``server_restarted`` from projected ``approval_end`` history rows,
+    tool timing from ``tool_result`` rows, and ``generation_id`` from window budget
+    rows for a connection without those features. Only removes bytes, so cached page
+    sizes stay safe."""
+    if include_restart_reason and tool_timing and budget_set:
         return rows
     shaped: list[dict[str, object]] = []
     for row in rows:
-        if row.get("event") == "approval_end":
-            shaped.append(
-                approval_end_for_features(row, include_restart_reason=False)
-            )
-        else:
-            shaped.append(row)
+        if not include_restart_reason and row.get("event") == "approval_end":
+            row = approval_end_for_features(row, include_restart_reason=False)
+        if not tool_timing and isinstance(result := row.get("tool_result"), dict) and "started_at" in result:
+            row = {**row, "tool_result": without_tool_timing(result)}
+        if (
+            not budget_set
+            and row.get("event") == EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED
+            and isinstance(data := row.get("data"), dict)
+            and "generation_id" in data
+        ):
+            row = {**row, "data": {key: value for key, value in data.items() if key != "generation_id"}}
+        shaped.append(row)
     return shaped
+
+
+def project_tool_result_metadata_for_serve(
+    result: Mapping[str, object],
+    *,
+    include_memory_exclusion: bool,
+) -> dict[str, object]:
+    """Strip internal zeta block metadata and optionally attach the bounded exclusion summary.
+
+    Operates on one complete normalized tool-result mapping before live or history
+    wire transforms. Never mutates input, bounds content, projects structured_content,
+    creates image stubs or handles, or removes or reorders content blocks.
+    """
+    projected = dict(result)
+    raw_blocks = result.get("content_blocks")
+    summary = None
+    if isinstance(raw_blocks, list):
+        summary = memory_exclusion_summary(
+            raw_blocks,
+            has_structured_content=result.get("structured_content") is not None,
+        )
+        cleaned_blocks: list[object] = []
+        for block in raw_blocks:
+            if isinstance(block, Mapping):
+                cleaned_blocks.append(
+                    {key: value for key, value in block.items() if key != "_meta"}
+                )
+            else:
+                cleaned_blocks.append(block)
+        projected["content_blocks"] = cleaned_blocks
+    if include_memory_exclusion and summary is not None:
+        projected["memory_exclusion"] = summary
+    else:
+        projected.pop("memory_exclusion", None)
+    projected.pop("visible_response", None)
+    return projected
 
 
 def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
     tool_call = _tool_call(event)
     result = event.tool_result.to_dict() if event.tool_result else None
+    if result is not None:
+        result = project_tool_result_metadata_for_serve(
+            result, include_memory_exclusion=fidelity
+        )
     if fidelity:
         tool_call = _project_tool_call(tool_call)
         if result is not None:
@@ -301,6 +484,13 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
                         structured, wire_truncated=wire_truncated
                     )
                 )
+            if (
+                event.tool_result is not None
+                and event.tool_result.visible_response
+                and not event.tool_result.is_error
+                and not event.tool_result.is_canceled
+            ):
+                projected["visible_response"] = True
             result = projected
     return {
         "tool_call": tool_call,
@@ -326,11 +516,17 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.TOOL_EXECUTION_END: EventDescriptor.TOOL_END,
     StreamEventType.AGENT_NOTIFICATION: EventDescriptor.SUB_AGENT_RECEIPT,
     StreamEventType.CONFIG_CHANGED: EventDescriptor.CONFIG_CHANGED,
+    StreamEventType.SESSION_SETTINGS_CHANGED: EventDescriptor.SESSION_SETTINGS_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventDescriptor.CHILD_MESSAGE_DELIVERED,
     StreamEventType.ACCOUNT_LIMIT: EventDescriptor.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
 }
 

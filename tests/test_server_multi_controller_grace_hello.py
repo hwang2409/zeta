@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.owned import await_or_fail
+from tests.support.processes import readline_ready
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
@@ -175,7 +176,7 @@ async def test_list_sessions_marks_grace_session_resident(
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         )
         assert holder.stdout is not None
-        line = await await_or_fail(holder.stdout.readline(), what="other process holds the lease")
+        line = await readline_ready(holder.stdout, what="other process holds the lease")
         assert line.strip() == b"owned", line
         foreign = await row(4)
         assert foreign["in_use"] is True, foreign

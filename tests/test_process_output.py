@@ -38,6 +38,10 @@ def _incremental_reference(data: bytes, limit: int) -> bytes:
         (b"\xff", 1),
         (b"", 4),
         (b"ascii\xc3\xa9", 6),
+        (b"\xe2A", 1),
+        (b"ab\xffcd\xc3\xa9", 4),
+        ("\u00e9".encode() * 4 + b"\xe2\x82", 4),
+        ("\u00e9".encode() * 4 + b"\xe2\x82", 5),
     ],
     ids=[
         "ascii",
@@ -48,6 +52,10 @@ def _incremental_reference(data: bytes, limit: int) -> bytes:
         "invalid-utf8-fallback",
         "empty",
         "mixed-ascii-then-multibyte-limit",
+        "invalid-lead-emits-with-next-byte",
+        "invalid-byte-mid-page",
+        "truncated-tail-over-limit",
+        "truncated-tail-within-limit",
     ],
 )
 def test_utf8_char_chunk_matches_incremental_decoder(data: bytes, limit: int) -> None:

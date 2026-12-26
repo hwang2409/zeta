@@ -51,6 +51,8 @@ class InactiveViewState:
 @dataclass(frozen=True, slots=True)
 class PreparedNavigation:
     entries: tuple[AgentEntry, ...]
+    terminal_error_message: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,7 @@ class NavigationSnapshot:
     entries: tuple[AgentEntry, ...]
     selected_index: int
     focused: Any
+    terminal_error_message: str | None
 
 
 def capture_inactive_view(

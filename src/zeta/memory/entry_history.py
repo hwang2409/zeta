@@ -19,6 +19,7 @@ from zeta.memory.entry_store import (
     MemoryEntry,
     MemoryOperation,
     MemorySchema,
+    MissingEntry,
     OperationReceipt,
     SupersedeOperation,
     accept_entry,
@@ -47,10 +48,10 @@ from zeta.memory.version_store import (
     PreparedVersion,
     PublicationContext,
     publish_version,
-    require_memory_format,
+    require_manifest_format,
 )
 from zeta.project_errors import ProjectRegistryError, require_memory_digest
-from zeta.storage_format import reject_unknown_keys
+from zeta.storage_format import StorageFormatError, reject_unknown_keys
 
 _CURRENT = "memory-current.json"
 _MAX_STATE_BYTES = 8 * 1024 * 1024
@@ -78,6 +79,22 @@ def logical_history(
                 seen.add(version)
             logical.append(summary)
     return tuple(logical)
+
+
+def _dangling_links(
+    entries: Mapping[str, MemoryEntry | MissingEntry],
+) -> dict[str, MissingEntry]:
+    """Return placeholders for links to entries that are not in ``entries``.
+
+    A kept entry can link across kinds to an entry a profile change resolves.
+    """
+    links = {
+        link
+        for entry in entries.values()
+        if isinstance(entry, MemoryEntry)
+        for link in (*entry.supersedes, *entry.superseded_by)
+    }
+    return {link: MissingEntry(link) for link in links - entries.keys()}
 
 
 def _format_two_capabilities() -> frozenset[str]:
@@ -229,7 +246,10 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
     @staticmethod
     def _entry_blob(blobs_fd: int, digest: object) -> tuple[EntryMemoryState, str]:
         if isinstance(digest, dict):
-            reject_unknown_keys(digest, "entry_memory_snapshot_reference")
+            try:
+                reject_unknown_keys(digest, "entry_memory_snapshot_reference")
+            except StorageFormatError as exc:
+                raise ProjectRegistryError("format-2 memory version is malformed") from exc
             if set(digest) == {"state"}:
                 digest = digest["state"]
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -255,21 +275,40 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         finally:
             os.close(fd)
 
-    def _stored_entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
-        require_memory_format(
-            directory_fd,
-            2,
-            pointer_reader=self._pointer,
-            version_handles=lambda fd, create: self._version_handles(fd, create=create),
-            manifest_reader=self._manifest,
-        )
-        pointer = self._pointer(directory_fd)
+    def _entry_states(
+        self, blobs_fd: int, record: Mapping[str, object]
+    ) -> tuple[EntryMemoryState, EntryMemoryState]:
+        """Return one retained version's before and after entry states."""
+        after, _ = self._entry_blob(blobs_fd, record.get("snapshot"))
+        if record.get("kind") == "migrate":
+            # The before snapshot of a migration is the format-1 Markdown files.
+            return empty_state(after.project_id, after.schema), after
+        before, _ = self._entry_blob(blobs_fd, record.get("before_snapshot"))
+        return before, after
+
+    def _stored_entry_snapshot_locked(
+        self,
+        directory_fd: int,
+        *,
+        pointer: dict[str, object] | None = None,
+        known_manifests: dict[str, dict[str, object]] | None = None,
+    ) -> EntryMemorySnapshot:
         if pointer is None:
+            pointer = self._pointer(directory_fd)
+        if pointer is None:
+            require_manifest_format(None, 2)
             raise ProjectRegistryError("format-2 memory is not initialized")
         root, blobs_fd, versions_fd = self._version_handles(directory_fd, create=False)
         try:
             version = str(pointer["current"])
-            manifest = self._manifest(versions_fd, version)
+            manifest = (
+                known_manifests.get(version) if known_manifests is not None else None
+            )
+            if manifest is None:
+                manifest = self._manifest(versions_fd, version)
+                if known_manifests is not None:
+                    known_manifests[version] = manifest
+            require_manifest_format(manifest, 2)
             state, digest = self._entry_blob(blobs_fd, manifest.get("snapshot"))
             return EntryMemorySnapshot(state, digest, version)
         finally:
@@ -298,26 +337,34 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         rejected_groups: tuple[str, ...] = (),
         source_history: tuple[dict[str, object], ...] = (),
         provenance: Mapping[str, object] | None = None,
+        pointer: dict[str, object] | None = None,
+        known_manifests: dict[str, dict[str, object]] | None = None,
     ) -> EntryMemorySnapshot:
+        manifests = {} if known_manifests is None else known_manifests
         migration_version = None
         if kind != "migration-finalize":
-            pointer = self._pointer(directory_fd)
-            if pointer is not None:
-                root, blobs_fd, versions_fd = self._version_handles(
-                    directory_fd, create=False
-                )
-                try:
-                    current_version = str(pointer["current"])
-                    current_manifest = self._manifest(versions_fd, current_version)
-                    candidate = current_manifest.get("migration_version")
-                    if current_manifest.get("kind") == "migrate":
-                        migration_version = current_version
-                    elif isinstance(candidate, str):
-                        migration_version = candidate
-                finally:
-                    os.close(versions_fd)
-                    os.close(blobs_fd)
-                    os.close(root)
+            current_pointer = (
+                self._pointer(directory_fd) if pointer is None else pointer
+            )
+            if current_pointer is not None:
+                current_version = str(current_pointer["current"])
+                current_manifest = manifests.get(current_version)
+                if current_manifest is None:
+                    root, blobs_fd, versions_fd = self._version_handles(
+                        directory_fd, create=False
+                    )
+                    try:
+                        current_manifest = self._manifest(versions_fd, current_version)
+                        manifests[current_version] = current_manifest
+                    finally:
+                        os.close(versions_fd)
+                        os.close(blobs_fd)
+                        os.close(root)
+                candidate = current_manifest.get("migration_version")
+                if current_manifest.get("kind") == "migrate":
+                    migration_version = current_version
+                elif isinstance(candidate, str):
+                    migration_version = candidate
         adapter = _FormatTwoPayloadAdapter(
             state=state,
             before=before,
@@ -341,6 +388,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             transaction_step=self._memory_transaction_step,
             prune_versions=self._prune_versions,
             storage_lease=self._writer_lease(),
+            known_manifests=manifests,
         )
         if not isinstance(published.snapshot, str):
             raise TypeError("format-2 publication returned a non-scalar snapshot")
@@ -616,6 +664,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         touched.append(entry_id)
                     elif entry.kind in resolve_kinds:
                         touched.append(entry_id)
+                entries.update(_dangling_links(entries))
                 schema = dataclasses.replace(
                     selected, version=source_state.schema.version + 1
                 )
@@ -630,7 +679,11 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     operation_id,
                     "sync",
                     tuple(touched),
-                    tuple(entry_id for entry_id in touched if entry_id in entries),
+                    tuple(
+                        entry_id
+                        for entry_id in touched
+                        if isinstance(entries.get(entry_id), MemoryEntry)
+                    ),
                     f"set memory profile to {profile}",
                     None,
                     False,
@@ -908,6 +961,51 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             finally:
                 os.close(directory_fd)
 
+    def _entry_range_reconciled(self, project_id: str, reconciliation_key: str) -> bool:
+        """Return whether a format-2 version already applied this reconciliation key."""
+        with self._project_lock(project_id, "memory", exclusive=False) as project_fd:
+            directory_fd = os.dup(project_fd)
+            try:
+                _, duplicate = self._reconciled_version_locked(
+                    directory_fd, reconciliation_key
+                )
+                return duplicate is not None
+            finally:
+                os.close(directory_fd)
+
+    def _reconciled_version_locked(
+        self,
+        directory_fd: int,
+        reconciliation_key: str,
+        *,
+        known_manifests: dict[str, dict[str, object]] | None = None,
+    ) -> tuple[dict[str, object], Mapping[str, object] | None]:
+        pointer = self._pointer(directory_fd)
+        if pointer is None:
+            raise ProjectRegistryError("format-2 memory is not initialized")
+        root, blobs_fd, versions_fd = self._version_handles(directory_fd, create=False)
+        try:
+            for version in reversed(pointer["history"]):
+                record = (
+                    known_manifests.get(version)
+                    if known_manifests is not None
+                    else None
+                )
+                if record is None:
+                    record = self._manifest(versions_fd, version)
+                    if known_manifests is not None:
+                        known_manifests[version] = record
+                if (
+                    record.get("format") == 2
+                    and record.get("reconciliation_key") == reconciliation_key
+                ):
+                    return pointer, record
+            return pointer, None
+        finally:
+            os.close(versions_fd)
+            os.close(blobs_fd)
+            os.close(root)
+
     def _compare_and_swap_entries(
         self,
         project_id: str,
@@ -935,33 +1033,20 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                pointer = self._pointer(directory_fd)
-                if pointer is None:
-                    raise ProjectRegistryError("format-2 memory is not initialized")
-                root, blobs_fd, versions_fd = self._version_handles(
-                    directory_fd, create=False
-                )
-                try:
-                    records = [
-                        self._manifest(versions_fd, version)
-                        for version in pointer["history"]
-                    ]
-                finally:
-                    os.close(versions_fd)
-                    os.close(blobs_fd)
-                    os.close(root)
+                pointer: dict[str, object] | None = None
+                known_manifests: dict[str, dict[str, object]] = {}
                 if reconciliation_key is not None:
-                    duplicate = next(
-                        (
-                            record
-                            for record in reversed(records)
-                            if record.get("format") == 2
-                            and record.get("reconciliation_key") == reconciliation_key
-                        ),
-                        None,
+                    pointer, duplicate = self._reconciled_version_locked(
+                        directory_fd,
+                        reconciliation_key,
+                        known_manifests=known_manifests,
                     )
                     if duplicate is not None:
-                        current = self._entry_snapshot_locked(directory_fd)
+                        current = self._entry_snapshot_locked(
+                            directory_fd,
+                            pointer=pointer,
+                            known_manifests=known_manifests,
+                        )
                         return EntryCASResult(
                             current.state,
                             current.digest,
@@ -969,7 +1054,11 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                             False,
                             self._entry_receipts(duplicate),
                         )
-                current = self._stored_entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(
+                    directory_fd,
+                    pointer=pointer,
+                    known_manifests=known_manifests,
+                )
                 require_memory_digest(current.digest, expected_digest)
                 if operations:
                     state, receipts = apply_operations(
@@ -992,6 +1081,8 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     receipts=receipts,
                     reconciliation_key=reconciliation_key,
                     rejected_groups=rejected_groups,
+                    pointer=pointer,
+                    known_manifests=known_manifests,
                 )
                 return EntryCASResult(
                     published.state,
@@ -1079,27 +1170,17 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     and entry.status == "active"
                 )
                 operation: MemoryOperation = (
-                    SupersedeOperation(active_ids, kind, content, ())
+                    SupersedeOperation(
+                        active_ids, kind, content, (), representation="legacy_document"
+                    )
                     if active_ids
-                    else AddOperation(kind, content, ())
+                    else AddOperation(kind, content, (), representation="legacy_document")
                 )
                 state, receipts = apply_operations(
                     current.state,
                     (operation,),
                     reconciliation_key=None,
                     automatic=False,
-                )
-                created_id = receipts[0].result_ids[0]
-                created = state.entries[created_id]
-                assert isinstance(created, MemoryEntry)
-                state = dataclasses.replace(
-                    state,
-                    entries={
-                        **state.entries,
-                        created_id: dataclasses.replace(
-                            created, representation="legacy_document"
-                        ),
-                    },
                 )
                 published = self._publish_entry_version(
                     directory_fd,
@@ -1163,10 +1244,12 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         raise ProjectRegistryError(
                             "no retained memory transaction matches that target"
                         )
-                    before, _ = self._entry_blob(
-                        blobs_fd, target.get("before_snapshot")
-                    )
-                    after, _ = self._entry_blob(blobs_fd, target.get("snapshot"))
+                    if target.get("kind") == "migrate":
+                        raise ProjectRegistryError(
+                            "the format-1 migration cannot be undone; it can "
+                            "only be rolled back, and only before it is finalized"
+                        )
+                    before, after = self._entry_states(blobs_fd, target)
                     later_receipts = tuple(
                         receipt
                         for version in history[target_index + 1 :]

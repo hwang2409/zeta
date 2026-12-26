@@ -1,4 +1,4 @@
-"""Process-local assistant output that has not reached child history yet."""
+"""Process-local child output and durable transcript notifications."""
 
 from __future__ import annotations
 
@@ -11,11 +11,18 @@ from ..protocol.types import StreamEvent, StreamEventType, TextContent
 # message is read from history after the turn commits.
 _MAX_TEXT = 16_384
 _text: dict[Path, str] = {}
+# Call ids that began to run in the child's current turn; a call without one still waits.
+_started: dict[Path, frozenset[str]] = {}
 _sinks: list[Callable[[str, StreamEvent, str], None]] = []
+_commit_sinks: list[Callable[[str, Path], None]] = []
 
 
 def live_child_text(path: Path) -> str:
     return _text.get(path, "")
+
+
+def started_child_calls(path: Path) -> frozenset[str]:
+    return _started.get(path, frozenset())
 
 
 def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Callable[[], None]:
@@ -24,6 +31,19 @@ def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Cal
     def unsubscribe() -> None:
         if sink in _sinks:
             _sinks.remove(sink)
+
+    return unsubscribe
+
+
+def subscribe_child_transcript_commits(
+    sink: Callable[[str, Path], None],
+) -> Callable[[], None]:
+    """Notify readers when a child turn's input or reply has reached durable history."""
+    _commit_sinks.append(sink)
+
+    def unsubscribe() -> None:
+        if sink in _commit_sinks:
+            _commit_sinks.remove(sink)
 
     return unsubscribe
 
@@ -50,11 +70,22 @@ class ChildStream:
         elif kind in {StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET}:
             if _text.pop(self._path, None) is None:
                 return
+        elif kind is StreamEventType.TOOL_EXECUTION_START:
+            if event.tool_call is None:
+                return
+            _started[self._path] = started_child_calls(self._path) | {event.tool_call.id}
+        elif kind in {StreamEventType.TURN_START, StreamEventType.TURN_END}:
+            _started.pop(self._path, None)
+            # A turn starts after its prompt is durable, so the tail can show it before the reply.
+            for committed in tuple(_commit_sinks):
+                committed(run_id, self._path)
+            return
         else:
             return
         for sink in tuple(_sinks):
             sink(run_id, event, delta)
 
     def close(self) -> None:
+        _started.pop(self._path, None)
         if self._path in _text:
             self.observe(StreamEvent(StreamEventType.ASSISTANT_RESET))

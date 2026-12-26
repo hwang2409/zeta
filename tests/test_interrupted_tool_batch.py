@@ -362,7 +362,7 @@ async def test_harness_notice_written_mid_batch_follows_its_results(
 
     async def add_task(arguments: dict[str, str]) -> str:
         if arguments["title"] == "Alpha":
-            registry.commit_cwd_recovery("/gone", "/fallback")
+            await registry.commit_cwd_recovery("/gone", "/fallback")
         else:
             # Beta ends after Alpha's result and notice are stored
             await await_or_fail(alpha_written.wait(), what="Alpha's result")

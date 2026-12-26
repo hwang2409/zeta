@@ -82,7 +82,11 @@ def _usage_limit_reached(resets_at: int) -> BaseException:
 
 
 class HeldChildBackend(PerActorFakeBackend):
-    """The child's first requests fail; the first hold wait blocks until released."""
+    """The child's first requests fail; the first hold wait blocks until released.
+
+    A background child's first failure waits for ``parent_idle``: the hold lands after
+    the root's start turn, so it stays pending and wakes the frontend (ZETA-592).
+    """
 
     provider = "codex"
 
@@ -107,6 +111,8 @@ class HeldChildBackend(PerActorFakeBackend):
             parent_waits_for_children=False,
         )
         self.failures = failures
+        self.background = background
+        self.parent_idle = asyncio.Event()
         self.waits: list[float] = []
         self.held = asyncio.Event()
         self.release = asyncio.Event()
@@ -123,6 +129,8 @@ class HeldChildBackend(PerActorFakeBackend):
     async def complete(self, messages, tool_schemas):
         prompt = _public_input_prompt(messages, {*self.parent_prompts, *self.children})
         if prompt == "inspect" and self.failures:
+            if self.background:
+                await await_or_fail(self.parent_idle.wait(), what="root start turn end")
             raise self.failures.pop(0)
         async for event in PerActorFakeBackend.complete.__wrapped__(
             self, messages, tool_schemas
@@ -156,6 +164,7 @@ class HeldTree:
 
     async def start_and_hold(self, *, wait_for_wake: bool = False) -> None:
         await _collect(self.loop.run_turn("start", origin=MessageOrigin.USER))
+        self.backend.parent_idle.set()
         self.child_ended = asyncio.ensure_future(
             asyncio.wait_for(self.loop._background_owner.wait(), 10)
         )
@@ -306,6 +315,45 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
 
 
 @pytest.mark.asyncio
+async def test_hold_that_lands_in_the_root_turn_is_delivered_there_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from zeta.tools.registry import ToolRegistry
+
+    backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=2)
+    backend.parent_idle.set()  # the child may hold at once
+    tree = await asyncio.to_thread(HeldTree, tmp_path, backend)
+    execute = ToolRegistry.execute
+
+    async def agent_then_hold(self, tool_call, *args, **kwargs):
+        result = await execute(self, tool_call, *args, **kwargs)
+        if tool_call.name == "agent":
+            await await_or_fail(backend.held.wait(), what="child hold")
+        return result
+
+    # test-contract: seam keeps the root's start turn open until the child's hold is published
+    monkeypatch.setattr(ToolRegistry, "execute", agent_then_hold)
+    try:
+        events = await await_or_fail(
+            _collect(tree.loop.run_turn("start", origin=MessageOrigin.USER)),
+            what="root start turn",
+        )
+        delivered = [
+            event
+            for event in events
+            if event.type is StreamEventType.AGENT_NOTIFICATION
+            and event.data.get("kind") == "child_hold"
+        ]
+        assert len(delivered) == 1, "the turn delivers the hold at its next step"
+        assert tree.holds() == [], "the in-turn delivery acks the hold"
+        assert len(tree.holds(pending_only=False)) == 1
+        assert tree.wakes == 0, "an acked in-turn hold owes no frontend wake"
+    finally:
+        backend.release.set()
+        await tree.close()
+
+
+@pytest.mark.asyncio
 async def test_boundary_rate_limit_hold_does_not_wake_parent(tmp_path: Path) -> None:
     backend = HeldChildBackend([_rate_limited(900.0)], parent_turns=1)
     tree = await asyncio.to_thread(HeldTree, tmp_path, backend)
@@ -401,7 +449,9 @@ async def test_subscription_limit_days_away_wakes_parent_once(tmp_path: Path) ->
         assert hold["until"] == datetime.fromtimestamp(resets_at, UTC).isoformat()
         assert "subscription limit" in str(hold["text"])
         assert "as of " in str(hold["text"])
-        assert "Switching the parent account affects new children" in str(hold["text"])
+        # a built-in preset names no profile model, so it stays held and says why
+        assert hold["provider_switch"]["reason"] == "no_fallback_model"
+        assert "No provider switch: the general profile names no model" in str(hold["text"])
         assert "0 other codex accounts with headroom" in str(hold["text"])
         child = await tree.child_state()
         assert child["state"] == "running"
@@ -504,3 +554,90 @@ def _plain(renderable: object) -> str:
     console = Console(width=160, record=True, color_system=None)
     console.print(renderable)
     return console.export_text()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('background', 'cancel'), [(True, False), (False, False), (True, True)])
+async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, background, cancel) -> None:
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.agent import background_lifecycle
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    observe = HoldWake.observe
+    child_terminal = background_lifecycle.child_terminal
+
+    def drain_facts():
+        _WRITER.submit(lambda: None).result(hang_guard())
+
+    async def observe_and_drain(wake, event):
+        held = await observe(wake, event)
+        if held:
+            await asyncio.to_thread(drain_facts)
+        return held
+
+    def drain_and_record_terminal(recorder, child_id, state, turns):
+        # The resumed probe and turn can fill the bounded dispatcher. Fence
+        # before the offer: draining after child exit can't recover a dropped fact.
+        drain_facts()
+        child_terminal(recorder, child_id, state, turns)
+
+    # test-contract: drain preceding facts at the real hold and terminal taps.
+    # Keep both taps, bounded admission, and receiver commits intact.
+    monkeypatch.setattr(HoldWake, 'observe', observe_and_drain)
+    monkeypatch.setattr(background_lifecycle, 'child_terminal', drain_and_record_terminal)
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=1, background=background)
+        tree = await asyncio.to_thread(HeldTree, tmp_path, backend, lambda cwd: _account_context(cwd, home=env.home))
+        try:
+            recorder = ObservationRecorder.capture(env.home, tree.opened.store.session_id)
+            assert recorder is not None
+            tree.loop.capture_recorder = recorder
+            if background:
+                await tree.start_and_hold(wait_for_wake=True)
+                state = await tree.child_state()
+                assert state['state'] == 'running'
+                if cancel:
+                    response = await tree.loop.tool_registry.execute(
+                        ToolCall('cancel-held-child', 'agent_cancel', {'handle': state['handle']})
+                    )
+                    assert not response.get('isError'), response
+                else:
+                    backend.release.set()
+                assert tree.child_ended is not None
+                await await_or_fail(tree.child_ended, what='held child terminal')
+                status = await tree.loop.tool_registry.execute(ToolCall('status-after-hold', 'agent_status', {}))
+                child, = status['structuredContent']['recent_terminal']
+                assert child['handle'] == state['handle']
+                assert child['state'] == ('canceled' if cancel else 'completed')
+            else:
+                events = await await_or_fail(
+                    _collect(tree.loop.run_turn('start', origin=MessageOrigin.USER)),
+                    what='foreground parent turn',
+                )
+                assert any(event.tool_result and event.tool_result.is_error
+                           and 'foreground child not run' in event.tool_result.content for event in events)
+                assert not backend.waits
+            await asyncio.to_thread(drain_facts)
+            rows = [row for row in iter_operations(env.home, recorder.owner) if row['operation_kind'] == 'child']
+            trigger = 'hold' if background else 'hold_outwaited'
+            holds = [row for row in rows if any(record['subtype'] == trigger for record in row['records'])]
+            assert holds, [(row['terminal_kind'], [record['subtype'] for record in row['records']]) for row in rows]
+            held, = holds
+            terminals = [row for row in rows if any(record['scalar'].get('count') is not None for record in row['records'])]
+            assert len(terminals) == 1, rows
+            terminal, = terminals
+            assert held['terminal_kind'] == 'success'
+            assert terminal['terminal_kind'] == ('cancelled' if cancel else 'success' if background else 'failed')
+            assert terminal['records'][-1]['scalar']['count'] == int(background and not cancel)
+            held_link, = [record['scalar']['identity'] for record in held['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
+            terminal_link, = [record['scalar']['identity'] for record in terminal['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
+            assert held_link == terminal_link
+        finally:
+            backend.release.set()
+            await tree.close()

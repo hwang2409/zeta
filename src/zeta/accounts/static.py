@@ -9,7 +9,7 @@ import os
 import stat
 from typing import TYPE_CHECKING, Protocol
 
-from ..core.session_files import open_session_file
+from ..core.session_files import SessionFileTooLarge, read_session_file
 from ..oauth import raise_if_out_of_files
 from .files import fsync_directory
 from .publication import atomic_publish, publish_mapping
@@ -34,15 +34,16 @@ def valid_api_key(value: object) -> bool:
 
 
 def static_bytes(fd: int, account: AccountId) -> bytes | None:
-    try:
-        opened = open_session_file(fd, credential_filename(account.provider), os.O_RDONLY)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(opened, "rb") as file:
-        info = os.fstat(file.fileno())
+    def private(info: os.stat_result) -> None:
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise AccountError("API key file must be owned by the current user and private (0600)")
-        return file.read(64 * 1024 + 1)
+
+    try:
+        return read_session_file(fd, credential_filename(account.provider), limit=64 * 1024, check=private)
+    except FileNotFoundError:
+        return None
+    except SessionFileTooLarge:
+        raise AccountError("API key file is invalid; sign in or import a key again") from None
 
 
 def parse_static_key(raw: bytes) -> tuple[str, bool]:

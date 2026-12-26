@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from typing import IO, Any
 
@@ -18,6 +19,9 @@ from ..project_registry import ProjectRegistry, ProjectRegistryError
 from ..runtime.project_registry_state import project_registry
 
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
+# A slice skipped under another process's lock returns at once; pause so the
+# foreground rebuild waits for that owner instead of spinning on the registry.
+_REBUILD_POLL_SECONDS = 0.05
 
 
 def _memory_projection(registry: Any, project_id: str) -> Any:
@@ -372,6 +376,7 @@ def _run_index(
 ) -> int:
     from ..transcript_search.index import (
         TranscriptIndex,
+        advance_rebuild,
         linked_transcript_sources,
         open_project_index,
     )
@@ -391,6 +396,11 @@ def _run_index(
                 print(f"zeta: {message}", file=err)
             return 1
         return 0
+    # No session may be running to drive the rebuild, so finish it here.
+    if advance_rebuild(registry, project.project_id):
+        print("zeta: rebuilding transcript index", file=err)
+        while advance_rebuild(registry, project.project_id):
+            time.sleep(_REBUILD_POLL_SECONDS)
     index = open_project_index(registry, project.project_id)
     if args.index_action == "search":
         value: object = [

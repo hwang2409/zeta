@@ -76,6 +76,8 @@ class AppendConversationRows[ResultT]:
     rows: tuple[ConversationRow, ...]
     dedupe_key: ConversationDedupeKey | None = None
     result: ResultT | None = None
+    # A plain append depends on no prior row; it lands after whatever the log lock sees.
+    accept_external_generation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,7 +368,7 @@ def _build_append_entries(
             type=row.entry_type,
             data=copy.deepcopy(dict(row.data)),
         )
-        store._validate_notification_write(entry.type, entry.data)
+        store._validate_row_write(entry.type, entry.data)
         store._validate_entry_payload(entry)
         entries.append(entry)
         batch_ids.add(entry_id)
@@ -387,17 +389,19 @@ def _build_append_entries(
 def _install_appended_entries(
     store: ConversationStore,
     entries: list[ConversationEntry],
+    encoded_lines: list[bytes],
     start_offset: int,
 ) -> None:
     linear = not store._resident_rows.rows or entries[0].parent_id == store._resident_rows.rows[-1].id
     offset = start_offset
-    for entry in entries:
+    for entry, encoded_line in zip(entries, encoded_lines, strict=True):
         store._resident_rows.append(
             entry,
-            offset=0 if store._resident_rows.relative_offsets else offset,
+            offset=offset,
+            length=len(encoded_line),
         )
-        offset += store._resident_rows.rows[-1].length
-        store._record_entry_prefix(entry)
+        offset += len(encoded_line)
+        store._record_entry_prefix(encoded_line)
         store._entry_ids.add(entry.id)
         store._sent_message_receipts.extend(sent_message_receipts(entry))
         store._record_physical_entry(entry)
@@ -435,15 +439,18 @@ def _execute_append[ResultT](
         )
         if duplicate is not None:
             return duplicate
-        if expected_generation != generation_before:
+        if not command.accept_external_generation and expected_generation != generation_before:
             raise ConversationGenerationConflict(expected_generation, generation_before)
         entries = _build_append_entries(store, command.rows, deterministic_ids)
-        encoded = b"".join(store._encoded_entry_line(entry) for entry in entries)
+        encoded_lines = [store._encoded_entry_line(entry) for entry in entries]
+        encoded = b"".join(encoded_lines)
         store._write_bytes(encoded)
         if not store._resident_rows.rows or entries[0].parent_id == store._resident_rows.rows[-1].id:
             store._apply_history_index_entries(tuple(entries))
         # A fork is rebuilt by _install_appended_entries below.
-        _install_appended_entries(store, entries, store._log_offset - len(encoded))
+        _install_appended_entries(
+            store, entries, encoded_lines, store._log_offset - len(encoded)
+        )
         generation_after = store.conversation_generation
         committed = tuple(store._snapshot_entry(entry) for entry in entries)
         if store.on_persisted_activity is not None:
@@ -496,9 +503,7 @@ def _execute_store_command[ResultT](
     full_reload_count = store._full_reload_count
     result = command.apply(store)
     new_refs = store._resident_rows.rows[baseline_count:]
-    entries = store._owned_installed_delta(
-        tuple(store._resident_rows.stream_rows(new_refs))
-    )
+    entries = tuple(store._resident_rows.stream_rows(new_refs))
     baseline_parent_id = (
         store._resident_rows.rows[baseline_count - 1].id
         if 0 < baseline_count <= len(store._resident_rows.rows)
@@ -511,9 +516,7 @@ def _execute_store_command[ResultT](
         or bool(entries and entries[0].parent_id != baseline_parent_id)
     )
     if replace_entries:
-        entries = store._owned_installed_delta(
-            tuple(store._resident_rows.stream_rows(store._resident_rows.rows))
-        )
+        entries = tuple(store._resident_rows.stream_rows(store._resident_rows.rows))
     changed_patch = {
         field: _copy_patch_value(field, getattr(store, field))
         for field, old in baseline_patch.items()
@@ -538,14 +541,9 @@ def execute_mutation[ResultT](
     command: ConversationMutation[ResultT],
     expected_generation: int,
 ) -> CommittedDelta[ResultT]:
-    installed_callback = store.on_entries_installed
-    store.on_entries_installed = None
-    try:
-        if isinstance(command, AppendConversationRows):
-            return _execute_append(store, command, expected_generation)  # type: ignore[return-value]
-        return _execute_store_command(store, command, expected_generation)  # type: ignore[arg-type]
-    finally:
-        store.on_entries_installed = installed_callback
+    if isinstance(command, AppendConversationRows):
+        return _execute_append(store, command, expected_generation)  # type: ignore[return-value]
+    return _execute_store_command(store, command, expected_generation)  # type: ignore[arg-type]
 
 
 async def commit_conversation_async[ResultT](

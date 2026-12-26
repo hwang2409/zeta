@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +18,7 @@ from typing import Any
 from prompt_toolkit.patch_stdout import patch_stdout
 
 from .. import storage_format
+from ..core.gc_policy import tui_heap_policy
 from ..core.session import env_home
 
 _TUI_STDERR_MAX_BYTES = 50 * 1024 * 1024
@@ -23,6 +26,39 @@ _TUI_STDERR_TEMP_MAX_AGE_NS = 60 * 60 * 1_000_000_000
 _SETUP = False
 _LOCK_FD: int | None = None
 _TERMINAL_FD: int | None = None
+_HOOKS: tuple[Any, Any] | None = None
+# Log lines reach stderr through logging.lastResort; a UTC stamp orders them in the capture.
+_STAMPED = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%dT%H:%M:%SZ")
+_STAMPED.converter = time.gmtime
+
+
+def _stamped(hook: Any) -> Any:
+    def write_header_then(*args: Any) -> None:
+        # The stamp is optional; the traceback the hook writes is not.
+        try:
+            sys.stderr.write(time.strftime("--- %Y-%m-%dT%H:%M:%SZ ---\n", time.gmtime()))
+        except (AttributeError, OSError, ValueError):  # None at shutdown, or closed
+            pass
+        hook(*args)
+
+    return write_header_then
+
+
+def _stamp_tracebacks() -> None:
+    global _HOOKS
+    if _HOOKS is None:
+        _HOOKS = (threading.excepthook, sys.unraisablehook)
+        threading.excepthook = _stamped(_HOOKS[0])
+        sys.unraisablehook = _stamped(_HOOKS[1])
+        logging.lastResort.setFormatter(_STAMPED)
+
+
+def _unstamp_tracebacks() -> None:
+    global _HOOKS
+    if _HOOKS is not None:
+        threading.excepthook, sys.unraisablehook = _HOOKS
+        _HOOKS = None
+        logging.lastResort.setFormatter(None)
 
 
 class CaptureInstallError(RuntimeError):
@@ -126,6 +162,7 @@ def _open_capture(path: Path) -> int:
 
 def _restore() -> None:
     global _SETUP, _LOCK_FD
+    _unstamp_tracebacks()
     if _TERMINAL_FD is not None:
         try:
             os.dup2(_TERMINAL_FD, 2)
@@ -174,7 +211,7 @@ def run_tui_session(
     # a raw line would corrupt the screen the TUI owns: send notices to the log meanwhile
     sink, storage_format.NOTICE_SINK = storage_format.NOTICE_SINK, None
     try:
-        with patch_stdout(raw=True):
+        with patch_stdout(raw=True), tui_heap_policy():
             # prompt_toolkit temporarily proxies stderr to the terminal; incidental
             # diagnostics must keep using the already redirected descriptor.
             sys.stderr = sys.__stderr__
@@ -183,18 +220,14 @@ def run_tui_session(
         storage_format.NOTICE_SINK = sink
 
 
-def run_tui_lifecycle(args: Any, lifecycle: Any) -> tuple[int, str | None]:
-    if sys_isatty():
-        try:
-            _setup()
-        except CaptureInstallError as exc:
-            print(
-                f"zeta: could not start TUI; stderr log unavailable: {exc.path}",
-                file=sys.stderr,
-            )
-            return 1, None
-        return lifecycle(args)
-    return lifecycle(args)
+def start_capture(home: Path) -> None:
+    """Install capture only after bootstrap has cleared launch readiness."""
+    from .._unix_permissions import Absent, private_dir
+
+    directory = private_dir(home, create=True)
+    assert not isinstance(directory, Absent)
+    with directory:
+        _setup()
 
 
 def sys_isatty() -> bool:
@@ -222,6 +255,7 @@ def _setup() -> None:
         _LOCK_FD = log_fd
         _SETUP = True
         storage_format.NOTICE_SINK = write_terminal
+        _stamp_tracebacks()
     except BaseException as exc:
         if log_fd is not None:
             os.close(log_fd)

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _event, _request
 from tests.test_server_mcp_bindings import (
@@ -325,10 +326,11 @@ class _ToolsSeenBackend(HeldBackend):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold_mount"])
-async def test_reload_resume_attaches_to_wake_in_setup_before_turn_start(
+async def test_reload_resume_replays_started_wake_while_mcp_is_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cold: bool
 ) -> None:
     from tests.support.owned import await_or_fail
+    from tests.support.server_client import frames_until_event, read, send
     from tests.test_server_turn_reconnect import RECONNECT, _drop, _reconnect
 
     allow_local_http(monkeypatch)
@@ -378,14 +380,16 @@ async def test_reload_resume_attaches_to_wake_in_setup_before_turn_start(
                 await await_or_fail(release_setup.wait(), what="wake setup release")
             await original_ensure()
 
-        # test-contract: seam MCP startup is the slow step a wake runs before turn_start
+        # test-contract: seam block the wake in MCP setup after its durable turn_start
         monkeypatch.setattr(loop, "_ensure_mcp_servers", held_ensure)
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "child", child_session_path="/tmp/child", description="child",
             status="completed", text="child done",
         )
         server.controllers.attached().runtime._background_wake_sink(session_id)
-        await await_or_fail(in_setup.wait(), what="wake in setup")
+        await await_or_fail(in_setup.wait(), what="wake in MCP setup")
+        original_start = await _event(reader, "turn_start")
+        assert original_start["session_id"] == session_id
 
         # a page reload during the wake's setup: reconnect and resume the open session.
         await _drop(writer, server)
@@ -394,6 +398,12 @@ async def test_reload_resume_attaches_to_wake_in_setup_before_turn_start(
         assert _error_code(elsewhere) == BUSY
 
         resume = {"session_id": session_id, "mcp_bindings": [page]}
+
+        async def attach_reply() -> dict:
+            while (frame := await read(reader2)).get("id") != 7:
+                assert frame.get("params", {}).get("event") not in {"turn_start", "message_start"}, frame
+            return frame
+
         if cold:
             # the wake's first MCP mount is still running when the attach rebinds.
             mounting = asyncio.Event()
@@ -416,25 +426,38 @@ async def test_reload_resume_attaches_to_wake_in_setup_before_turn_start(
             monkeypatch.setattr(server.controllers.attached().control, "reattach_mcp_bindings", observed_reattach)
             release_setup.set()
             await await_or_fail(mounting.wait(), what="wake mount running")
-            attaching = asyncio.create_task(_request(reader2, writer2, 7, "resume", resume))
+            await send(reader2, writer2, 7, "resume", resume)
             await await_or_fail(rebinding.wait(), what="attach rebinding")
             release_mount.set()
-            attached = await await_or_fail(attaching, what="attach reply")
+            attached = await attach_reply()
         else:
-            attached = await _request(reader2, writer2, 7, "resume", resume)
-            release_setup.set()
-        result = attached[-1].get("result", {})
-        assert result.get("attached") == "live_turn", attached[-1]
+            await send(reader2, writer2, 7, "resume", resume)
+            attached = await attach_reply()
+        result = attached.get("result", {})
+        assert result.get("attached") == "live_turn", attached
         assert result["session"]["session_id"] == session_id
 
-        start = await _event(reader2, "turn_start")
-        assert start["session_id"] == session_id
+        # A marker response makes a missing start fail even with warm MCP still blocked.
+        await send(reader2, writer2, 8, "status")
+        starts = []
+        while (frame := await read(reader2)).get("id") != 8:
+            params = frame.get("params", {})
+            if params.get("event") == "turn_start":
+                starts.append(params)
+            elif params.get("event") == "message_start":
+                assert starts == [original_start], frame
+        assert starts == [original_start]
+        # Repeating resume on this connection does not send the start again.
+        again = await _request(reader2, writer2, 9, "resume", resume)
+        assert again[-1]["result"]["attached"] == "live_turn"
+        release_setup.set()
         await await_or_fail(backend.streaming[-1].wait(), what="wake request")
         # the wake's first request carries the bound server's tools.
         assert "page__echo" in backend.tools[-1], backend.tools
         backend.release[-1].set()
-        end = await _event(reader2, "agent_end")
-        assert end["session_id"] == session_id
+        frames = await frames_until_event(reader2, "agent_end")
+        assert not any(f.get("params", {}).get("event") == "turn_start" for f in frames)
+        assert frames[-1]["params"]["session_id"] == session_id
         assert server.controllers.attached().runtime.session_id == session_id
     finally:
         release_setup.set()

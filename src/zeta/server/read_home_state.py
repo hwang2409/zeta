@@ -12,7 +12,9 @@ from ..core.session import account_home
 from ..core.session_files import child_directory
 from ..mcp.config import home_config_path, load_mcp_config
 from ..read_page import InvalidParams, Key, TooLarge, page_result, resume
-from ..telemetry.receiver.paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, used_bytes
+from ..telemetry.receiver.capacity import measure_retained_files
+from ..telemetry.receiver.paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path
+from ..telemetry.spool import UnsafeSpoolError
 from .protocol import MethodDescriptor
 from .read_catalog import validated_state_read
 
@@ -42,6 +44,7 @@ def _settings(home, collection):
     settings = home_settings.read_settings(home)
     telemetry = home_settings.telemetry_projection(settings)
     summary = {
+        "codex_proxy": home_settings.codex_proxy_projection(settings),
         "model": settings.model,
         "provider": settings.provider,
         "approval_mode": None if settings.yolo is None else "allow" if settings.yolo else "ask",
@@ -94,7 +97,12 @@ def _storage(home: Path, accounts: Path, epoch: int):
                     return count, size, False
         return count, size, True
 
-    result = {"writer_epoch": epoch, "telemetry": {"bytes": used_bytes(home)}}
+    try:
+        telemetry_bytes = measure_retained_files(database_path(home), require_db=False, missing_dir_ok=True).used_bytes
+    except (OSError, UnsafeSpoolError):
+        telemetry_bytes = 0
+        warnings.append("telemetry: measurement failed")
+    result = {"writer_epoch": epoch, "telemetry": {"bytes": telemetry_bytes}}
     for area, base, count_depth in (("sessions", home, 1), ("projects", home, 1), ("accounts", accounts, 2)):
         remaining = STORAGE_ENTRY_LIMIT
         try:

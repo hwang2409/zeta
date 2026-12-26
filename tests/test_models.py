@@ -37,3 +37,13 @@ def test_codex_catalog_reads_models_cache(tmp_path: Path, monkeypatch) -> None:
     catalog = load_model_catalog("codex")
 
     assert catalog == frozenset(f"gpt-5.{index}" for index in range(8))
+
+
+def test_known_model_names_lists_live_and_static_model_once(monkeypatch) -> None:
+    from zeta.models import catalog
+
+    # test-contract: seam isolate the process-wide live catalog from other tests
+    monkeypatch.setattr(catalog, "_LIVE_MODELS", {})
+    catalog.update_live_catalog("claude", frozenset({"claude-sonnet-4-6"}))
+
+    assert catalog.known_model_names().count("claude-sonnet-4-6") == 1

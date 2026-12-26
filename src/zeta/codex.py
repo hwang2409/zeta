@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from .core.http_privacy import UpstreamResponse
 from .oauth import (
     OAuthRefreshFailure,
     OAuthTokens,
@@ -274,21 +275,22 @@ class CodexCredentialDriver:
             message = (
                 f"Codex OAuth token refresh failed with HTTP {response.status_code}"
             )
-            if outcome is OAuthRefreshFailure.LOGIN_REQUIRED:
-                raise CodexLoginRequiredError(
-                    message, status_code=response.status_code
-                )
-            raise CodexHTTPError(
-                message,
-                status_code=response.status_code,
-                retryable=outcome is OAuthRefreshFailure.TRANSIENT,
+            error = (
+                CodexLoginRequiredError(message, status_code=response.status_code)
+                if outcome is OAuthRefreshFailure.LOGIN_REQUIRED else
+                CodexHTTPError(message, status_code=response.status_code,
+                               retryable=outcome is OAuthRefreshFailure.TRANSIENT)
             )
+            error.upstream_response = UpstreamResponse(response.status_code)
+            raise error
+        invalid = CodexAuthError("Codex OAuth token response is invalid")
+        invalid.upstream_response = UpstreamResponse(response.status_code)
         try:
             value = response.json()
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise CodexAuthError("Codex OAuth token response is invalid") from exc
+            raise invalid from exc
         if not isinstance(value, Mapping):
-            raise CodexAuthError("Codex OAuth token response is invalid")
+            raise invalid
         access = _first_string(value, "access_token", "accessToken", "access")
         refresh = _first_string(value, "refresh_token", "refreshToken", "refresh")
         expires_in = value.get("expires_in", value.get("expiresIn"))
@@ -299,7 +301,7 @@ class CodexCredentialDriver:
             or type(expires_in) not in {int, float}
             or (refresh_present and not refresh)
         ):
-            raise CodexAuthError("Codex OAuth token response is invalid")
+            raise invalid
         return OAuthTokens(
             access,
             refresh or refresh_token,

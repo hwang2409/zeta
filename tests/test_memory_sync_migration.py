@@ -18,8 +18,8 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.support.owned import await_or_fail
 from tests.support.storage_homes import initialize_storage_home
+from zeta import project_memory_history
 from zeta.cli import project as project_cli
 from zeta.core.project_context import load_project_context
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -42,6 +42,7 @@ from zeta.project_memory_history import PROJECT_MEMORY_FILES
 from zeta.project_registry import ProjectRegistry
 from zeta.remote_sync import (
     LocalTransport,
+    project_publish,
     pull_project_memory,
     push_project_memory,
     resolve_project_memory,
@@ -561,7 +562,7 @@ def test_entry_sync_uses_python_only_ssh_transport(
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     first = tmp_path / "first"
     second = tmp_path / "second"
-    second.mkdir()
+    second.mkdir(mode=0o700)
     initialize_storage_home(second)
     registry, project_id = _fixture(first, tmp_path / "workspace")
     _add(registry, project_id, "through ssh", 1)
@@ -616,92 +617,6 @@ def _legacy_fixture(tmp_path: Path) -> tuple[ProjectRegistry, str, dict[str, str
     for name, content in contents.items():
         registry.update_memory(project.project_id, {name: content})
     return registry, project.project_id, contents
-
-
-@pytest.mark.asyncio
-async def test_inflight_format_one_reconciliation_during_migration(
-    tmp_path: Path, retained_test_writers: None
-) -> None:
-    registry, project_id, _ = await asyncio.to_thread(_legacy_fixture, tmp_path)
-    home = tmp_path / "home"
-    session_dir = home / "sessions" / ("b" * 32)
-    session_dir.mkdir(parents=True)
-    (session_dir / "conversation.jsonl").write_text(
-        json.dumps(
-            {
-                "seq": 1,
-                "type": "message",
-                "data": {
-                    "message": {
-                        "role": "user",
-                        "content": [{"type": "text", "text": "Remember in flight."}],
-                        "metadata": {"zeta.origin": "user"},
-                    }
-                },
-            }
-        )
-        + "\n"
-    )
-    provider_started = asyncio.Event()
-    release_provider = asyncio.Event()
-
-    async def invoke(_prompt: str, budget) -> str:
-        provider_started.set()
-        await await_or_fail(release_provider.wait(), what="release_provider.wait()")
-        return json.dumps(
-            {
-                "changes": [
-                    {
-                        "file": "state.md",
-                        "content": "# Current state\n\nin-flight format one write\n",
-                        "sources": [
-                            {
-                                "session_id": "b" * 32,
-                                "seq_start": 1,
-                                "seq_end": 1,
-                            }
-                        ],
-                    }
-                ]
-            }
-        )
-
-    runner = AutoMemoryReconciler(
-        registry=registry,
-        project_id=project_id,
-        session_id="b" * 32,
-        session_dir=session_dir,
-        invoke=invoke,
-        config=AutoMemoryConfig(minimum_interval=0),
-    )
-    runner.before_eviction(1, 1)
-    drain = asyncio.create_task(runner.drain())
-    await await_or_fail(provider_started.wait(), what="provider_started.wait()")
-    await asyncio.to_thread(registry.migrate_memory, project_id)
-    release_provider.set()
-    await await_or_fail(drain, what="drain")
-    await runner.close()
-
-    assert await asyncio.to_thread(registry.memory_format, project_id) == 2
-    snapshot = await asyncio.to_thread(registry._entry_memory_state, project_id)
-    assert snapshot.state.project_id == project_id
-    assert "in-flight format one write" not in {
-        entry.text
-        for entry in snapshot.state.entries.values()
-        if isinstance(entry, MemoryEntry)
-    }
-    plan = await asyncio.to_thread(
-        partial(
-            registry._migrate_memory_for_test,
-            project_id,
-            migrated_at="2026-10-10T00:00:00Z",
-        )
-    )
-    assert snapshot.state == plan.state
-    assert all(
-        isinstance(entry, MemoryEntry) and entry.representation == "entry"
-        for entry in snapshot.state.entries.values()
-    )
 
 
 @pytest.mark.parametrize("step", ("snapshot", "manifest", "publish"))
@@ -812,23 +727,34 @@ def test_sync_rejects_migration_manifest_without_source_and_plan_integrity(
 def test_migration_references_survive_bounded_local_and_remote_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    history_limit = 2
+    monkeypatch.setattr(project_memory_history, "MAX_RETAINED_VERSIONS", history_limit)
+    # test-contract: seam exercise the remote publisher's real rollover with two versions
+    monkeypatch.setattr(project_publish, "_MAX_HISTORY", history_limit)
     first = tmp_path / "home"
     second = tmp_path / "second"
-    second.mkdir()
+    second.mkdir(mode=0o700)
     initialize_storage_home(second)
     registry, project_id, contents = _legacy_fixture(tmp_path)
     registry.migrate_memory(project_id, migrated_at="2026-10-09T00:00:00Z")
+    migration_version = registry._entry_memory_state(project_id).version
     transport = LocalTransport(second)
     _add(registry, project_id, "post-migration update 0")
     push_project_memory(first, transport, project_id=project_id)
 
     remote = ProjectRegistry(second / "projects")
-    for index in range(1, 130):
-        _add(registry, project_id, f"post-migration update {index}")
-        publish_remote_version(remote.root / project_id, registry.root / project_id)
+    local_project = registry.root / project_id
+    remote_project = remote.root / project_id
+    _add(registry, project_id, "post-migration update 1")
+    publish_remote_version(remote_project, local_project)
 
-    prepare_project_transfer(registry.root / project_id)
-    prepare_project_transfer(remote.root / project_id)
+    for project in (local_project, remote_project):
+        pointer = json.loads(
+            (project / "memory-current.json").read_text(encoding="utf-8")
+        )
+        assert len(pointer["history"]) == history_limit
+        assert migration_version not in pointer["history"]
+        prepare_project_transfer(project)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "ssh"
@@ -1097,16 +1023,8 @@ async def test_dormancy_public_entry_points_leave_format_one_unchanged(
             + "\n"
         )
 
-        async def invoke(prompt: str, budget) -> str:
-            expected = json.loads(
-                prompt.split("Current digest: ", 1)[1].splitlines()[0]
-            )
-            return json.dumps(
-                {
-                    "base_digest": expected,
-                    "changes": [],
-                }
-            )
+        async def invoke(_prompt: str, budget) -> str:
+            raise AssertionError("a format-1 project must make no model call")
 
         runner = AutoMemoryReconciler(
             registry=registry,
@@ -1452,6 +1370,37 @@ def test_new_explicit_resolution_supersedes_pending_choice_or_fails_clearly(
     assert _active_texts(remote, project_id) == {"remote post-publish choice"}
 
 
+def test_repeated_explicit_resolution_applies_to_changed_conflicts(
+    tmp_path: Path,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    local, remote, project_id, entry_id = _create_entry_conflict(first, second)
+    with pytest.raises(RemoteSyncError, match="after remote publish"):
+        resolve_project_memory(
+            first,
+            _FailingPublishTransport(second, after_publish=True),
+            project_id=project_id,
+            accept="local",
+        )
+    before = remote._entry_memory_state(project_id)
+    remote._compare_and_swap_entries(
+        project_id,
+        expected_digest=before.digest,
+        operations=(
+            UpdateOperation(entry_id, _source(4), text="remote post-publish choice"),
+        ),
+        reconciliation_key=None,
+    )
+
+    result = resolve_project_memory(
+        first, LocalTransport(second), project_id=project_id, accept="local"
+    )
+
+    assert result.conflicts == ()
+    assert _active_texts(local, project_id) == {"local edit"}
+    assert _active_texts(remote, project_id) == {"local edit"}
+
+
 def test_sync_failure_before_remote_publish_is_no_op(tmp_path: Path) -> None:
     first, second = tmp_path / "first", tmp_path / "second"
     local, project_id = _fixture(first, tmp_path / "workspace")
@@ -1584,23 +1533,30 @@ def test_interrupted_sync_leaves_no_orphan_artifacts(tmp_path: Path) -> None:
         assert blobs <= referenced
 
 
-def test_sync_state_size_bounded_over_add_sync_compact_cycles(tmp_path: Path) -> None:
+def test_sync_state_size_bounded_over_add_sync_compact_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(project_memory_history, "MAX_RETAINED_VERSIONS", 1)
     first, second = tmp_path / "first", tmp_path / "second"
     local, project_id = _fixture(first, tmp_path / "workspace")
-    push_project_memory(first, LocalTransport(second), project_id=project_id)
-    for seq in range(1, 41):
-        _add(local, project_id, f"temporary {seq}", seq)
-        push_project_memory(first, LocalTransport(second), project_id=project_id)
-        for registry in (local, ProjectRegistry(second / "projects")):
-            current = registry._entry_memory_state(project_id)
-            registry._replace_entry_state_for_test(
-                project_id,
-                dataclasses.replace(current.state, entries={}),
-                expected_digest=current.digest,
-            )
-        push_project_memory(first, LocalTransport(second), project_id=project_id)
-
+    transport = LocalTransport(second)
+    push_project_memory(first, transport, project_id=project_id)
+    entry_id = _add(local, project_id, "temporary entry")
+    push_project_memory(first, transport, project_id=project_id)
     state_path = next((first / "projects" / project_id / "sync").glob("*.json"))
+    assert entry_id in json.loads(state_path.read_text(encoding="utf-8"))["entries"]
+
+    for registry in (local, ProjectRegistry(second / "projects")):
+        current = registry._entry_memory_state(project_id)
+        registry._replace_entry_state_for_test(
+            project_id,
+            dataclasses.replace(current.state, entries={}),
+            expected_digest=current.digest,
+        )
+        versions = registry.root / project_id / "memory-versions" / "versions"
+        assert not (versions / f"{current.version}.json").exists()
+    push_project_memory(first, transport, project_id=project_id)
+
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["entries"] == {}
     assert state_path.stat().st_size < 4096

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from ...agent.tool_results import validated_tool_result
 from ...core.abort import AbortSignal
+from ...core.context_parts.code_audit import nested_call_index
 from ...core.tool_dispatch import ToolDispatchCoordinator, execute_owned_tool
 from ...protocol.types import (
     StreamEvent,
@@ -19,6 +20,7 @@ from ...protocol.types import (
     ToolSchema,
 )
 from ...tools.registry import ToolOrigin
+from ...tools.wait import DEFAULT_TIMEOUT_SECONDS
 from ..execution import NestedToolParent
 
 if TYPE_CHECKING:
@@ -28,29 +30,86 @@ if TYPE_CHECKING:
 
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
-    "recall_history", "run_background", "task_output",
+    "recall_history", "run_background", "task_output", "task_input", "task_kill",
+    "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
+    "resolve_attention", "todo", "skill", "inbox", "wait", "agent",
 })
+# request_attention stays top-level only: it has no approval and no dedupe, so a
+# script loop could file one user attention item per nested call.
+# Tools whose other actions stay top-level only; the script gets a catchable refusal.
+CODE_MODE_ALLOWED_ACTIONS: Final = MappingProxyType({"inbox": ("list", "sent")})
+# Children one script may start; the 200-call cap alone would allow 200 paid children.
+CODE_MODE_MAX_SPAWNS: Final = 10
+STALLED_CHILDREN_EXAMPLE: Final = (
+    " Example, children with no progress for 30 minutes: `let o = 0, r = []; do { const s = "
+    "(await tools.agent_status({offset: o})).structuredContent; "
+    "r.push(...s.children.filter(c => c.seconds_since_progress > 1800).map(c => c.handle)); "
+    "o = s.next_offset; } while (o); output(r);`"
+)
+
+
+WAIT_SIGNATURE: Final = (
+    " `wait({task_ids?, handles?, after?, timeout?})` (max 300 s) returns "
+    "`{events: [{kind, task_id|handle, seq}], cursor, timed_out, interrupted?}`; "
+    "`interrupted` or kind `not_running` also ends it. Pass `cursor` as `after` to wait again."
+)
+SPAWN_SIGNATURE: Final = (
+    f" `agent` needs `background: true` (max {CODE_MODE_MAX_SPAWNS} calls per script); "
+    "the handle is `structuredContent.child_instance_id`."
+)
 
 
 def authority_snapshot(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> Mapping[str, ToolDefinition]:
+    # Code-only tools are never in the top-level schemas; their authority is the registry's own policy.
+    names = [schema["name"] for schema in schemas] + sorted(
+        name for name in registry.registered_names
+        if (definition := registry.definition_reference(name)) is not None and definition.code_only
+    )
     return MappingProxyType({
         name: definition
-        for schema in schemas
-        if (definition := registry.definition_reference(name := schema["name"])) is not None
+        for name in names
+        if (definition := registry.definition_reference(name)) is not None
         and definition.origin is ToolOrigin.PACKAGED_BUILTIN
     })
 
 
-def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None:
+def exposed_names(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+) -> frozenset[str]:
+    # A headless run refuses every nested spawn, so the script is not told about `agent`.
+    exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
+    return exposed - {"agent"} if headless else exposed
+
+
+def describe_code(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+) -> list[ToolSchema]:
+    """Return the schemas with the `code` description built from what the script can call."""
     code = next((schema for schema in schemas if registry.is_code_mode_call(schema["name"])), None)
     if code is None:
-        return
-    exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
-    names = ", ".join(sorted(exposed)) or "none"
-    code["description"] = (
+        return list(schemas)
+    exposed = exposed_names(registry, schemas, headless=headless)
+    names = ", ".join(
+        f"{name} ({'/'.join(actions)} only)" if (actions := CODE_MODE_ALLOWED_ACTIONS.get(name)) else name
+        for name in sorted(exposed)
+    ) or "none"
+    description = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
+        "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
+        + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
+        + (WAIT_SIGNATURE if "wait" in exposed else "")
+        + (SPAWN_SIGNATURE if "agent" in exposed else "")
     )
+    return [{**schema, "description": description} if schema is code else schema for schema in schemas]
+
+
+def _clamp_wait(call: ToolCall, wall_left: float) -> ToolCall:
+    # A wait counts against the script's wall; it ends 5 s early so the script can still output.
+    timeout = call.arguments.get("timeout", DEFAULT_TIMEOUT_SECONDS)
+    if not isinstance(timeout, int | float) or isinstance(timeout, bool):
+        return call  # schema validation rejects it
+    return replace(call, arguments={**call.arguments, "timeout": max(0.0, min(timeout, wall_left - 5))})
 
 
 class LoopNestedToolExecutor:
@@ -63,14 +122,15 @@ class LoopNestedToolExecutor:
         self.publish = publish
         self.environment = environment
         registry = loop.tool_registry
-        self.authority = authority_snapshot(registry, loop._active_tool_schemas())
-        self.exposed_names = CODE_MODE_ALLOWED_NAMES.intersection(self.authority)
+        schemas = loop._active_tool_schemas()
+        self.authority = authority_snapshot(registry, schemas)
+        self.exposed_names = exposed_names(registry, schemas, headless=getattr(loop, "one_shot", False))
         self._seen: set[str] = set()
+        self._spawns = 0
         self._coordinator = coordinator
 
     async def __call__(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
-        call_id = f"{self.outer.id}:code:{parent.call_index}"
-        if parent.call_id != self.outer.id or call.id != call_id or not 1 <= parent.call_index <= 50:
+        if parent.call_id != self.outer.id or nested_call_index(call.id, self.outer.id) != parent.call_index:
             return ToolResult(call.id, "invalid nested call identity", True)
         if call.id in self._seen:
             return ToolResult(call.id, "duplicate_tool_call", True)
@@ -87,7 +147,25 @@ class LoopNestedToolExecutor:
             if (call.name not in CODE_MODE_ALLOWED_NAMES or definition is None
                     or self.authority.get(call.name) is not definition):
                 return ToolResult(call.id, refusal, True)
+            actions = CODE_MODE_ALLOWED_ACTIONS.get(call.name)
+            if actions is not None and call.arguments.get("action") not in actions:
+                return ToolResult(call.id, f"{refusal} for this action; allowed actions: {', '.join(actions)}", True)
+            if call.name == "agent" and (spawn_refusal := self._admit_spawn(call)) is not None:
+                return ToolResult(call.id, spawn_refusal, True)
+            if call.name == "wait" and parent.wall_left is not None:
+                call = _clamp_wait(call, parent.wall_left())
             return await self._run(call, parent)
+
+    def _admit_spawn(self, call: ToolCall) -> str | None:
+        # A script cannot hold the turn on a child, and a headless run would turn background into foreground.
+        if call.arguments.get("background") is not True:
+            return "inside code, agent requires background: true"
+        if getattr(self.loop, "one_shot", False):
+            return "inside code, agent is unavailable in a headless run: it cannot start background children"
+        self._spawns += 1
+        if self._spawns > CODE_MODE_MAX_SPAWNS:
+            return f"inside code, a script may make at most {CODE_MODE_MAX_SPAWNS} agent calls"
+        return None
 
     async def _run(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
         loop = self.loop
@@ -109,6 +187,10 @@ class LoopNestedToolExecutor:
                 "approval_end": StreamEventType.TOOL_APPROVAL_END,
                 "execution_start": StreamEventType.TOOL_EXECUTION_START,
             }.get(kind)
+            if event_type is StreamEventType.TOOL_APPROVAL_START and parent.approval_wait is not None:
+                parent.approval_wait(True)
+            if event_type is StreamEventType.TOOL_APPROVAL_END and parent.approval_wait is not None:
+                parent.approval_wait(False)
             if event_type is not None:
                 publish(StreamEvent(event_type, tool_call=call, data=payload or {}))
 
@@ -117,7 +199,9 @@ class LoopNestedToolExecutor:
                 await registry.abort_approval(call)
             if loop.store.approval_state_now(call.id) is not None:
                 return loop._finalize_tool_results([call], [result])[0]
+            result = registry.stamp_timing(call.id, result)
             registry.take_approval_origin(call.id)
+            registry.drop_timing(call.id)
             loop._run_tool_post_effects(call, result)
             return result
 
@@ -127,7 +211,7 @@ class LoopNestedToolExecutor:
                 loop, call, validated_tool_result, abort_signal=self.abort, _scope_signal=self.abort,
                 _host_environment=self.environment, _expected_definition=self.authority[call.name],
                 _stream_sink=publish, _lifecycle_sink=lifecycle, _lifecycle_payload_sink=lifecycle,
-                _retain_approval_origin=True, _pending_execution_owner=asyncio.current_task(),
+                _retain_approval_origin=True, _pending_execution_owner=asyncio.current_task(), _code_frame=True,
             )
         except asyncio.CancelledError:
             canceled = True

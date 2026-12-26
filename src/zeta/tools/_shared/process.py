@@ -18,16 +18,21 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
-from ...core.checkpoints import load_session_json
+from ...core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    read_policy_bounds,
+)
+from ...core.process.background_catalog import read_background_task_records
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
-    read_session_file,
     session_root,
     write_session_file,
 )
 from ...core.thread_call import run_owned_thread_call
-from ...storage_format import WriterLease
+from ...storage_format import StorageFeature, WriterLease, feature_enabled
 from .background_log_writer import _OrderedLogWriter
 from .background_output_archive import _BackgroundOutputArchive
 from .background_spawn import (
@@ -48,7 +53,6 @@ from .background_task_types import (
 )
 from .log_open import open_log_off_loop
 from .process_output import command_headline, output_tail, utf8_char_chunk, utf8_chunk
-from .tool_spawn import create_tool_subprocess_shell
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +103,8 @@ class BackgroundTaskRegistry:
         self._pending_recovery: dict[str, TaskExitInput] = {}
         # in memory only: task exits whose delivery has not settled yet
         self._exit_deliveries: set[str] = set()
+        # the one owner of exit-delivery persists; close joins these before releasing storage
+        self._exit_delivery_tasks: dict[str, asyncio.Task[None]] = {}
         self._exit_delivery_settled_sink: Callable[[], None] | None = None
         self._records: dict[str, _BackgroundRecord] = {}
         self._owners: dict[str, _BackgroundTaskOwner] = {}
@@ -194,11 +200,15 @@ class BackgroundTaskRegistry:
         """A task exit is still being delivered; ending the session now would cut it."""
         return bool(self._exit_deliveries)
 
+    def exit_delivery_pending_for(self, task_id: str) -> bool:
+        """This task's exit notification is still being committed."""
+        return task_id in self._exit_deliveries
+
     def _begin_exit_delivery(self, task_id: str) -> None:
         self._exit_deliveries.add(task_id)
 
     def _end_exit_delivery(self, task_id: str) -> None:
-        if task_id not in self._exit_deliveries:
+        if task_id not in self._exit_deliveries or task_id in self._exit_delivery_tasks:
             return
         self._exit_deliveries.discard(task_id)
         sink = self._exit_delivery_settled_sink
@@ -218,21 +228,9 @@ class BackgroundTaskRegistry:
         return tuple(self._pending_recovery.values())
 
     async def deliver_recovered_exit(self, item: TaskExitInput) -> None:
-        self._begin_exit_delivery(item.task_id)
-        try:
-            await self._notify_exit(
-                item.task_id,
-                item.command,
-                item.exit_code,
-                item.output_tail,
-                item.log_path,
-                item.note,
-                owner=item.owner,
-                phase=item.phase,
-                tui_presented=item.tui_presented,
-            )
-        finally:
-            self._end_exit_delivery(item.task_id)
+        """Deliver an exit recovered at restart; a delivered exit is not sent again."""
+        if item.task_id in self._pending_recovery:
+            await self._deliver_exit(item)
 
     def bind_session_dir(
         self,
@@ -309,11 +307,16 @@ class BackgroundTaskRegistry:
         notify_on_exit: bool = True,
         owner: str = "run_background",
         environment: Mapping[str, str] | None = None,
+        policy_bounds: tuple[PolicyRevision, ...] = (),
     ) -> tuple[str, int]:
         """Start a task, taking ownership of supplied cwd and log handles."""
         pending = asyncio.get_running_loop().create_future()
         try:
             self._require_open()
+            if policy_bounds and (self._storage_lease is None or not feature_enabled(
+                self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
+            )):
+                raise ValueError("deferred delivery tool policy requires an advanced storage epoch")
             self._pending_starts.add(pending)
             return await self._start(
                 command,
@@ -323,6 +326,7 @@ class BackgroundTaskRegistry:
                 notify_on_exit=notify_on_exit,
                 owner=owner,
                 environment=environment,
+                policy_bounds=policy_bounds,
             )
         except BackgroundSpawnCleanupError as exc:
             self._start_cleanup_error = exc
@@ -343,6 +347,7 @@ class BackgroundTaskRegistry:
         notify_on_exit: bool,
         owner: str,
         environment: Mapping[str, str] | None,
+        policy_bounds: tuple[PolicyRevision, ...],
     ) -> tuple[str, int]:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         effective_log_path = (
@@ -398,6 +403,7 @@ class BackgroundTaskRegistry:
                             output_tail=f"could not execute command: {exc}",
                             log_path=str(effective_log_path),
                             owner=owner,
+                            policy_bounds=policy_bounds,
                         )
                     )
                 raise ValueError(f"could not execute command: {exc}") from exc
@@ -416,6 +422,7 @@ class BackgroundTaskRegistry:
             remove_log_on_archive=log_path is None,
             notify_on_exit=notify_on_exit,
             owner=owner,
+            policy_bounds=policy_bounds,
         )
         try:
             await self._register_start(record, log_handle)
@@ -667,9 +674,7 @@ class BackgroundTaskRegistry:
 
     async def _terminate_owned(
         self,
-        processes: Sequence[asyncio.subprocess.Process],
-        *,
-        after_signal: Callable[[], None] | None = None,
+        processes: Sequence[ToolProcess],
     ) -> None:
         cancelled = False
 
@@ -688,7 +693,6 @@ class BackgroundTaskRegistry:
             processes,
             self.term_grace,
             finish=finish_step,
-            after_signal=after_signal,
         )
         if cancelled:
             raise asyncio.CancelledError
@@ -721,23 +725,13 @@ class BackgroundTaskRegistry:
                 )
             )
             processes = [owner.process for owner in owners if owner.process is not None]
-
-            output_drain: asyncio.Task[None] | None = None
-
-            async def finish_output_drain() -> None:
-                await asyncio.sleep(BACKGROUND_OUTPUT_DRAIN_TIMEOUT)
-                for owner in owners:
-                    owner.finish_close_output_drain()
-
-            def schedule_output_drain() -> None:
-                nonlocal output_drain
-                output_drain = asyncio.create_task(finish_output_drain())
-
+            await finish(self._terminate_owned(processes))
+            # Every leader is reaped now, so the drain deadline starts at exit, not at the signal.
             await finish(
-                self._terminate_owned(processes, after_signal=schedule_output_drain)
+                asyncio.gather(
+                    *(owner.drain_output(BACKGROUND_OUTPUT_DRAIN_TIMEOUT) for owner in owners)
+                )
             )
-            if output_drain is not None:
-                await finish(output_drain)
             await finish(
                 asyncio.gather(*(owner.wait_until_durable() for owner in owners))
             )
@@ -752,6 +746,17 @@ class BackgroundTaskRegistry:
             for record in notified_records:
                 record.notify_on_exit = True
                 await finish(self._notify_terminal_exit(record))
+        # A task that exited before close, or a recovered exit, can still be
+        # delivering; its receipt persist must finish before storage is released.
+        while exiting := [
+            task
+            for task in (
+                *(owner.lifecycle for owner in self._owners.values()),
+                *self._exit_delivery_tasks.values(),
+            )
+            if task is not None and not task.done()
+        ]:
+            await finish(asyncio.wait(exiting))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
         self._closing = False
@@ -923,45 +928,55 @@ class BackgroundTaskRegistry:
     async def _notify_terminal_exit(self, record: _BackgroundRecord) -> None:
         if not record.notify_on_exit:
             return
-        await self._notify_exit(
-            record.task_id,
-            record.command,
-            record.exit_code,
-            output_tail(record.output),
-            None if record.remove_log_on_archive else record.log_path,
-            record.note,
-            owner=record.owner,
-            phase=record.terminal_phase or "natural_exit",
-            tui_presented=record.tui_presented,
+        log_path = None if record.remove_log_on_archive else record.log_path
+        await self._deliver_exit(
+            TaskExitInput(
+                task_id=record.task_id,
+                command=command_headline(record.command),
+                exit_code=record.exit_code,
+                output_tail=output_tail(record.output),
+                log_path=str(log_path) if log_path is not None else None,
+                note=record.note,
+                owner=record.owner,
+                phase=record.terminal_phase or "natural_exit",
+                tui_presented=record.tui_presented,
+                policy_bounds=record.policy_bounds,
+            )
         )
 
-    async def _notify_exit(
-        self,
-        task_id: str,
-        command: str,
-        exit_code: int | None,
-        output_tail: str,
-        log_path: str | Path | None,
-        note: str | None = None,
-        *,
-        owner: str = "run_background",
-        phase: str = "natural_exit",
-        tui_presented: bool = False,
-    ) -> None:
+    async def _deliver_exit(self, item: TaskExitInput) -> None:
+        """Run every exit-delivery persist as an owned task that close joins.
+
+        A caller that is cancelled stops waiting, not the delivery. After close
+        nothing is persisted; the receipt stays pending for restart recovery.
+        """
         sink = self._notification_sink
-        if sink is None:
+        if sink is None or self._closed:
             return
-        item = TaskExitInput(
-            task_id=task_id,
-            command=command_headline(command),
-            exit_code=exit_code,
-            output_tail=output_tail,
-            log_path=str(log_path) if log_path is not None else None,
-            note=note,
-            owner=owner,
-            phase=phase,
-            tui_presented=tui_presented,
-        )
+        delivery = self._exit_delivery_tasks.get(item.task_id)
+        if delivery is None:
+            self._begin_exit_delivery(item.task_id)
+            # eager: the receipt starts in the same step as the terminal publish
+            delivery = asyncio.Task(
+                self._persist_exit(sink, item), loop=asyncio.get_running_loop(), eager_start=True
+            )
+            self._exit_delivery_tasks[item.task_id] = delivery
+            delivery.add_done_callback(
+                lambda done: self._exit_delivery_done(item.task_id, done)
+            )
+        # test-contract: durability a cancelled caller leaves the persist to its owner
+        await asyncio.shield(delivery)
+
+    def _exit_delivery_done(self, task_id: str, delivery: asyncio.Task[None]) -> None:
+        del self._exit_delivery_tasks[task_id]
+        self._end_exit_delivery(task_id)
+        if not delivery.cancelled() and (error := delivery.exception()) is not None:
+            logger.warning("background task %s exit delivery failed: %s", task_id, error)
+
+    async def _persist_exit(
+        self, sink: Callable[[TaskExitInput], Awaitable[object]], item: TaskExitInput
+    ) -> None:
+        task_id = item.task_id
         try:
             await sink(item)
         except ValueError as exc:
@@ -988,11 +1003,11 @@ class BackgroundTaskRegistry:
         if self._directory_fd is None:
             return
         try:
-            rows = read_background_task_records(self._directory_fd)
+            rows = [(row, read_policy_bounds(row)) for row in read_background_task_records(self._directory_fd)]
         except (OSError, ValueError):
             self._persistence_corrupt = True
             return
-        for row in rows:
+        for row, bounds in rows:
             task_id = row["task_id"]
             command = row["command"]
             pid = row["pid"]
@@ -1029,6 +1044,7 @@ class BackgroundTaskRegistry:
                 receipt_pending=legacy_pending and notify_on_exit and not delivered,
                 notify_on_exit=notify_on_exit,
                 tui_presented=tui_presented,
+                policy_bounds=bounds,
                 owner=owner_name if type(owner_name) is str else "run_background",
                 terminal_phase=(
                     phase
@@ -1056,6 +1072,7 @@ class BackgroundTaskRegistry:
                     owner=record.owner,
                     phase=record.terminal_phase or "natural_exit",
                     tui_presented=record.tui_presented,
+                    policy_bounds=record.policy_bounds,
                 )
 
     async def _commit_transition(
@@ -1102,6 +1119,8 @@ class BackgroundTaskRegistry:
             }
             if record.task_id == include_notify_task_id:
                 row["notify_on_exit"] = record.notify_on_exit
+            if record.policy_bounds:
+                row[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in record.policy_bounds]
             rows.append(row)
         return tuple(rows)
 
@@ -1121,23 +1140,6 @@ class BackgroundTaskRegistry:
             delete_ids=(),
             publish=write_session_file,
         )
-
-
-def read_background_task_records(directory_fd: int) -> list[dict[str, object]]:
-    """Read the task catalog without recovering tasks or opening output logs."""
-    try:
-        rows = load_session_json(read_session_file(directory_fd, "background_tasks.json"))
-    except FileNotFoundError:
-        return []
-    if type(rows) is not list:
-        raise ValueError("invalid background task catalog")
-    return [
-        row for row in rows
-        if type(row) is dict
-        and type(row.get("task_id")) is str
-        and type(row.get("command")) is str
-        and type(row.get("pid")) is int
-    ]
 
 
 def background_tasks_for_session(

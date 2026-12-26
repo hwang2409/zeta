@@ -6,7 +6,9 @@ import json
 import multiprocessing
 import os
 import queue
+import random
 import selectors
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import tarfile
 import threading
 import time
 import traceback
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -21,7 +24,8 @@ import pytest
 import zeta.transcript_search.index as index_module
 import zeta.transcript_search.refresh as refresh_module
 from tests.support.branch_reads import branch_entries
-from tests.support.processes import reap_process
+from tests.support.owned import await_or_fail
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, reap_process, wait_readable
 from zeta.cli.main import build_parser
 from zeta.cli.project import run as run_project
 from zeta.core.session import SessionManager
@@ -79,6 +83,32 @@ def _write_rows(source: TranscriptSource, rows: list[dict]) -> None:
     source.conversation_path.write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
+
+
+def _linked_source(
+    registry: ProjectRegistry, project_id: str, root: Path, session_id: str, text: str
+) -> TranscriptSource:
+    source = _source(
+        root / "sessions",
+        session_id,
+        [_row(1, "user", text), _row(2, "assistant", "answer", state="completed")],
+    )
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": project_id}), encoding="utf-8"
+    )
+    registry.record_session(
+        project_id, session_id=session_id, transcript_path=str(source.session_dir)
+    )
+    return source
+
+
+def _age_sanitizer(index: TranscriptIndex) -> None:
+    with closing(sqlite3.connect(index.path)) as connection:
+        connection.execute(
+            "UPDATE metadata SET value = ? WHERE key = 'sanitizer_version'",
+            (str(SANITIZER_VERSION - 1),),
+        )
+        connection.commit()
 
 
 def _construct_index_process(child_index: int, project_dir: str, start, results) -> None:
@@ -394,7 +424,54 @@ def test_deletion_and_reassignment(tmp_path: Path) -> None:
     assert new.search("moving canary")
 
 
-def test_v4_and_v5_processes_search_the_same_home(
+def test_reindexed_tail_unit_leaves_no_ghost_hit_after_deletion(tmp_path: Path) -> None:
+    report = {
+        "seq": 2,
+        "id": "r-2",
+        "parent_id": "r-1",
+        "lane": "main",
+        "type": "notification",
+        "data": {"kind": "agent_completion", "text": "ghostword report"},
+    }
+    rows = [_row(1, "user", "question"), report]
+    first = _source(tmp_path / "sessions", "first", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(first)
+    # The open turn's tail re-renders the child report unit on the next append.
+    _write_rows(first, [*rows, _row(3, "assistant", "answer", state="completed")])
+    index.append(first)
+    index.delete_session(first.session_id)
+    index.append(
+        _source(
+            tmp_path / "sessions",
+            "second",
+            [
+                _row(1, "user", "unrelated"),
+                _row(2, "assistant", "other text", state="completed"),
+                _row(3, "user", "more"),
+                _row(4, "assistant", "words", state="completed"),
+            ],
+        )
+    )
+    assert index.search("ghostword") == ()
+
+
+def test_index_under_project_path_with_uri_characters(tmp_path: Path) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "uri path canary"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "a#b?c%41d" / "project", PROJECT_A)
+    assert index.status().ready
+    index.append(source)
+    assert index.search("uri path canary")
+
+
+def test_v4_and_current_processes_search_the_same_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source(
@@ -439,55 +516,53 @@ print('v4-found', flush=True)
     )
     try:
         assert process.stdout is not None
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            assert selector.select(10), "v4 process did not build its index"
+        wait_readable(process.stdout, what="v4 process index build")
         assert process.stdout.readline().strip() == "transcript-index.sqlite3"
 
-        v5 = TranscriptIndex(tmp_path / "project", PROJECT_A)
-        v5.append(source)
-        assert v5.search("mixed version canary")
+        current = TranscriptIndex(tmp_path / "project", PROJECT_A)
+        current.append(source)
+        assert current.search("mixed version canary")
 
         lock_held = threading.Event()
         release_append = threading.Event()
         append_errors: list[BaseException] = []
-        original_commit = v5._commit_prepared_locked
+        original_commit = current._commit_prepared_locked
 
         def hold_commit(prepared):
             lock_held.set()
-            assert release_append.wait(10), "test did not release v5 append"
+            assert release_append.wait(10), "test did not release current append"
             return original_commit(prepared)
 
         def append_with_held_lock() -> None:
             try:
-                v5.append(source)
+                current.append(source)
             except BaseException as exc:  # noqa: BLE001 - assert thread failure
                 append_errors.append(exc)
 
         # test-contract: seam hold append after it acquires the production lock
-        monkeypatch.setattr(v5, "_commit_prepared_locked", hold_commit)
+        monkeypatch.setattr(current, "_commit_prepared_locked", hold_commit)
         append_thread = threading.Thread(target=append_with_held_lock)
         append_thread.start()
         try:
-            assert lock_held.wait(10), "v5 append did not acquire its lock"
+            assert lock_held.wait(10), "current append did not acquire its lock"
             assert process.stdin is not None
             process.stdin.write("search\n")
             process.stdin.flush()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                assert selector.select(10), "v4 search blocked on the v5 append lock"
+                assert selector.select(10), "v4 search blocked on the current append lock"
             result = process.stdout.readline().strip()
         finally:
             release_append.set()
             append_thread.join(timeout=10)
-        assert not append_thread.is_alive(), "v5 append did not finish"
+        assert not append_thread.is_alive(), "current append did not finish"
         assert not append_errors
         returncode = process.wait(timeout=10)
         assert process.stderr is not None
         error = process.stderr.read()
         assert result == "v4-found", error
         assert returncode == 0, error
-        assert v5.path.name == "transcript-index-v5.sqlite3"
+        assert current.path.name == "transcript-index-v6.sqlite3"
     finally:
         if process.poll() is None:
             process.kill()
@@ -591,10 +666,29 @@ def test_relaxed_search_uses_distinctive_partial_terms(tmp_path: Path) -> None:
     assert hits[0].match == "partial"
 
 
+def test_punctuation_only_query_terms_do_not_block_all_term_match(
+    tmp_path: Path,
+) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "run git commit -- amend now"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    assert [hit.match for hit in index.search("git -- amend")] == ["all"]
+
+
 def test_missing_receipts_verify_bounded_prefix_then_read_only_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rows = [_row(1, "user", "prefix canary")]
+    rows = [
+        _row(1, "user", "prefix canary"),
+        _row(2, "assistant", "prefix answer", state="completed"),
+    ]
     source = _source(tmp_path / "sessions", "one", rows)
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
@@ -609,8 +703,9 @@ def test_missing_receipts_verify_bounded_prefix_then_read_only_tail(
     # test-contract: seam count bounded transcript reads through the index
     monkeypatch.setattr(index_module, "_read_transcript", observe)
     with source.conversation_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_row(3, "user", "tail question")) + "\n")
         handle.write(
-            json.dumps(_row(2, "assistant", "tail canary", state="completed"))
+            json.dumps(_row(4, "assistant", "tail canary", state="completed"))
             + "\n"
         )
     index.append(source)
@@ -719,38 +814,188 @@ def test_unverified_append_rereads_and_matches_rebuild(
         assert _result_ids(index, query) == _result_ids(rebuilt, query)
 
 
-def test_incomplete_turn_uses_only_bounded_active_tail(tmp_path: Path) -> None:
-    source = _source(
-        tmp_path / "sessions", "one", [_row(1, "user", "pending question")]
+def _tool_step(seq: int, text: str) -> list[dict]:
+    call = _row(seq, "assistant", text, state="completed")
+    call["data"]["message"]["content"].append(
+        {"type": "tool_use", "tool_call": {"id": f"c{seq}", "name": "bash", "arguments": {}}}
     )
+    result = _row(seq + 1, "tool_result", "")
+    result["data"]["message"]["content"] = []
+    result["data"]["message"]["tool_result"] = {
+        "tool_call_id": f"c{seq}",
+        "content": "ok",
+        "is_error": False,
+    }
+    return [call, result]
+
+
+def test_long_open_tool_turn_keeps_cursor_small_and_rereads_only_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filler = "padding " * 512
+    rows: list[dict] = []
+    for turn in range(40):
+        rows += [
+            _row(len(rows) + 1, "user", f"question {turn} {filler}"),
+            _row(len(rows) + 2, "assistant", f"answer {turn}", state="completed"),
+        ]
+    prefix_rows = len(rows)
+    rows.append(_row(len(rows) + 1, "user", "openturnq"))
+    for _ in range(300):
+        rows += _tool_step(len(rows) + 1, f"working {filler}")
+    source = _source(tmp_path / "sessions", "one", rows)
+    prefix_bytes = sum(len(json.dumps(row)) + 1 for row in rows[:prefix_rows])
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
+    reads: list[object] = []
+    original_read = index_module._read_transcript
 
-    with sqlite3.connect(index.path) as connection:
-        tail = json.loads(
-            connection.execute(
-                "SELECT active_tail_json FROM session_cursors WHERE session_id = ?",
+    def observe(path: Path, cursor, receipts=None, *, session_id):
+        result = original_read(path, cursor, receipts, session_id=session_id)
+        reads.append(result)
+        return result
+
+    # test-contract: seam count bounded transcript reads through the index
+    monkeypatch.setattr(index_module, "_read_transcript", observe)
+    for final in (False, True):
+        with source.conversation_path.open("a", encoding="utf-8") as handle:
+            extra = (
+                [_row(len(rows) + 1, "assistant", "openturna", state="completed")]
+                if final
+                else _tool_step(len(rows) + 1, "one more step")
+            )
+            rows += extra
+            handle.write("".join(json.dumps(row) + "\n" for row in extra))
+        index.append(source)
+        with sqlite3.connect(index.path) as connection:
+            cursor_row = connection.execute(
+                "SELECT * FROM session_cursors WHERE session_id = ?",
                 (source.session_id,),
-            ).fetchone()[0]
-        )
-    assert [row["seq"] for row in tail] == [1]
-    assert index.status().unit_count == 0
+            ).fetchone()
+        assert sum(len(str(value)) for value in cursor_row) < 512
+        read = reads[-1]
+        assert read.full is False
+        assert read.bytes_read <= source.conversation_path.stat().st_size - prefix_bytes
 
-    with source.conversation_path.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(_row(2, "assistant", "completed answer", state="completed"))
-            + "\n"
-        )
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    for query in ("openturnq", "openturna", "question 39"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+    assert _result_ids(index, "openturna")
+
+
+def test_refresh_while_tools_run_still_indexes_the_final_answer(
+    tmp_path: Path,
+) -> None:
+    tool_call = _row(2, "assistant", "let me check", state="completed")
+    tool_call["data"]["message"]["content"].append(
+        {"type": "tool_use", "tool_call": {"id": "c1", "name": "bash", "arguments": {}}}
+    )
+    tool_result = _row(3, "tool_result", "")
+    tool_result["data"]["message"]["content"] = []
+    tool_result["data"]["message"]["tool_result"] = {
+        "tool_call_id": "c1",
+        "content": "listing",
+        "is_error": False,
+    }
+    rows = [_row(1, "user", "question"), tool_call]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
+    _write_rows(
+        source,
+        [*rows, tool_result, _row(4, "assistant", "zebrafinal answer", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    assert _result_ids(index, "zebrafinal") == _result_ids(rebuilt, "zebrafinal")
+    assert _result_ids(index, "zebrafinal")
 
-    with sqlite3.connect(index.path) as connection:
-        tail_json = connection.execute(
-            "SELECT active_tail_json FROM session_cursors WHERE session_id = ?",
-            (source.session_id,),
-        ).fetchone()[0]
-    assert tail_json == "[]"
-    assert index.search("pending question")
-    assert index.search("completed answer")
+
+def test_rewind_after_linear_row_in_one_batch_drops_the_dead_branch(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(1, "user", "alphaq"),
+        _row(2, "assistant", "alphaa", state="completed"),
+        _row(3, "user", "bravoq"),
+        _row(4, "assistant", "bravoa", state="completed"),
+    ]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    rewind = _row(6, "user", "charlieq")
+    rewind["parent_id"] = "r-2"
+    _write_rows(
+        source,
+        [*rows, _row(5, "user", "deltaq"), rewind, _row(7, "assistant", "charliea", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    for query in ("bravoa", "charliea", "deltaq"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+
+
+def _session_rows(seed: int) -> list[dict]:
+    """Seeded orchestrator-like rows: steers, child reports, nudge-started turns."""
+
+    rng = random.Random(seed)
+    rows: list[dict] = []
+
+    def add(row: dict) -> None:
+        row.update(seq=len(rows) + 1, id=f"r-{len(rows) + 1}", parent_id=f"r-{len(rows)}")
+        rows.append(row)
+
+    for turn in range(12):
+        if turn and rng.random() < 0.6:
+            for _ in range(rng.randrange(2)):
+                add(
+                    {
+                        "lane": "main",
+                        "type": "notification",
+                        "data": {"kind": "agent_completion", "text": f"report{seed}x{turn}"},
+                    }
+                )
+            nudge = _row(0, "system", f"[zeta] background update {turn}")
+            nudge["data"]["message"]["metadata"] = {"zeta.origin": "harness_nudge"}
+            add(nudge)
+        else:
+            add(_row(0, "user", f"question{seed}x{turn}"))
+        for step in range(rng.randrange(4)):
+            if rng.random() < 0.3:
+                add(_row(0, "user", f"steer{seed}x{turn}x{step}"))
+            for row in _tool_step(0, f"work{seed}x{turn}x{step}"):
+                add(row)
+        add(_row(0, "assistant", f"answer{seed}x{turn}", state="completed"))
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_incremental_units_equal_a_fresh_index_with_nudge_started_turns(
+    tmp_path: Path, seed: int
+) -> None:
+    rows = _session_rows(seed)
+    rng = random.Random(seed)
+    source = _source(tmp_path / "sessions", "one", rows[:1])
+    index = TranscriptIndex(tmp_path / "incremental", PROJECT_A)
+    end = 1
+    while end < len(rows):
+        index.append(source)
+        end = min(len(rows), end + rng.randrange(1, 6))
+        _write_rows(source, rows[:end])
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+
+    def units(target: TranscriptIndex) -> list[tuple]:
+        with closing(sqlite3.connect(target.path)) as connection:
+            return connection.execute(
+                "SELECT unit_id, seq_start, seq_end, text FROM units ORDER BY unit_id"
+            ).fetchall()
+
+    assert units(index) == units(rebuilt)
 
 
 def test_equal_length_same_inode_rewrite_forces_full_reread(tmp_path: Path) -> None:
@@ -893,7 +1138,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
     )
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -904,7 +1149,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
             assert release.wait(10), "test did not release version backfill"
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     errors: list[BaseException] = []
 
     def backfill() -> None:
@@ -921,8 +1166,8 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
         building = index_module.open_project_index(registry, project.project_id)
         status = building.status()
         assert not status.ready
-        assert status.detail == "index building"
-        with pytest.raises(TranscriptIndexUnavailable, match="index building"):
+        assert status.detail == "index rebuilding"
+        with pytest.raises(TranscriptIndexUnavailable, match="index rebuilding"):
             building.search("historical")
 
         active = _source(
@@ -1004,26 +1249,263 @@ def test_concurrent_processes_backfill_the_version_once(tmp_path: Path) -> None:
     assert all(index.search(f"backfill canary {number}") for number in range(4))
 
 
-def test_stale_building_marker_from_crashed_backfill_is_recovered(
+def test_unusable_rebuild_staging_is_discarded_and_rebuilt(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    source = _linked_source(registry, project.project_id, tmp_path, "one", "staging canary")
+    index = index_module.open_project_index(registry, project.project_id)
+    assert index.search("staging canary")
+    # a crash or disk fault left a staging file sqlite cannot use.
+    index.staging_path.write_bytes(b"not a database")
+    assert index.status().detail == index_module.REBUILDING
+
+    with pytest.raises(index_module.TranscriptIndexError, match="rebuild"):
+        index_module.open_project_index(registry, project.project_id)
+    healed = index_module.open_project_index(registry, project.project_id)
+
+    assert not healed.rebuilding()
+    assert healed.search("staging canary")
+    assert source.session_id in healed.status().cursors
+
+
+def _set_sanitizer(path: Path, version: int) -> None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(
+            "UPDATE metadata SET value = ? WHERE key = 'sanitizer_version'",
+            (str(version),),
+        )
+        connection.commit()
+
+
+def _unit_rows(path: Path, session_id: str) -> int:
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute(
+            "SELECT count(*) FROM units WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+
+
+def test_retention_removal_during_first_rebuild_never_publishes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    sources = {
+        number: _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+        )
+        for number in range(3)
+    }
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    index = index_module.open_project_index(registry, project.project_id)
+    # the first index of a project stages with no published file yet.
+    assert index.rebuilding() and not index.path.exists()
+    with closing(sqlite3.connect(index.staging_path)) as connection:
+        (staged,) = connection.execute("SELECT session_id FROM rebuild_done").fetchone()
+    removed = sources[int(staged[1:])]
+    assert _unit_rows(index.staging_path, staged) == 1
+
+    shutil.rmtree(removed.session_dir)
+    index_module.remove_indexed_sessions(
+        registry.root, (project.project_id,), (staged,), charge=lambda: None
+    )
+    registry.remove_session_links((project.project_id,), (staged,), charge=lambda: None)
+    for _ in range(10):
+        if not index_module.open_project_index(registry, project.project_id).rebuilding():
+            break
+
+    assert not index.rebuilding()
+    assert _unit_rows(index.path, staged) == 0
+    assert index.search(f"canary{staged[1:]}") == ()
+    assert len(index.status().cursors) == 2
+
+
+@pytest.mark.asyncio
+async def test_older_zeta_leaves_a_newer_index_alone_while_appends_succeed(
     tmp_path: Path,
 ) -> None:
-    source = _source(
-        tmp_path / "sessions",
-        "one",
-        [
-            _row(1, "user", "stale marker canary"),
-            _row(2, "assistant", "answer", state="completed"),
-        ],
+    registry = ProjectRegistry(tmp_path / "projects")
+
+    def newer_project():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        _linked_source(registry, project.project_id, tmp_path, "old", "old canary")
+        index = index_module.open_project_index(registry, project.project_id)
+        assert index.status().generation == 1
+        # a newer zeta release rebuilt this index with stricter rules.
+        _set_sanitizer(index.path, SANITIZER_VERSION + 1)
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, index, fresh
+
+    project, index, fresh = await asyncio.to_thread(newer_project)
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
     )
-    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
-    index.append(source)
-    assert index.search("stale marker canary")
-    # a backfill killed mid-run leaves the marker behind with no live write lock.
-    index.building_path.touch()
-    assert index.status().ready
-    assert index.status().detail != "index building"
-    assert index.search("stale marker canary")
-    assert not index.building_path.exists()
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    assert not index.rebuilding()
+    status = index.status()
+    assert status.generation == 1
+    assert status.sanitizer_version == SANITIZER_VERSION + 1
+    assert not status.ready
+    # older rules never write into it; the mark waits for the newer zeta.
+    assert _unit_rows(index.path, "fresh") == 0
+    assert "fresh" in index._read_dirty()
+    with pytest.raises(TranscriptIndexUnavailable, match="newer zeta"):
+        index.search("old canary")
+    assert status.detail == index_module.NEWER_INDEX
+
+
+@pytest.mark.asyncio
+async def test_older_zeta_leaves_a_newer_staging_alone_while_appends_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+
+    def newer_staging():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        for number in range(3):
+            _linked_source(
+                registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+            )
+        index = index_module.open_project_index(registry, project.project_id)
+        assert index.rebuilding()
+        # a newer zeta release started this rebuild with stricter rules.
+        _set_sanitizer(index.staging_path, SANITIZER_VERSION + 1)
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, index, fresh
+
+    project, index, fresh = await asyncio.to_thread(newer_staging)
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
+    )
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    assert not index_module.advance_rebuild(registry, project.project_id)
+    # older rules never write into it, and never discard the newer work.
+    assert index.rebuilding() and not index.path.exists()
+    with closing(sqlite3.connect(index.staging_path)) as connection:
+        assert connection.execute("SELECT count(*) FROM rebuild_done").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM units").fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT value FROM metadata WHERE key = 'sanitizer_version'"
+        ).fetchone()[0] == str(SANITIZER_VERSION + 1)
+    # the mark waits for the newer zeta.
+    assert "fresh" in index._read_dirty()
+
+
+def test_finished_staging_publishes_after_a_crash_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    _linked_source(registry, project.project_id, tmp_path, "one", "crash canary")
+    index = TranscriptIndex._reference(registry.root / project.project_id, project.project_id)
+    original_replace = os.replace
+
+    def crash_before_publish(source, target):
+        if Path(target) == index.path and Path(source) == index.staging_path:
+            raise OSError("simulated crash before publish")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(index_module.os, "replace", crash_before_publish)
+    with pytest.raises(index_module.TranscriptIndexError, match="simulated crash"):
+        index_module.open_project_index(registry, project.project_id)
+    monkeypatch.setattr(index_module.os, "replace", original_replace)
+    assert index.rebuilding()
+
+    published = index_module.open_project_index(registry, project.project_id)
+
+    assert not published.rebuilding()
+    assert published.search("crash canary")
+
+
+def test_rebuild_stops_when_the_registry_cannot_list_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.project_errors import ProjectRegistryError
+
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    for number in range(3):
+        _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+        )
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    index = index_module.open_project_index(registry, project.project_id)
+    assert index.rebuilding()
+
+    def unreadable(*args, **kwargs):
+        raise ProjectRegistryError("registry unreadable")
+
+    monkeypatch.setattr(registry, "list_session_links", unreadable)
+
+    # the drain loop would retry every pause forever on a True answer.
+    assert refresh_module._continue_rebuild(registry, project.project_id) is False
+    assert index.rebuilding()
+
+
+def test_open_removes_a_marker_left_by_a_pre_staging_zeta(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    _linked_source(registry, project.project_id, tmp_path, "one", "marker canary")
+    index = index_module.open_project_index(registry, project.project_id)
+    marker = index.path.with_name(f".{index.path.name}.building")
+    marker.touch()
+
+    index_module.open_project_index(registry, project.project_id)
+
+    assert not marker.exists()
+    assert index.search("marker canary")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_batch_settles_its_waiters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = await asyncio.to_thread(
+        registry.create_project, "demo", "demo", str(tmp_path)
+    )
+    source = await asyncio.to_thread(
+        _linked_source, registry, project.project_id, tmp_path, "one", "cancel canary"
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(10), "test did not release the refresh"
+        return False
+
+    # test-contract: seam hold the refresh worker so the batch is cancelled at its await
+    monkeypatch.setattr(refresh_module, "_refresh_sources", blocked)
+    caller = asyncio.create_task(
+        refresh_transcript_index(
+            registry, project.project_id, source.session_id, source.session_dir
+        )
+    )
+    try:
+        assert await await_or_fail(
+            asyncio.to_thread(entered.wait, 10), what="refresh batch start"
+        )
+        state = refresh_module._REFRESH_STATES[asyncio.get_running_loop()][
+            (registry.writer_root, project.project_id)
+        ]
+        state.task.cancel()
+        await await_or_fail(caller, what="cancelled refresh waiter")
+    finally:
+        release.set()
+        caller.cancel()
 
 
 def test_duplicate_append_never_regresses_cursor(tmp_path: Path) -> None:
@@ -1059,7 +1541,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -1070,7 +1552,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
             assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     rebuild = threading.Thread(target=index.rebuild, args=((source,),))
     rebuild.start()
     assert entered.wait(5)
@@ -1108,14 +1590,14 @@ def test_inflight_refresh_cannot_repopulate_unbound_project(
     index = TranscriptIndex(tmp_path / "projects" / PROJECT_A, PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
 
     def controlled(*args):
         entered.set()
         assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     refresh = threading.Thread(target=index.append, args=(bound,))
     refresh.start()
     assert entered.wait(5)
@@ -1155,7 +1637,7 @@ def test_search_progresses_while_append_projects_source(
     projection_entered = threading.Event()
     release_projection = threading.Event()
     search_done = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     hits = ()
 
     def controlled(*args):
@@ -1169,7 +1651,7 @@ def test_search_progresses_while_append_projects_source(
         hits = search_index.search("old searchable canary")
         search_done.set()
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     append = threading.Thread(target=index.append, args=(source,))
     search_thread = threading.Thread(target=search)
     try:
@@ -1197,7 +1679,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
     winner = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = [threading.Event() for _ in range(3)]
     releases = [threading.Event() for _ in range(3)]
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     stale_thread_id: int | None = None
     attempts = 0
     error: BaseException | None = None
@@ -1220,7 +1702,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
         except index_module.TranscriptIndexError as exc:
             error = exc
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     thread = threading.Thread(target=append_stale)
     try:
         thread.start()
@@ -1332,6 +1814,138 @@ def test_legacy_generation_zero_empty_file_backfills_bound_source_once(
     assert second.status().generation == 1
 
 
+@pytest.mark.asyncio
+async def test_stale_sanitizer_index_rebuilds_itself_off_loop_while_appends_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+
+    def stale_project():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        for number in range(3):
+            _linked_source(
+                registry, project.project_id, tmp_path, f"old-{number}", f"old canary {number}"
+            )
+        _age_sanitizer(index_module.open_project_index(registry, project.project_id))
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, fresh
+
+    # registry writes take file locks, which refuse the event-loop thread.
+    project, fresh = await asyncio.to_thread(stale_project)
+    event_loop_thread = threading.get_ident()
+    slice_threads: list[int] = []
+    published = threading.Event()
+    original_slice = TranscriptIndex.rebuild_slice
+
+    def observed_slice(self, sources):
+        slice_threads.append(threading.get_ident())
+        remaining = original_slice(self, sources)
+        if not remaining:
+            published.set()
+        return remaining
+
+    # test-contract: seam observe each rebuild slice and its thread
+    monkeypatch.setattr(TranscriptIndex, "rebuild_slice", observed_slice)
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    monkeypatch.setattr(refresh_module, "REBUILD_PAUSE_SECONDS", 0)
+
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
+    )
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    index = TranscriptIndex._reference(
+        registry.root / project.project_id, project.project_id
+    )
+    with pytest.raises(TranscriptIndexUnavailable, match="index rebuilding"):
+        index.search("fresh canary")
+    assert await await_or_fail(
+        asyncio.to_thread(published.wait, 10), what="background index rebuild"
+    )
+    assert len(slice_threads) >= 4
+    assert event_loop_thread not in slice_threads
+    for number in range(3):
+        assert index.search(f"old canary {number}")
+    assert index.search("fresh canary")
+    assert index.status().sanitizer_version == SANITIZER_VERSION
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_writing_and_indexing_when_index_goes_stale(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    registry = ProjectRegistry(tmp_path / "projects")
+    store = ConversationStore(tmp_path / "sessions", session_id="live")
+    store.enable_persisted_append_tracking()
+    try:
+
+        def link_session():
+            project = registry.create_project("demo", "demo", str(tmp_path))
+            (store.session_dir / "meta.json").write_text(
+                json.dumps({"project_id": project.project_id}), encoding="utf-8"
+            )
+            registry.record_session(
+                project.project_id,
+                session_id=store.session_id,
+                transcript_path=str(store.session_dir),
+            )
+            return project
+
+        # registry writes take file locks, which refuse the event-loop thread.
+        project = await asyncio.to_thread(link_session)
+
+        async def turn(question: str) -> None:
+            await store.append_message_async(
+                Message(MessageRole.USER, [TextContent(question)], metadata={"zeta.origin": "user"})
+            )
+            await store.append_message_async(
+                Message(
+                    MessageRole.ASSISTANT,
+                    [TextContent("answer")],
+                    metadata={"response_state": "completed"},
+                )
+            )
+            await refresh_transcript_index(
+                registry,
+                project.project_id,
+                store.session_id,
+                store.session_dir,
+                store.take_persisted_appends(),
+            )
+
+        await turn("before stale canary")
+        index = TranscriptIndex._reference(
+            registry.root / project.project_id, project.project_id
+        )
+        assert index.search("before stale canary")
+        # the next release bumps the sanitizer while this session runs.
+        _age_sanitizer(index)
+
+        await turn("after stale canary")
+
+        assert any(
+            entry.data["message"]["content"][0]["text"] == "after stale canary"
+            for entry in branch_entries(store)
+            if entry.type == "message"
+        )
+        assert (
+            transcript_index_refresh_failure(registry, project.project_id, store.session_id)
+            is None
+        )
+        assert index.search("before stale canary")
+        assert index.search("after stale canary")
+    finally:
+        store.close()
+
+
 def test_version_mismatch_refuses_old_rows_and_rebuild_restores(tmp_path: Path) -> None:
     source = _source(
         tmp_path / "sessions",
@@ -1404,6 +2018,65 @@ def test_rebuild_publishes_over_existing_wal_sidecars(tmp_path: Path) -> None:
         reader.close()
 
 
+@pytest.mark.parametrize("fault", ["sqlite-error", "process-exit"])
+def test_rebuild_commit_failure_keeps_published_generation(tmp_path: Path, fault: str) -> None:
+    answer = _row(2, "assistant", "answer", state="completed")
+    old = _source(tmp_path, "old", [_row(1, "user", "original canary"), answer])
+    new = _source(tmp_path, "new", [_row(1, "user", "replacement canary"), answer])
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    before = index.rebuild((old,))
+    script = """
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from zeta.transcript_search.index import TranscriptIndex, TranscriptIndexError, TranscriptSource
+
+project_dir, source_dir = map(Path, sys.argv[1:3])
+fault = sys.argv[3]
+index = TranscriptIndex(project_dir, sys.argv[4])
+replace_units = TranscriptIndex._replace_units
+
+def abort_commit(action, operation, *_):
+    if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+        if fault == "process-exit":
+            os._exit(23)
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+def stage_units(connection, *args):
+    replace_units(connection, *args)
+    connection.set_authorizer(abort_commit)
+
+TranscriptIndex._replace_units = staticmethod(stage_units)
+try:
+    index.rebuild((TranscriptSource("new", source_dir),))
+except TranscriptIndexError as error:
+    assert fault == "sqlite-error" and "not authorized" in str(error), error
+else:
+    raise AssertionError("rebuild unexpectedly published")
+"""
+    result = subprocess.run(
+        [
+            sys.executable, "-c", script, str(index.project_dir), str(new.session_dir),
+            fault, PROJECT_A,
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=SPAWN_DEADLINE_SECONDS,
+    )
+    assert result.returncode == (23 if fault == "process-exit" else 0), result.stderr
+    assert index.status() == before
+    assert index.search("original")
+    assert not index.search("replacement")
+    if fault == "sqlite-error":
+        assert not list(index.project_dir.glob(".transcript-index.*.sqlite3*"))
+    assert index.rebuild((new,)).generation == before.generation + 1
+    assert index.search("replacement")
+
+
 def test_index_uses_wal(tmp_path: Path) -> None:
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     with sqlite3.connect(index.path) as connection:
@@ -1442,6 +2115,28 @@ def test_operator_cli_rebuild_status_and_search(
     output = capsys.readouterr().out
     assert "operator canary" in output
     assert '"generation": 1' in output
+
+
+def test_operator_cli_search_finishes_a_pending_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    registry = ProjectRegistry(home / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    for number in range(3):
+        _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"cli canary {number}"
+        )
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+
+    # no session runs, so the CLI itself drives every slice.
+    arguments = ["project", "index", "demo", "search", "cli", "canary", "2"]
+    assert run_project(build_parser().parse_args(arguments)) == 0
+
+    captured = capsys.readouterr()
+    assert "cli canary 2" in captured.out
+    assert "rebuilding transcript index" in captured.err
 
 
 def test_first_v5_search_backfills_linked_sessions_from_v4_index(
@@ -1568,6 +2263,91 @@ async def test_refreshes_coalesce_per_project(
     assert batches == [(source.session_id,)]
 
 
+def _project_sources(tmp_path: Path, *names: str) -> list[TranscriptSource]:
+    sources = []
+    for name in names:
+        source = _source(
+            tmp_path / "sessions",
+            name,
+            [_row(1, "user", f"{name} question"), _row(2, "assistant", "answer", state="completed")],
+        )
+        (source.session_dir / "meta.json").write_text(
+            json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+        )
+        sources.append(source)
+    return sources
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_stays_reported_after_another_session_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    first, second = _project_sources(tmp_path, "one", "two")
+    original = refresh_module._refresh_sources
+
+    def fail_first(root: Path, project_id: str, sources) -> None:
+        if [item.session_id for item in sources] == [first.session_id]:
+            raise sqlite3.OperationalError("disk full")
+        original(root, project_id, sources)
+
+    # test-contract: seam inject the refresh worker boundary
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_first)
+    with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
+        await refresh_transcript_index(registry, PROJECT_A, first.session_id, first.session_dir)
+    await refresh_transcript_index(registry, PROJECT_A, second.session_id, second.session_dir)
+
+    failure = transcript_index_refresh_failure(registry, PROJECT_A, first.session_id)
+    assert failure is not None and failure.startswith("disk full"), (
+        "a later refresh of another session hid the first session's failure"
+    )
+    assert transcript_index_refresh_failure(registry, PROJECT_A, second.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_queued_behind_a_failed_batch_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    first, second = _project_sources(tmp_path, "one", "two")
+    original = refresh_module._refresh_sources
+    started = threading.Event()
+    release = threading.Event()
+    batches: list[tuple[str, ...]] = []
+
+    def fail_first_after_release(root: Path, project_id: str, sources) -> None:
+        batch = tuple(item.session_id for item in sources)
+        batches.append(batch)
+        if batch == (first.session_id,):
+            started.set()
+            if not release.wait(10):
+                raise AssertionError("first refresh batch was not released")
+            raise sqlite3.OperationalError("disk full")
+        original(root, project_id, sources)
+
+    # test-contract: seam hold the first batch in its worker until the second is queued
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_first_after_release)
+    first_refresh = asyncio.ensure_future(
+        refresh_transcript_index(registry, PROJECT_A, first.session_id, first.session_dir)
+    )
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), 11)
+    second_refresh = asyncio.ensure_future(
+        refresh_transcript_index(registry, PROJECT_A, second.session_id, second.session_dir)
+    )
+    await asyncio.sleep(0)  # let the second request join the pending queue
+    release.set()
+    await asyncio.wait_for(
+        asyncio.gather(first_refresh, second_refresh, return_exceptions=True), 10
+    )
+
+    assert batches == [(first.session_id,), (second.session_id,)], (
+        "a source queued behind a failed batch was never refreshed"
+    )
+    index = TranscriptIndex(tmp_path / "projects" / PROJECT_A, PROJECT_A)
+    assert index.search("two question")
+    assert transcript_index_refresh_failure(registry, PROJECT_A, second.session_id) is None
+
+
 @pytest.mark.asyncio
 async def test_refresh_sqlite_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -1582,6 +2362,156 @@ async def test_refresh_sqlite_failure_is_reported(
             ProjectRegistry(tmp_path / "projects"), PROJECT_A, "one", tmp_path / "missing"
         )
     assert "could not refresh transcript index" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unexpected_refresh_error_reaches_the_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args, **kwargs) -> None:
+        raise RuntimeError("index bug")
+
+    # test-contract: seam inject an error outside the handled refresh failures
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail)
+    refresh = refresh_transcript_index(
+        ProjectRegistry(tmp_path / "projects"), PROJECT_A, "one", tmp_path / "missing"
+    )
+    with pytest.raises(RuntimeError, match="index bug"):
+        await await_or_fail(refresh, what="refresh waiter after an unexpected error")
+
+
+def test_failed_final_refresh_is_indexed_by_a_later_process_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects_root = tmp_path / "projects"
+    registry = ProjectRegistry(projects_root)
+    rows = [
+        _row(1, "user", "first turn"),
+        _row(2, "assistant", "answer", state="completed"),
+    ]
+    source = _source(tmp_path / "sessions", "one", rows)
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+    )
+
+    def refresh() -> None:
+        asyncio.run(
+            refresh_transcript_index(
+                registry, PROJECT_A, source.session_id, source.session_dir
+            )
+        )
+
+    refresh()
+    _write_rows(
+        source,
+        rows
+        + [
+            _row(3, "user", "finalturncanary"),
+            _row(4, "assistant", "answer", state="completed"),
+        ],
+    )
+
+    def disk_full(self, prepared):
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patched:
+        # test-contract: seam inject a commit failure into the final refresh
+        patched.setattr(TranscriptIndex, "_commit_prepared_locked", disk_full)
+        with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
+            refresh()
+
+    # The session closed and its event loop is gone; a later process searches.
+    index = index_module.open_project_index(
+        ProjectRegistry(projects_root), PROJECT_A
+    )
+    assert _result_ids(index, "finalturncanary"), "failed final turn was never indexed"
+    assert not index.dirty_path.exists()
+
+
+def test_dirty_marks_stay_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    monkeypatch.setattr(index_module, "MAX_DIRTY_SOURCES", 1)
+    index.mark_dirty([TranscriptSource("one", tmp_path / "sessions" / "one")])
+    with pytest.raises(index_module.TranscriptIndexError, match="more than 1"):
+        index.mark_dirty([TranscriptSource("two", tmp_path / "sessions" / "two")])
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["one"]
+
+
+def test_deleted_marked_session_does_not_fail_later_refreshes(
+    tmp_path: Path,
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    sources = {}
+    for session_id in ("gone", "live", "removed"):
+        sources[session_id] = _source(
+            tmp_path / "sessions",
+            session_id,
+            [_row(1, "user", session_id), _row(2, "assistant", "a", state="completed")],
+        )
+        (sources[session_id].session_dir / "meta.json").write_text(
+            json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+        )
+    index = index_module.open_project_index(registry, PROJECT_A)
+    index.mark_dirty([sources["gone"], sources["removed"]])
+    shutil.rmtree(sources["gone"].session_dir)
+    index.delete_session("removed")
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["gone"]
+
+    live = sources["live"]
+    asyncio.run(
+        refresh_transcript_index(registry, PROJECT_A, "live", live.session_dir)
+    )
+
+    assert not index.dirty_path.exists(), "deleted session kept its dirty mark"
+    assert _result_ids(index, "live")
+    index.mark_dirty([live, TranscriptSource("unlinked", tmp_path / "sessions" / "x")])
+    index.rebuild([live])
+    # The rebuild did not read "unlinked", so its pending turn must stay marked.
+    marks = json.loads(index.dirty_path.read_bytes()) if index.dirty_path.exists() else {}
+    assert list(marks) == ["unlinked"], (
+        "rebuild cleared marks of sessions it did not re-read"
+    )
+
+
+def test_mark_written_during_refresh_survives_the_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [_row(1, "user", "early"), _row(2, "assistant", "a", state="completed")]
+    source = _source(tmp_path / "sessions", "one", rows)
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.mark_dirty([source])
+    original = TranscriptIndex.append
+    calls = 0
+
+    def append_then_newer_turn(self, item):
+        nonlocal calls
+        calls += 1
+        status = original(self, item)
+        if calls == 1:
+            # A newer turn lands and is marked after this commit, before the clear.
+            _write_rows(
+                source,
+                rows
+                + [
+                    _row(3, "user", "latecanary"),
+                    _row(4, "assistant", "a", state="completed"),
+                ],
+            )
+            index.mark_dirty([source])
+        return status
+
+    monkeypatch.setattr(TranscriptIndex, "append", append_then_newer_turn)
+    index.index_dirty()
+
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["one"]
+    assert index.search("latecanary")
+    assert calls == 2
+    assert not index.dirty_path.exists()
 
 
 @pytest.mark.asyncio
@@ -1609,18 +2539,18 @@ async def test_transient_refresh_failure_retries_pending_session_on_next_refresh
         (source.session_dir / "meta.json").write_text(
             json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
         )
-    original = refresh_module._refresh_sources
+    original = TranscriptIndex._commit_prepared_locked
     calls = 0
 
-    def fail_once(*args) -> None:
+    def fail_once(self, prepared):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise sqlite3.OperationalError("database is locked")
-        original(*args)
+        return original(self, prepared)
 
-    # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_once)
+    # test-contract: seam inject a commit failure below the durable dirty mark
+    monkeypatch.setattr(TranscriptIndex, "_commit_prepared_locked", fail_once)
     with pytest.raises(index_module.TranscriptIndexError, match="database is locked"):
         await refresh_transcript_index(
             registry, PROJECT_A, first.session_id, first.session_dir
@@ -1643,6 +2573,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     projects_root = tmp_path / "projects"
+    registry = ProjectRegistry(projects_root)
     store = ConversationStore(tmp_path / "sessions", session_id="one")
     store.enable_persisted_append_tracking()
     metadata = {"project_id": PROJECT_A}
@@ -1682,7 +2613,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     monkeypatch.setattr(refresh_module, "_refresh_sources", fail_once)
     with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
         await refresh_transcript_index(
-            ProjectRegistry(projects_root),
+            registry,
             PROJECT_A,
             store.session_id,
             store.session_dir,
@@ -1698,10 +2629,10 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     assert index.search("first indexed question")
     assert index.search("durableretrycanary") == ()
     failure = transcript_index_refresh_failure(
-        projects_root, PROJECT_A, store.session_id
+        registry, PROJECT_A, store.session_id
     )
     assert failure == (
-        "disk full; pending changes will retry after the next transcript refresh"
+        "disk full; pending changes will retry on the next transcript refresh or search"
     )
 
     await refresh_transcript_index(
@@ -1714,13 +2645,13 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     assert refresh_calls == 2
     assert len(index.search("durableretrycanary")) == 1
     assert (
-        transcript_index_refresh_failure(projects_root, PROJECT_A, store.session_id)
+        transcript_index_refresh_failure(registry, PROJECT_A, store.session_id)
         is None
     )
 
 
 @pytest.mark.asyncio
-async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
+async def test_coalesced_receipts_fall_back_to_bounded_full_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.core.store import PersistedAppend
@@ -1740,14 +2671,16 @@ async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
         json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
     )
     original_refresh = refresh_module._refresh_sources
+    batches: list[tuple[TranscriptSource, ...]] = []
 
-    def fail(*args) -> None:
-        raise sqlite3.OperationalError("disk full")
+    def observe(*args) -> None:
+        batches.append(tuple(args[2]))
+        original_refresh(*args)
 
     # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", fail)
-    for offset in range(MAX_PENDING_APPEND_RECEIPTS + 1):
-        receipt = PersistedAppend(
+    monkeypatch.setattr(refresh_module, "_refresh_sources", observe)
+    receipts = [
+        PersistedAppend(
             start_offset=offset,
             end_offset=offset + 1,
             digest=f"{offset:064x}",
@@ -1758,29 +2691,25 @@ async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
             after_mtime_ns=offset + 1,
             after_ctime_ns=offset + 1,
         )
-        with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
-            await refresh_transcript_index(
-                registry,
-                PROJECT_A,
-                source.session_id,
-                source.session_dir,
-                (receipt,),
+        for offset in range(MAX_PENDING_APPEND_RECEIPTS + 1)
+    ]
+    await asyncio.wait_for(
+        asyncio.gather(
+            *(
+                refresh_transcript_index(
+                    registry,
+                    PROJECT_A,
+                    source.session_id,
+                    source.session_dir,
+                    (receipt,),
+                )
+                for receipt in receipts
             )
-
-    states = refresh_module._REFRESH_STATES[asyncio.get_running_loop()]
-    pending = states[(projects_root.resolve(), PROJECT_A)].pending[source.session_id]
-    assert pending.append_receipts is None
-
-    # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", original_refresh)
-    await refresh_transcript_index(
-        registry,
-        PROJECT_A,
-        source.session_id,
-        source.session_dir,
-        (receipt,),
+        ),
+        10,
     )
 
+    assert [[item.append_receipts for item in batch] for batch in batches] == [[None]]
     index = TranscriptIndex(projects_root / PROJECT_A, PROJECT_A)
     assert len(index.search("boundedretrycanary")) == 1
 

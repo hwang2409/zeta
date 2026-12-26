@@ -1,0 +1,1 @@
+"""Direct-child process lifecycle."""

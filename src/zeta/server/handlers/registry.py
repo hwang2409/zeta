@@ -6,15 +6,18 @@ from enum import Enum, auto
 from functools import partial
 from typing import Any
 
+from ...core.session_files import SessionError
 from ...mcp import MCPManagementError, MCPToolRefreshError
+from ...relay.address import canonical_relay_assignment_senders
+from ...storage_format import StorageFeature, StorageFormatError, storage_upgrade
 from .. import abort_scope, accounts, model_selection, slash_commands
-from .. import control as session_grants
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
     Access,
     ApprovalDecision,
     ErrorDescriptor,
+    EventDescriptor,
     MethodDescriptor,
     ProtocolError,
     feature_error,
@@ -32,6 +35,7 @@ from . import (
     validation,
 )
 from .resources import account_list as account_list_resource
+from .resources import interaction, notification_context, session_grants
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -56,6 +60,7 @@ from .telemetry import (
     telemetry_models,
     telemetry_overview,
     telemetry_series,
+    telemetry_session_detail,
     telemetry_sessions,
     telemetry_status,
     telemetry_tools,
@@ -76,12 +81,17 @@ class Resolve(Enum):
     OWNED = auto()  # after version and feature checks
     OBSERVER_VIEW = auto()  # owned, except for an observer in multi mode
     SELECTED = auto()  # once, at the handler's validated session_id
+    INTERACTION_JOIN = auto()  # exact target and replay reserved together
     NONE = auto()  # global or sessionless: the handler gets None
 
 
 _O, _S, _N, _F = Resolve.OWNED, Resolve.SELECTED, Resolve.NONE, Resolve.OWNED_FIRST
 _V = Resolve.OBSERVER_VIEW
 _M = MethodDescriptor
+INTERACTION_METHODS = frozenset({
+    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY,
+    _M.SET_SETTINGS, _M.SESSION_SETTINGS, _M.STATUS,
+})
 RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LIST_SESSIONS: _N,
     _M.NEW_SESSION: _O,
@@ -98,6 +108,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.SESSION_TREE: _S,
     _M.SESSION_HISTORY: _S,
     _M.SESSION_HISTORY_AND_SUBSCRIBE: _S,
+    (interaction.FEATURE, interaction.JOIN): Resolve.INTERACTION_JOIN,
     _M.CHILD_RUN_HISTORY: _S,
     _M.CHILD_RUN_EVENTS: _S,
     _M.CONTENT_READ: _V,
@@ -121,7 +132,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LOGIN_CANCEL: _O,
     _M.LOGIN_PROVIDERS: _N,
     _M.PING: _N,
-    _M.SET_TURN_CONTEXT: _F,
+    (notification_context.FEATURE, notification_context.REGISTER): _O,
     _M.LIST_PROJECTS: _N,
     _M.PROJECT_SHOW: _N,
     _M.PROJECT_MEMORY_LOG: _N,
@@ -159,6 +170,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.TELEMETRY_ERRORS: _N,
     _M.TELEMETRY_SERIES: _N,
     _M.TELEMETRY_AGENT_TREE: _N,
+    _M.TELEMETRY_SESSION_DETAIL: _N,
     # account_list_idle_v1
     ("account_list_idle_v1", "account_list"): _O,
     ("account_list_idle_v1", "login_start"): _O,
@@ -180,6 +192,11 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("library_write_v1", "skill_delete"): _O,
     ("library_write_v1", "agent_profile_write"): _O,
     ("library_write_v1", "agent_profile_delete"): _O,
+    # home_instruction_v1
+    ("home_instruction_v1", "home_instruction_read"): _V,
+    ("home_instruction_v1", "home_instruction_write"): _O,
+    ("home_instruction_v1", "home_instruction_delete"): _O,
+    ("home_instruction_v1", "home_instruction_refresh"): _O,
     # mcp_management_v1
     ("mcp_management_v1", "mcp_server_list"): _V,
     ("mcp_management_v1", "mcp_server_add"): _O,
@@ -191,8 +208,17 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_management_v1", "mcp_auth_status"): _N,
     ("mcp_management_v1", "mcp_auth_cancel"): _O,
     ("mcp_management_v1", "mcp_auth_logout"): _O,
+    # mcp_auth_complete_v1
+    ("mcp_auth_complete_v1", "mcp_auth_complete"): _O,
+    ("process_status_v1", "process_status"): _N,
+    ("resident_health_v1", "resident_health"): _N,
+    ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
+    ("telemetry_content_v1", "telemetry_content"): _N,
+    # login_callback_submit_v1
+    ("login_callback_submit_v1", "login_complete"): _O,
     # openai_account_import_v1
     ("openai_account_import_v1", "account_import_key"): _O,
+
     # project_init_v1
     ("project_init_v1", "project_init"): _O,
     # project_writes_v1
@@ -200,6 +226,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("project_writes_v1", "project_inbox_send"): _O,
     # session_history_read_v1
     ("session_history_read_v1", "session_history_read"): _V,
+    # session_tree_budget_set_v1
+    ("session_tree_budget_set_v1", "session_tree_budget_set"): _O,
 }
 
 
@@ -209,14 +237,23 @@ def _policy_key(descriptor: MethodDescriptor | ResourceDescriptor) -> MethodDesc
     return descriptor
 
 
-if RESOLVE.keys() != {_policy_key(item) for item in (*MethodDescriptor, *RESOURCE_METHODS)} or any(
-    (RESOLVE[_policy_key(item)] is Resolve.OWNED_FIRST) != (item.access is Access.SESSION_MUTATION)
-    or (
-        item.access in {Access.DELIVERY, Access.CONTROLLER_WRITE}
-        and RESOLVE[_policy_key(item)] is not Resolve.OWNED
+def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, policy: Resolve) -> bool:
+    if _policy_key(descriptor) == (interaction.FEATURE, interaction.JOIN):
+        return descriptor.access is Access.CONTROLLER_WRITE and policy is Resolve.INTERACTION_JOIN
+    if isinstance(descriptor, ResourceDescriptor) and descriptor.access is Access.SESSION_MUTATION:
+        return policy is Resolve.OWNED
+    access = descriptor.access
+    return (
+        policy is not Resolve.INTERACTION_JOIN
+        and (policy is Resolve.OWNED_FIRST) == (access is Access.SESSION_MUTATION)
+        and (access not in {Access.DELIVERY, Access.CONTROLLER_WRITE} or policy is Resolve.OWNED)
+        and (access is not Access.READ or policy is not Resolve.OWNED)
+        and (access is Access.READ or policy is not Resolve.OBSERVER_VIEW)
     )
-    or (item.access is Access.READ and RESOLVE[_policy_key(item)] is Resolve.OWNED)
-    or (item.access is not Access.READ and RESOLVE[_policy_key(item)] is Resolve.OBSERVER_VIEW)
+
+
+if RESOLVE.keys() != {_policy_key(item) for item in (*MethodDescriptor, *RESOURCE_METHODS)} or any(
+    not _valid_resolve_policy(item, RESOLVE[_policy_key(item)])
     for item in (*MethodDescriptor, *RESOURCE_METHODS)
 ):
     raise RuntimeError("serve method resolve policies are not exhaustive")
@@ -279,8 +316,11 @@ async def deny(client, request_id, params, controller):
 async def abort(client, request_id, params, controller):
     if controller.runtime.opened is None:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session")
+    scope, expected_delivery_id = abort_scope.parse_abort_request(
+        params, client.features
+    )
     return await controller.control.abort(
-        abort_scope.parse_abort_scope(params, client.features)
+        scope, expected_delivery_id=expected_delivery_id, use=controller
     )
 
 
@@ -298,6 +338,8 @@ async def status(client, request_id, params, controller):
         if runtime.opened is None:
             snapshot.pop("project_context_health", None)
     else:
+        if controller.interaction_is_current is not None or "session_id" in params:
+            validation.active(runtime, params)
         snapshot = await lifecycle.status(
             client,
             include_connection_setup_counts=(
@@ -311,6 +353,7 @@ async def status(client, request_id, params, controller):
 async def rename_session(client, request_id, params, controller):
     return await session.rename(
         controller.runtime,
+        client.server.controllers,
         validation.required_string(params, "session_id"),
         params.get("name"),
     )
@@ -319,6 +362,7 @@ async def rename_session(client, request_id, params, controller):
 async def delete_session(client, request_id, params, controller):
     operation = lambda: session.delete_session(
         controller.runtime,
+        client.server.controllers,
         validation.required_string(params, "session_id"),
         controller.control.require_idle,
     )
@@ -357,19 +401,17 @@ async def child_run_events(client, request_id, params, controller):
     with client.server.controllers.selected(client, params["session_id"]) as selected:
         if selected.runtime.session_id != params["session_id"]:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-        try:
-            await connections.begin_replay_join(
-                client, ReplayScopeId.child(params["run_id"]), selected
-            )
+        connections.invalidate_replay_connection(client, reason="rejoined")
+        pending = connections.begin_replay_join(client, ReplayScopeId.child(params["run_id"]), selected)
+        with connections.guard_replay_join(pending):
+            pending.status = await lifecycle.live_status_baseline(client, selected)
             history, frontier_seq, row = await connections.read_child_run_events(
                 client, params, selected
             )
-            result = connections.finish_replay_join(client, history, frontier_seq, None)
+            result = connections.finish_replay_join(pending, history, frontier_seq, None)
             current = connections.child_runs.current(params["run_id"])
-            return {**result, "child": current[0] if current is not None else row, "revision": current[1] if current is not None else 0}
-        except BaseException:
-            connections.invalidate_replay_connection(client, reason="rejoined")
-            raise
+            child = child_runs.project_policy(client, selected.runtime.loop, current[0] if current is not None else row)
+            return {**result, "child": child, "revision": current[1] if current is not None else 0}
 
 
 async def _mutable_store(controller, params):
@@ -381,18 +423,20 @@ async def _mutable_store(controller, params):
 
 
 async def switch_branch(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     head = validation.required_string(params, "head_id")
     if store.active_branch_head_id() != head:
         await store.switch_to_branch_async(head)
+        runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 
 async def fork_message(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     await store.append_message_fork_async(
         validation.required_string(params, "message_id")
     )
+    runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 
@@ -405,19 +449,106 @@ async def session_settings(client, request_id, params, controller):
         return await client.connections.read_settings(client, params, controller)
     validation.active(controller.runtime, params)
     return settings.settings(
-        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client),
+        controller.runtime,
+        include_plan_mode=True,
+        include_relay_assignment_senders="relay_assignment_senders_v1" in client.features,
+        telemetry=settings.telemetry(client),
         include_openai_metadata="openai_model_metadata" in client.features,
     )
 
 
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
-    model = validation.required_string(params, "model")
-    mode = validation.required_string(params, "approval_mode")
+    authorize_commit = controller.interaction_is_current
+    participant = authorize_commit is not None
+    include_senders = "relay_assignment_senders_v1" in client.features
+    if "relay_assignment_senders" in params:
+        if participant:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        if not include_senders:
+            upgrade = storage_upgrade(runtime.manager.observed_storage_epoch)
+            if upgrade is not None and StorageFeature.RELAY_ASSIGNMENT_SENDERS in upgrade.features:
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, upgrade.notice())
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders requires the negotiated relay_assignment_senders_v1 feature",
+            )
+        if set(params) != {"session_id", "relay_assignment_senders"}:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders must be set separately from model and approval_mode",
+            )
+        raw_senders = params["relay_assignment_senders"]
+        if type(raw_senders) is not list:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders must be a list of relay addresses",
+            )
+        try:
+            canonical = canonical_relay_assignment_senders(raw_senders)
+        except ValueError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+        if runtime.loop is None or runtime.opened is None:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
+        before = runtime.opened.metadata.relay_assignment_senders
+        try:
+            updated, warning = await runtime.loop.set_relay_assignment_senders(canonical)
+        except StorageFormatError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+        except SessionError as exc:
+            if "top-level project session" in str(exc):
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+            raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, str(exc)) from None
+        except OSError as exc:
+            raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, str(exc)) from None
+        event_data = settings.settings(runtime, include_relay_assignment_senders=True)
+        if warning is not None:
+            event_data["warning"] = warning
+        if updated != before or warning is not None:
+            client.server.publish_session_event(
+                controller.control.event_source(runtime.session_id),
+                EventDescriptor.SESSION_SETTINGS_CHANGED,
+                data=event_data,
+            )
+        result = settings.settings(
+            runtime,
+            include_relay_assignment_senders=True,
+            telemetry=settings.telemetry(client),
+        )
+        if warning is not None:
+            result["warning"] = warning
+        return result
+    if participant:
+        if params.keys() - {"session_id", "approval_mode"}:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        model = None
+        mode = validation.required_string(params, "approval_mode")
+    else:
+        if params.keys() - {"session_id", "model", "approval_mode"}:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "set_settings accepts model and approval_mode, or standalone relay_assignment_senders",
+            )
+        model = validation.required_string(params, "model")
+        mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
-    await model_selection.apply_rpc(runtime, model, mode)
+    if participant:
+        if mode == "deny":
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set ask or allow")
+        if mode == "allow" and runtime.enforce_approvals:
+            error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
+            raise ProtocolError(error, error.meaning)
+    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    event_data = settings.settings(runtime, include_relay_assignment_senders=True)
+    if changed:
+        client.server.publish_session_event(
+            controller.control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=event_data,
+        )
     return settings.settings(
-        runtime, include_relay_authority=False, telemetry=settings.telemetry(client),
+        runtime,
+        include_relay_assignment_senders=include_senders,
+        telemetry=settings.telemetry(client),
         include_openai_metadata="openai_model_metadata" in client.features,
     )
 
@@ -457,7 +588,7 @@ async def slash_list(client, request_id, params, controller):
             "include_unavailable must be a boolean",
         )
     return await slash_commands.list_commands(
-        controller.runtime, include_unavailable=include_unavailable
+        controller.runtime, include_unavailable=include_unavailable, features=frozenset(client.features),
     )
 
 
@@ -465,12 +596,13 @@ async def slash_run(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
     text = validation.required_string(params, "text")
-    registry = await slash_commands.registry_for_request(runtime)
+    registry = await slash_commands.registry_for_request(runtime, features=frozenset(client.features))
     control = controller.control
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):
         raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "a turn is already running")
-    return await slash_commands.run_command(
+    before = settings.settings(runtime, include_relay_assignment_senders=True)
+    result = await slash_commands.run_command(
         runtime,
         text,
         register_model_input=control.model_input_registrar(client.features),
@@ -479,6 +611,13 @@ async def slash_run(client, request_id, params, controller):
         busy=busy,
         registry=registry,
     )
+    applied = settings.settings(runtime, include_relay_assignment_senders=True)
+    if applied != before:  # /model and /relay-authority publish like set_settings
+        client.server.publish_session_event(
+            control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+        )
+    return result
 
 
 async def account_list(client, request_id, params, controller):
@@ -523,12 +662,6 @@ async def login_providers(client, request_id, params, controller):
 
 async def ping(client, request_id, params, controller):
     return {"pong": True}
-
-
-async def set_turn_context(client, request_id, params, controller):
-    return client.server.turn_contexts.set_request(
-        client.features, controller.runtime, params
-    )
 
 
 async def _project(client, request_id, params, method, **kwargs):
@@ -667,7 +800,6 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.LOGIN_CANCEL: login_cancel,
     MethodDescriptor.LOGIN_PROVIDERS: login_providers,
     MethodDescriptor.PING: ping,
-    MethodDescriptor.SET_TURN_CONTEXT: set_turn_context,
     MethodDescriptor.LIST_PROJECTS: list_projects,
     MethodDescriptor.PROJECT_SHOW: project_show,
     MethodDescriptor.PROJECT_MEMORY_LOG: project_memory_log,
@@ -705,6 +837,7 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.TELEMETRY_ERRORS: telemetry_errors,
     MethodDescriptor.TELEMETRY_SERIES: telemetry_series,
     MethodDescriptor.TELEMETRY_AGENT_TREE: telemetry_agent_tree,
+    MethodDescriptor.TELEMETRY_SESSION_DETAIL: telemetry_session_detail,
 }
 if HANDLERS.keys() != set(MethodDescriptor):
     raise RuntimeError("serve method handlers are not exhaustive")
@@ -745,10 +878,16 @@ async def dispatch(
     method: str,
     params: dict[str, Any],
 ) -> object:
+    if method != notification_context.REGISTER and "delivery_tool_policy" in params and (
+        method not in {"send", "steer"} or "delivery_tool_policy_v1" not in client.features  # type: ignore[attr-defined]
+    ):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
+    if method == notification_context.REGISTER and descriptor is not None:
+        _require_negotiated(client, descriptor)
     require_access(
         getattr(client, "role", None), method, descriptor.access if descriptor is not None else None,
         # home_settings_v1 shipped on main before the shared resource codes and keeps main's reply
@@ -758,6 +897,13 @@ async def dispatch(
         raise ProtocolError(
             ErrorDescriptor.METHOD_NOT_FOUND, f"method not found: {method}"
         )
+    if (
+        ({"session_tree_budget", "session_tree_budget_window"} & params.keys())
+        and method != notification_context.REGISTER
+        and descriptor not in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}
+    ):
+        field = "session_tree_budget" if "session_tree_budget" in params else "session_tree_budget_window"
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"{field} is only valid on new_session and resume")
     policy = RESOLVE[_policy_key(descriptor)]
     handler = descriptor.handler if isinstance(descriptor, ResourceDescriptor) else HANDLERS[descriptor]
     if policy is not Resolve.OWNED_FIRST:
@@ -769,9 +915,14 @@ async def dispatch(
     ):
         with client.server.controllers.observer_view(client) as controller:
             return await handler(client, request_id, params, controller)
-    if policy in {Resolve.NONE, Resolve.SELECTED}:
+    if policy in {Resolve.NONE, Resolve.SELECTED, Resolve.INTERACTION_JOIN}:
         return await handler(client, request_id, params, None)
-    with client.server.controllers.owned(client) as controller:
+    controllers = client.server.controllers
+    if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
+        controllers.require_no_interaction(client)
+    use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
+
+    async def invoke(controller: SessionUse) -> object:
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()
@@ -783,6 +934,12 @@ async def dispatch(
             with controller.control.hold_wake_start():
                 return await handler(client, request_id, params, controller)
         return await handler(client, request_id, params, controller)
+
+    if use is not None:
+        with use as controller:
+            return await invoke(controller)
+    with client.server.controllers.owned(client) as controller:
+        return await invoke(controller)
 
 
 def _require_negotiated(client: object, descriptor: MethodDescriptor | ResourceDescriptor) -> None:

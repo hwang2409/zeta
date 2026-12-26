@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import inspect
+import io
 import json
 import os
 import shutil
@@ -15,6 +17,12 @@ from pathlib import Path
 import pytest
 
 from tests.support.storage_homes import initialize_storage_home
+from tests.support.telemetry_deletion import (
+    STATES,
+    assert_observations,
+    deletion_environment,
+    seed_observation,
+)
 from zeta import session_retention
 from zeta.attention_records import AttentionStore
 from zeta.core.session import SessionManager, SessionMetadata
@@ -23,7 +31,14 @@ from zeta.core.transcript_recovery import EvidenceManifest, RecoveryRecord, Repa
 from zeta.project_inbox import ProjectInbox
 from zeta.project_inbox_sent import SentMessageTracker
 from zeta.project_registry import ProjectRegistry
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
+from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.session_retention import (
     RetentionBounds,
     RetentionPlanner,
@@ -74,7 +89,8 @@ def test_retention_durable_writers_have_one_owner():
         ("transaction.py", "_remove_empty_tree_directory"),
         ("transaction.py", "_remove_empty_transaction"),
         ("transaction.py", "_durable_child_directory"),
-        ("transaction.py", "_start_one"),
+        ("transaction.py", "_reserve_candidate"),
+        ("transaction.py", "_quarantine_reserved"),
     }
     readonly = {
         ("zeta/session_retention/activation.py", "_run_episode"),
@@ -180,7 +196,7 @@ def test_retention_durable_writers_have_one_owner():
                 violations.append(f"{seam[0]}:{function.lineno}: seam does not require token before its first write")
     assert not violations, "\\n".join(violations)
     transaction_source = (package / "transaction.py").read_text(encoding="utf-8")
-    for seam in ("_publish", "_publish_state", "_delete", "_move_to_trash", "_unlink_tree_entry", "_start_one"):
+    for seam in ("_publish", "_publish_state", "_delete", "_move_to_trash", "_unlink_tree_entry", "_reserve_candidate"):
         tree = ast.parse(transaction_source)
         function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == seam)
         assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_mark_changed" for node in ast.walk(function)), seam
@@ -275,6 +291,54 @@ def test_retention_history_trims_oldest_row(tmp_path):
     assert len(rows) == 128
     assert rows[0]["timestamp"] == "1"
     assert rows[-1]["timestamp"] == "128"
+
+
+@pytest.mark.parametrize("owner", ["transaction", "pin"])
+@pytest.mark.parametrize("failure", [OSError, BaseException])
+def test_retention_scan_closes_fd_when_scandir_fails(tmp_path, monkeypatch, owner, failure):
+    from zeta.session_retention import pin, transaction
+
+    module = transaction if owner == "transaction" else pin
+    real_open = os.open
+    scan_fds = []
+
+    with _directory(tmp_path / "session") as directory_fd:
+        def open_scan_fd(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == "." and kwargs.get("dir_fd") == directory_fd:
+                scan_fds.append(fd)
+            return fd
+
+        def fail_scandir(fd):
+            assert scan_fds == [fd]
+            raise failure("injected scandir failure")
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(module.os, "open", open_scan_fd)
+                patch.setattr(module.os, "scandir", fail_scandir)
+                if owner == "transaction":
+                    error = transaction.TransactionError if failure is OSError else failure
+                    with pytest.raises(error, match="unsafe retention directory|injected scandir failure"):
+                        transaction._ChargedScan(directory_fd, lambda _size: None)
+                elif failure is OSError:
+                    assert is_retention_pinned(directory_fd)
+                else:
+                    with pytest.raises(failure, match="injected scandir failure"):
+                        is_retention_pinned(directory_fd)
+
+            (scan_fd,) = scan_fds
+            with pytest.raises(OSError) as exc:
+                os.fstat(scan_fd)
+            assert exc.value.errno == errno.EBADF
+        finally:
+            # Close any descriptor leaked by the unfixed constructor.
+            for fd in scan_fds:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
 
 
 def test_pin_round_trip_and_idempotent_unpin(tmp_path):
@@ -701,6 +765,96 @@ def test_isolated_partial_second_sweep_keeps_complete_preview(tmp_path):
         planner.run_pass(days=30)
         state = json.loads((tmp_path / "retention-state.json").read_text())
     assert state["preview"]["preview_id"] == preview_id
+
+
+def _attention_side_files(home, session_id):
+    """The lock files and staged directory the attention writers leave in a session."""
+    attention = home / "sessions" / session_id / "attention"
+    (attention / "staged").mkdir(parents=True)
+    for name in (".resolution.lock", ".fork-allocation.lock"):
+        (attention / name).write_bytes(b"")
+
+
+def test_attention_lock_files_do_not_reject_other_roots(tmp_path):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        roots = [_create_closed(manager, stack) for _ in range(2)]
+        for root in roots:
+            _age_tree(tmp_path / "sessions" / root)
+        _attention_side_files(tmp_path, _create_closed(manager, stack))
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        _, reasons = _run_sweep(_planner(stack, tmp_path, lease, now_ns=time.time_ns))
+    assert [reasons[root] for root in roots] == [(True, None), (True, None)]
+
+
+@pytest.mark.parametrize("request_kind", ["user", "stop"])
+def test_user_request_during_sweep_yields_without_committing(tmp_path, request_kind):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        _age_tree(tmp_path / "sessions" / _create_closed(manager, stack))
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        planner = _planner(stack, tmp_path, lease, now_ns=_future_ns)
+        requested = []
+
+        def yield_check():
+            # the marker grows past one item once the sweep (not the transaction) is running
+            if len(planner.progress_marker()) > 1:
+                requested.append(request_kind)
+            return requested[0] if requested else False
+
+        result = planner.run_pass(days=30, yield_check=yield_check)
+    assert result == session_retention.Yielded(request_kind)
+    assert not (tmp_path / "retention-state.json").exists()
+
+
+def _home_snapshot(home):
+    files, listing = {}, []
+    for directory, dirs, names in os.walk(home):
+        for name in sorted(dirs + names):
+            path = Path(directory, name)
+            info = path.lstat()
+            listing.append((str(path.relative_to(home)), info.st_mode, info.st_mtime_ns))
+            if stat.S_ISREG(info.st_mode):
+                files[str(path.relative_to(home))] = (
+                    info.st_size, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+    return files, sorted(listing), home.stat().st_mtime_ns
+
+
+def test_retention_dry_run_lists_candidates_and_writes_nothing(tmp_path, monkeypatch):
+    from zeta.cli.main import build_parser
+    from zeta.cli.session import run
+
+    home = tmp_path / "home"
+    initialize_storage_home(home)
+    (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
+    manager = SessionManager(home)
+    old = []
+    for text in ("first old question", "second old question"):
+        opened = manager.create(
+            provider="codex", model="gpt-5.6-sol", cwd=str(home), auto_project=False,
+        )
+        opened.store.append_message(
+            with_message_origin(Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER)
+        )
+        opened.store.close()
+        old.append(opened.metadata.session_id)
+        _age_tree(home / "sessions" / old[-1], days=100)
+    _attention_side_files(home, _create_closed(manager, None, name="young"))
+    del manager
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    before = _home_snapshot(home)
+    out = io.StringIO()
+    code = run(build_parser().parse_args(["session", "list", "--retention-dry-run"]), stdout=out)
+    assert _home_snapshot(home) == before
+    assert code == 0, out.getvalue()
+    lines = out.getvalue().splitlines()
+    assert lines[0] == "retention dry run: days=30, 2 sessions would be deleted"
+    rows = sorted(line.split(None, 2) for line in lines[2:])
+    assert rows == sorted(
+        [session_id, "100.0", text]
+        for session_id, text in zip(old, ("first old question", "second old question"))
+    )
 
 
 @pytest.mark.parametrize(
@@ -1316,7 +1470,9 @@ def test_every_charge_deferral_preserves_final_sweep(tmp_path, monkeypatch):
         assert preview == expected_preview, f"charge {charge} changed the completed preview"
 
 
-def test_armed_completed_preview_quarantines_eligible_root(tmp_path):
+@pytest.mark.platform
+@pytest.mark.parametrize("busy", [False, True])
+def test_armed_completed_preview_quarantines_eligible_root(tmp_path, busy):
     """An arm for the last complete preview makes the next pass quarantine it."""
     manager = _manager(tmp_path)
     with ExitStack() as stack:
@@ -1342,6 +1498,20 @@ def test_armed_completed_preview_quarantines_eligible_root(tmp_path):
         arm_path.chmod(0o600)
         planner.close()
         resumed = _planner(stack, tmp_path, lease, now_ns=_future_ns)
+        if busy:
+            import fcntl
+
+            from zeta.core.session_publication import stripe_index
+
+            # A stripe-only holder models the gap after the exclusive
+            # reservation proof; a composite holder would stop that phase.
+            stripe = tmp_path / ".session-publication" / f"stripe-{stripe_index(root):03d}.lock"
+            with stripe.open("rb") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                resumed.run_pass(days=30)
+            assert (tmp_path / "sessions" / root).is_dir()
+            assert not list((tmp_path / "session-trash" / "transactions").glob("*/tree"))
+            return
         resumed.run_pass(days=30)
 
     assert not (tmp_path / "sessions" / root).exists(), (
@@ -1536,7 +1706,7 @@ def _registry(stack, home):
     return registry
 
 
-def _external_reference(stage, home, manager, stack, root, lease):
+def _external_reference(stage, home, manager, stack, root, lease, *, reported=True):
     registry = _registry(stack, home)
     project = registry.create_project(f"retention-{stage}", "test")
     if stage in {"projects", "indexes"}:
@@ -1601,7 +1771,8 @@ def _external_reference(stage, home, manager, stack, root, lease):
         )
         assert inbox.claim(project.project_id, message_id, root) is not None
         inbox.done(project.project_id, message_id, root, "done")
-        tracker.mark_reported(((message_id, "done"),))
+        if reported:
+            tracker.mark_reported(((message_id, "done"),))
         return inbox, tracker, message_id
     child = home / "sessions" / root / "agents" / "1"
     child.mkdir(parents=True)
@@ -1734,14 +1905,58 @@ def test_quarantine_cleanup_malformed_owner_record_does_not_advance(
     assert result.reasons[0].reason is not None
 
 
-def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path):
+def test_cleanup_removes_done_record_its_sender_never_observed(tmp_path):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        stack.callback(manager._release_storage_lease)
+        root = _create_closed(manager, stack)
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        inbox, tracker, message_id = _external_reference(
+            "inbox", tmp_path, manager, stack, root, lease, reported=False
+        )
+        with session_root(tmp_path / "sessions" / tracker.session_id) as directory_fd:
+            write_retention_pin(directory_fd)
+        planner = _arm_and_quarantine(tmp_path, stack, root, lease)
+        reservation = tmp_path / "session-trash" / "reservations" / f"{root}.json"
+        for _ in range(200):
+            planner.run_pass(days=30)
+            if not reservation.exists():
+                break
+        project_id = inbox.registry.list_projects()[0].project_id
+        done = inbox.list(project_id)["done"]
+        sent = SentMessageTracker(
+            tmp_path / "sessions", tracker.session_id, observed_epoch=lease.observed_epoch
+        ).records()
+
+    assert not reservation.exists(), "retention stuck on a done record its sender never observed"
+    assert not (tmp_path / "sessions" / root).exists()
+    assert all(row["id"] != message_id for row in done)
+    assert all(row["id"] != message_id for row in sent)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
+def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path, monkeypatch, telemetry_state):
+    from zeta.telemetry.receiver import reader
+
     manager = _manager(tmp_path)
     with ExitStack() as stack:
         root = _create_closed(manager, stack)
+        original = seed_observation(tmp_path, root)
+        assert_observations(tmp_path, original, deleted=False)
         lease = stack.enter_context(_opened_lease(tmp_path))
-        planner = _arm_and_quarantine(tmp_path, stack, root, lease)
-        (tmp_path / "sessions" / root).mkdir()
-        result = planner.run_pass(days=30)
+        with deletion_environment(tmp_path, telemetry_state, monkeypatch):
+            planner = _arm_and_quarantine(tmp_path, stack, root, lease)
+        assert_observations(tmp_path, original, deleted=True)
+        replacement = tmp_path / "sessions" / root
+        replacement.mkdir()
+        create_incarnation(replacement)
+        with deletion_environment(tmp_path, telemetry_state, monkeypatch):
+            result = planner.run_pass(days=30)
+        new = current_owner(tmp_path, root)
+        assert new is not None and new != original
+        assert_observations(tmp_path, original, deleted=True)
+        assert reader.observation_content(tmp_path, new, "root", "tool", 0) == ("unavailable", None)
 
     assert result.reasons[0].reason == "id_republished"
     assert _retention_manifest(tmp_path)[1]["stage"] == "id_republished"
@@ -1983,8 +2198,9 @@ def _finish_fault_recovery(home, details):
 
 def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeypatch):
     fixture = tmp_path / "fixture"
-    fixture.mkdir()
+    fixture.mkdir(mode=0o700)
     details = _arm_fault_fixture(fixture)
+    observation_owner = seed_observation(fixture, details["root"])
     assert _external_reference_state(fixture, details) == (True,) * 5
 
     uninterrupted = tmp_path / "uninterrupted"
@@ -2013,6 +2229,7 @@ def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeyp
             f"durable fault {fail_at} advanced its stage after failure"
         )
         root_exists = (home / "sessions" / details["root"]).exists()
+        assert_observations(home, observation_owner, deleted=not root_exists)
         references = _external_reference_state(home, details)
         if root_exists:
             assert references == (True,) * 5, (
@@ -2032,6 +2249,7 @@ def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeyp
                         transcript_path=str(home / "sessions" / details["root"]),
                     )
         recovered_stages = _finish_fault_recovery(home, details)
+        assert_observations(home, observation_owner, deleted=True)
         ranks = {
             None: -1,
             "quarantined": 0,
@@ -2236,3 +2454,34 @@ def test_empty_reserved_child_slot_does_not_keep_an_old_root(tmp_path, crash):
         planner = _planner(stack, tmp_path, lease, now_ns=time.time_ns)
         _, reasons = _run_sweep(planner)
     assert reasons[root] == (True, None)
+
+
+@pytest.mark.platform
+def test_operation_artifact_follows_session_into_retention(tmp_path):
+    import asyncio
+
+    from zeta.core.session_files import SessionReferenceUnavailable
+    from zeta.core.session_operation import InitialSessionSettings
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+
+    def prepare():
+        from zeta.core.session_operation.transaction import PreparedInitialSession
+
+        return PreparedInitialSession(InitialSessionSettings("claude", "sonnet", str(tmp_path), "ask"))
+
+    operation = asyncio.run(manager.create_or_recover_operation("retention", {}, prepare=prepare))
+    ident = operation.generation.session_id
+    try:
+        artifact = manager.sessions_dir / ident / "new-session-operation.json"
+        saved = artifact.read_bytes()
+    finally:
+        operation.close()
+    with ExitStack() as stack, open_writer(home) as lease:
+        _arm_and_quarantine(home, stack, ident, lease)
+        assert not artifact.exists()
+        quarantined = list((home / "session-trash").rglob("new-session-operation.json"))
+        assert len(quarantined) == 1 and quarantined[0].read_bytes() == saved
+        with pytest.raises(SessionReferenceUnavailable):
+            asyncio.run(manager.create_or_recover_operation("retention", {}, prepare=prepare))

@@ -73,9 +73,11 @@ async def test_finalize_error_ends_turn_and_fails_late_steer(
         original_append = store.append_turn_end_async
         seen_turns: list[str] = []
 
-        async def failing_append(turn_id: str, reason: Any) -> None:
+        async def failing_append(
+            turn_id: str, reason: Any, *, inbox_message_ids: tuple[str, ...] = (),
+        ) -> None:
             if seen_turns:
-                await original_append(turn_id, reason)
+                await original_append(turn_id, reason, inbox_message_ids=inbox_message_ids)
                 return
             seen_turns.append(turn_id)
             finalizing.set()
@@ -174,9 +176,11 @@ async def test_finalize_and_drop_error_still_release_turn(
         seen_turns: list[str] = []
         dropped: list[bool] = []
 
-        async def failing_append(turn_id: str, reason: Any) -> None:
+        async def failing_append(
+            turn_id: str, reason: Any, *, inbox_message_ids: tuple[str, ...] = (),
+        ) -> None:
             if seen_turns:
-                await original_append(turn_id, reason)
+                await original_append(turn_id, reason, inbox_message_ids=inbox_message_ids)
                 return
             seen_turns.append(turn_id)
             finalizing.set()

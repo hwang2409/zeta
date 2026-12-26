@@ -35,12 +35,14 @@ from ...core.store import (
     ApprovalRequest,
     ApprovalResolution,
     AssistantResponseAfter,
+    ConversationStore,
     DeliveredMessage,
     RecentRowKey,
     ToolResult,
     UserTurnMessageAfter,
 )
-from ...protocol.types import MessageOrigin
+from ...protocol.types import MessageOrigin, StreamEvent
+from ..event_contract import LIVE_NOTIFICATION_KINDS, NOTIFICATION_WIRE_EVENTS
 from ..protocol import EventDescriptor
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,20 @@ class RowFacts:
     origin: MessageOrigin | None = None
     # the run that owns a frame when its fields do not name it
     agent: str | None = None
+
+
+def notification_row_facts(event: StreamEvent, root_store: ConversationStore | None) -> RowFacts:
+    """Keep the carried seq unless a display-only idle belongs to nested history."""
+    data = event.data
+    seq = event.row_seq
+    if (
+        seq is not None
+        and data.get("kind") == "child_idle"
+        and data.get("display_only") is True
+        and (root_store is None or data.get("notification_id") not in root_store.delivery_fold.notification_ids)
+    ):
+        seq = None
+    return RowFacts(seq=seq)
 
 
 # a publisher whose history write failed: the effect is live-only
@@ -153,19 +169,19 @@ def _approval_end(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
 
 
 def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
-    return "durable" if "notification_id" in _data(fields) else "display"
+    data = _data(fields)
+    if data.get("kind") == "child_idle" and data.get("display_only") is True and facts.seq is None:
+        return "display"
+    return "durable" if "notification_id" in data else "display"
 
 
-_NOTIFICATION_EVENTS = (
-    EventDescriptor.SUB_AGENT_RECEIPT,
-    EventDescriptor.CHILD_IDLE,
-    EventDescriptor.CHILD_RECOVERED,
-    EventDescriptor.CHILD_SUSPENDED,
-    EventDescriptor.TASK_EXIT_NOTIFICATION,
-    EventDescriptor.PROJECT_INBOX_NOTIFICATION,
-    EventDescriptor.CHILD_QUESTION,
-    EventDescriptor.CHILD_QUESTION_WITHDRAWN,
-)
+# every notification kind serve publishes is routed from the one kind table, so a
+# new kind cannot reach a replay stream unrouted (that ends the session's streams):
+# a stored kind's row carries its frame, a live-only kind has no row
+_NOTIFICATION_EVENTS = tuple(dict.fromkeys(
+    event for kind, event in NOTIFICATION_WIRE_EVENTS.items() if kind not in LIVE_NOTIFICATION_KINDS
+))
+_LIVE_NOTIFICATION_EVENTS = tuple(NOTIFICATION_WIRE_EVENTS[kind] for kind in sorted(LIVE_NOTIFICATION_KINDS))
 _VARIANTS: dict[EventDescriptor, Classifier] = {
     EventDescriptor.TURN_START: lambda fields, facts, owner: "durable" if facts.seq is not None else "",
     EventDescriptor.USER_MESSAGE: _user_message,
@@ -180,8 +196,7 @@ NOT_PUBLISHED = frozenset(
     {
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
-        EventDescriptor.CHILD_HOLD,
-        EventDescriptor.PROJECT_INBOX_HEALTH,
+        EventDescriptor.SERVER_CLOSING,
     }
 )
 _LIVE_KINDS = (
@@ -204,6 +219,9 @@ _LIVE_KINDS = (
     EventDescriptor.TURN_ABORTED,
     EventDescriptor.USAGE,
     EventDescriptor.SESSION_GRANTS_CHANGED,
+    EventDescriptor.SESSION_SETTINGS_CHANGED,
+    EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
+    EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     EventDescriptor.CONFIG_CHANGED,
     EventDescriptor.BACKGROUND_TASK_UPDATED,
     EventDescriptor.TODO_UPDATED,
@@ -213,7 +231,8 @@ _LIVE_KINDS = (
 )
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
-    **{(event, ""): LIVE for event in _LIVE_KINDS},
+    **{(event, ""): LIVE for event in (*_LIVE_KINDS, *_LIVE_NOTIFICATION_EVENTS)},
+    (EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, ""): CARRIED,
     (EventDescriptor.TURN_START, ""): LIVE,
     (EventDescriptor.TURN_START, "durable"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
@@ -256,6 +275,9 @@ ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, "durable"): CARRIED for event in _NOTIFICATION_EVENTS},
     **{(event, "display"): LIVE for event in _NOTIFICATION_EVENTS},
     (EventDescriptor.DELIVERY_STATUS, ""): CARRIED,
+    (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): CARRIED,
+    (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): CARRIED,
+    (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): CARRIED,
 }
 
 

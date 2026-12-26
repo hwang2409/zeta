@@ -3,28 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
+from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.padding import Padding
 from rich.text import Text
 
-from ...agent.child_stream import subscribe_child_stream
-from ...core.agent_progress import register_child_run_sink
+from ...agent.child_stream import (
+    subscribe_child_stream,
+    subscribe_child_transcript_commits,
+)
 from ...protocol.types import StreamEvent, StreamEventType
 from .. import theme
-from ..cards.agent_message import (
-    AgentIdentityIndex,
-    ChildSuspensionPresentation,
-    child_suspension_presentation,
-    render_child_suspension_message,
-)
+from ..cards.agent import is_background_agent_start
+from ..cards.agent_message import AgentIdentityIndex
 from ..cards.agent_sync import refresh_agent_cards
-from ..cards.base import compact_tool_card
 from ..layout import CONTENT_MARGIN
-from ..render import render_event
+from ..render import NotificationDisposition, project_agent_notification, render_event
 from .transcript import (
     ToolLifecycleKey,
     TranscriptWidget,
@@ -39,16 +38,6 @@ from .transcript import (
 class ToolEventPresentation:
     visible_output: bool = False
     stop_after_tool: bool = False
-
-
-@dataclass
-class _SuspensionNotice:
-    event: StreamEvent
-    card: RenderableType
-    revision: int = 0
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        yield self.card
 
 
 class TranscriptPresenter:
@@ -76,13 +65,18 @@ class TranscriptPresenter:
         self._thinking_live: Live | None = None
         self._thinking_stream: _StreamingText | None = None
         self._thinking_unit: _TranscriptUnit | None = None
+        # The pager row keeps the stream a thought printed; a repaint shows its
+        # finished form again. An entry lives as long as the row does.
+        self._finished_thoughts: weakref.WeakKeyDictionary[
+            _StreamingText, RenderableType
+        ] = weakref.WeakKeyDictionary()
         self._assistant_live: Live | None = None
         self._assistant_stream: _StreamingText | None = None
         self._assistant_unit: _TranscriptUnit | None = None
         self._assistant_message_units: list[_TranscriptUnit] = []
+        # What each message unit printed: a repaint shows that again in a new unit.
+        self._assistant_message_printed: list[RenderableType] = []
         self._assistant_message_region: list[_TranscriptUnit] = []
-        self._suspension_notices: dict[str, list[_SuspensionNotice]] = {}
-        self._suspension_presentations: dict[str, ChildSuspensionPresentation] = {}
 
     @property
     def tool_region(self) -> Live | None:
@@ -154,6 +148,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(self._assistant_stream)
             else:
                 self.transcript.touch(self._assistant_unit)
         else:
@@ -169,6 +164,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(rendered)
             else:
                 self._assistant_unit = self.transcript.replace(
                     self._assistant_unit, rendered
@@ -232,8 +228,7 @@ class TranscriptPresenter:
                     if candidate is not unit:
                         self.transcript.remove(candidate)
             else:
-                for candidate in self._assistant_message_region:
-                    self.transcript.remove(candidate)
+                self._drop_textless_message_rows()
         else:
             if self._assistant_live is not None:
                 self._assistant_live.stop()
@@ -241,9 +236,53 @@ class TranscriptPresenter:
             if rendered is not None:
                 self.print_unit(rendered)
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self._assistant_unit = None
         self._assistant_stream = None
+
+    def _drop_textless_message_rows(self) -> None:
+        """Drop the streamed rows of a message with no text.
+
+        A finished thought stays, with the blank row before it: its stored row paints it.
+        """
+
+        region = self._assistant_message_region
+        finished = tuple(self._finished_thoughts.values())
+
+        def thought(unit: _TranscriptUnit | None) -> bool:
+            return unit is not None and any(unit.value is value for value in finished)
+
+        for candidate, after in zip(region, [*region[1:], None], strict=False):
+            blank = candidate is not None and candidate.value is None
+            if not (thought(candidate) or (blank and thought(after))):
+                self.transcript.remove(candidate)
+
+    @property
+    def answer_rows(self) -> tuple[RenderableType, ...]:
+        """What the in-flight assistant message printed: its text, no thought or tool rows."""
+
+        return tuple(self._assistant_message_printed)
+
+    @property
+    def thought_rows(self) -> dict[_StreamingText, RenderableType]:
+        """The finished thoughts whose rows are still printed, and what each shows."""
+
+        return dict(self._finished_thoughts)
+
+    def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
+        """After a repaint, the message still in flight owns the rows showing it again."""
+
+        if isinstance(unit.value, _StreamingText) and unit.value in self._finished_thoughts:
+            self.transcript.replace(unit, self._finished_thoughts[unit.value])
+        elif unit.value is not None and unit.value is self._thinking_stream:
+            self._thinking_unit = unit
+            self._assistant_message_region.append(unit)
+        elif any(unit.value is printed for printed in self._assistant_message_printed):
+            self._assistant_message_units.append(unit)
+            self._assistant_message_region.append(unit)
+            if unit.value is self._assistant_stream:
+                self._assistant_unit = unit
 
     def reset_assistant_unit(self) -> None:
         self._assistant_unit = None
@@ -253,6 +292,7 @@ class TranscriptPresenter:
         """Forget ownership after a completed assistant message."""
 
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
 
@@ -272,6 +312,7 @@ class TranscriptPresenter:
         self._thinking_unit = None
         self._thinking_stream = None
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
         self.discard_tool_region()
@@ -329,8 +370,10 @@ class TranscriptPresenter:
                 Padding(rendered, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
             )
 
-    def finish_thinking(self, rendered: Text) -> None:
+    def finish_thinking(self, rendered: RenderableType) -> None:
         if self._full_screen_active():
+            if self._thinking_stream is not None:
+                self._finished_thoughts[self._thinking_stream] = rendered
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
                 self._thinking_unit = self.print_unit(rendered)
@@ -351,39 +394,9 @@ class TranscriptPresenter:
     def watch_child_activity(
         self, session_id: str, invalidate: Callable[[], None]
     ) -> Callable[[], None]:
-        """Refresh visible child activity using the same feed as serve."""
+        """Refresh visible child activity and committed transcript tails."""
         loop = asyncio.get_running_loop()
         watching = True
-
-        def apply(run_id: str, row: dict[str, object]) -> None:
-            if not watching:
-                return
-            notices = self._suspension_notices.get(run_id)
-            previous = self._suspension_presentations.get(run_id)
-            if previous is None and not notices and not (
-                row.get("status") == "suspended"
-                and row.get("suspension_reason") == "provider_unavailable"
-            ):
-                return
-            presentation = child_suspension_presentation(row)
-            if presentation == previous:
-                return
-            # Keep the latest copy even if delivery of the suspension notice trails recovery.
-            self._suspension_presentations[run_id] = presentation
-            if notices:
-                for notice in notices:
-                    notice.card = render_child_suspension_message(
-                        notice.event, self._agent_identities, presentation
-                    )
-                    notice.revision += 1
-                    self.transcript.touch_renderable(notice)
-                invalidate()
-
-        def sink(
-            kind: str, run_id: str, row: dict[str, object], _number: int, _store: object
-        ) -> None:
-            if kind != "started" and row.get("session_id") == session_id:
-                loop.call_soon_threadsafe(apply, run_id, row)
 
         def refresh() -> None:
             if watching:
@@ -393,39 +406,42 @@ class TranscriptPresenter:
             if run_id.startswith(session_id + ":"):
                 loop.call_soon_threadsafe(refresh)
 
-        unregister = register_child_run_sink(sink)
+        def refresh_committed(path: Path) -> None:
+            if watching:
+                self.transcript.request_child_tail(path)
+
+        def committed(run_id: str, path: Path) -> None:
+            if run_id.startswith(session_id + ":"):
+                loop.call_soon_threadsafe(refresh_committed, path)
+
+        self.transcript.invalidate_child_tails = invalidate
         unsubscribe = subscribe_child_stream(stream)
+        unsubscribe_commits = subscribe_child_transcript_commits(committed)
 
         def stop() -> None:
             nonlocal watching
             watching = False
+            self.transcript.invalidate_child_tails = None
+            unsubscribe_commits()
             unsubscribe()
-            unregister()
-            self._suspension_presentations.clear()
-            self._suspension_notices.clear()
 
         return stop
 
+    def project_agent_notification(
+        self, event: StreamEvent
+    ) -> RenderableType | NotificationDisposition | None:
+        self._agent_identities.observe(event)
+        # Scrollback prints the card only into an erasable live region: keep the box there.
+        cards_for = self.transcript.card_units_for if self._full_screen_active() else None
+        return project_agent_notification(event, self._agent_identities, cards_for=cards_for)
+
+    def agent_label(self, handle: str) -> str:
+        """Name a child as its agent cards do: description and short handle."""
+        return self._agent_identities.resolve(handle).label
+
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)
-        run_id = (
-            event.data.get("child_instance_id")
-            if event.type is StreamEventType.AGENT_NOTIFICATION
-            and event.data.get("kind") == "child_suspended"
-            else None
-        )
-        presentation = (
-            self._suspension_presentations.get(run_id) if isinstance(run_id, str) else None
-        )
-        rendered = (
-            render_child_suspension_message(event, self._agent_identities, presentation)
-            if presentation is not None else render_event(event, self._agent_identities)
-        )
-        if isinstance(run_id, str) and rendered is not None:
-            notice = _SuspensionNotice(event, rendered)
-            self._suspension_notices.setdefault(run_id, []).append(notice)
-            return notice
-        return rendered
+        return render_event(event, self._agent_identities)
 
     def update_tool_region(self, event: StreamEvent) -> bool:
         rendered = self.render_event(event)
@@ -536,9 +552,7 @@ class TranscriptPresenter:
             if event.tool_result is not None
             else None
         )
-        is_background_start = (
-            structured is not None and structured.get("status") == "running"
-        )
+        is_background_start = is_background_agent_start(event)
         if event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
             if lifecycle_key is not None:
@@ -560,18 +574,30 @@ class TranscriptPresenter:
                         if unit is not None:
                             unit.card.set_child_session_path(path)
                 return ToolEventPresentation(visible_output=True)
-        rendered = self.render_event(event)
+        # A finished background child whose spawn card is no longer live
+        # renders nothing here: its completion notification shows the reply.
+        untracked_background_end = isinstance(
+            event.data.get("notification_id"), str
+        ) and _event_tool_lifecycle_key(event) not in (
+            self.transcript._tools
+            if self._full_screen_active()
+            else self._tool_region_units
+        )
+        rendered = None if untracked_background_end else self.render_event(event)
         if not self._full_screen_active() and event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
             unit = self._tool_region_units.get(lifecycle_key)
             if unit is not None and rendered is not None:
-                unit.finish(
-                    rendered,
-                    event,
-                    compact=event.tool_call.name == "code",
-                    on_final_tail=lambda: self._tool_region.update(
-                        self._tool_region_renderable()
-                    ) if self._tool_region is not None else None,
+                unit.finish(rendered, event)
+
+                def invalidate_region() -> None:
+                    if self._tool_region is not None:
+                        self._tool_region.update(self._tool_region_renderable())
+
+                self.transcript._schedule_final_tail(
+                    unit,
+                    lambda: self._tool_region_units.get(lifecycle_key) is unit,
+                    invalidate_region,
                 )
                 rendered = unit.renderable
         if rendered is not None:
@@ -596,13 +622,7 @@ class TranscriptPresenter:
         """Render a persisted tool result with the live card lifecycle."""
 
         call = event.tool_call
-        if not self._full_screen_active():
-            rendered = self.render_event(event)
-            if rendered is not None and call is not None and call.name == "code":
-                rendered = compact_tool_card(rendered)
-            self.print_unit(rendered)
-            return
-        if call is None:
+        if not self._full_screen_active() or call is None:
             self.print_unit(self.render_event(event))
             return
         start_event = StreamEvent(

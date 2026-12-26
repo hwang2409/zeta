@@ -1,6 +1,8 @@
 """stream event handling for the full-screen terminal UI."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 
 from prompt_toolkit.application import get_app
@@ -18,9 +20,21 @@ from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
 from ..transcript import stream_key
 
+logger = logging.getLogger(__name__)
+
 
 class StreamEventMixin:
     """Render model, tool, and background stream events."""
+
+    def _turn_loop_state(self) -> str:
+        # A resumed tool can end while no root turn runs.
+        task = self._active_task
+        return "streaming" if task is not None and not task.done() else "idle"
+
+    def _root_loop_state(self) -> str:
+        """The root's shown state: a pending approval anywhere in the tree outranks its activity."""
+
+        return "approval" if self.pending_approvals else self._loop_state
 
     def _handle_tool_event(self, event: StreamEvent) -> bool:
         self._refresh_decisions_for_event(event)
@@ -30,10 +44,15 @@ class StreamEventMixin:
                     event.tool_call,
                     event.data.get("submission_id", self._active_turn_submission_id),
                 )
-            if self._agent_navigation.child_view_active:
+            # The viewed child's own request shows in its view; any other leaves for the root card.
+            if self._agent_navigation.child_view_active and not any(
+                event.tool_call is not None
+                and (item.request.child_instance_id, item.request.tool_call.id)
+                == (event.data.get("agent_instance_id"), event.tool_call.id)
+                for item in self.viewed_child_approvals
+            ):
                 self._agent_navigation.exit_navigation()
             self._reset_stream_state()
-            self._loop_state = "approval"
             self._repaint_accounts_picker()
             self._present_pending_approvals()
             return False
@@ -44,7 +63,6 @@ class StreamEventMixin:
                 self._print_system(
                     f"approval for {event.tool_call.id} closed: its turn ended before an answer"
                 )
-            self._loop_state = "streaming"
             self._repaint_accounts_picker()
             self._present_pending_approvals()
             return False
@@ -73,11 +91,7 @@ class StreamEventMixin:
             return False
 
         aborted = self._abort_requested or self._loop_state == "interrupted"
-        self._loop_state = (
-            "interrupted"
-            if aborted
-            else ("idle" if self._resuming_tool else "streaming")
-        )
+        self._loop_state = "interrupted" if aborted else self._turn_loop_state()
         presentation = self._presenter.handle_tool_event(
             event,
             aborted=aborted,
@@ -98,19 +112,55 @@ class StreamEventMixin:
             self._handle_background_event_now(event)
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
-        """Render child progress while keeping completion notices at turn boundaries."""
+        """Render child progress while keeping completion notices at turn boundaries.
+
+        A stored card prints after its marker write; rows that come meanwhile
+        queue behind it, so background rows keep their arrival order.
+        """
+        stored_card = (
+            event.type is StreamEventType.AGENT_NOTIFICATION
+            and self._stored_notification_id(event) is not None
+        )
+        # Rows left by a cancelled or failed drain still go first.
+        if not stored_card and not self._background_queue and self._background_drain is None:
+            self._render_background_event(event)
+            return
+        self._background_queue.append(event)
+        if self._background_drain is None:
+            self._background_drain = drain = asyncio.create_task(self._drain_background_events())
+            # History loads and close wait for queued cards.
+            self._history_marker_tasks.add(drain)
+            drain.add_done_callback(self._history_marker_tasks.discard)
+
+    async def _drain_background_events(self) -> None:
+        try:
+            while self._background_queue:
+                event = self._background_queue.popleft()
+                if event.type is not StreamEventType.AGENT_NOTIFICATION:
+                    self._render_background_event(event)
+                    continue
+                self._refresh_decisions_for_event(event)
+                try:
+                    shown = await self._present_agent_notification(event, blank_before=False)
+                except Exception:
+                    # The card printed as a notice; the queue behind it still drains.
+                    logger.exception("background card presentation marker write failed")
+                    shown = True
+                if shown:
+                    self._invalidate_background_prompt()
+        finally:
+            self._background_drain = None
+
+    def _render_background_event(self, event: StreamEvent) -> None:
         self._refresh_decisions_for_event(event)
+        if event.type is StreamEventType.AGENT_NOTIFICATION:
+            if self._present_unstored_notification(event, blank_before=False):
+                self._invalidate_background_prompt()
+            return
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                receipt_id = (
-                    event.data.get("notification_id")
-                    if event.type is StreamEventType.AGENT_NOTIFICATION
-                    else None
-                )
-                self._root_notices.publish(
-                    rendered, receipt_id=receipt_id if isinstance(receipt_id, str) else None
-                )
+                self._print_event_row(event, rendered, blank_before=False)
                 self._invalidate_background_prompt()
             return
         if event.type in {
@@ -157,7 +207,7 @@ class StreamEventMixin:
             if value:
                 self._presenter.finish_thinking(
                     render_thought(
-                        value, self._thinking_duration, provider=self.provider
+                        value, self._thinking_duration, provider=self.provider, key=object()
                     )
                 )
                 self._turn_had_visible_output = True
@@ -174,7 +224,7 @@ class StreamEventMixin:
 
     def _invalidate_prompt(self) -> None:
         # Suspended behind a discussion fork: keep working but do not paint over
-        # the fork that owns the terminal (output rebuilds from the store later).
+        # the fork that owns the terminal.
         if self._fork_controller is not None and not self._fork_controller.is_visible(
             self
         ):
@@ -289,6 +339,7 @@ class StreamEventMixin:
             return
         if event.type is StreamEventType.ASSISTANT_RESET:
             self._presenter.discard_assistant_message()
+            self._pending_answer.discard()
             self._reset_stream_state()
             self._reset_stream_buffers()
             return

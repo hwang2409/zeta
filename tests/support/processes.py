@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pty
+import queue
 import select
 import selectors
 import shlex
@@ -14,10 +15,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from contextlib import asynccontextmanager, contextmanager
 from multiprocessing import Process
 from multiprocessing.connection import Connection
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Event
 from pathlib import Path
-from typing import TypeVar
-
-from zeta.tools._shared.background_spawn import _group_exists
+from typing import IO, Any, TypeVar
 
 _READY_TOKEN = b"ZETA_TEST_READY\n"
 _T = TypeVar("_T")
@@ -281,12 +282,123 @@ def reap_process(
     return process.exitcode
 
 
+# A spawned child imports zeta before it runs; on slow macOS runners that alone
+# has taken more than 10 s (ZETA-172). 30 s matches ChildHandshake and #2061.
+SPAWN_DEADLINE_SECONDS = 30.0
+
+
+def join_spawned(
+    process: Process, *, what: str, timeout: float = SPAWN_DEADLINE_SECONDS
+) -> int | None:
+    """Wait for a spawned child to finish; on timeout, reap it and fail with the phase."""
+    process.join(timeout)
+    if process.is_alive():
+        process.terminate()
+        exitcode = reap_process(process, timeout=10)
+        raise AssertionError(
+            f"{what}: spawned child still running after {timeout}s; "
+            f"stopped with exit code {exitcode} (its stderr is in the captured output)"
+        )
+    return process.exitcode
+
+
+def wait_ready(
+    source: Connection | Queue | Event,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+    process: Process | None = None,
+) -> object:
+    """Wait for a spawned child's ready signal; on timeout, fail with the phase.
+
+    A Queue item is returned. A Connection is only polled: the caller receives.
+    With `process`, fail at once with its exit code when it exits unready.
+    """
+
+    def ready_within(seconds: float) -> tuple[bool, object]:
+        if isinstance(source, Queue):
+            try:
+                return True, source.get(timeout=seconds)
+            except queue.Empty:
+                return False, None
+        if isinstance(source, Connection):
+            return source.poll(seconds), None
+        return source.wait(seconds), None
+
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        step = remaining if process is None else min(remaining, 0.1)
+        ready, item = ready_within(step)
+        if ready:
+            return item
+        if process is not None and not process.is_alive():
+            # the signal can still be in flight from a child that sent it and exited
+            ready, item = ready_within(0.1)
+            if ready:
+                return item
+            raise AssertionError(
+                f"{what}: spawned child exited with code {process.exitcode} before ready"
+            )
+        if remaining <= step:
+            raise AssertionError(f"{what}: spawned child not ready after {timeout}s")
+
+
+async def readline_ready(
+    stream: asyncio.StreamReader,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+) -> bytes:
+    """Read a subprocess's ready line; on timeout, fail with the phase.
+
+    On EOF it returns b"" and does not fail; callers assert on the content.
+    """
+    try:
+        return await asyncio.wait_for(stream.readline(), timeout)
+    except TimeoutError:
+        raise AssertionError(
+            f"{what}: subprocess wrote no line within {timeout}s"
+        ) from None
+
+
+def wait_readable(
+    source: IO[Any] | int,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+) -> None:
+    """Wait for a subprocess pipe or fd to have output (or EOF); on timeout, fail with the phase."""
+    if not select.select([source], [], [], timeout)[0]:
+        raise AssertionError(f"{what}: subprocess wrote nothing within {timeout}s")
+
+
+def wait_path(
+    path: Path, *, what: str, timeout: float = SPAWN_DEADLINE_SECONDS
+) -> None:
+    """Wait for a child to create its ready file; on timeout, fail with the phase."""
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what}: {path.name} not created within {timeout}s")
+        # test-contract: latency a file has no readiness event, so poll at a bounded rate
+        time.sleep(0.01)
+
+
 def _close_owned_process(process: Process) -> None:
     try:
         process.close()
     except ValueError as error:
         if str(error) != "process object is closed":
             raise
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def kill_group_if_present(pgid: int) -> None:

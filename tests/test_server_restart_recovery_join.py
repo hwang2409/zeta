@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
@@ -40,7 +41,8 @@ def _seed_delegated(
     if foreground_request_id is not None:
         # A durable unresolved FOREGROUND root request: the resumed runtime
         # re-presents it, so recovery must leave it open and answerable.
-        root.append_approval_request(
+        seed_approval_request(
+            root,
             foreground_request_id,
             ToolCall(foreground_request_id, "bash", {"command": foreground_command}),
         )
@@ -69,7 +71,7 @@ def _seed_delegated(
         _storage_lease=root._storage_lease,
     )
     child.activate_runtime_lease()
-    child.append_approval_request("call-c", ToolCall("call-c", "bash", {"command": "true"}))
+    seed_approval_request(child, "call-c", ToolCall("call-c", "bash", {"command": "true"}))
     child.close()
     session_id = root.session_id
     root.close()

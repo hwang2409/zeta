@@ -5,7 +5,7 @@ import gzip
 import threading
 import zlib
 from contextlib import contextmanager
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import httpx
@@ -17,7 +17,7 @@ from tests.support.owned import await_or_fail
 from zeta.codex import CodexLoginRequiredError
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -1058,7 +1058,7 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
         started_count += 1
         if started_count == 2:
             started.set()
-        await blocked.wait()
+        await asyncio.wait_for(blocked.wait(), 10)
         raise AssertionError("blocked transport was not canceled")
 
     _mock_client(monkeypatch, handler)
@@ -1071,11 +1071,14 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
     if with_stream:
 
         async def run_streaming() -> list[object]:
-            return await asyncio.gather(
-                *(
-                    registry.execute(call, _stream_sink=lambda event: None)
-                    for call in calls
-                )
+            return await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        registry.execute(call, _stream_sink=lambda event: None)
+                        for call in calls
+                    )
+                ),
+                10,
             )
 
         task = asyncio.create_task(run_streaming())
@@ -1091,7 +1094,7 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
             return [
                 event
                 async for event in dispatch_tool_calls(
-                    loop, calls, _validated_tool_result
+                    ToolBatchOutcome(loop, calls, _validated_tool_result)
                 )
             ]
 
@@ -1497,6 +1500,37 @@ async def test_fetch_pins_connection_to_first_validated_address(
 
 
 @pytest.mark.asyncio
+async def test_fetch_dials_next_validated_address_when_first_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # localhost resolves to ::1 first on macOS; the server listens on IPv4 only.
+    server = _KeepAliveServer()
+    await server.start()
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", _ASYNC_HANDLE_REQUEST
+    )
+    monkeypatch.setattr(
+        fetch_tool.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (fetch_tool.socket.AF_INET6, fetch_tool.socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0)),
+            (fetch_tool.socket.AF_INET, fetch_tool.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ],
+    )
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(
+            ToolCall("fetch-1", "fetch", {"url": f"http://localhost:{server.port}/"})
+        )
+        assert result["isError"] is False, result
+        assert server.accepted == 1
+        assert server.request_headers[0]["host"] == f"localhost:{server.port}"
+    finally:
+        await registry.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
 async def test_fetch_output_is_paginated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1527,7 +1561,15 @@ async def test_fetch_pagination_reassembles_extracted_readable_text(
         + "word " * 12
         + "</p></article>"
     )
-    expected = fetch_tool._readable_content("https://example.com", "text/html", html)
+    with BytesIO(html.encode("utf-8")) as source, BytesIO() as destination:
+        fetch_tool._stream_readable_text(
+            source,
+            destination,
+            url="https://example.com",
+            content_type="text/html",
+            encoding="utf-8",
+        )
+        expected = destination.getvalue().decode("utf-8")
     offset = 0
     pages: list[str] = []
 

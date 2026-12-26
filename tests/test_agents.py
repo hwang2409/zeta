@@ -185,6 +185,7 @@ def test_agent_snapshot_restores_the_same_set() -> None:
 
 def test_session_metadata_restores_agent_snapshot(tmp_path: Path) -> None:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     _write_agent(home / "agents" / "custom.md", "custom", "custom", "body", "requires_cwd: true\n")
     catalog = discover_session_agents(home=home)
     opened = SessionManager(home).create(
@@ -258,7 +259,7 @@ async def test_child_inherits_untagged_ollama_model_and_provider(
         loop = AgentLoop(parent, store, skill_catalog=SkillCatalog.empty())
         child = None
         try:
-            child, error = agent_runner.resolve_child_backend(loop, None)
+            child, error = agent_runner.resolve_child_backend(loop, parent.model)
             assert error is None
             assert isinstance(child, OllamaBackend)
             assert child is not parent
@@ -276,11 +277,12 @@ async def test_model_selected_child_resolves_ollama_endpoint_centrally(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'ollama_base_url = "http://settings.example"\n', encoding="utf-8"
     )
-    (project / ".zeta").mkdir(parents=True)
+    project.mkdir(mode=0o700)
+    (project / ".zeta").mkdir()
     (project / ".zeta" / "settings.toml").write_text(
         'ollama_base_url = "http://project.example"\n', encoding="utf-8"
     )
@@ -426,7 +428,7 @@ async def test_cross_provider_child_uses_its_own_image_policy(
     monkeypatch.setattr(
         agent_runner,
         "resolve_child_backend",
-        lambda _loop, _model: (child_backend, None),
+        lambda _loop, _model, **_kwargs: (child_backend, None),
     )
     loop = AgentLoop(
         FakeBackend([ScriptedTurn(tool_calls=[call])]),
@@ -456,6 +458,8 @@ async def test_custom_agent_model_selects_the_child_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(home))
     _write_agent(
         home / "agents" / "modelled.md",
         "modelled",
@@ -478,7 +482,7 @@ async def test_custom_agent_model_selects_the_child_backend(
     child_backend = FakeBackend([ScriptedTurn([TextContent("done")])])
     selected: list[object] = []
 
-    def select_child(_loop: object, model: object):
+    def select_child(_loop: object, model: object, *, pinned_context: object = None):
         selected.append(model)
         return child_backend, None
 

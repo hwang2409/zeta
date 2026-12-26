@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .core.store._rows import ContextCalibrationRecord
+from .protocol.usage import PERSISTED_USAGE_KEYS
 
 _ALPHA = 0.5
 _MIN_RATIO = 1.0
@@ -48,16 +49,6 @@ class ContextCalibration:
                 self.has_measurement = True
             elif record.estimate is not None and record.actual is not None:
                 self._observe(record.estimate, record.actual)
-
-    @staticmethod
-    def provider_input_tokens(usage: Mapping[str, Any]) -> int | None:
-        values = [
-            usage.get("input_tokens", usage.get("prompt_tokens")),
-            usage.get("cache_read_input_tokens"),
-            usage.get("cache_creation_input_tokens"),
-        ]
-        known = [value for value in values if type(value) is int and value >= 0]
-        return sum(known) if known else None
 
     def calibrate(
         self,
@@ -120,14 +111,7 @@ class ContextCalibration:
     ) -> dict[str, Any]:
         persisted_usage = {
             key: value
-            for key in (
-                "input_tokens",
-                "prompt_tokens",
-                "cache_read_input_tokens",
-                "cache_creation_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-            )
+            for key in PERSISTED_USAGE_KEYS
             if type(value := usage.get(key)) is int and value >= 0
         }
         metadata: dict[str, Any] = {"context_calibration_ratio": self.ratio}

@@ -153,6 +153,7 @@ def test_registry_lock_timeout_closes_its_descriptor(
 
 
 def _make_registry(home: Path) -> tuple[Path, Path]:
+    home.mkdir(mode=0o700, exist_ok=True)
     linked = home / "linked-project"
     linked.mkdir(parents=True)
     project = ProjectRegistry(home / "projects").create_project("linked", "git", linked)
@@ -502,7 +503,8 @@ async def test_broken_registry_serve_hello_without_repair(
     try:
         hello = await _serve_hello(home)
         notices = hello.get("notices", [])
-        assert notices == ([_REGISTRY_WARNING] if _case == "dangling-symlink" else [])
+        expected = [_REGISTRY_WARNING] if _case == "dangling-symlink" else []
+        assert notices == expected
         assert "projects" in hello["capabilities"].get("features", ())
         assert _registry_snapshot(projects) == before
     finally:
@@ -661,6 +663,7 @@ async def test_custom_resume_recovers_through_real_turns_without_losing_skill_re
             "---\nname: recovered\ndescription: RECOVERED-SKILL\n---\nbody\n",
             encoding="utf-8",
         )
+        assert await app.loop.refresh_live_config() == "skills changed: added recovered"
         await turn("fourth")
         fourth_prompt = backend.calls[-1][0][0].content[0].text
         assert "RECOVERED-SKILL" in fourth_prompt
@@ -929,12 +932,12 @@ def test_session_manager_construction_does_not_open_registry(
 ) -> None:
     home = initialize_storage_home(tmp_path / "home")
     registry_root = home / "projects"
-    registry_root.mkdir(parents=True)
+    registry_root.mkdir()
     opened: list[object] = []
     original_open = os.open
 
     def count_open(path: object, *args: object, **kwargs: object) -> int:
-        if path == registry_root or kwargs.get("dir_fd") is not None:
+        if path == registry_root or path == registry_root.name:
             opened.append(path)
         return original_open(path, *args, **kwargs)
 
@@ -978,8 +981,7 @@ async def test_resolve_attention_does_not_open_registry(
         resolve_attention.AttentionReplies,
         "reply",
         lambda *_args, **_kwargs: ReplyOutcome(
-            items=(ReplyItemOutcome(record.id, "applied"),),
-            message_id="message-id",
+            items=(ReplyItemOutcome(record.id, "applied", message_id="message-id"),),
         ),
     )
     monkeypatch.setattr(

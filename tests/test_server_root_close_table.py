@@ -183,33 +183,39 @@ async def mcp_retirement(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[st
 
 
 async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    """R4: close freezes homes first and returns only after the rotated token is durable."""
+    """R4: close seals home admission first and returns only after the rotated token is durable."""
     homes = root.server._account_homes
     assert isinstance(homes, AccountHomes)
     path = root.server.home / "account" / "home"
+    path.parent.mkdir(mode=0o700)
     await asyncio.to_thread(initialize_storage_home, path)
     home = Home(path, homes, await asyncio.to_thread(homes.open, path), asyncio.get_running_loop())
     await asyncio.to_thread(home.adapter().save, OAuthTokens("old-access", "old-refresh", 1))
     closes = []
     real_close = AccountHomes._close
+    real_stop = AccountHomes.begin_stop
+    admission_closed = asyncio.Event()
     joining, joined_receipts = asyncio.Event(), asyncio.Event()
 
-    async def counted(self: AccountHomes) -> None:
+    def observed_stop(self, **kwargs):
+        snapshot = real_stop(self, **kwargs)
+        admission_closed.set()
+        return snapshot
+
+    async def counted(self, snapshot):
         closes.append(self)
         joining.set()
-        await real_close(self)
+        await real_close(self, snapshot)
         joined_receipts.set()
 
-    # test-contract: seam count the homes' one final drain and mark its receipt join.
+    # test-contract: seam observe the root's admission transition and receipt join.
+    monkeypatch.setattr(AccountHomes, "begin_stop", observed_stop)
     monkeypatch.setattr(AccountHomes, "_close", counted)
     try:
         refresh = asyncio.create_task(own_client(home))
         await home.next_exchange()
         closing = asyncio.create_task(root.server.close())
-        async with asyncio.timeout(10):
-            # test-contract: seam the freeze has no public signal before close returns.
-            while homes._drain is None:
-                await asyncio.sleep(0)
+        await await_or_fail(admission_closed.wait(), what="home admission is closed")
         # a waiter that arrives during close joins the refresh already in flight
         joined = asyncio.create_task(own_client(home))
         try:
@@ -441,3 +447,25 @@ async def test_nested_close_reports_a_failure_no_waiter_received_once(
     reports = [r.getMessage() for r in caplog.records if r.exc_info and r.exc_info[1] is error]
     assert (outcomes, reports) == (expected_outcomes, [message] * expected_reports)
     assert unretrieved == [], "a close failure reached no owner (never retrieved)"
+
+
+@pytest.mark.asyncio
+async def test_settlement_drain_returns_after_cancelled_task_cleanup() -> None:
+    owner = TaskOwner()
+    started, cleaned = asyncio.Event(), []
+
+    async def stuck() -> None:
+        started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+        finally:
+            cleaned.append("finally ran")
+
+    task = owner.start("stuck", stuck(), "settlement")
+    try:
+        await await_or_fail(started.wait(), what="settlement task start")
+        await asyncio.wait_for(owner.drain(0.05), 10)
+        assert cleaned == ["finally ran"], "drain returned before the cancelled task cleaned up"
+    finally:
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)

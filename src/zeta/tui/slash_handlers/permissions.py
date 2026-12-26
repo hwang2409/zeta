@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from ...config.tool_policy import ToolPolicy
 from ...core.approval import (
     ApprovalPolicy,
     PermissionSnapshot,
     SessionGrantChange,
     SessionGrantNotFound,
 )
-from ...core.permission_grants import permission_snapshot, revoke_session_grants
+from ...core.commands.permissions import USAGE, PermissionsResult
+from ...core.permission_grants import revoke_session_grants
 
 
 def format_session_grant_change(change: SessionGrantChange) -> str:
@@ -29,7 +27,7 @@ def revoke_permissions(policy: ApprovalPolicy | None, args: str) -> str:
 
     parts = args.strip().split(maxsplit=1)
     if not (parts == ["clear"] or len(parts) == 2 and parts[0] == "revoke"):
-        return "usage: /permissions | /permissions revoke <exact grant> | /permissions clear"
+        return USAGE
     if policy is None:
         return "permissions · no approval policy is attached"
     if parts == ["clear"]:
@@ -57,22 +55,33 @@ def revoke_permissions(policy: ApprovalPolicy | None, args: str) -> str:
     )
 
 
-def format_permissions(
-    policy: ApprovalPolicy | None,
-    tool_policy: ToolPolicy,
-    *,
-    settings_path: Path,
-    plan_mode: bool,
-) -> str:
-    lines = ["Permissions · current session (read-only)"]
-    if policy is None:
+def publish_permissions(result: PermissionsResult, policy: ApprovalPolicy | None) -> str:
+    if result.error is not None:
+        return result.error
+    inputs = result.inputs
+    if not inputs.args:
+        return format_permissions(result)
+    if inputs.args.split()[0] != "default":
+        return revoke_permissions(policy, inputs.args)
+    changed = "changed to" if result.changed else "already set to"
+    return (
+        f"Home approval default {changed} {result.durable}.\n"
+        f"Effective default for new sessions in this process: {result.effective}\n"
+        "Current session unchanged."
+    )
+
+
+def format_permissions(result: PermissionsResult) -> str:
+    inputs = result.inputs
+    tool_policy = inputs.tool_policy
+    lines = ["Permissions · current session and home"]
+    if inputs.policy is None:
         lines.append("Approval policy: none attached")
     else:
-        snapshot = permission_snapshot(policy)
-        lines.extend(_format_policy(snapshot))
-        if policy.notices:
+        lines.extend(_format_policy(inputs.policy))
+        if inputs.notices:
             lines.append("Ignored approval rules:")
-            lines.extend(f"  {notice}" for notice in policy.notices)
+            lines.extend(f"  {notice}" for notice in inputs.notices)
     lines.extend(
         [
             "",
@@ -83,7 +92,7 @@ def format_permissions(
             "Delegated approvals cannot create session grants.",
             "Revoke one: /permissions revoke <exact grant> (for example, bash or inbox(send)).",
             "Revoke all session grants: /permissions clear. Configured rules remain unchanged.",
-            f"Persistent approval rules: {settings_path} [approval] allow / deny / ask.",
+            f"Persistent approval rules: {inputs.home / 'settings.toml'} [approval] allow / deny / ask.",
             "Use scoped rules such as bash(git status*) to allow only matching commands.",
             "Project settings cannot set approval rules. /always does not edit settings.",
             "",
@@ -99,18 +108,25 @@ def format_permissions(
     lines.append("  Deny: " + (", ".join(tool_policy.deny) or "none"))
     lines.extend(
         [
-            f"  Plan mode: {'on (read-only tools)' if plan_mode else 'off'}",
+            f"  Plan mode: {'on (read-only tools)' if inputs.plan_mode else 'off'}",
             "Approval grants cannot enable unavailable tools. Use /tools to inspect tools.",
         ]
     )
+    lines.append("")
+    if inputs.policy is not None:
+        lines.append(f"Current session default: {inputs.policy.default.value}")
+    lines.extend([
+        f"Home default for new processes/sessions: {result.durable}",
+        f"Effective default for new sessions in this process: {result.effective}",
+        "Change home default: /permissions default ask|allow.",
+    ])
     return "\n".join(lines)
 
 
 def _format_policy(snapshot: PermissionSnapshot) -> list[str]:
     lines = [
-        f"Default: {snapshot.default.value}",
         f"Rule precedence: {' > '.join(snapshot.precedence)}",
-        "The default applies to calls requiring approval; some tools/actions are exempt.",
+        "The default applies to calls requiring approval. Explicit deny also applies to exempt calls.",
         "--yolo sets the default to allow; --no-yolo sets it to ask.",
         "Explicit rules still apply in either mode.",
     ]

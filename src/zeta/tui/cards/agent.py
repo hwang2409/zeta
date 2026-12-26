@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.segment import Segment
@@ -19,6 +20,7 @@ from rich.text import Text
 from ...agent.child_stream import live_child_text
 from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
+from ...agent.pending_delivery import FollowUpQueued, send_to_run
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -27,17 +29,30 @@ from ...agent.receipt import (
 )
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
-from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
-from ...tools.agent import send_to_run
+from ...core.child_lifecycle import resolve_recorded_child_model
+from ...core.child_runs import (
+    NONTERMINAL_AGENT_STATES,
+    child_run_rows,
+    progress_age,
+    project_child_worktree,
+)
+from ...protocol.types import (
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    bounded_child_harness,
+)
 from .. import theme
+from ..hyperlinks import linked_lines
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
+from .base import strip_terminal_controls
 from .markdown import render_markdown
-from .shared import hard_wrap_by_cells
+from .shared import format_elapsed, hard_wrap_by_cells
+from .tasks_panel import format_runtime
 
 if TYPE_CHECKING:
     from .agent_message import AgentIdentityIndex
@@ -45,26 +60,39 @@ if TYPE_CHECKING:
 AGENT_TOOL_NAME = "agent"
 MAX_ARGUMENTS = 140
 MAX_RESULT = 180
+MAX_WORKTREE_LINE = 256
 MAX_TAIL_LINES = 20
 MAX_RECEIPT_LINES = 8
 MAX_RECEIPT_DESCRIPTION = 60
+STALE_PROGRESS_SECONDS = 15.0
 
 
 class _Receipt:
-    def __init__(self, header: Text, answer: str, note: str = "", footer: str = "") -> None:
-        self._header = header
+    def __init__(
+        self,
+        header: Text,
+        answer: str,
+        note: str = "",
+        footer: str = "",
+        worktree_line: str | None = None,
+    ) -> None:
+        self.header = header
         self._answer = answer
         self._note = note
         self._footer = footer
+        self._worktree_line = worktree_line
 
     @property
     def plain(self) -> str:
-        return f"{self._header.plain} · {self._answer}"
+        prefix = f"{self.header.plain}\n{self._worktree_line}" if self._worktree_line else self.header.plain
+        return f"{prefix} · {self._answer}"
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        yield self._header
+        yield self.header
+        if self._worktree_line:
+            yield Text(self._worktree_line, style=theme.RECEIPT, no_wrap=True, overflow="ellipsis")
         answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
         lines = console.render_lines(render_markdown(answer), options, pad=False)
         if len(lines) > MAX_RECEIPT_LINES:
@@ -76,8 +104,9 @@ class _Receipt:
             yield from line
             yield Segment.line()
         if self._note:
+            # The note's agent_output pointer is for the model; the user sees the child view.
             yield Text()
-            yield Text(self._note, style=theme.NOTICE)
+            yield Text("[truncated]", style=theme.NOTICE)
         if self._footer:
             yield Text(self._footer, style=theme.RECEIPT)
 
@@ -103,11 +132,11 @@ class _BoundedTail:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         del console
-        projected: list[str] = []
+        projected: list[Text] = []
         for line in self._lines:
-            projected.extend(
-                hard_wrap_by_cells(str(line), options.max_width) if line.wrap else (str(line),)
-            )
+            value = str(line)
+            folded = hard_wrap_by_cells(value, options.max_width) if line.wrap else (value,)
+            projected.extend(linked_lines(value, folded, theme.BODY))
         omitted = (
             len(projected) - MAX_TAIL_LINES + 1
             if len(projected) > MAX_TAIL_LINES
@@ -115,11 +144,10 @@ class _BoundedTail:
         )
         if omitted:
             projected = [
-                f"… +{omitted} lines",
+                Text(f"… +{omitted} lines", style=theme.BODY, overflow="ellipsis", no_wrap=True),
                 *projected[-(MAX_TAIL_LINES - 1) :],
             ]
-        for line in projected:
-            yield Text(line, style=theme.BODY, overflow="ellipsis", no_wrap=True)
+        yield from projected
 
 
 def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
@@ -131,6 +159,10 @@ def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
         omitted += int(previous.group(1))
     retained = lines[-(limit - 1) :] if limit > 1 else []
     return [_TailLine(f"… +{omitted} lines"), *retained]
+
+
+def _count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def _truncate(value: str, limit: int) -> str:
@@ -164,6 +196,55 @@ def _read_lifecycle(path: str) -> dict[str, Any]:
     lifecycle_path = Path(path) / "agent_lifecycle.json"
     resident = live_agent_lifecycle(lifecycle_path)
     return resident if resident is not None else {}
+
+
+def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
+    record = lifecycle.get("provider_switch") if lifecycle else None
+    if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
+        return f"switched from {strip_terminal_controls(source)}"
+    return None
+
+
+def format_child_worktree_line(lifecycle: Mapping[str, Any] | None) -> str | None:
+    """Format one bounded worktree line from a child's own lifecycle record."""
+    wt = project_child_worktree(lifecycle)
+    if wt is None:
+        return None
+    parts = [f"worktree: {strip_terminal_controls(wt['branch'])}"]
+    base = strip_terminal_controls(wt["base"]) if wt.get("base") else ""
+    base_sha = strip_terminal_controls(wt["base_sha"][:12]) if wt.get("base_sha") else ""
+    if base and base_sha:
+        parts.append(f"base {base}@{base_sha}")
+    elif base:
+        parts.append(f"base {base}")
+    elif base_sha:
+        parts.append(f"base {base_sha}")
+    if state := wt.get("state"):
+        parts.append(strip_terminal_controls(state))
+    parts.append(strip_terminal_controls(wt["path"]))
+    return _truncate(" · ".join(parts), MAX_WORKTREE_LINE)
+
+
+def _receipt_status(
+    structured_status: object,
+    lifecycle: dict[str, Any] | None,
+    *,
+    error: bool,
+    canceled: bool,
+) -> str:
+    if structured_status == "running":
+        # Without the live lifecycle, the stored start result only proves the child started.
+        lifecycle_state = lifecycle.get("state") if lifecycle else None
+        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "started"
+    return terminal_state(
+        error=error,
+        canceled=canceled,
+        status=(
+            structured_status
+            if structured_status in {"completed", "error", "canceled"}
+            else None
+        ),
+    )
 
 
 def _project_tool_result(
@@ -211,15 +292,14 @@ class AgentCard:
     def __init__(self, call: ToolCall) -> None:
         self.call = call
         self._supported = call.name.casefold() == "agent"
-        self._disclosure_supported = not self._supported
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
-        self._elapsed_seconds = 0.0
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = call.name.casefold() != "code"
-        self._receipt: RenderableType | None = None
+        self._expanded = True
+        self._failed = False
+        self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -232,6 +312,15 @@ class AgentCard:
         return self._supported
 
     @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def foldable(self) -> bool:
+        """A failed or canceled agent stays open: its reason is the result."""
+        return self._supported and not self._failed
+
+    @property
     def active(self) -> bool:
         return self._supported and not self._finished
 
@@ -242,7 +331,7 @@ class AgentCard:
 
     @classmethod
     def _agent_type(cls, call: ToolCall) -> str:
-        value = call.arguments.get("agent_type")
+        value = call.arguments.get("agent_type") or call.arguments.get("preset")
         return value if isinstance(value, str) and value else ""
 
     @classmethod
@@ -259,11 +348,12 @@ class AgentCard:
 
     @classmethod
     def _turns_from_content(cls, content: str) -> int:
+        # Progress lines name the turn in progress; the turns used are the ones before it.
         turns = [
             int(match.group(1))
             for match in re.finditer(r"\bturn\s+(\d+)\b", content, re.IGNORECASE)
         ]
-        return max(turns, default=0)
+        return max(max(turns, default=1) - 1, 0)
 
     @classmethod
     def _step(cls, content: str) -> str:
@@ -284,17 +374,24 @@ class AgentCard:
         elapsed_seconds: float,
         turns_used: int,
         depth: int = 1,
+        switched_from: str | None = None,
+        harness: str | None = None,
     ) -> Text:
         agent_type = cls._agent_type(call)
-        fields = [cls._description(call)]
+        description = cls._description(call)
+        fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
-        fields.extend(
-            (f"{elapsed_seconds:.1f}s", f"{turns_used} turns", f"depth {depth}")
-        )
+        if turns_used > 0:
+            fields.append(_count(turns_used, "turn"))
+        fields.append(format_elapsed(elapsed_seconds))
+        if depth > 1:
+            fields.append(f"depth {depth}")
         model = cls._model(call)
         if model:
             fields.append(model)
+        if switched_from:
+            fields.append(switched_from)
         fields.append("running")
         return Text(
             " · ".join(fields),
@@ -312,21 +409,31 @@ class AgentCard:
         elapsed_seconds: float = 0.0,
         turns_used: int | None = None,
         depth: int = 1,
+        current_step: str | None = None,
+        switched_from: str | None = None,
+        harness: str | None = None,
+        worktree_line: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
         turns = cls._turns_from_content(content) if turns_used is None else turns_used
-        body = Text(cls._step(content), style=theme.BODY, no_wrap=True, overflow="ellipsis")
-        return Panel(
-            Group(
-                cls._header(
-                    call,
-                    elapsed_seconds=elapsed_seconds,
-                    turns_used=turns,
-                    depth=depth,
-                ),
-                body,
+        step = cls._step(content) if current_step is None else strip_terminal_controls(current_step)
+        body = Text(step, style=theme.BODY, no_wrap=True, overflow="ellipsis")
+        rows: list[RenderableType] = [
+            cls._header(
+                call,
+                elapsed_seconds=elapsed_seconds,
+                turns_used=turns,
+                depth=depth,
+                switched_from=switched_from,
+                harness=harness,
             ),
+        ]
+        if worktree_line:
+            rows.append(Text(worktree_line, style=theme.RECEIPT, no_wrap=True, overflow="ellipsis"))
+        rows.append(body)
+        return Panel(
+            Group(*rows),
             box=box.MINIMAL if theme.AGENT_BG else box.ROUNDED,
             border_style=theme.CARD_BORDER,
             style=theme.AGENT_BG,
@@ -380,7 +487,8 @@ class AgentCard:
                 ):
                     lines.extend(
                         _TailLine(f"{role}: {text_line}")
-                        for text_line in block["text"].splitlines() or [""]
+                        for text_line in block["text"].splitlines()
+                        if text_line.strip()
                     )
                 elif block_type == "tool_use" and isinstance(
                     block.get("tool_call"), dict
@@ -417,7 +525,7 @@ class AgentCard:
                     nested_tail = cls._tail_lines(
                         tree,
                         nested_path,
-                        max(1, limit - len(lines)),
+                        limit,
                         seen,
                         identities,
                     )
@@ -433,33 +541,22 @@ class AgentCard:
                 lines.extend(_TailLine(line, wrap=True) for line in send_lines)
         return _trim_tail(lines, limit)
 
-    @classmethod
+    @staticmethod
     def _expanded_panel(
-        cls,
-        call: ToolCall,
-        tail: Sequence[_TailLine],
-        *,
-        elapsed_seconds: float,
-        turns_used: int,
-        depth: int,
-    ) -> Panel | None:
-        if call.name.casefold() != "agent":
-            return None
+        header: Text, tail: Sequence[_TailLine], *, current_step: str | None = None
+    ) -> Panel:
         body: RenderableType = (
             _BoundedTail(tail)
             if tail
             else Text("child transcript unavailable", style=theme.DIM)
         )
+        if current_step is not None:
+            step = Text(
+                strip_terminal_controls(current_step), style=theme.BODY, no_wrap=True, overflow="ellipsis"
+            )
+            body = Group(step, body)
         return Panel(
-            Group(
-                cls._header(
-                    call,
-                    elapsed_seconds=elapsed_seconds,
-                    turns_used=turns_used,
-                    depth=depth,
-                ),
-                body,
-            ),
+            Group(header, body),
             box=box.MINIMAL if theme.AGENT_BG else box.ROUNDED,
             border_style=theme.CARD_BORDER,
             style=theme.AGENT_BG,
@@ -478,22 +575,26 @@ class AgentCard:
         limit: int = MAX_TAIL_LINES,
         depth: int = 1,
     ) -> Panel | None:
-        tail: list[str] = []
+        if call.name.casefold() != "agent":
+            return None
+        tail: list[_TailLine] = []
         if child_session_path:
             source = AgentTranscriptSource(Path(child_session_path))
             try:
                 snapshot = source.refresh(recursive=True)
                 tail = cls._tail_lines(snapshot, snapshot.root, limit)
+                root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
+                if wt_line := format_child_worktree_line(root_lifecycle):
+                    tail = [_TailLine(wt_line), *tail]
             except (ConversationIntegrityError, OSError, ValueError):
                 pass
             finally:
                 source.close()
         return cls._expanded_panel(
-            call,
+            cls._header(
+                call, elapsed_seconds=elapsed_seconds, turns_used=turns_used, depth=depth
+            ),
             tail,
-            elapsed_seconds=elapsed_seconds,
-            turns_used=turns_used,
-            depth=depth,
         )
 
     @classmethod
@@ -505,7 +606,7 @@ class AgentCard:
         turns_used: int | None = None,
         depth: int | None = None,
         lifecycle: dict[str, Any] | None = None,
-    ) -> RenderableType | None:
+    ) -> Text | _Receipt | None:
         call = event.tool_call
         result = event.tool_result
         if call is None or result is None or call.name.casefold() != "agent":
@@ -516,7 +617,15 @@ class AgentCard:
         lifecycle = lifecycle or result.lifecycle_projection or _read_lifecycle(
             child_path if type(child_path) is str else ""
         )
-        if lifecycle:
+        canonical_receipt = has_agent_receipt_suffix(result.content)
+        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
+        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
+        # The receipt's stats are the ones the completion notification carries, so the
+        # row and the completion card show one duration; the later lifecycle write differs.
+        receipt_elapsed = receipt_parts[2].removesuffix("s") if canonical_receipt else ""
+        if re.fullmatch(r"\d+(?:\.\d+)?", receipt_elapsed) and float(receipt_elapsed) > 0:
+            elapsed_seconds = float(receipt_elapsed)
+        elif lifecycle:
             lifecycle_elapsed = lifecycle.get("elapsed")
             if type(lifecycle_elapsed) in {int, float} and lifecycle_elapsed > 0:
                 elapsed_seconds = float(lifecycle_elapsed)
@@ -552,65 +661,67 @@ class AgentCard:
             ):
                 display_depth = value
         turns = turns or 0
-        receipt_status = terminal_state(
+        receipt_status = _receipt_status(
+            structured_status,
+            lifecycle,
             error=result.is_error,
             canceled=result.is_canceled,
-            status=(
-                structured_status
-                if structured_status in {"completed", "error", "canceled"}
-                else None
-            ),
         )
-        canonical_receipt = has_agent_receipt_suffix(result.content)
-        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
-        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
-        if canonical_receipt and elapsed_seconds is None:
-            elapsed_text = receipt_parts[2].removesuffix("s")
-            if re.fullmatch(r"\d+(?:\.\d+)?", elapsed_text):
-                elapsed = float(elapsed_text)
         tool_calls = lifecycle.get("tool_calls") if lifecycle else None
         if type(tool_calls) is not int or tool_calls < 0:
-            tool_calls_text = receipt_parts[3] if canonical_receipt else ""
-            tool_calls = (
-                int(tool_calls_text.removesuffix(" tool calls"))
-                if tool_calls_text.removesuffix(" tool calls").isdigit()
-                else None
+            tool_calls_match = (
+                re.fullmatch(r"(\d+) tool calls?", receipt_parts[3]) if canonical_receipt else None
             )
-        agent_type = cls._agent_type(call)
+            tool_calls = int(tool_calls_match[1]) if tool_calls_match else None
+        agent_type = cls._agent_type(call) or structured.get("agent_type")
         description = Text(str(structured.get("description", cls._description(call))))
         description.truncate(MAX_RECEIPT_DESCRIPTION, overflow="ellipsis")
         lead = [description.plain]
-        if agent_type:
+        if isinstance(agent_type, str) and agent_type:
             lead.insert(0, agent_type)
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
             lead[-1] += f" {handle}"
+        if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
+            lead[-1] += f" ({harness})"
         lead.append(receipt_status)
-        details = [f"{turns} turns"]
+        details = [] if receipt_status == "started" else [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
-            details.append(f"{elapsed:.1f}s")
+            details.append(format_elapsed(elapsed))
         if display_depth > 1:
             details.append(f"depth {display_depth}")
         if tool_calls is not None:
-            details.append(f"{tool_calls} tool calls")
+            details.append(_count(tool_calls, "tool call"))
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
             details.append(model)
+        if switched := _switched_from(lifecycle):
+            details.append(switched)
         header = Text.assemble(
             (" · ".join(lead), theme.ERROR if receipt_status == "failed" else theme.BODY),
-            (" · " + " · ".join(details), theme.RECEIPT),
+            ("".join(f" · {detail}" for detail in details), theme.RECEIPT),
             no_wrap=True,
             overflow="ellipsis",
         )
+        worktree_line = format_child_worktree_line(lifecycle)
+        if structured_status == "running":
+            # The start text is the model's handoff; the live card shows the child instead.
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
+            return header
         receipt_answer, stopped = split_killed_task_notice(receipt_answer)
         if receipt_status == "canceled":
             # The child view keeps the full text; the parent shows one line.
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
             line = receipt_answer.strip().split("\n", 1)[0]
             line = "; ".join(part for part in (line, stopped) if part)
             if line:
                 header.append(f"\n{line}", style=theme.RECEIPT)
             return header
         if not receipt_answer:
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
             return header
         note = ""
         child_id = structured.get("child_instance_id")
@@ -618,7 +729,7 @@ class AgentCard:
             truncation = finish_report_truncation_note(child_id)
             if receipt_answer.endswith(truncation):
                 note = truncation
-        return _Receipt(header, receipt_answer, note, stopped)
+        return _Receipt(header, receipt_answer, note, stopped, worktree_line=worktree_line)
 
     @classmethod
     def render_start(cls, event: StreamEvent) -> RenderableType | None:
@@ -630,11 +741,17 @@ class AgentCard:
             call,
             "",
             depth=depth if type(depth) is int and depth >= 1 else 1,
+            current_step="starting",
         )
 
     def start(self, event: StreamEvent) -> None:
         if event.type is not StreamEventType.TOOL_EXECUTION_START:
             return
+        path = event.data.get("child_session_path")
+        if isinstance(path, str) and path:
+            lifecycle = live_agent_lifecycle(Path(path) / "agent_lifecycle.json")
+            if lifecycle is not None and resolve_recorded_child_model(lifecycle).harness is not None:
+                self.set_child_session_path(path)
         depth = event.data.get("depth")
         if type(depth) is int and depth >= 1:
             self._depth = depth
@@ -643,14 +760,34 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
+    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None, str | None, str | None]:
+        """Return the live call, external step, provider switch note, harness badge, and worktree line."""
+        if self._child_session_path:
+            lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
+            if lifecycle is not None:
+                identity = resolve_recorded_child_model(lifecycle)
+                model = identity.model or "default"
+                call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
+                step = lifecycle["current_step"] if identity.harness is not None else None
+                return call, step, _switched_from(lifecycle), identity.harness, format_child_worktree_line(lifecycle)
+        return self.call, None, None, None, None
+
     def _progress(self) -> Panel | None:
-        live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
+        call, step, switched_from, harness, worktree_line = self._live_presentation()
+        content = ""
+        if step is None:
+            live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
+            content = strip_terminal_controls(live) or "\n".join(self._output)
         return type(self).render_progress(
-            self.call,
-            strip_terminal_controls(live) or "\n".join(self._output),
+            call,
+            content,
             elapsed_seconds=self._elapsed(),
             turns_used=self._turns,
             depth=self._depth,
+            current_step=step,
+            switched_from=switched_from,
+            harness=harness,
+            worktree_line=worktree_line,
         )
 
     def current(self) -> RenderableType | None:
@@ -663,6 +800,22 @@ class AgentCard:
         return self._transcript_source
 
     @property
+    def child_session_path(self) -> str:
+        return self._child_session_path
+
+    def shows_in_full(self, text: str, width: int) -> bool:
+        """Whether this card is unfolded and its tail ends with every line of
+        ``text``, none clipped in a ``width``-cell panel."""
+        lines = [f"assistant: {line}" for line in text.splitlines() if line.strip()]
+        return (
+            bool(lines)
+            and self._expanded
+            and list(self._tail[-len(lines):]) == lines
+            # border and padding take four cells; a longer tail line ends in an ellipsis
+            and all(cell_len(line) <= width - 4 for line in lines)
+        )
+
+    @property
     def final_tail_pending(self) -> bool:
         return self._final_tail_pending
 
@@ -671,7 +824,7 @@ class AgentCard:
         return bool(
             self._expanded
             and self._child_session_path
-            and (self.active or self._final_tail_pending)
+            and self.active
         )
 
     def set_child_session_path(self, path: str) -> None:
@@ -713,6 +866,8 @@ class AgentCard:
         usage = idle_resource_usage(snapshot.lifecycles)
         status_lines: list[_TailLine] = []
         root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
+        if wt_line := format_child_worktree_line(root_lifecycle):
+            status_lines.append(_TailLine(wt_line))
         if root_lifecycle.get("suspension_reason") == "provider_unavailable":
             from .agent_message import _provider_retry_text
 
@@ -729,11 +884,20 @@ class AgentCard:
             status_lines.append(
                 _TailLine(f"idle · waiting for follow-up · {idle_seconds:.1f}s")
             )
+        live = root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES
+        if live:
+            seconds = progress_age(root_lifecycle)["seconds_since_progress"]
+            # Fresh progress is visible in the tail; the age matters only once the child stalls.
+            if not isinstance(seconds, float):
+                status_lines.append(_TailLine("last progress unknown"))
+            elif seconds >= STALE_PROGRESS_SECONDS:
+                status_lines.append(_TailLine(f"last progress {format_runtime(seconds)} ago"))
         if usage["idle_child_count"]:
             status_lines.append(_TailLine(format_idle_resource_usage(usage)))
         if status_lines:
             tail = (*status_lines, *tail)
-        changed = not self._tail_loaded or tail != self._tail
+        # A live card repaints on every refresh so its elapsed time keeps ticking.
+        changed = live or not self._tail_loaded or tail != self._tail
         self._tail = tail
         self._tail_loaded = True
         return changed
@@ -802,24 +966,11 @@ class AgentCard:
             return None
         return self._active_render()
 
-    def finish(
-        self,
-        event: StreamEvent | None,
-        rendered: RenderableType | None = None,
-    ) -> RenderableType | None:
-        if event is None:
+    def finish(self, event: StreamEvent | None) -> RenderableType | None:
+        if event is None or not self._supported:
             return None
-        if not self._supported and not self._disclosure_supported:
-            return None
-        if not self._supported:
-            if rendered is None or not isinstance(rendered, Panel):
-                return None
-            self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
         self._finished = True
-        self._elapsed_seconds = self._elapsed()
+        elapsed = self._elapsed()
         result = event.tool_result
         structured = result.structured_content if result is not None else None
         turns = structured.get("turns_used") if structured else None
@@ -837,6 +988,9 @@ class AgentCard:
             can_refresh_final_tail = False
         else:
             can_refresh_final_tail = True
+        self._failed = result is not None and (result.is_error or result.is_canceled)
+        # A failed or canceled agent shows open and cannot fold.
+        self._expanded = self._expanded or self._failed
         self._final_tail_pending = bool(
             can_refresh_final_tail
             and self._expanded
@@ -844,29 +998,30 @@ class AgentCard:
         )
         if not self._final_tail_pending:
             self.release_transcript_source()
+        if not self._failed and isinstance(event.data.get("notification_id"), str):
+            # A finished background agent folds to one line: its completion box
+            # carries the reply. A foreground agent's card is its only answer.
+            self._expanded = False
         self._lifecycle_projection = (
             result.lifecycle_projection if result is not None else None
         ) or _read_lifecycle(path if isinstance(path, str) else "")
         self._receipt = type(self).render_receipt(
             event,
-            elapsed_seconds=self._elapsed_seconds,
+            elapsed_seconds=elapsed,
             turns_used=self._turns,
             depth=self._depth,
             lifecycle=self._lifecycle_projection,
         )
-        return (
-            self._progress()
-            if self._final_tail_pending
-            else self.terminal_render()
-        )
+        return self.terminal_render()
 
     def terminal_render(self) -> RenderableType | None:
-        self._final_tail_pending = False
-        return (
-            self._expanded_render()
-            if self._expanded and self._child_session_path
-            else self._receipt
-        )
+        receipt = self._receipt
+        if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
+            header = receipt.header if isinstance(receipt, _Receipt) else receipt
+            return self._expanded_panel(header, self._tail)
+        if not self._expanded and isinstance(receipt, _Receipt):
+            return receipt.header
+        return receipt
 
     def _active_render(self) -> Panel | None:
         if self._expanded and self._child_session_path:
@@ -875,32 +1030,45 @@ class AgentCard:
 
     def _expanded_render(self) -> Panel | None:
         tail = self._tail
-        live = (
-            strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
-            if self.active else ""
-        )
+        live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        return type(self)._expanded_panel(
-            self.call,
+        call, step, switched_from, harness, worktree_line = self._live_presentation()
+        if worktree_line and (not tail or tail[0] != worktree_line):
+            tail = (_TailLine(worktree_line), *tail)
+        return self._expanded_panel(
+            self._header(
+                call,
+                elapsed_seconds=self._elapsed(),
+                turns_used=self._turns,
+                depth=self._depth,
+                switched_from=switched_from,
+                harness=harness,
+            ),
             tail,
-            elapsed_seconds=self._elapsed_seconds if self._finished else self._elapsed(),
-            turns_used=self._turns,
-            depth=self._depth,
+            current_step=step,
         )
 
     def toggle(self) -> RenderableType | None:
-        if not self._supported and not self._disclosure_supported:
-            return None
         if not self._supported:
-            if self._receipt is None:
-                return None
-            self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            return None
         self._expanded = not self._expanded
-        if self._expanded:
-            return self._expanded_render()
-        return self._receipt if self._finished else self._progress()
+        if self._finished:
+            return self.terminal_render()
+        return self._expanded_render() if self._expanded else self._progress()
+
+
+def is_background_agent_start(event: StreamEvent) -> bool:
+    """Return whether a tool result is the agent tool's background start."""
+
+    call = event.tool_call
+    result = event.tool_result
+    return (
+        call is not None
+        and call.name.casefold() == AGENT_TOOL_NAME
+        and result is not None
+        and (result.structured_content or {}).get("status") == "running"
+    )
 
 
 def render_agent_progress(
@@ -986,7 +1154,9 @@ class AgentRunCommandMixin:
         )
         if not eligible:
             self._print_system(
-                "agent does not accept messages; press h to return to main"
+                "messages go to direct children only; open its parent"
+                if target is None
+                else "agent does not accept messages; press h to return to main"
             )
             return False
         sends = getattr(self, "_child_send_tasks", None)
@@ -1020,7 +1190,7 @@ class AgentRunCommandMixin:
         if buffer is not None:
             buffer.on_text_changed += mark_edited
 
-        def finished(done: asyncio.Task[str | None]) -> None:
+        def finished(done: asyncio.Task[FollowUpQueued | str]) -> None:
             sends.pop(child_id, None)
             if buffer is not None:
                 buffer.on_text_changed -= mark_edited
@@ -1029,16 +1199,16 @@ class AgentRunCommandMixin:
             if getattr(self, "_ui_generation", 0) != ui_generation:
                 return
             try:
-                error = done.result()
+                sent = done.result()
             except BaseException as exc:  # noqa: BLE001 - surface send failures
-                error = str(exc) or exc.__class__.__name__
-            if error is None:
+                sent = str(exc) or exc.__class__.__name__
+            if isinstance(sent, FollowUpQueued):
                 self._agent_navigation.transcript_control.prompt_history.append(history_path, value)
                 if buffer is not None and not edited:
                     buffer.reset()
                 self._print_system(f"queued message for {child_id}")
             else:
-                self._print_system(f"could not queue message for {child_id}: {error}")
+                self._print_system(f"could not queue message for {child_id}: {sent}")
 
         task.add_done_callback(finished)
         return False
@@ -1074,17 +1244,12 @@ class AgentRunCommandMixin:
             self.loop.store,
             running_handles=owner.active_instance_ids,
         )
-        runs = [
-            row
-            for row in rows
-            if row["accepts_follow_ups"] is True
-            and row["status"] in NONTERMINAL_AGENT_STATES
-        ]
+        runs = [row for row in rows if row["accepts_follow_ups"] is True]
         if not runs:
             return "no live runs"
         return "\n".join(
             f"{row['run_id']}  {row['description']}  "
-            f"[{row['agent_type']}]  ({row['turns_used']} turns)"
+            f"[{row['agent_type']}]  ({_count(row['turns_used'], 'turn')})"
             for row in runs
         )
 
@@ -1095,7 +1260,7 @@ class AgentRunCommandMixin:
         run_id, message = parts
         target = self._child_prompt_target(run_id)
         history_path = target[1] if target is not None else None
-        error = await send_to_run(
+        sent = await send_to_run(
             self.loop.store,
             run_id,
             message,
@@ -1103,8 +1268,8 @@ class AgentRunCommandMixin:
             channel=self.loop._background_owner.conversation_channel,
             origin=MessageOrigin.USER,
         )
-        if error is not None:
-            return error
+        if not isinstance(sent, FollowUpQueued):
+            return sent
         if history_path is not None:
             self._agent_navigation.transcript_control.prompt_history.append(history_path, message)
         return (

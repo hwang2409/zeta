@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ...protocol.types import (
@@ -14,9 +15,23 @@ from ...protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import (
+    Decision,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
+from ...telemetry.final_body import current_logical_call, logical_call_scope
+from ...telemetry.owner import SessionOwner
+from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
+    from ...telemetry.recorder import ObservationRecorder
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -65,12 +80,16 @@ class SessionRequestAdmission:
         begin_attempt: Callable[[Sequence[Message], int], None],
         backend: CompletionBackend,
         inference_span: Callable[[CompletionBackend], SpanHandle],
+        capture_recorder: ObservationRecorder | None = None,
     ) -> None:
         self._estimate = estimate
         self._inference_span = inference_span
         self._budget = budget
         self._begin_attempt = begin_attempt
         self._backend = backend
+        self.capture_recorder = capture_recorder
+        self.tree_budget: SessionTreeBudget | None = None
+        self.source_session_id = ""
 
     async def admit(
         self,
@@ -85,7 +104,12 @@ class SessionRequestAdmission:
         estimated_tokens = await asyncio.to_thread(
             self._estimate, final_messages, final_tools
         )
-        if estimated_tokens > token_budget:
+        refused = estimated_tokens > token_budget
+        decision(self.capture_recorder, Kind.CONTEXT,
+                 Decision.BUDGET_REFUSED if refused else Decision.ACCEPTED,
+                 result=Result.REFUSED if refused else Result.SUCCESS,
+                 before=estimated_tokens, after=token_budget)
+        if refused:
             raise RequestBudgetExceeded(
                 "provider request exceeds the current context window "
                 f"({estimated_tokens} of {token_budget} tokens)"
@@ -97,40 +121,91 @@ class SessionRequestAdmission:
             estimated_tokens,
         )
 
-    def dispatch(
+    async def dispatch(
         self,
         backend: CompletionBackend,
-        request: AdmittedSessionRequest,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[Mapping[str, Any]],
         *,
         control: Any,
+        purpose: BudgetPurpose,
+        estimated_tokens: int | None = None,
     ) -> Any:
         """Dispatch only an admitted request and record its exact estimate."""
 
-        self._begin_attempt(request.messages, request.estimated_tokens)
-        return backend.complete(
-            request.messages, request.tool_schemas, control=control
-        )
+        turn = None
+        if self.tree_budget is not None:
+            turn = await self.tree_budget.admit_turn(BudgetSource(self.source_session_id, purpose))
+            control = replace(control, session_tree_turn=turn)
+        if estimated_tokens is None:
+            # Memory reconciliation already owns its project capture scope.
+            try:
+                return backend.complete(messages, tool_schemas, control=control)
+            except BaseException:
+                if turn is not None:
+                    with suppress(Exception):
+                        await turn.retire()
+                raise
+
+        recorder = self.capture_recorder
+        socket_path = None
+        if (
+            recorder is None
+            and (active := current_logical_call()) is not None
+            and isinstance(active.recorder.owner, SessionOwner)
+        ):
+            recorder = active.recorder
+            socket_path = active.socket_path
+        with logical_call_scope(
+            recorder=recorder,
+            logical_owner_class="compaction" if purpose == "compaction" else "session",
+            socket_path=socket_path,
+        ) as call:
+            operation = recorder.begin_operation(Operation(Kind.CONTEXT), socket_path=socket_path) if recorder else None
+            if operation is not None:
+                if call is not None:
+                    operation.link(LinkFact('call', call.group_id))
+                start = operation.offset_ns()
+            outcome = Result.SUCCESS
+            try:
+                self._begin_attempt(messages, estimated_tokens)
+                return backend.complete(messages, tool_schemas, control=control)
+            except BaseException as exc:
+                outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                if turn is not None:
+                    with suppress(Exception):
+                        await turn.retire()
+                raise
+            finally:
+                if operation is not None:
+                    operation.phase(PhaseFact('dispatch', start, operation.offset_ns()))
+                    operation.finish(OperationOutcome(Kind.CONTEXT, outcome, estimated_tokens))
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""
 
         self._backend = backend
 
-    async def complete_admitted(
+    async def complete(
         self,
-        request: AdmittedSessionRequest,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[Mapping[str, Any]],
         *,
         control: Any,
     ) -> AsyncIterator[StreamEvent]:
-        """Observe and dispatch an admitted compaction request."""
+        """Admit and dispatch one compaction request through this object."""
 
         # the agent loop's one-owner inference span, shared so a summary call is
         # a child of the compaction span that is current here
         from ...runtime.loop._completion import InferenceObservation
 
+        request = await self.admit(messages, tool_schemas)
         with InferenceObservation() as inference:
             inference.start(self._inference_span(self._backend))
-            completion = self.dispatch(self._backend, request, control=control)
+            completion = await self.dispatch(
+                self._backend, request.messages, request.tool_schemas, control=control,
+                purpose="compaction", estimated_tokens=request.estimated_tokens,
+            )
             try:
                 async for event in completion:
                     inference.observe(event)

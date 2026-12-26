@@ -17,12 +17,14 @@ import zeta.providers.codex as codex_module
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.completion import completion_control
 from tests.support.credentials import codex_credentials
-from tests.support.owned import await_or_fail
+from tests.support.http_servers import LoopbackHTTPServer
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountCredentials
 from zeta.core.context import ContextAssembler
 from zeta.core.slash import SlashStatus, _format_status
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     Message,
     MessageOrigin,
     MessageRole,
@@ -33,6 +35,7 @@ from zeta.protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from zeta.providers import stream_diagnostics
 from zeta.providers.anthropic import OAuthTokens
 from zeta.providers.codex import (
     DEFAULT_CODEX_MODEL,
@@ -46,7 +49,6 @@ from zeta.providers.codex import (
 from zeta.providers.codex_payload import _cache_affinity_json
 from zeta.providers.completion import owned_completion
 from zeta.providers.factory import credential_store
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 
@@ -55,14 +57,14 @@ def test_tool_argument_deltas_parse_only_at_item_completion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loads = 0
-    original_loads = codex_module.json.loads
+    original_loads = json.loads
 
     def counting_loads(value, *args, **kwargs):
         nonlocal loads
         loads += 1
         return original_loads(value, *args, **kwargs)
 
-    monkeypatch.setattr(codex_module.json, "loads", counting_loads)
+    monkeypatch.setattr(json, "loads", counting_loads)
     items: dict[int, codex_module._ItemState] = {}
     blocks: dict[codex_module.BlockKey, codex_module._BlockState] = {}
     usage: dict[str, object] = {}
@@ -727,6 +729,10 @@ def store_for(path: Path, token: str | None = None) -> AccountCredentials:
     return store
 
 
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
+
+
 @pytest.mark.asyncio
 async def test_responses_stream_maps_text_usage_and_has_one_completion_boundary(
     tmp_path: Path,
@@ -1087,7 +1093,7 @@ async def test_responses_stream_normalizes_cached_input_usage(tmp_path: Path) ->
         uncached_input_tokens=assembler.uncached_input_tokens_this_session,
         output_tokens_this_session=assembler.output_tokens_this_session,
     )
-    assert "prompt_cache_hit_rate: 85.0%" in _format_status(status)
+    assert "  cache_hit_rate: 85.0%" in _format_status(status)
     await client.aclose()
 
 
@@ -2462,6 +2468,7 @@ async def test_completed_output_text_wins_and_is_persisted(tmp_path: Path) -> No
     diagnostic = json.loads((tmp_path / "diagnostics.jsonl").read_text())
     assert diagnostic["provider"] == "codex"
     assert diagnostic["reassembly_mismatches"] == 1
+    assert diagnostic.get("cause") == "codex_reassembly_mismatch"
     assert "streamed" not in diagnostic
     assert "completed" not in diagnostic
     await client.aclose()
@@ -2789,6 +2796,65 @@ def test_codex_system_message_positioning(
         for part in item.get("content", [])
         if part.get("type") == "input_text"
     ] == expected_texts
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_codex_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
+    )
+    image_block = {
+        "type": "image",
+        "data": base64.b64encode(png).decode(),
+        "mimeType": "image/png",
+        "caption": "private-codex-shot",
+        "_meta": meta,
+    }
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_CODEX_TEXT",
+            "truncated": False,
+            "full_size": 17,
+            "_meta": meta,
+        },
+        image_block,
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/codex.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
+    payload = build_responses_payload(
+        [
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=result,
+            )
+        ],
+        [],
+        model=DEFAULT_CODEX_MODEL,
+    )
+
+    serialized = json.dumps(payload)
+    assert "MARKED_CODEX_TEXT" in serialized
+    assert image_block["data"] in serialized
+    assert "file:///marked/codex.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 def test_codex_instruction_and_tool_sections_are_byte_stable() -> None:
@@ -3362,16 +3428,13 @@ async def test_stream_rejects_in_progress_completed_items(
         ]
 
     client = client_for(sse(events))
+    backend = CodexBackend(client=client, token_store=store_for(tmp_path / f"{kind}.json"))
+    backend._completion_wait = _retry_now
     with pytest.raises(
         CodexStreamError,
         match=f"completed {kind} status 'in_progress' is invalid",
     ) as raised:
-        [
-            item
-            async for item in CodexBackend(
-                client=client, token_store=store_for(tmp_path / f"{kind}.json")
-            ).complete([], [], control=completion_control())
-        ]
+        [item async for item in backend.complete([], [], control=completion_control())]
     assert raised.value.retryable is True
     assert raised.value.retry_reason == "stream_inconsistent"
     await client.aclose()
@@ -3492,6 +3555,7 @@ async def test_bootstrap_reads_codex_store_without_writing_codex_auth(
     )
     original = auth_path.read_text()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "zeta").mkdir(mode=0o700)
     store = codex_credentials(tmp_path / "zeta" / "codex.json")
     client = client_for(sse(message_stream()))
     assert await store.access_token(client) == access_token()
@@ -3554,7 +3618,7 @@ def test_default_credential_store_bootstraps_codex_auth_without_zeta_home(
         )
     )
 
-    store = credential_store("codex")
+    store = credential_store("codex", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         access_token(), "home-refresh", 4_000_000_000.0
@@ -3693,7 +3757,7 @@ def test_expired_codex_token_refreshes_once_across_two_processes(tmp_path: Path)
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     server.refresh_count = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -3741,7 +3805,7 @@ def test_expired_codex_token_refreshes_once_across_two_processes(tmp_path: Path)
                 if process.pid is not None and process.is_alive():
                     process.kill()
                 if process.pid is not None:
-                    process.join()
+                    process.join(timeout=hang_guard())
     finally:
         server.shutdown()
         server.server_close()
@@ -4053,16 +4117,12 @@ async def test_non_http_stream_exception_is_not_remapped(tmp_path: Path) -> None
             yield ""
             raise ValueError("stream parser bug")
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             return None
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     with pytest.raises(ValueError, match="stream parser bug"):
         [
@@ -4082,16 +4142,12 @@ async def test_non_http_cleanup_exception_is_typed_diagnostic(tmp_path: Path) ->
             for line in sse(message_stream()).splitlines():
                 yield line
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             raise ValueError("cleanup bug")
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     diagnostics_path = tmp_path / "diagnostics.jsonl"
     items = [
@@ -4155,24 +4211,18 @@ def test_codex_provider_types_do_not_enter_errors(probe: str) -> None:
     assert marker not in repr(raised.value)
 
 
-class _CleanupStream:
+class _CleanupResponse:
     def __init__(self, events: list[dict[str, object]], cleanup_error: type[BaseException] | None) -> None:
         self.events = events
         self.cleanup_error = cleanup_error
 
-    async def __aenter__(self):
-        events = self.events
+    status_code = 200
 
-        class Response:
-            status_code = 200
+    async def aiter_lines(self):
+        for line in sse(self.events).splitlines():
+            yield line
 
-            async def aiter_lines(response_self):
-                for line in sse(events).splitlines():
-                    yield line
-
-        return Response()
-
-    async def __aexit__(self, exc_type, exc_value, traceback):
+    async def aclose(self):
         if self.cleanup_error is not None:
             raise self.cleanup_error()
 
@@ -4188,8 +4238,8 @@ class _CleanupClient:
         self.stream_error = stream_error
         self.client_error = client_error
 
-    def stream(self, method, url, *, headers, json):
-        return _CleanupStream(self.events, self.stream_error)
+    async def send(self, request, *, auth, stream, follow_redirects):
+        return _CleanupResponse(self.events, self.stream_error)
 
     async def aclose(self):
         if self.client_error is not None:
@@ -4220,7 +4270,7 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
     )
     diagnostics_path = tmp_path / "diagnostics.jsonl"
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda **_: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(
             token_store=store_for(tmp_path / "codex.json"),
             diagnostics_path=diagnostics_path,
@@ -4250,10 +4300,17 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
         assert isinstance(close_outcome.failures[0].error, RuntimeError)
     else:
         assert diagnostics_path.exists()
-        record = json.loads(diagnostics_path.read_text())
-        assert record["type"] == "provider_cleanup_failed"
-        assert record["resource"] == scope
-        assert record["primary_outcome"] == ("error" if primary else "success")
+        records = [json.loads(line) for line in diagnostics_path.read_text().splitlines()]
+        assert len(records) == (2 if primary else 1)
+        cleanup, = [record for record in records if record.get("type") == "provider_cleanup_failed"]
+        assert cleanup["resource"] == scope
+        assert cleanup["primary_outcome"] == ("error" if primary else "success")
+
+        if primary:
+            failure, = [record for record in records if record.get("cause") == "provider_stream_failure"]
+            assert failure is not cleanup
+            assert failure["code"] == "stream_error"
+            assert failure["will_retry"] is False
 
 
 @pytest.mark.asyncio
@@ -4279,7 +4336,7 @@ async def test_cleanup_control_exception_matrix(
     client_cleanup = cleanup_error if scope == "client" else None
     client = _CleanupClient(events, stream_cleanup, client_cleanup)
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda **_: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(token_store=store_for(tmp_path / "codex.json"))
     else:
         backend = CodexBackend(
@@ -4331,16 +4388,12 @@ async def test_consumer_aclose_finishes_without_leaking_cleanup(
                 yield line
             await await_or_fail(never.wait(), what="never.wait()")
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             cleanup_finished.set()
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     iterator = CodexBackend(
         client=Client(), token_store=store_for(tmp_path / "codex.json")
@@ -4364,17 +4417,13 @@ async def test_cancellation_wins_over_failing_cleanup(tmp_path: Path) -> None:
             yield 'data: {"type":"response.unknown"}'
             yield ""
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             cleanup_started.set()
             await await_or_fail(never.wait(), what="never.wait()")
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     store = store_for(tmp_path / "codex.json")
     async def consume() -> list[StreamEventType]:
@@ -4538,7 +4587,24 @@ async def test_response_failed_server_error_is_retryable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_response_failed_diagnostic_records_structured_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("code", "safe_code"), [
+    ("server_error", "server_error"), ("cyber_policy", "cyber_policy"),
+    pytest.param("sk-provider-supplied-secret" * 400, "unknown", id="unsafe-code"),
+])
+async def test_response_failed_diagnostic_records_structured_context(
+    tmp_path: Path, code: str, safe_code: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+    write = stream_diagnostics.write_stream_diagnostic
+
+    def record_write_thread(path, record):
+        write_threads.append(threading.get_ident())
+        return write(path, record)
+
+    # test-contract: seam observe the actual diagnostic write thread without replacing the write.
+    monkeypatch.setattr(stream_diagnostics, "write_stream_diagnostic", record_write_thread)
+
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -4550,7 +4616,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
                         "response.failed",
                         response={
                             "error": {
-                                "code": "server_error",
+                                "code": code,
                                 "status_code": 400,
                                 "message": "raw provider message must not be logged",
                             }
@@ -4574,7 +4640,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     record = records[0]
     assert record["model"] == DEFAULT_CODEX_MODEL
     assert record["provider"] == "codex"
-    assert record["code"] == "server_error"
+    assert record["code"] == safe_code
     assert record["status"] == 400
     assert record["response_id"] == "resp-diag"
     assert record["terminal_event_type"] == "response.failed"
@@ -4585,8 +4651,9 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     assert record["will_retry"] is False
     serialized = (tmp_path / "diagnostics.jsonl").read_text()
     assert "raw provider message" not in serialized
-    assert "secret provider text" not in serialized
+    assert "sk-provider-supplied-secret" not in serialized
     await client.aclose()
+    assert len(write_threads) == 1 and write_threads[0] != loop_thread
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -27,13 +28,13 @@ from ..storage_format import (
     writer_epoch,
 )
 from .relay import add_relay_parser
+from .resident import add_resident_parser
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
     import httpx
 
-    from ..accounts import AccountCredentials, AccountId, AccountStore
-    from ..accounts.static import StaticCredentials
+    from ..accounts import AccountId, AccountStore
     from ..oauth import OAuthTokens
 
 
@@ -106,7 +107,8 @@ class _ArgumentParser(argparse.ArgumentParser):
             token = argv[index]
             if token == "--" or not token.startswith("-"):
                 break
-            option, has_value = token.split("=", 1) if "=" in token else (token, False)
+            option, equals, _ = token.partition("=")
+            has_value = bool(equals)
             action = option_actions.get(option)
             if action is None:
                 break
@@ -312,7 +314,15 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
-    login_parser = commands.add_parser("login", help="log in to a named provider account")
+    proxy = commands.add_parser(
+        "subscription-proxy", help="run the local subscription proxy",
+        epilog="Codex: zeta subscription-proxy codex --account codex:<name> -- [USER_ARGS]",
+    )
+    proxy.add_argument("--port", type=int, default=0, metavar="PORT")
+
+    login_parser = commands.add_parser(
+        "login", help="log in to a named provider account",
+    )
     login_parser.add_argument(
         "provider",
         choices=("anthropic", "codex", "openai"),
@@ -324,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     login_parser.add_argument("--profile", help="OpenAI endpoint profile for login")
     login_parser.add_argument("--paste", action="store_true", help="import an API key without echo")
     accounts_parser = commands.add_parser(
-        "accounts", help="manage named provider accounts"
+        "accounts", help="manage named provider accounts",
     )
     accounts_parser.add_argument(
         "action",
@@ -358,6 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit after 15 minutes with no OTLP ingest and no /health request (zeta passes this when it starts the receiver; without it, the receiver runs until stopped)",
     )
+
+    otel_commands.add_parser("reclaim", help="compact this home's telemetry database while its receiver is stopped")
 
     mcp = commands.add_parser("mcp", help="manage MCP servers")
     mcp_commands = mcp.add_subparsers(dest="mcp_action", required=True)
@@ -475,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_remote_parser(commands)
     add_relay_parser(commands)
+    add_resident_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -532,15 +545,17 @@ def _login_label(args: argparse.Namespace) -> str:
 
 
 def _handle_login(args: argparse.Namespace) -> int:
-    from ..accounts.login import login_failure_message
+    from ..accounts import AccountId
+    from ..accounts.login import login_failure_message, same_identity_warning
 
     try:
+        label = _login_label(args)
         options = {}
         if (profile := getattr(args, "profile", None)) is not None:
             options["profile"] = profile
         if getattr(args, "paste", False):
             options["paste"] = True
-        handle = _run_login(args.provider, _login_label(args), args.replace, **options)
+        handle = _run_login(args.provider, label, args.replace, **options)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
@@ -550,6 +565,8 @@ def _handle_login(args: argparse.Namespace) -> int:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
     print(f"logged in as {handle}" if handle else "ok")
+    if (warning := same_identity_warning(env_home(), AccountId(args.provider, label))) is not None:
+        print(warning, file=sys.stderr)
     return 0
 
 
@@ -622,7 +639,7 @@ def _refresh_failure(exc: RuntimeError) -> dict[str, object]:
 
 
 async def _read_safe_account_status(
-    credentials: AccountCredentials | StaticCredentials,
+    read: Callable[..., OAuthTokens | str | None],
 ) -> tuple[OAuthTokens | str | None, dict[str, object]]:
     from ..accounts import AccountCredentialLockTimeoutError, AccountError
     from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS as default_refresh_timeout
@@ -632,7 +649,7 @@ async def _read_safe_account_status(
     )
     try:
         tokens = await asyncio.to_thread(
-            credentials.read, lock_timeout=refresh_timeout
+            read, lock_timeout=refresh_timeout
         )
     except AccountCredentialLockTimeoutError:
         return None, {
@@ -677,14 +694,13 @@ async def _account_status(
     default: AccountId | None,
     *,
     refresh: bool,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
 ) -> tuple[dict[str, object], bool]:
     from ..accounts.static import StaticCredentials
     from ..providers.factory import credential_store as default_credential_store
 
     if account.provider == "openai":
-        credentials = StaticCredentials(store, account)
-        tokens, safe_status = await _read_safe_account_status(credentials)
+        tokens, safe_status = await _read_safe_account_status(StaticCredentials(store, account).read)
         return {
             "provider": account.provider, "account": label, "is_default": default == account,
             **safe_status,
@@ -696,7 +712,7 @@ async def _account_status(
         account=account,
     )
     assert credentials is not None
-    tokens, safe_status = await _read_safe_account_status(credentials)
+    tokens, safe_status = await _read_safe_account_status(credentials.read)
     status: dict[str, object] = {
         "provider": account.provider,
         "account": label,
@@ -725,12 +741,13 @@ async def _account_status(
         }
     else:
         try:
+            assert client is not None
             await credentials.refresh_existing_token(client)
         except RuntimeError as exc:
             result = _refresh_failure(exc)
         else:
             result = {"ok": True, "code": None, "retryable": None}
-            _, refreshed_status = await _read_safe_account_status(credentials)
+            _, refreshed_status = await _read_safe_account_status(credentials.read)
             status.update(refreshed_status)
             if refreshed_status["logged_in"] is not True:
                 status["refresh"] = result
@@ -789,7 +806,12 @@ async def _account_statuses(
     all_ok = bool(accounts) and not pending_providers
     import httpx as httpx_module
 
-    async with (globals().get("httpx") or httpx_module).AsyncClient() as client:
+    async with AsyncExitStack() as stack:
+        client = None
+        if refresh and accounts:
+            client = await stack.enter_async_context(
+                (globals().get("httpx") or httpx_module).AsyncClient()
+            )
         for item in accounts:
             status, ok = await _account_status(
                 store,
@@ -844,7 +866,15 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
     if args.action == "default":
         if not args.account:
             raise AccountError("default requires provider:name")
-        store.set_default(store.resolve_qualified_reference(args.account))
+        from ..accounts.selection import select_account
+        from ..config.home_settings import HomeSettingsError
+
+        try:
+            result = select_account(store, env_home(), store.resolve_qualified_reference(args.account))
+        except HomeSettingsError as exc:
+            raise AccountError(f"account default set; could not set global provider ({exc.code})") from exc
+        if result.notice:
+            print(result.notice, file=sys.stderr)
         return 0
     if args.action == "logout":
         if not args.account:
@@ -973,6 +1003,10 @@ def _attach_retention_owner(app: object, owner: object | None) -> None:
 def _run_tui_lifecycle_captured(
     args: argparse.Namespace,
 ) -> tuple[int, str | None]:
+    from ..first_run import SetupRequired
+    from ..runtime.headless import report_setup
+    from ..tui.first_run import SetupCancelled
+
     retained_drafts: list[_UnsavedDraft] = []
     current_session_id = ""
     restart_session_id: str | None = None
@@ -981,7 +1015,14 @@ def _run_tui_lifecycle_captured(
     retention_owner: object | None = None
     try:
         while True:
-            app = _create_tui_app(args)
+            try:
+                app = _create_tui_app(args)
+            except SetupRequired as exc:
+                exit_status = report_setup(exc)
+                break
+            except SetupCancelled:
+                _tui_print("zeta: setup cancelled")
+                break
             if app is None:
                 exit_status = 1
                 break
@@ -1023,7 +1064,7 @@ def _run_tui_lifecycle_captured(
                 if _has_console_message(exc):
                     raise
                 from ..tui.loop_errors import log_tui_crash
-                _tui_print(f"zeta: crashed; details in {log_tui_crash(exc)}")
+                _tui_print(f"zeta: crashed; details in {log_tui_crash(exc, run_app)}")
                 _print_exit_hint(app)
                 exit_status = 1
                 break
@@ -1099,11 +1140,7 @@ def _run_tui_command(
     entrypoint: str,
     original_argv: list[str],
 ) -> int:
-    from ..tui.stderr_capture import run_tui_lifecycle
-
-    exit_status, restart_session_id = run_tui_lifecycle(
-        args, _run_tui_lifecycle_captured
-    )
+    exit_status, restart_session_id = _run_tui_lifecycle_captured(args)
     if restart_session_id is not None:
         return _exec_restart(entrypoint, original_argv, restart_session_id)
     return exit_status
@@ -1138,10 +1175,16 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
 def _main(argv: list[str] | None = None) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
+    if original_argv[:2] == ["subscription-proxy", "codex"]:
+        from ..subscription_proxy.codex_command import run_codex
+
+        return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
     if args.command == "relay":
         return args.relay_handler(args)
+    if args.command == "resident":
+        return args.resident_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 
@@ -1150,6 +1193,12 @@ def _main(argv: list[str] | None = None) -> int:
             session_id=args.descriptor,
             list_mode=args.bridge_action == "list",
         )
+    if args.command == "subscription-proxy":
+        from ..subscription_proxy.runtime import run_foreground
+        from ..telemetry.receiver.process import set_producer_kind
+
+        set_producer_kind("subscription_proxy")
+        return asyncio.run(run_foreground(args.port))
     if args.command == "login":
         return _handle_login(args)
     if args.command == "accounts":
@@ -1273,6 +1322,9 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "otel" and args.otel_action == "receiver":
         from ..telemetry.receiver import run_receiver
         return run_receiver(env_home(), idle_exit=args.idle_exit)
+    if args.command == "otel" and args.otel_action == "reclaim":
+        from ..telemetry.receiver.reclaim import run_reclaim
+        return run_reclaim(env_home())
     if args.command == "session":
         from .session import run as _run_session
 
@@ -1287,8 +1339,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_inbox(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
+        from .process_name import ensure_darwin_process_name_after_admission
 
         try:
+            ensure_darwin_process_name_after_admission(env_home())
             server = ZetaServer(
                 cwd=args.cwd,
                 socket_path=args.socket_path,
@@ -1356,8 +1410,13 @@ def _main(argv: list[str] | None = None) -> int:
         parser.error("--force-provider requires --model")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
+        from .process_name import ensure_darwin_process_name_after_admission
 
-        return run_headless(args, args.prompt)
+        return run_headless(
+            args,
+            args.prompt,
+            before_writers=ensure_darwin_process_name_after_admission,
+        )
     if args.format != "text":
         parser.error("--format requires --print")
     return _run_tui_command(args, entrypoint, original_argv)

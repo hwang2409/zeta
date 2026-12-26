@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import stat
 import subprocess
@@ -9,6 +10,27 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
+from zeta._unix_permissions import prepare_socket_directory
+
+
+def _add_inherited_acl(directory: Path) -> None:
+    # Same ACL as `chmod +a 'everyone allow search,write,file_inherit,only_inherit'`, set in-process:
+    # an exec of /bin/chmod stalled past 10 s on a loaded macOS runner (ZETA-155).
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_from_text.argtypes = (ctypes.c_char_p,)
+    libc.acl_from_text.restype = ctypes.c_void_p
+    libc.acl_set_file.argtypes = (ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p)
+    libc.acl_free.argtypes = (ctypes.c_void_p,)
+    acl = libc.acl_from_text(
+        b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,file_inherit,only_inherit:write,execute\n"
+    )
+    assert acl, os.strerror(ctypes.get_errno())
+    try:
+        assert libc.acl_set_file(os.fsencode(directory), 0x100, acl) == 0, os.strerror(ctypes.get_errno())  # ACL_TYPE_EXTENDED
+    finally:
+        libc.acl_free(acl)
 
 
 @pytest.mark.parametrize(
@@ -20,7 +42,7 @@ import pytest
         pytest.param(0o777, False, 0o755, False, False, id="shared"),
         pytest.param(0o700, False, 0o777, False, False, id="shared-ancestor"),
         pytest.param(0o755, False, 0o700, True, True, id="public-run-private-home"),
-        pytest.param(0o755, False, 0o755, False, True, id="public-run-public-home"),
+        pytest.param(0o755, False, 0o755, False, False, id="public-run-public-home"),
         # ancestor_mode None: zeta creates the missing home itself, under a group-write umask.
         pytest.param(None, False, None, True, True, id="new-home-group-umask"),
         pytest.param(
@@ -39,7 +61,8 @@ def test_unix_socket_privacy(
         import sys
         from pathlib import Path
         from unittest.mock import AsyncMock, patch
-        from zeta.server.server import ZetaServer, _UnixSocketListener
+        from zeta.server.server import ZetaServer
+        from zeta.server.transport import _UnixSocketListener
 
         async def accept(reader, writer):
             writer.close()
@@ -106,11 +129,7 @@ def test_unix_socket_privacy(
             parent.mkdir()
             parent.chmod(mode)
         if acl:
-            subprocess.run(
-                ["chmod", "+a", "everyone allow search,write,file_inherit,only_inherit", str(parent)],
-                timeout=10,
-                check=True,
-            )
+            _add_inherited_acl(parent)
         metadata = parent.stat() if mode is not None else None
         environment = os.environ.copy()
         environment.pop("ZETA_ACCOUNT_HOME", None)
@@ -120,7 +139,7 @@ def test_unix_socket_privacy(
             [sys.executable, "-c", script, str(parent / "serve.sock"), str(private), str(default_path)],
             env=environment,
             umask=0o002 if ancestor_mode is None else 0o277 if mode is None else 0o022,
-            timeout=10,
+            timeout=SPAWN_DEADLINE_SECONDS,
             capture_output=True,
             text=True,
             check=False,
@@ -130,3 +149,18 @@ def test_unix_socket_privacy(
         assert stat.S_IMODE(parent.stat().st_mode) == (0o700 if mode is None else mode)
         if metadata is not None and not private:
             assert parent.stat().st_ctime_ns == metadata.st_ctime_ns
+
+
+def test_socket_directory_dotdot_cannot_borrow_a_private_ancestor() -> None:
+    with tempfile.TemporaryDirectory(prefix="zeta-", dir="/tmp") as root:
+        base = Path(root).resolve()
+        base.chmod(0o755)
+        (base / "private").mkdir(mode=0o700)
+        public = base / "public"
+        public.mkdir()
+        public.chmod(0o755)
+
+        with pytest.raises(ValueError, match="private owner-only directory"):
+            prepare_socket_directory(public)
+        with pytest.raises(ValueError, match="private owner-only directory"):
+            prepare_socket_directory(base / "private" / ".." / "public")

@@ -26,6 +26,7 @@ from ..core.session_files import (
     descend_directory,
     flock_with_deadline,
     open_session_file,
+    read_session_file,
     require_off_loop_lock,
     unlink_session_file,
     write_session_file,
@@ -148,7 +149,7 @@ def _find(base: Path, *, profiles: bool, name: str) -> Path | None:
 
 def _read(directory_fd: int, name: str) -> bytes | None:
     try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
+        return read_session_file(directory_fd, name)
     except FileNotFoundError:
         return None
     except SessionError:
@@ -159,8 +160,6 @@ def _read(directory_fd: int, name: str) -> bytes | None:
         if exc.errno == errno.ENAMETOOLONG:
             raise LibraryError("name_too_long") from None
         raise
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
 
 
 __all__ = ["LibraryError", "delete", "write"]

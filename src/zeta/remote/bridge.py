@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
-from .descriptor import DescriptorError, descriptor_dir, validate
+from .descriptor import Descriptor, DescriptorError, descriptor_dir, validate
 
 MAX_INPUT_BYTES = 64 * 1024
 MAX_ROW_BYTES = 8192
@@ -63,20 +63,43 @@ def _rows(home: Path) -> list[dict[str, object]]:
     for path in paths:
         try:
             descriptor = validate(path)
+            instance, state = _probe_state(descriptor)
+            descriptor = _current(path, descriptor, instance)
         except DescriptorError:
             continue
         row = descriptor.payload()
         row["kind"] = "session"
-        row["state"] = _probe_state(descriptor)
+        row["state"] = state
         encoded = json.dumps(row, separators=(",", ":")).encode()
         if len(encoded) <= MAX_ROW_BYTES:
             result.append(row)
     return result
 
 
-def _probe_state(descriptor) -> str | None:
+def _instance_id(result: object) -> str | None:
+    value = result.get("instance_id") if isinstance(result, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _current(path: Path, descriptor: Descriptor, instance: str | None) -> Descriptor:
+    """Return the descriptor of the server that answered hello as ``instance``.
+
+    A live pid alone can be a reused pid, so a different instance means stale
+    discovery. A replacement host publishes after it listens: read once more.
+    """
+    if not descriptor.instance_id or instance is None or instance == descriptor.instance_id:
+        return descriptor
+    fresh = validate(path, expected_session_id=descriptor.session_id)
+    if fresh.instance_id != instance:
+        raise DescriptorError("observer descriptor is stale: its host is no longer running")
+    return fresh
+
+
+def _probe_state(descriptor: Descriptor) -> tuple[str | None, str | None]:
+    """Return the hello's instance id and the session state; None for what the probe could not read."""
     # The bridge is a separate process, so a short blocking probe cannot stall the TUI.
     sock = None
+    instance = None
     deadline = time.monotonic() + 1.0
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -108,20 +131,20 @@ def _probe_state(descriptor) -> str | None:
                 if len(data) > MAX_INPUT_BYTES:
                     raise ValueError("observer response is too large")
 
-        receive_response(1)
+        instance = _instance_id(receive_response(1).get("result"))
         sock.sendall(b'{"jsonrpc":"2.0","id":2,"method":"status","params":{}}\n')
         response = receive_response(2)
         result = response.get("result", {})
         if not isinstance(result, dict):
-            return None
+            return instance, None
         if result.get("pending_approvals"):
-            return "approval"
+            return instance, "approval"
         state = result.get("state")
         if state == "tool":
-            return "running"
-        return state if state in {"idle", "running"} else None
+            return instance, "running"
+        return instance, state if state in {"idle", "running"} else None
     except (OSError, ValueError, TimeoutError, ConnectionError, json.JSONDecodeError):
-        return None
+        return instance, None
     finally:
         if sock is not None:
             with contextlib.suppress(Exception):
@@ -212,6 +235,14 @@ async def attach(home: Path, session_id: str) -> int:
                 pending.cancel()
 
     async def socket_to_stdout() -> None:
+        # The first frame answers the client's hello: it names the server instance.
+        first = await reader.readline()
+        try:
+            instance = _instance_id(json.loads(first).get("result"))
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            instance = None
+        await asyncio.to_thread(_current, descriptor_file, descriptor, instance)
+        await _write_stdout(first)
         while True:
             chunk = await reader.read(MAX_INPUT_BYTES)
             if not chunk:

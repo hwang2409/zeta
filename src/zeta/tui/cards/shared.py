@@ -2,16 +2,46 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import PurePath
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from prompt_toolkit.utils import get_cwidth
+
+if TYPE_CHECKING:
+    from ...protocol.types import ToolResult
 
 MAX_RESULT = 180
 MAX_CARD_LINES = 15
 MAX_CARD_COLUMNS = 240
 MAX_TOOL_SCAN_LINES = MAX_CARD_LINES * 4
 MAX_TOOL_SCAN_BYTES = 64 * 1024
+# An escape sequence that a cut left at the end of one line.
+PARTIAL_ESC_RE = re.compile(
+    r"(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*|\x1b)\Z"
+)
+
+def format_elapsed(seconds: float) -> str:
+    """A child's run time as every agent row and card shows it: 30.4s, 1m01s, 1h02m."""
+
+    seconds = round(seconds, 1)
+    if seconds >= 3600:
+        return f"{int(seconds // 3600)}h{int(seconds // 60) % 60:02d}m"
+    if seconds >= 60:
+        minutes, remainder = divmod(int(seconds), 60)
+        return f"{minutes}m{remainder:02d}s"
+    return f"{seconds:.1f}s"
+
+
+def tool_duration(result: ToolResult | None) -> str | None:
+    """A timed tool result's run time (dispatch to result), or None when it is untimed."""
+
+    if result is None or result.started_at is None or result.ended_at is None:
+        return None
+    elapsed = datetime.fromisoformat(result.ended_at) - datetime.fromisoformat(result.started_at)
+    return format_elapsed(max(elapsed.total_seconds(), 0.0))
+
 
 LANGUAGE_BY_EXTENSION = {
     ".bash": "bash",
@@ -61,12 +91,12 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
         if newline < 0:
             end = scan_end
             line = content[start:end]
-            lines.append(line.removesuffix("\r")[: MAX_RESULT + 1])
+            lines.append(_cut_line(line))
             if end < len(content):
                 truncated = True
             start = len(content)
             break
-        lines.append(content[start:newline].removesuffix("\r")[: MAX_RESULT + 1])
+        lines.append(_cut_line(content[start:newline]))
         start = newline + 1
     if start < len(content):
         truncated = True
@@ -75,6 +105,14 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
         None if truncated else len(lines),
         truncated,
     )
+
+
+def _cut_line(line: str) -> str:
+    line = line.removesuffix("\r")
+    if len(line) <= MAX_RESULT + 1:
+        return line
+    # Drop an escape sequence the cut split, or its tail shows as text.
+    return PARTIAL_ESC_RE.sub("", line[: MAX_RESULT + 1])
 
 
 def infer_language(path: str) -> str:

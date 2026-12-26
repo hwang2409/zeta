@@ -1,0 +1,58 @@
+[
+  {
+    "data": {
+      "created_at": "<timestamp>",
+      "cwd": "<fixture-home>",
+      "schema": "zeta.conversation.v1",
+      "session_id": "1"
+    },
+    "type": "header"
+  },
+  {
+    "data": {
+      "message": {
+        "content": [
+          {
+            "text": "Offline fixture.\n\ninspect",
+            "type": "text"
+          }
+        ],
+        "metadata": {
+          "zeta.origin": "agent_prompt"
+        },
+        "role": "user"
+      }
+    },
+    "id": "entry-1",
+    "lane": "main",
+    "parent_id": null,
+    "seq": 1,
+    "type": "message"
+  },
+  {
+    "data": {
+      "message": {
+        "content": [
+          {
+            "text": "hello Offline fixture.\n\ninspect",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      }
+    },
+    "id": "entry-2",
+    "lane": "main",
+    "parent_id": "entry-1",
+    "seq": 2,
+    "type": "message"
+  },
+  {
+    "data": {},
+    "id": "entry-3",
+    "lane": "main",
+    "parent_id": "entry-2",
+    "seq": 3,
+    "type": "pending_queue_closed"
+  }
+]

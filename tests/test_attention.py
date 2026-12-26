@@ -18,6 +18,8 @@ import pytest
 
 import zeta
 from tests.support.branch_reads import branch_entries, branch_messages
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, join_spawned, wait_ready
+from tests.support.telemetry_deletion import STATES, deletion_environment
 from zeta import attention_forks
 from zeta.attention_forks import (
     ATTENTION_FORK_POLICY,
@@ -26,7 +28,7 @@ from zeta.attention_forks import (
     release_discussion_fork,
     validate_attention_fork,
 )
-from zeta.attention_records import AttentionStore
+from zeta.attention_records import AttentionStore, remove_fork_session_links
 from zeta.attention_replies import AttentionReplies, ReplyConflict
 from zeta.config.tool_policy import ToolPolicy
 from zeta.core.project_context import ProjectContext, load_project_context
@@ -92,7 +94,8 @@ def test_request_attention_writes_atomic_record(
         "Set kind to decision only when the user must choose; include options and a recommendation when useful. "
         "Set kind to answer for a direct answer to an earlier user question, decided for an important decision you made for the user, or deferred for an important issue you left for the user. "
         "Write why as self-contained context, assuming the user has read nothing since their last message. "
-        "Do not use this for routine progress, and do not repeat an open item."
+        "Do not use this for routine progress, and do not repeat an open item. "
+        "The user answers with /decisions reply or a user inbox message whose in_reply_to is the item id; that closes it."
     )
     identity = Path(zeta.__file__).parent / "prompts" / "identity.md"
     assert "request_attention" not in identity.read_text(encoding="utf-8")
@@ -448,7 +451,7 @@ async def test_attention_fork_preserves_prompt_composition_on_resume(
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "AGENTS.md").write_text("identity before", encoding="utf-8")
     skills = SkillCatalog.empty()
     agents = AgentCatalog.empty()
@@ -564,7 +567,7 @@ def test_concurrent_fork_creators_reuse_one_usable_session(
     }
     assert {
         path.name for path in (opened.store.session_dir / "attention").glob("*.lock")
-    } == {".fork-allocation.lock"}
+    } == {".fork-allocation.lock", ".resolution.lock"}
     fork = manager.open(fork_ids[0], _read_only=True)
     validated = validate_attention_fork(
         home=tmp_path,
@@ -638,10 +641,86 @@ def test_failed_fork_publication_removes_session_and_releases_lease(
     opened.store.close()
 
 
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
 def test_failed_fork_binding_removes_created_session(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, telemetry_state
 ) -> None:
     opened = _session(tmp_path)
+    try:
+        anchor = opened.store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent("Choose")])
+        )
+        sid = opened.store.session_id
+        attention = AttentionStore(opened.store.session_dir, writer_epoch=5).request(
+            session_id=sid,
+            project_id=None,
+            entry_id=anchor.id,
+            entry_seq=anchor.seq,
+            title="Question",
+            why="Need a choice.",
+        )
+        manager = SessionManager(tmp_path)
+        sessions_before = {path.name for path in manager.sessions_dir.iterdir()}
+        attempted = []
+
+        def fail_bind(self, expected, fork_session_id):
+            attempted.append(fork_session_id)
+            raise OSError("binding publication failed")
+
+        monkeypatch.setattr(AttentionStore, "bind_fork", fail_bind)
+        with (
+            deletion_environment(tmp_path, telemetry_state, monkeypatch),
+            pytest.raises(OSError, match="binding publication failed"),
+        ):
+            create_discussion_fork(tmp_path, sid, attention.id)
+
+        assert len(attempted) == 1 and attempted[0] not in sessions_before
+        assert {path.name for path in manager.sessions_dir.iterdir()} == sessions_before
+    finally:
+        opened.store.close()
+
+
+def _resolve_when_unlocked_before_fork_write(monkeypatch, home, session_id, attention_id):
+    """Seam: a resolver arrives just before a fork-link write; it runs at once only if `.resolution.lock` is free."""
+    from zeta import attention_records
+
+    real_write = attention_records.write_session_file
+    deferred = []
+
+    def write(directory_fd, name, data, *args, **kwargs):
+        if name == f"{attention_id}.json" and not deferred:
+            deferred.append(True)
+            lock_fd = os.open(
+                home / "sessions" / session_id / "attention" / ".resolution.lock",
+                os.O_RDWR | os.O_CREAT,
+                0o600,
+            )
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                deferred.pop()
+                AttentionReplies(home, session_id).resolve_local(attention_id, "done")
+                deferred.append(False)
+            finally:
+                os.close(lock_fd)
+        return real_write(directory_fd, name, data, *args, **kwargs)
+
+    monkeypatch.setattr(attention_records, "write_session_file", write)
+
+    def finish_resolver():
+        monkeypatch.setattr(attention_records, "write_session_file", real_write)
+        if deferred == [True]:
+            AttentionReplies(home, session_id).resolve_local(attention_id, "done")
+
+    return finish_resolver
+
+
+def _open_attention(home: Path):
+    opened = _session(home)
     anchor = opened.store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("Choose")])
     )
@@ -653,17 +732,43 @@ def test_failed_fork_binding_removes_created_session(
         title="Question",
         why="Need a choice.",
     )
-    manager = SessionManager(tmp_path)
-    sessions_before = {path.name for path in manager.sessions_dir.iterdir()}
+    return opened, attention
 
-    def fail_replace(self, record, *, create_directory=False):
-        raise OSError("binding publication failed")
 
-    monkeypatch.setattr(AttentionStore, "replace", fail_replace)
-    with pytest.raises(OSError, match="binding publication failed"):
-        create_discussion_fork(tmp_path, opened.store.session_id, attention.id)
+def test_resolve_racing_fork_binding_stays_resolved(tmp_path: Path, monkeypatch) -> None:
+    opened, attention = _open_attention(tmp_path)
+    session_id = opened.store.session_id
+    finish_resolver = _resolve_when_unlocked_before_fork_write(
+        monkeypatch, tmp_path, session_id, attention.id
+    )
+    try:
+        create_discussion_fork(tmp_path, session_id, attention.id)
+    except ValueError:
+        pass
+    finish_resolver()
 
-    assert {path.name for path in manager.sessions_dir.iterdir()} == sessions_before
+    record = AttentionStore(opened.store.session_dir, writer_epoch=5).get(attention.id)
+    assert record.status == "resolved", "a racing fork binding reopened a resolved record"
+    assert record.decision == "done"
+    opened.store.close()
+
+
+def test_resolve_racing_fork_link_cleanup_stays_resolved(tmp_path: Path, monkeypatch) -> None:
+    opened, attention = _open_attention(tmp_path)
+    session_id = opened.store.session_id
+    fork_id = create_discussion_fork(tmp_path, session_id, attention.id)
+    finish_resolver = _resolve_when_unlocked_before_fork_write(
+        monkeypatch, tmp_path, session_id, attention.id
+    )
+    remove_fork_session_links(
+        tmp_path / "sessions", (fork_id,), writer_epoch=5, charge=lambda: None
+    )
+    finish_resolver()
+
+    record = AttentionStore(opened.store.session_dir, writer_epoch=5).get(attention.id)
+    assert record.status == "resolved", "fork link cleanup reopened a resolved record"
+    assert record.decision == "done"
+    assert record.fork_session_id is None
     opened.store.close()
 
 
@@ -760,11 +865,11 @@ def test_p06_8_discussion_fork_allocation_process_progress(
     )
     creator.start()
     try:
-        assert publication_started.wait(10), "fork project publication did not start"
+        wait_ready(publication_started, what="fork project publication")
         mutator.start()
         publication_release.set()
-        creator.join(10)
-        mutator.join(10)
+        join_spawned(creator, what="fork creator")
+        join_spawned(mutator, what="source mutator")
         assert not creator.is_alive(), "fork creator did not finish"
         assert not mutator.is_alive(), "source mutator did not finish"
         assert creator.exitcode == 0
@@ -882,7 +987,7 @@ def test_p06_6_attention_resolution_commits_message_and_record_or_neither(
         competed.result(10)
 
     final = store.get(attention_id)
-    delivered_message = outcome.message_id in _inbox_ids(manager, project.project_id)
+    delivered_message = outcome.items[0].message_id in _inbox_ids(manager, project.project_id)
     assert delivered_message == (
         final.status == "resolved" and final.decision == "popup answer"
     ), "attention resolution committed only one of message and record"
@@ -904,7 +1009,7 @@ def _reply_in_process(
 
             def gated_publish(self, *args, **kwargs):
                 send_started.set()  # type: ignore[attr-defined]
-                if not send_release.wait(10):  # type: ignore[attr-defined]
+                if not send_release.wait(SPAWN_DEADLINE_SECONDS):  # type: ignore[attr-defined]
                     raise TimeoutError("holder was not released")
                 return original_publish(self, *args, **kwargs)
 
@@ -959,9 +1064,9 @@ def test_p06_8_attention_resolution_process_progress(tmp_path: Path) -> None:
     )
     holder.start()
     try:
-        assert send_started.wait(10), "holder did not reach its inbox publication"
+        wait_ready(send_started, what="holder inbox publication")
         opponent.start()
-        outcome = opponent_result.get(timeout=10)
+        outcome = wait_ready(opponent_result, what="opposing attention resolution")
         assert not send_release.is_set()
         assert outcome[0] in {"refused", "delivered"}, (
             "opposing attention resolution made no progress while the holder held"
@@ -982,13 +1087,13 @@ def test_p06_8_attention_resolution_process_progress(tmp_path: Path) -> None:
         retried = AttentionReplies(tmp_path, other_session).reply(
             other_attention, "opponent answer", other_session
         )
-        assert (retried.message_id in published) is (outcome[0] == "delivered"), (
+        assert (retried.items[0].message_id in published) is (outcome[0] == "delivered"), (
             "a refused attention resolution left its message behind"
         )
         # A refused send leaves its sealed journal; the retry's recovery
         # finishes it first, so the item is already resolved either way.
         assert [item.status for item in retried.items] == ["already-resolved"]
-        assert retried.message_id in _inbox_ids(manager, project.project_id)
+        assert retried.items[0].message_id in _inbox_ids(manager, project.project_id)
         assert AttentionStore(manager.sessions_dir / other_session, writer_epoch=5).get(
             other_attention
         ).decision == "opponent answer"

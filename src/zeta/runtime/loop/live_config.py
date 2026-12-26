@@ -1,10 +1,13 @@
-"""Live catalog refresh at agent turn and child request boundaries."""
+"""Frozen session catalogs: announce disk edits, apply them only on an explicit refresh."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ...agent.plan_mode import plan_mode_prompt
 from ...config.live import (
@@ -12,11 +15,51 @@ from ...config.live import (
     LiveConfigListener,
     LiveConfigScope,
     LiveConfigWatcher,
+    _change_payload,
+    _delta,
+    _prepared_agent_definition,
 )
+from ...core.store.prompt_composition import PromptComposition, PromptReplaceResult
 from ...protocol.types import StreamEvent, StreamEventType, harness_notice
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
-from ..prompt import RuntimePrompt
+from ...telemetry.fact_versions import artifact, versions
+from ...telemetry.facts import Dimension, Kind, Result, VersionFact
+from ..offload import join_offload
+from ..prompt import RuntimePrompt, replace_runtime_prompt
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class HomeInstructionRefreshOutcome:
+    """Closed result of one idle resident home-instruction refresh."""
+
+    status: Literal["committed", "not_applicable", "not_committed"]
+    active_revision: str | None = None
+    error: Exception | None = None
+
+
+def _home_instruction_change_payload(
+    base: LiveConfigBase, composition: PromptComposition, active_revision: str
+) -> dict[str, object]:
+    notice, payload = _change_payload(
+        _delta(base.skill_catalog.skills, composition.skill_catalog.skills),
+        _delta(base.agent_catalog.agents, composition.agent_catalog.agents),
+        (),
+    )
+    changes = payload["changes"]
+    assert isinstance(changes, dict)
+    changes["home_instruction"] = {"active_revision": active_revision}
+    message = "home instructions refreshed"
+    payload["message"] = f"{message} · {payload['message']}" if notice else message
+    return payload
+
+
+def refresh_result(notice: str | None) -> str:
+    """One `/refresh` result line, shared by the TUI and serve sessions."""
+
+    return notice.replace("\n", " · ") if notice else "refresh: no changes"
 
 
 class LiveConfigMixin:
@@ -37,12 +80,11 @@ class LiveConfigMixin:
         agent_catalog: AgentCatalog,
         home: Path | None,
         project_dir: Path | None,
-        frozen: bool,
         runtime_prompt: RuntimePrompt | None,
     ) -> None:
         self._live_config_scope = (
             LiveConfigScope(home, project_dir)
-            if not frozen and home is not None and project_dir is not None
+            if home is not None and project_dir is not None
             else None
         )
         self._live_config_watcher = (
@@ -72,7 +114,6 @@ class LiveConfigMixin:
                 else {}
             ),
         )
-        self.tool_registry.set_live_config_refresher(self.refresh_live_config)
 
     def _set_runtime_prompt(self, runtime_prompt: RuntimePrompt) -> None:
         self._runtime_prompt = runtime_prompt
@@ -90,11 +131,7 @@ class LiveConfigMixin:
     def _prompt_base_is_current(self, generation: int, base: RuntimePrompt) -> bool:
         return generation == self._prompt_generation and base is self._skill_prompt_base()
 
-    def _commit_prepared_prompt(
-        self, generation: int, base: RuntimePrompt, prepared: RuntimePrompt
-    ) -> bool:
-        if not self._prompt_base_is_current(generation, base):
-            return False
+    def _install_prepared_base_prompt(self, prepared: RuntimePrompt) -> None:
         if self._plan_mode:
             self._plan_mode_prior_prompt = prepared
             displayed = RuntimePrompt(
@@ -103,22 +140,136 @@ class LiveConfigMixin:
         else:
             displayed = prepared
         self._set_runtime_prompt(displayed)
+
+    def _commit_prepared_prompt(
+        self, generation: int, base: RuntimePrompt, prepared: RuntimePrompt
+    ) -> bool:
+        if not self._prompt_base_is_current(generation, base):
+            return False
+        self._install_prepared_base_prompt(prepared)
         return True
+
+    async def refresh_home_instruction(
+        self,
+        persist: Callable[[], PromptReplaceResult],
+        *,
+        on_committed: Callable[[str], None] | None = None,
+    ) -> HomeInstructionRefreshOutcome:
+        """Persist and install one refreshed default base prompt under ``_live_config_lock``."""
+
+        async with self._live_config_lock:
+            self._live_config_generation += 1
+            base = self._live_config_base(self._live_config_generation, listeners=True)
+
+            def transaction() -> tuple[
+                PromptReplaceResult,
+                Any,
+                tuple[Any, ...],
+                tuple[tuple[LiveConfigListener, object], ...],
+                list[dict[str, object]] | None,
+                list[dict[str, object]] | None,
+            ]:
+                result = persist()
+                if result.status != "committed" or result.composition is None:
+                    return result, base.agent_definition, base.tool_schemas, (), None, None
+                composition = result.composition
+                try:
+                    agents_changed = (
+                        composition.agent_catalog.agents != base.agent_catalog.agents
+                    )
+                    definition, schemas = _prepared_agent_definition(
+                        base, composition.agent_catalog, agents_changed
+                    )
+                    listener_updates = tuple(
+                        (
+                            listener,
+                            listener.prepare_live_config(
+                                composition.skill_catalog, composition.agent_catalog
+                            ),
+                        )
+                        for listener in base.listeners
+                    )
+                    skill_snapshot = composition.skill_catalog.to_snapshot()
+                    agent_snapshot = composition.agent_catalog.to_snapshot()
+                except Exception:
+                    logger.warning(
+                        "post-publication live catalog preparation failed",
+                        exc_info=True,
+                    )
+                    return (
+                        result,
+                        base.agent_definition,
+                        base.tool_schemas,
+                        (),
+                        None,
+                        None,
+                    )
+                return (
+                    result,
+                    definition,
+                    schemas,
+                    listener_updates,
+                    skill_snapshot,
+                    agent_snapshot,
+                )
+
+            (
+                (result, definition, schemas, listener_updates, skill_snapshot, agent_snapshot),
+                first_cancel,
+            ) = await join_offload(transaction)
+
+            if result.status == "committed":
+                assert result.composition is not None
+                composition: PromptComposition = result.composition
+                active_revision = composition.home_instruction_revision
+                assert active_revision is not None
+                prepared = replace_runtime_prompt(
+                    base.prompt_base,
+                    composition.system_prompt,
+                    composition.prompt_components,
+                )
+                self._install_prepared_base_prompt(prepared)
+                self.tool_registry.skill_catalog = composition.skill_catalog
+                self.tool_registry.agent_catalog = composition.agent_catalog
+                self.agent_catalog = composition.agent_catalog
+                if definition is not None and definition is not base.agent_definition:
+                    self.tool_registry.commit_prepared_definition(
+                        base.agent_definition, definition
+                    )
+                self.tool_schemas = schemas
+                for listener, prepared_listener in listener_updates:
+                    listener.commit_live_config(prepared_listener)
+                self._live_skill_catalog_snapshot = skill_snapshot
+                self._live_agent_catalog_snapshot = agent_snapshot
+                watcher = self._live_config_watcher
+                if watcher is not None:
+                    watcher.skill_catalog = composition.skill_catalog
+                    watcher.agent_catalog = composition.agent_catalog
+                if on_committed is not None:
+                    on_committed(active_revision)
+                self._publish_background_event(
+                    StreamEvent(
+                        StreamEventType.CONFIG_CHANGED,
+                        data=_home_instruction_change_payload(
+                            base, composition, active_revision
+                        ),
+                    )
+                )
+                if first_cancel is not None:
+                    raise first_cancel
+                return HomeInstructionRefreshOutcome(
+                    "committed", active_revision=active_revision
+                )
+
+            if first_cancel is not None:
+                raise first_cancel
+            return HomeInstructionRefreshOutcome(result.status, error=result.error)
 
     def add_live_config_listener(self, listener: LiveConfigListener) -> None:
         self._live_config_listeners.append(listener)
 
-    async def refresh_live_config(
-        self, force: bool = False, *, publish: bool = True
-    ) -> None:
-        """Prepare one complete candidate off-loop and commit it if still current."""
-
-        watcher = self._live_config_watcher
-        if watcher is None:
-            return
-        self._live_config_generation += 1
-        generation = self._live_config_generation
-        base = LiveConfigBase(
+    def _live_config_base(self, generation: int, *, listeners: bool) -> LiveConfigBase:
+        return LiveConfigBase(
             generation=generation,
             prompt_generation=self._prompt_generation,
             runtime_prompt=self._runtime_prompt,
@@ -130,15 +281,67 @@ class LiveConfigMixin:
             agent_definition=self.tool_registry.definition_reference("agent"),
             tool_schemas=self.tool_schemas,
             explicit_tool_schemas=self._provided_tool_schemas,
-            listeners=tuple(self._live_config_listeners),
+            listeners=tuple(self._live_config_listeners) if listeners else (),
         )
+
+    async def _announce_pending_live_config(self) -> None:
+        """Queue one advisory notice for unapplied skill or profile edits; never commit."""
+
+        watcher = self._live_config_watcher
+        if watcher is None:
+            return
         async with self._live_config_lock:
-            candidate = await asyncio.to_thread(watcher.prepare, base, force=force)
-            if candidate is None or not self._live_config_base_is_current(base):
+            base = self._live_config_base(self._live_config_generation, listeners=False)
+            try:
+                notice = await asyncio.to_thread(watcher.pending, base)
+            except Exception:  # advisory only: a failed scan must not fail the turn
+                logger.warning("pending live config check failed", exc_info=True)
                 return
+            if notice:
+                self._live_config_notices.append(notice)
+
+    async def refresh_live_config(self) -> str | None:
+        """Prepare one complete candidate off-loop and commit it if still current.
+
+        Returns the change notice, or ``None`` when nothing changed or the base went stale.
+        """
+
+        watcher = self._live_config_watcher
+        if watcher is None:
+            return None
+        self._live_config_generation += 1
+        base = self._live_config_base(self._live_config_generation, listeners=True)
+        async with self._live_config_lock:
+            recorder = getattr(self, "capture_recorder", None)
+
+            def prepare():
+                candidate = watcher.prepare(base)
+                values = ()
+                if recorder is not None and candidate.changed:
+                    values = (
+                        artifact(Dimension.SKILL_CATALOG, candidate.skill_snapshot) if candidate.skill_snapshot is not None
+                        else VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        artifact(Dimension.AGENT_CATALOG, candidate.agent_snapshot) if candidate.agent_snapshot is not None
+                        else VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
+                        artifact(Dimension.TOOL_SCHEMA, candidate.tool_schemas),
+                    )
+                return candidate, values
+
+            try:
+                candidate, facts = await asyncio.to_thread(prepare)
+            except Exception:  # Observe the failed preparation, then preserve its exception.
+                if recorder is not None:
+                    versions(recorder, Kind.SESSION, (
+                        VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.TOOL_SCHEMA, reason='unavailable'),
+                    ), result=Result.FAILED)
+                raise
+            if not self._live_config_base_is_current(base):
+                return None
             watcher.commit(candidate)
             if not candidate.changed:
-                return
+                return None
             self.tool_registry.skill_catalog = candidate.skill_catalog
             self.tool_registry.agent_catalog = candidate.agent_catalog
             self.agent_catalog = candidate.agent_catalog
@@ -155,12 +358,15 @@ class LiveConfigMixin:
                 listener.commit_live_config(prepared)
             self._live_skill_catalog_snapshot = candidate.skill_snapshot
             self._live_agent_catalog_snapshot = candidate.agent_snapshot
-            if publish and candidate.notice:
+            if recorder is not None:
+                versions(recorder, Kind.SESSION, facts)
+            if candidate.notice:
                 self._live_config_notices.append(candidate.notice)
-            if publish and candidate.payload is not None:
+            if candidate.payload is not None:
                 self._publish_background_event(
                     StreamEvent(StreamEventType.CONFIG_CHANGED, data=candidate.payload)
                 )
+            return candidate.notice
 
     def _live_config_base_is_current(self, base: LiveConfigBase) -> bool:
         return (
@@ -178,7 +384,7 @@ class LiveConfigMixin:
         )
 
     async def _flush_live_config_notices(self) -> None:
-        """Persist queued notices at a turn or child request boundary."""
+        """Persist queued notices after the turn's user message (after the cached prefix)."""
 
         if not self._live_config_notices:
             return
@@ -190,4 +396,4 @@ class LiveConfigMixin:
         del self._live_config_notices[:count]
 
 
-__all__ = ["LiveConfigMixin"]
+__all__ = ["HomeInstructionRefreshOutcome", "LiveConfigMixin", "refresh_result"]

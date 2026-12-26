@@ -3,31 +3,26 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from rich.console import Console
 
 from tests.support.branch_reads import branch_entries
-from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import seed_completion
 from zeta.agent.background_lifecycle import recover_agent_children
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     ToolCall,
 )
-from zeta.runtime.loop.agent import AgentLoop
-from zeta.skills.catalog import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH
-from zeta.tui.app import TUIApp
 
 
 def _append_notification(
     store: ConversationStore, child_instance_id: str
 ) -> str:
-    return store.append_agent_notification(
+    return seed_completion(store,
         child_instance_id,
         child_session_path=f"/tmp/{child_instance_id}",
         description=f"notification {child_instance_id}",
@@ -201,7 +196,7 @@ def test_recovery_notification_index_keeps_first_duplicate(
         child_instance_id=child_id,
     )
     _append_notification(store, child_id)
-    store.append_agent_notification(
+    seed_completion(store,
         child_id,
         child_session_path=str(child_path),
         description="duplicate canceled notification",
@@ -262,37 +257,12 @@ def test_recovery_uses_point_notification_queries_for_many_children(
     assert store.agent_children() == {}
 
 
-def _presented_notification_ids(store: ConversationStore) -> set[str]:
-    return {
-        entry.data["notification_id"]
-        for entry in branch_entries(store)
-        if entry.type == "notification_tui_presented"
-    }
-
-
-def _notification_replay_app(
-    tmp_path: Path, session_id: str
-) -> tuple[TUIApp, ConversationStore, list[str]]:
-    store = ConversationStore(tmp_path, session_id=session_id)
-    notification_ids = [
-        _append_notification(store, f"child-{index}") for index in range(2)
-    ]
-    app = TUIApp(
-        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-        provider="codex",
-        model="offline",
-        console=Console(file=StringIO(), force_terminal=False),
-        resumed=True,
-    )
-    return app, store, notification_ids
-
-
 async def test_batched_presentation_markers_are_visible_after_reopen(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path, session_id="presentation-batch")
     notification_ids = [_append_notification(store, f"child-{index}") for index in range(4)]
-    store.acknowledge_agent_notification(notification_ids[0])
+    store.append_many([("notification_ack", {"notification_id": notification_ids[0]})])
     event_loop_thread = threading.get_ident()
     fsync_threads: list[int] = []
     real_fsync = os.fsync

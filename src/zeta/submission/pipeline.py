@@ -9,12 +9,12 @@ from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.commands.custom_commands import CustomCommand, InlineShellResult
-from ..core.slash import SlashPromptError
+from ..core.commands.slash_errors import UnknownSlashCommand
+from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
     MESSAGE_ORIGIN_METADATA,
@@ -23,11 +23,7 @@ from ..protocol.types import (
     StreamEventType,
     ToolCall,
 )
-from ..tools._shared.shell import (
-    forget_macro_display,
-    register_macro_display,
-    run_inline_shell_batch,
-)
+from ..tools._shared.shell import run_inline_shell_batch
 from ..tui.composer import UndoCandidate, parse_input
 from ..tui.user import USER_DISPLAY_TEXT_METADATA
 from ._approval_pipeline import ApprovalPipelineMixin
@@ -36,9 +32,11 @@ from .messages import (
     _ApprovalAction,
     _ApprovalLifecycle,
     _CommandDone,
+    _DispatchReady,
     _DurableToolDone,
     _Message,
     _PreprocessingDone,
+    _PromoteAction,
     _ProviderDone,
     _Retry,
     _SlashDone,
@@ -46,6 +44,7 @@ from .messages import (
     _UndoAction,
 )
 from .model import (
+    PromoteResult,
     Submission,
     SubmissionHost,
     SubmissionState,
@@ -70,6 +69,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def __init__(self, host: SubmissionHost) -> None:
         self._host = host
         self._next_id = count(1)
+        self._next_steer_order = count(1)
         self._messages: asyncio.Queue[_Message] = asyncio.Queue()
         self._consumer: asyncio.Task[None] | None = None
         self._entries: dict[int, _Entry] = {}
@@ -85,16 +85,18 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 self._host.loop.notification_system_message() is not None
             ),
             schedule_history=self._host.loop.schedule_notification_history_retry,
-            rollback=self._rollback_provider_dispatch,
             report_failure=lambda message: self._host._print_system(
                 f"notification failed; retrying automatically: {message}"
             ),
             report_stopped=lambda message: self._host._print_system(
                 f"notification failed; automatic retry stopped: {message}"
             ),
+            report_held=lambda message: self._host._print_system(
+                f"notification waits for the account: {message}"
+            ),
+            gated=lambda: self._host.loop.notification_gated,
         )
         self._durable_tasks: dict[str, asyncio.Task[Any]] = {}
-        self._durable_tool_calls: dict[str, ToolCall] = {}
         # Running slash dispatches by submission id; each holds or awaits the
         # session slash lock, so the consumer stays free for aborts and approvals.
         self._slash_tasks: dict[int, asyncio.Task[Any]] = {}
@@ -197,7 +199,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...] = (),
         attachment_tokens: Mapping[str, Path] | None = None,
         next_image_token: int = 1,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> Submission:
         self._ensure_open()
@@ -225,7 +227,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...] = (),
         attachment_tokens: Mapping[str, Path] | None = None,
         next_image_token: int = 1,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> None:
         self._ensure_open()
@@ -257,10 +259,20 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         self._ensure_open()
         self._send(_UndoAction())
 
+    def promote(self) -> asyncio.Future[PromoteResult]:
+        """Steer the running turn with the oldest queued message."""
+
+        self._ensure_open()
+        result: asyncio.Future[PromoteResult] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._send(_PromoteAction(result))
+        return result
+
     async def approval_command(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -271,7 +283,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         )
 
     async def approval_action_wait(
-        self, decision: ApprovalDecision, requested_key: str | None
+        self, decision: ApprovalDecision, requested_key: str
     ) -> None:
         self._ensure_open()
         acknowledged = asyncio.get_running_loop().create_future()
@@ -322,6 +334,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 task.cancel()
         if self._provider_task is not None and not self._provider_task.done():
             self._provider_task.cancel()
+        if self._account_switch_waiter is not None:
+            self._account_switch_waiter.cancel()
         tasks = [
             task
             for task in (
@@ -329,6 +343,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 *self._slash_tasks.values(),
                 self._provider_task,
                 *self._durable_tasks.values(),
+                self._account_switch_waiter,
             )
             if task is not None
         ]
@@ -353,7 +368,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...],
         attachment_tokens: Mapping[str, Path] | None,
         next_image_token: int,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> Submission:
         return Submission(
@@ -440,6 +455,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                     self._on_abort(message.submission_id)
                 elif isinstance(message, _UndoAction):
                     self._on_undo()
+                elif isinstance(message, _PromoteAction):
+                    self._on_promote(message)
             except Exception as exc:
                 self._host._print_system(f"submission failed: {exc}")
                 self._fail_message(message)
@@ -450,11 +467,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                     self._dispatch_oldest_ready()
                 except Exception as exc:  # noqa: BLE001
                     self._host._print_system(f"submission failed: {exc}")
-                    self._rollback_provider_dispatch()
-                    self._retry_oldest_ready()
 
     async def _on_submit(self, message: _Submit) -> None:
-        await self._host.loop.refresh_live_config()
         entry = _Entry(message.submission)
         entry.acknowledged = message.acknowledged
         self._entries[entry.submission.id] = entry
@@ -510,7 +524,9 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host._invalidate_prompt()
 
     async def _settle_slash(self, entry: _Entry, task: asyncio.Task[Any]) -> None:
-        if task.cancelled() or entry.state is SubmissionState.CANCELED:
+        if task.cancelled() or (
+            entry.state is SubmissionState.CANCELED and not _reported_result(task)
+        ):
             self._cancel_or_restore(entry)
             return
         try:
@@ -519,7 +535,9 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host._print_system(f"submission failed: {exc}")
             self._cancel_entry(entry)
             return
-        if isinstance(slash_output, SlashPromptError):
+        if isinstance(slash_output, SlashPromptError) and not isinstance(
+            slash_output, UnknownSlashCommand
+        ):
             self._host._restore_pending_submission(entry.submission)
             self._host._print_system(slash_output.message)
             self._finish_entry(entry, SubmissionState.CANCELED)
@@ -545,15 +563,12 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         self._notification_retry.attempt(self._start_notification_provider)
 
     def _start_notification_provider(self) -> None:
-        submission = self._new_submission("", 0, (), None, 1, steer=False)
-        entry = self._notification_entry(submission)
+        submission = self._new_submission("", 0, (), None, 1)
+        entry = _Entry(
+            submission, state=SubmissionState.DISPATCHED, signal=self._new_signal()
+        )
         self._dispatch_provider(entry, user_text="", notification=True)
-
-    def _notification_entry(self, submission: Submission) -> _Entry:
-        entry = _Entry(submission, state=SubmissionState.DISPATCHED)
-        entry.signal = self._new_signal()
         self._entries[submission.id] = entry
-        return entry
 
     def _on_retry(self, message: _Retry) -> None:
         entry = _Entry(message.submission)
@@ -618,11 +633,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         commands: tuple[str, ...],
         signal: AbortSignal,
     ) -> InlineShellResult:
-        first_call_id = f"inline-{uuid4().hex}"
-        register_macro_display(
-            first_call_id, command="\n".join(commands), argv=()
-        )
-
         def lifecycle(kind: str, call: ToolCall) -> None:
             if kind not in {"approval_start", "approval_end"}:
                 return
@@ -645,16 +655,13 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 )
             self._host._invalidate_prompt()
 
-        try:
-            outputs = await run_inline_shell_batch(
-                self._host.loop.tool_registry,
-                commands,
-                lifecycle_sink=lifecycle,
-                abort_signal=signal,
-            )
-            return InlineShellResult(outputs, canceled=signal.is_set())
-        finally:
-            forget_macro_display(first_call_id)
+        outputs = await run_inline_shell_batch(
+            self._host.loop.tool_registry,
+            commands,
+            lifecycle_sink=lifecycle,
+            abort_signal=signal,
+        )
+        return InlineShellResult(outputs, canceled=signal.is_set())
 
     def _start_command(self, entry: _Entry, command: CustomCommand) -> None:
         self._command_order.append(entry.submission.id)
@@ -803,6 +810,11 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if self._provider_entry is not None:
             self._dispatch_steer_entries()
             return
+        if self._slash_tasks:
+            # A slash command can move the branch or the workspace off the loop (/fork
+            # restores files in a thread). A wake waits for it, as queued prompts do
+            # (_next_message); _SlashDone runs this dispatch again when it settles.
+            return
         retry_kind = self._notification_retry.ready_kind
         if retry_kind == "wake":
             self.start_notification_wake()
@@ -824,26 +836,44 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             or entry.candidate is None
         ):
             return
+        self._dispatch_user_entry(entry, steer=False)
+
+    def _dispatch_user_entry(self, entry: _Entry, *, steer: bool) -> bool:
         assert entry.message is not None and entry.candidate is not None
-        user_text = next(
-            block.text
-            for block in entry.message.content
-            if getattr(block, "path", None) is None and hasattr(block, "text")
-        )
         entry.state = SubmissionState.DISPATCHED
-        if not entry.printed:
-            self._host._print_user(entry.message)
-            entry.printed = True
-        self._host._set_undo_candidate(entry.candidate)
-        self._dispatch_provider(
-            entry, user_text,
-            user_message=entry.message,
-            persist_user_message=entry.persist_user_message,
-        )
-        if self._notification_retry.pending:
+        try:
+            if not entry.printed:
+                self._host._print_user(entry.message)
+                entry.printed = True
+            self._host._set_undo_candidate(entry.candidate)
+            if steer:
+                entry.steer_order = next(self._next_steer_order)
+                self._host.loop.steer(entry.message)
+            else:
+                user_text = next(
+                    block.text
+                    for block in entry.message.content
+                    if getattr(block, "path", None) is None and hasattr(block, "text")
+                )
+                self._dispatch_provider(
+                    entry,
+                    user_text,
+                    user_message=entry.message,
+                    persist_user_message=entry.persist_user_message,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._cancel_entry(entry)
+            self._host._print_system(f"submission failed: {exc}")
+            asyncio.get_running_loop().call_soon(self._send, _DispatchReady())
+            return False
+
+        if steer:
+            self._host._release_attachment_paths(entry.submission.attachment_paths)
+        elif self._notification_retry.pending:
             self._notification_retry.recovered()
-        if not entry.acknowledge_on_provider_done:
+        if steer or not entry.acknowledge_on_provider_done:
             self._ack_entry(entry)
+        return True
 
     async def _wait_for_account_switch(self) -> None:
         await self._host.wait_for_account_switch()
@@ -862,7 +892,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         persist_user_message: bool = True,
         notification: bool = False,
     ) -> None:
-        self._provider_entry = entry
         self._provider_task = dispatch_provider(
             self._host,
             entry,
@@ -876,6 +905,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             ),
             on_done=lambda submission, task: self._send(_ProviderDone(submission, task)),
         )
+        self._provider_entry = entry
 
     def _dispatch_steer_entries(self) -> None:
         if self._provider_entry is not None and self._provider_entry.message is None:
@@ -892,34 +922,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             key=lambda entry: entry.submission.id,
         )
         for entry in ready:
-            entry.state = SubmissionState.DISPATCHED
-            self._host._print_user(entry.message)
-            entry.printed = True
-            self._host._set_undo_candidate(entry.candidate)
-            self._host.loop.steer(entry.message)
-            self._host._release_attachment_paths(entry.submission.attachment_paths)
-            self._ack_entry(entry)
-
-    def _retry_oldest_ready(self) -> None:
-        while self._messages.empty():
-            try:
-                self._dispatch_oldest_ready()
-            except Exception as exc:  # noqa: BLE001
-                self._host._print_system(f"submission failed: {exc}")
-                self._rollback_provider_dispatch()
-            else:
+            if not self._dispatch_user_entry(entry, steer=True):
                 return
-
-    def _rollback_provider_dispatch(self) -> None:
-        entry = self._provider_entry
-        if entry is None:
-            return
-        if self._provider_task is not None and not self._provider_task.done():
-            self._provider_task.cancel()
-        self._provider_entry = None
-        self._provider_task = None
-        self._host._release_attachment_paths(entry.submission.attachment_paths)
-        self._finish_entry(entry, SubmissionState.CANCELED)
 
     def _on_provider_done(self, message: _ProviderDone) -> None:
         if (
@@ -932,15 +936,19 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if entry.message is None:
             self._notification_retry.provider_finished(message.task)
         pending = self._host.loop.store.pending_client_steering()
-        if self._provider_entry.message is not None and pending is not None:
-            entries = sorted(self._entries.values(), key=lambda item: item.submission.id)
-            late_entries = [
-                entry
-                for entry in entries
-                if entry.state is SubmissionState.DISPATCHED
-                and entry.submission.steer
-                and entry is not self._provider_entry
-            ][-len(pending.messages) :]
+        if self._provider_entry.message is not None and pending:
+            # The store drains steers in dispatch order, so the unread ones are
+            # the newest dispatched; a promoted message can have an older id.
+            late_entries = sorted(
+                (
+                    entry
+                    for entry in self._entries.values()
+                    if entry.state is SubmissionState.DISPATCHED
+                    and entry.submission.steer
+                    and entry is not self._provider_entry
+                ),
+                key=lambda item: item.steer_order,
+            )[-len(pending) :]
             self._host.loop.clear_pending_steering("turn_end")
             for entry in late_entries:
                 entry.submission = replace(entry.submission, steer=False)
@@ -999,8 +1007,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host.loop.abort()
             if self._host._approval_policy is not None:
                 self._host._approval_policy.abort(request_id)
-            tool_call = self._durable_tool_calls[request_id]
-            self._host.loop.finalize_canceled(tool_call)
             if not task.done():
                 task.cancel()
             self._host._invalidate_prompt()
@@ -1021,7 +1027,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if self._durable_tasks.get(message.request_id) is not message.task:
             return
         self._durable_tasks.pop(message.request_id)
-        self._durable_tool_calls.pop(message.request_id, None)
         if message.task.cancelled():
             return
         try:
@@ -1044,6 +1049,31 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if active_children:
             return active_children[-1]
         return self._target(None)
+
+    def _on_promote(self, message: _PromoteAction) -> None:
+        if self._provider_entry is None:
+            message.result.set_result("no_turn")
+            return
+        # Only READY messages: the queue panel shows them, and their submission
+        # is in no pending message, so it can be replaced.
+        entry = next(
+            (
+                entry
+                for entry in self._entries.values()
+                if entry.state is SubmissionState.READY
+                and not entry.submission.steer
+                and not entry.submission.internal
+                and entry.message is not None
+                and entry.candidate is not None
+            ),
+            None,
+        )
+        if entry is None:
+            message.result.set_result("nothing_queued")
+            return
+        entry.submission = replace(entry.submission, steer=True)
+        message.result.set_result("steered")
+        self._dispatch_steer_entries()
 
     def _on_undo(self) -> None:
         entry = self._target(None)
@@ -1160,6 +1190,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 _Retry,
                 _PreprocessingDone,
                 _CommandDone,
+                _SlashDone,
                 _ProviderDone,
             ),
         ):
@@ -1199,8 +1230,23 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             acknowledged = message.acknowledged
             if acknowledged is not None and not acknowledged.done():
                 acknowledged.set_result(None)
+        elif isinstance(message, _PromoteAction):
+            message.result.cancel()
 
     @staticmethod
     def _ack_action(message: _ApprovalAction) -> None:
         if message.acknowledged is not None and not message.acknowledged.done():
             message.acknowledged.set_result(None)
+
+
+def _reported_result(task: asyncio.Task[Any]) -> bool:
+    """Return whether a cancelled command still finished with a result to show.
+
+    A command whose work was already committed (a /undo restore, a /fork) finishes
+    it and returns its text; it ran, so it is reported, not put back in the composer.
+    """
+
+    if task.exception() is not None:
+        return False
+    output = task.result()
+    return isinstance(output, str) and not isinstance(output, SlashPromptError)

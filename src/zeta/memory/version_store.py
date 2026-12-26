@@ -62,6 +62,35 @@ class PayloadAdapter[T](Protocol):
     def prepare(self, context: PublicationContext) -> PreparedVersion[T]: ...
 
 
+def _validated_memory_format(manifest: Mapping[str, object]) -> int:
+    value = manifest.get("format", 1)
+    if type(value) is not int or value < 1:
+        raise ProjectRegistryError("project memory format is malformed")
+    try:
+        require_closed_variant("memory.format", value)
+    except ValueError as exc:
+        raise ProjectRegistryError("project memory format is unsupported") from exc
+    return value
+
+
+def _require_expected_format(actual: int, expected: int) -> None:
+    if actual == expected:
+        return
+    if actual == 2 and expected == 1:
+        raise UnsupportedMemoryFormatError(UNSUPPORTED_FORMAT_2)
+    raise UnsupportedMemoryFormatError(
+        f"project memory uses format {actual}, which this Zeta version does not support"
+    )
+
+
+def require_manifest_format(
+    manifest: Mapping[str, object] | None, expected: int
+) -> None:
+    """Fail before a caller reads or writes a payload of another format."""
+    actual = 1 if manifest is None else _validated_memory_format(manifest)
+    _require_expected_format(actual, expected)
+
+
 def stored_memory_format(
     directory_fd: int,
     *,
@@ -80,14 +109,7 @@ def stored_memory_format(
         os.close(versions_fd)
         os.close(blobs_fd)
         os.close(root_fd)
-    value = manifest.get("format", 1)
-    if type(value) is not int or value < 1:
-        raise ProjectRegistryError("project memory format is malformed")
-    try:
-        require_closed_variant("memory.format", value)
-    except ValueError as exc:
-        raise ProjectRegistryError("project memory format is unsupported") from exc
-    return value
+    return _validated_memory_format(manifest)
 
 
 def require_memory_format(
@@ -105,13 +127,7 @@ def require_memory_format(
         version_handles=version_handles,
         manifest_reader=manifest_reader,
     )
-    if actual == expected:
-        return
-    if actual == 2 and expected == 1:
-        raise UnsupportedMemoryFormatError(UNSUPPORTED_FORMAT_2)
-    raise UnsupportedMemoryFormatError(
-        f"project memory uses format {actual}, which this Zeta version does not support"
-    )
+    _require_expected_format(actual, expected)
 
 
 def _publish_payloads(
@@ -153,17 +169,30 @@ def publish_version[T](
     version_handles: Callable[[int, bool], tuple[int, int, int]],
     manifest_reader: Callable[[int, str], dict[str, object]],
     transaction_step: Callable[[str], None],
-    prune_versions: Callable[[int, int, set[str], set[str]], None],
+    prune_versions: Callable[
+        [int, int, set[str], set[str], Callable[[str], dict[str, object]]], None
+    ],
     storage_lease: WriterLease,
+    known_manifests: Mapping[str, dict[str, object]] | None = None,
 ) -> PublishedVersion[T]:
     """Publish one immutable version through the format-independent protocol."""
     root_fd, blobs_fd, versions_fd = version_handles(directory_fd, True)
     try:
+        manifests = dict(known_manifests) if known_manifests is not None else {}
+
+        def read_manifest(item: str) -> dict[str, object]:
+            cached = manifests.get(item)
+            if cached is not None:
+                return cached
+            loaded = manifest_reader(versions_fd, item)
+            manifests[item] = loaded
+            return loaded
+
         pointer = pointer_reader(directory_fd)
         old_history = (
             [] if reset_history or pointer is None else list(pointer["history"])
         )
-        old_manifests = [manifest_reader(versions_fd, item) for item in old_history]
+        old_manifests = [read_manifest(item) for item in old_history]
         version = uuid.uuid4().hex
         retained = [*old_history, version][-retention_limit:]
         dropped = old_history[: max(0, len(old_history) + 1 - retention_limit)]
@@ -191,12 +220,13 @@ def publish_version[T](
             "snapshot": snapshot,
             "before_snapshot": before_snapshot,
         }
-        storage_lease.publish_json(
+        published_manifest = storage_lease.publish_json(
             versions_fd,
             f"{version}.json",
             mapping_mutations(manifest),
             _publish_legacy_json,
         )
+        manifests[version] = published_manifest
         transaction_step("manifest")
         storage_lease.publish_json(
             directory_fd,
@@ -210,7 +240,7 @@ def publish_version[T](
             ),
         )
         transaction_step("publish")
-        prune_versions(blobs_fd, versions_fd, set(retained), set(dropped))
+        prune_versions(blobs_fd, versions_fd, set(retained), set(dropped), read_manifest)
         return PublishedVersion(prepared.value, snapshot, version)
     finally:
         os.close(versions_fd)

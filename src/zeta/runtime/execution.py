@@ -41,6 +41,10 @@ class ToolStreamPublisher(Protocol):
 class NestedToolParent:
     call_id: str
     call_index: int
+    # Told True when the call starts to wait for approval and False when that wait ends.
+    approval_wait: Callable[[bool], None] | None = None
+    # Seconds left on the script's wall clock.
+    wall_left: Callable[[], float] | None = None
 
 
 class NestedToolExecutor(Protocol):
@@ -60,6 +64,7 @@ class ToolExecutionContext:
     host_environment: Mapping[str, str] = field(default_factory=dict)
     path_binding_consumed: bool = False
     nested_tool_executor: NestedToolExecutor | None = None
+    code_frame: bool = False  # an inner call of `code`: its result goes to the script
 
     def consume_path_binding(self, raw_path: str) -> ApprovedPathExecution | None:
         """Consume this call's path binding exactly once through the shared opener."""
@@ -226,6 +231,7 @@ async def run_handler_with_abort(
     execution_signal: AbortSignal,
     stream_publisher: ToolStreamPublisher | None,
     tool_call_id: str,
+    *, before_start: Callable[[], ToolHandlerResult | None] | None = None,
 ) -> ToolHandlerResult:
     """Run one handler in a task that only this function cancels, at most once.
 
@@ -234,7 +240,7 @@ async def run_handler_with_abort(
     HANDLER_CANCEL_DRAIN_SECONDS to finish before it is detached.
     """
     handler_task = asyncio.create_task(
-        _invoke_then_close(handler, arguments, execution_signal, stream_publisher)
+        _invoke_then_close(handler, arguments, execution_signal, stream_publisher, before_start)
     )
     clock = asyncio.get_running_loop()
     deadline: float | None = None  # set when the one cancel is sent
@@ -242,7 +248,13 @@ async def run_handler_with_abort(
     def request_cancel() -> None:
         nonlocal deadline
         if deadline is None:
+            from ..telemetry.fact_versions import decision
+            from ..telemetry.facts import Decision, Kind, LinkFact, Result
+            from ..telemetry.final_body import current_tool_recorder
+
             handler_task.cancel()
+            decision(current_tool_recorder(), Kind.TOOL, Decision.CANCEL, result=Result.CANCELLED,
+                     link=LinkFact('tool', tool_call_id))
             deadline = clock.time() + HANDLER_CANCEL_DRAIN_SECONDS
 
     async def cancel_on_signal() -> None:
@@ -279,9 +291,12 @@ async def _invoke_then_close(
     arguments: dict[str, Any],
     execution_signal: AbortSignal,
     stream_publisher: ToolStreamPublisher | None,
+    before_start: Callable[[], ToolHandlerResult | None] | None,
 ) -> ToolHandlerResult:
     # Output stops when the handler returns, not one loop turn later in the owner.
     try:
+        if before_start is not None and (refusal := before_start()) is not None:
+            return refusal
         return await invoke_handler(
             handler, arguments, execution_signal, stream_publisher
         )

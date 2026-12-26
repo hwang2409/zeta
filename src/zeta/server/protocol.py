@@ -5,10 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple, Self
 
+from ..protocol import MAX_FRAME_BYTES
+from ..protocol.framing import encode_json_line, result_fits, result_response
+from ..storage_format import StorageFeature, StorageUpgrade, feature_enabled
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -29,11 +34,50 @@ class ErrorDescriptor(Enum):
         None,
         "params have the wrong shape, value, or negotiated capability",
     )
+    DELIVERY_TOOL_POLICY_INVALID = (
+        -32602, None, "invalid delivery_tool_policy",
+    )
+    NEW_SESSION_OPERATION_CONFLICT = (-32005, "new_session_operation_conflict", "session operation request differs")
+    NEW_SESSION_OPERATION_COLLISION = (-32005, "new_session_operation_collision", "session ID belongs to another generation")
+    NEW_SESSION_OPERATION_IN_PROGRESS = (-32004, "new_session_operation_in_progress", "session operation in progress; retry")
+    NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE = (-32602, "new_session_operation_settings_too_large", "initial session settings exceed the artifact limit")
+    SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
+    SESSION_TREE_BUDGET_WINDOW_CONFLICT = (
+        -32005, "session_tree_budget_window_conflict", "session tree budget configuration is immutable",
+    )
+    SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
+        -32004, "session_tree_budget_external_harness",
+        "external harness child refused: session tree usage budget is configured",
+    )
+    SESSION_TREE_BUDGET_ENABLE_BUSY = (-32004, "session_tree_budget_enable_busy", "session tree is not idle")
+    SESSION_TREE_BUDGET_NOT_CONFIGURED = (
+        -32005, "session_tree_budget_not_configured", "session tree budget is not configured",
+    )
+    SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT = (
+        -32005, "session_tree_budget_set_operation_conflict", "session tree budget operation request differs",
+    )
+    SESSION_TREE_BUDGET_SET_OPERATION_LIMIT = (
+        -32005, "session_tree_budget_set_operation_limit", "session tree budget operation limit reached",
+    )
+    SESSION_TREE_BUDGET_STORAGE_ERROR = (
+        -32603, "session_tree_budget_storage_error", "session tree budget storage failure",
+    )
+    NOTIFICATION_CONTEXT_INVALID = (-32602, "notification_context_invalid", "invalid notification context registration")
+    NOTIFICATION_CONTEXT_TOO_LARGE = (-32602, "notification_context_too_large", "notification context is too large")
+    NOTIFICATION_CONTEXT_WORK_NOT_FOUND = (-32012, "notification_context_work_not_found", "notification context work was not found")
+    NOTIFICATION_CONTEXT_CONFLICT = (-32005, "notification_context_conflict", "work already has a different registration")
+    NOTIFICATION_CONTEXT_WORK_RETIRED = (-32005, "notification_context_work_retired", "notification context work is retired")
+    NOTIFICATION_CONTEXT_CAPACITY = (-32005, "notification_context_capacity", "notification context capacity reached")
     INTERNAL_ERROR = (-32000, None, "unexpected server or storage failure")
     CONNECTION_CAPACITY = (
         -32001,
         None,
-        "requested controller or observer connection role is at capacity",
+        "the server connection limit or the requested controller or observer role is at capacity",
+    )
+    UNATTACHED_IDLE_TIMEOUT = (
+        -32001,
+        "unattached_idle_timeout",
+        "the connection never claimed a session, role, or subscription and was idle past the deadline",
     )
     SESSION_CONTROLLED = (
         -32014,
@@ -57,6 +101,7 @@ class ErrorDescriptor(Enum):
         "operation is blocked by active turn, tool, or background-agent work",
     )
     STATE_UNAVAILABLE = (-32005, None, "requested turn or account state is unavailable")
+    APPROVAL_MODE_ENFORCED = (-32602, "approval_mode_enforced", "approval_mode is fixed by enforce_approvals")
     APPROVAL_UNAVAILABLE = (
         -32006,
         None,
@@ -78,6 +123,16 @@ class ErrorDescriptor(Enum):
     OBSERVER_OUTPUT_OVERFLOW = (-32011, None, "observer output overflow")
     CONTENT_NOT_FOUND = (-32012, "content_not_found", "content handle was not found")
     CHILD_RUN_NOT_FOUND = (-32012, "child_run_not_found", "child run was not found")
+    CHILD_RUN_SPAWN_OPERATION_CONFLICT = (
+        -32005,
+        "child_run_spawn_operation_conflict",
+        "child spawn operation request differs",
+    )
+    CHILD_RUN_SPAWN_OPERATION_CAPACITY = (
+        -32005,
+        "child_run_spawn_operation_capacity",
+        "child spawn operation capacity reached",
+    )
     TRANSCRIPT_REPAIR_REQUIRES_UPGRADE = (
         -32013,
         "transcript_repair_requires_upgrade",
@@ -88,7 +143,11 @@ class ErrorDescriptor(Enum):
         "corrupt_transcript",
         "transcript is corrupt or uses an unsupported format",
     )
-    ACTIVE_SESSION = (-32005, "active_session", "the active session cannot be deleted")
+    ACTIVE_SESSION = (
+        -32005,
+        "active_session",
+        "a session that is active or held by another controller cannot be deleted",
+    )
     ACCOUNT_LOCK_TIMEOUT = (
         -32008,
         "account_lock_timeout",
@@ -103,6 +162,16 @@ class ErrorDescriptor(Enum):
         -32003,
         "host_binding_required",
         "the session requires a host binding",
+    )
+    HOST_CONTEXT_INVALID = (
+        -32602,
+        "host_context_invalid",
+        "send host_context has the wrong keys, label, or data",
+    )
+    HOST_CONTEXT_TOO_LARGE = (
+        -32602,
+        "host_context_too_large",
+        "send host_context is larger than the server limit",
     )
     INVALID_CONTENT_READ = (
         -32602,
@@ -120,6 +189,23 @@ class ErrorDescriptor(Enum):
         "revoke_session_grants parameters are invalid",
     )
     LOGIN_IN_PROGRESS = (-32005, "login_in_progress", "a login is already pending")
+    LOGIN_NOT_PENDING = (-32005, "login_not_pending", "no pending login for this provider on this connection")
+    LOGIN_CALLBACK_ALREADY_SUBMITTED = (
+        -32005,
+        "login_callback_already_submitted",
+        "a callback was already accepted for this login",
+    )
+    MCP_AUTH_NOT_PENDING = (
+        -32005,
+        "mcp_auth_not_pending",
+        "no pending MCP authorization for this server on this connection",
+    )
+    MCP_AUTH_EXPIRED = (-32005, "mcp_auth_expired", "the MCP authorization attempt expired")
+    MCP_AUTH_CALLBACK_ALREADY_SUBMITTED = (
+        -32005,
+        "mcp_auth_callback_already_submitted",
+        "a callback was already accepted for this MCP authorization",
+    )
     OBSERVER_READ_ONLY = (
         -32008,
         "observer_read_only",
@@ -171,6 +257,16 @@ class ErrorDescriptor(Enum):
     CORRUPT_STATE = (-32000, "corrupt_state", "stored state is invalid or unsupported")
     STALE_STATE_SNAPSHOT = (-32009, "stale_state_snapshot", "the stored state changed during the read")
     TRACE_NOT_FOUND = (-32602, "trace_not_found", "the requested trace does not exist")
+    TELEMETRY_OPERATION_NOT_FOUND = (
+        -32602,
+        "telemetry_operation_not_found",
+        "the requested operation does not exist for the live session owner",
+    )
+    TELEMETRY_EVIDENCE_NOT_FOUND = (
+        -32602,
+        "telemetry_evidence_not_found",
+        "the requested content is not readable evidence of the operation",
+    )
     TELEMETRY_OFF = (-32005, "telemetry_off", "no telemetry database exists")
     TELEMETRY_SCHEMA_MISMATCH = (
         -32000,
@@ -183,9 +279,19 @@ class ErrorDescriptor(Enum):
     SETTINGS_BUSY = (-32009, "settings_busy", "another zeta process is writing settings.toml")
     STALE_RESOURCE_REVISION = (-32009, None, "resource revision is stale")
     RESOURCE_BUSY = (-32004, "operation_busy", "another process is writing this resource")
+    SETUP_REQUIRED = (-32005, "setup_required", "session setup is required before a session can be created")
+    HOME_UNSAFE = (-32000, "home_unsafe", "the zeta or account home is unsafe")
     SETTINGS_MALFORMED = (-32000, "settings_malformed", "settings.toml does not parse or validate")
     SETTINGS_UNSAFE = (-32000, "settings_unsafe", "settings.toml is a link or not a regular, unshared file")
+    HOME_INSTRUCTION_UNSAFE = (-32000, "unsafe_path", "home instruction file is unsafe or invalid")
+    HOME_INSTRUCTION_REFRESH_BUSY = (
+        -32004, "home_instruction_refresh_busy", "session is busy and cannot refresh home instructions",
+    )
+    HOME_INSTRUCTION_NOT_APPLICABLE = (
+        -32005, "home_instruction_not_applicable", "session prompt recipe is not eligible for home instruction refresh",
+    )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
+    SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -226,8 +332,181 @@ class ApprovalDecision(StrEnum):
 APPROVAL_SCOPES = frozenset({"once", "always_tool"})
 
 
+class FeatureDescriptor(StrEnum):
+    """One optional feature a client requests in ``hello.features``, in echo order.
+
+    ``requires`` names features hello drops this one without; ``implies`` names
+    features whose history reads and live filters this one also turns on.
+    """
+
+    MCP_ACTION_REVISION_V1 = "mcp_action_revision_v1"
+    OTEL = "otel"
+    OPENAI_MODEL_METADATA = "openai_model_metadata"
+    SESSION_CWD = "session_cwd"
+    IDEMPOTENT_NEW_SESSION_V1 = "idempotent_new_session_v1"
+    SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
+    SESSION_TREE_BUDGET_WINDOWS_V1 = "session_tree_budget_windows_v1", ("session_tree_budget_v1",)
+    SESSION_TREE_BUDGET_SET_V1 = "session_tree_budget_set_v1", ("session_tree_budget_v1",)
+    NEW_SESSION_SETTINGS = "new_session_settings"
+    USER_MESSAGE_EVENT = "user_message_event"
+    USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
+    SEND_IMAGES_DELIVERY_ID = "send_images_delivery_id"
+    LIST_SESSIONS_PAGING = "list_sessions_paging"
+    MEMORY_UPDATED = "memory_updated"
+    LIVE_CONFIG_CHANGED = "live_config_changed"
+    PING = "ping"
+    ASSISTANT_RESET = "assistant_reset"
+    MODEL_INPUT_IDS = "model_input_ids"
+    PROJECTS = "projects"
+    PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
+    ABORT_SCOPE = "abort_scope"
+    NOTIFICATION_CONTEXT_V1 = "notification_context_v1"
+    NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1 = (
+        "notification_context_terminal_association_v1", ("notification_context_v1",),
+    )
+    SEND_HOST_CONTEXT = "send_host_context"
+    DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
+    DELIVERY_ID = "delivery_id"
+    ABORT_EXPECTED_DELIVERY = "abort_expected_delivery", ("delivery_id",)
+    SERVE_OBSERVERS = "serve_observers"
+    APPROVAL_HISTORY = "approval_history"
+    APPROVAL_RECONNECT = "approval_reconnect"
+    SESSION_HISTORY_BACKWARD = "session_history_backward"
+    SESSION_HOST_COMMANDS = "session_host_commands"
+    SESSION_MCP_BINDINGS = "session_mcp_bindings"
+    SESSION_HISTORY_FIDELITY = "session_history_fidelity"
+    SESSION_REPLAY_SEQ = (
+        "session_replay_seq", (), ("session_history_fidelity", "session_history_backward", "user_message_event"),
+    )
+    CHILD_RUN_HISTORY = "child_run_history"
+    CHILD_RUN_EVENTS = "child_run_events", ("session_replay_seq", "child_run_history", "child_runs")
+    SERVED_TURN_END = "served_turn_end"
+    CONTENT_READ = "content_read"
+    SESSION_GRANTS = "session_grants"
+    PATH_COMPLETION = "path_completion"
+    CHILD_RUNS = "child_runs"
+    CHILD_RECOVERY = "child_recovery", ("child_runs",)
+    DELIVERY_SESSION_GUARD = "delivery_session_guard"
+    RUN_WORK = "run_work"
+    ZETA_UPDATED = "zeta_updated"
+    APPROVAL_RESTART_REASON = "approval_restart_reason"
+    SESSION_RETENTION = "session_retention"
+    MCP_REFRESH_TOOLS = "mcp_refresh_tools"
+    RESUME_ATTACH = "resume_attach"
+    TURN_RECONNECT = "turn_reconnect", ("approval_reconnect",)
+    IN_FLIGHT_REPLAY = "in_flight_replay", ("session_replay_seq",)
+    SESSION_PARK = "session_park", ("resume_attach",)
+    TOOL_APPROVAL_ORIGIN = "tool_approval_origin"
+    TOOL_TIMING_V1 = "tool_timing_v1"
+    TELEMETRY_READ_V1 = "telemetry_read_v1"
+    STATE_READ_V1 = "state_read_v1"
+    MEMORY_PROFILE_KINDS = "memory_profile_kinds", ("state_read_v1",)
+    PROJECT_MEMORY_ENTRY_OPS_V1 = "project_memory_entry_ops_v1", ("project_writes_v1",)
+    INBOX_REPLY_TO_V1 = "inbox_reply_to_v1", ("project_writes_v1",)
+    # resource family features, in handlers.resources.FAMILIES order
+    HOME_SETTINGS_V1 = "home_settings_v1"
+    AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
+    CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
+    IDEMPOTENT_CHILD_RUN_SPAWN_V1 = "idempotent_child_run_spawn_v1", ("child_run_control_v1",)
+    MCP_MANAGEMENT_V1 = "mcp_management_v1"
+    MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
+    ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
+    OPENAI_ACCOUNT_IMPORT_V1 = "openai_account_import_v1"
+    LIBRARY_READ_V1 = "library_read_v1"
+    LIBRARY_WRITE_V1 = "library_write_v1"
+    HOME_INSTRUCTION_V1 = "home_instruction_v1", ("live_config_changed",)
+    SESSION_HISTORY_READ_V1 = "session_history_read_v1"
+    PROJECT_WRITES_V1 = "project_writes_v1"
+    PROJECT_INIT_V1 = "project_init_v1"
+    SHARED_SESSION_INTERACTION = "shared_session_interaction", ("multi_controller", "session_replay_seq")
+    PROCESS_STATUS_V1 = "process_status_v1"
+    LOGIN_CALLBACK_SUBMIT_V1 = "login_callback_submit_v1"
+    TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
+    MULTI_CONTROLLER = "multi_controller"
+    SESSION_IN_SCOPE = "session_in_scope"
+    RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
+    RESIDENT_HEALTH_V1 = "resident_health_v1"
+    REFUSE_SECRETS_V1 = "refuse_secrets_v1"
+
+    def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
+        member = str.__new__(cls, wire)
+        member._value_ = wire
+        member.requires = frozenset(requires)
+        member.implies = frozenset(implies)
+        return member
+
+
+FEATURES = tuple(item.value for item in FeatureDescriptor)
+if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
+    raise RuntimeError("feature requirements and implications must name declared features")
+
+
+# hello offers each of these only on a home whose epoch has the stored feature it needs
+STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
+        StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION
+    ),
+    FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
+    FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+    FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1: StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+    FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
+    FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: StorageFeature.RELAY_ASSIGNMENT_SENDERS,
+    FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
+    FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+})
+
+
+def storage_gated_off(home_epoch: int) -> set[str]:
+    """The features hello cannot offer on a home at ``home_epoch``."""
+    return {
+        str(name) for name, feature in STORAGE_GATED_FEATURES.items()
+        if not feature_enabled(home_epoch, feature)
+    }
+
+
+def storage_upgrade_signal(upgrade: StorageUpgrade) -> dict[str, object]:
+    """The hello ``storage_upgrade`` value for a home below this server's epoch."""
+    return {
+        "home_epoch": upgrade.home_epoch,
+        "target_epoch": upgrade.target_epoch,
+        "unavailable_features": sorted(
+            str(name)
+            for name, feature in STORAGE_GATED_FEATURES.items()
+            if feature in upgrade.features
+        ),
+        "command": upgrade.command,
+    }
+
+
+def negotiated_features(offered: Iterable[str]) -> list[str]:
+    """Accept offered features in echo order, dropping any whose requirements are missing."""
+    offered = set(offered)
+    accepted = [item for item in FeatureDescriptor if item in offered]
+    while (kept := [item for item in accepted if item.requires <= set(accepted)]) != accepted:
+        accepted = kept
+    return [item.value for item in accepted]
+
+
+@dataclass(frozen=True)
+class _EventRoute:
+    features: tuple[str, ...] = ()
+    access: Access = Access.READ
+    destination: Literal["session", "connection", "global"] = "session"
+    legacy_observers: bool = False
+    excluded_features: tuple[str, ...] = ()
+    # an optional field dropped unless the connection negotiated every named feature
+    field_features: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+
 class EventDescriptor(StrEnum):
-    """One documented JSON-RPC event name."""
+    """One documented JSON-RPC event and the one owner of its routing.
+
+    A connection receives the event only with every feature in ``features``;
+    non-``read`` events skip read-only replay subscribers; ``destination`` is
+    where it is published; ``legacy_observers`` also copies it to legacy observers.
+    """
 
     AGENT_START = "agent_start"
     TURN_START = "turn_start"
@@ -237,17 +516,18 @@ class EventDescriptor(StrEnum):
     ASSISTANT_DELTA = "assistant_delta"
     ASSISTANT_MESSAGE = "assistant_message"
     RETRY = "retry"
-    ASSISTANT_RESET = "assistant_reset"
+    ASSISTANT_RESET = "assistant_reset", _EventRoute(("assistant_reset",))
     APPROVAL_REQUEST = "approval_request"
     APPROVAL_END = "approval_end"
-    TOOL_START = "tool_start"
+    TOOL_START = "tool_start", _EventRoute(field_features={"started_at": ("tool_timing_v1",)})
     TOOL_OUTPUT = "tool_output"
     TOOL_END = "tool_end"
     SUB_AGENT_RECEIPT = "sub_agent_receipt"
     CHILD_IDLE = "child_idle"
-    CHILD_RECOVERED = "child_recovered"
-    CHILD_SUSPENDED = "child_suspended"
+    CHILD_RECOVERED = "child_recovered", _EventRoute(("child_recovery",))
+    CHILD_SUSPENDED = "child_suspended", _EventRoute(("child_recovery",))
     CHILD_HOLD = "child_hold"
+    CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"
@@ -259,97 +539,115 @@ class EventDescriptor(StrEnum):
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
+    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed", _EventRoute(
+        ("notification_context_v1",), excluded_features=("notification_context_terminal_association_v1",),
+    )
+    NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated", _EventRoute(
+        ("notification_context_terminal_association_v1",),
+    )
+    DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
+    SESSION_TREE_BUDGET_WINDOW_CHANGED = (
+        "session_tree_budget_window_changed",
+        _EventRoute(
+            ("session_tree_budget_windows_v1",),
+            field_features={"generation_id": ("session_tree_budget_set_v1",)},
+        ),
+    )
+    SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
+    SESSION_TREE_BUDGET_CONFIG_CHANGED = (
+        "session_tree_budget_config_changed",
+        _EventRoute(
+            ("session_tree_budget_set_v1",),
+            field_features={"session_tree_budget_window": ("session_tree_budget_windows_v1",)},
+        ),
+    )
     ERROR = "error"
-    DELIVERY_STATUS = "delivery_status"
-    MEMORY_UPDATED = "memory_updated"
+    DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
+    MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"
     USAGE = "usage"
-    USER_MESSAGE = "user_message"
-    SESSION_GRANTS_CHANGED = "session_grants_changed"
-    REPLAY_STREAM_ENDED = "replay_stream_ended"
-    CONFIG_CHANGED = "config_changed"
-    CHILD_STARTED = "child_started"
-    CHILD_PROGRESS = "child_progress"
-    CHILD_ENDED = "child_ended"
-    BACKGROUND_TASK_UPDATED = "background_task_updated"
-    SESSION_RETENTION = "session_retention"
-    TODO_UPDATED = "todo_updated"
-    ZETA_UPDATED = "zeta_updated"
-    PARKED_SESSION_CHANGED = "parked_session_changed"
+    USER_MESSAGE = "user_message", _EventRoute(
+        ("user_message_event",), field_features={"delivery_id": ("delivery_id", "user_message_delivery_id")},
+    )
+    SESSION_GRANTS_CHANGED = "session_grants_changed", _EventRoute(("session_grants",), legacy_observers=True)
+    SESSION_SETTINGS_CHANGED = "session_settings_changed", _EventRoute(legacy_observers=True)
+    REPLAY_STREAM_ENDED = "replay_stream_ended", _EventRoute(destination="connection")
+    CONFIG_CHANGED = "config_changed", _EventRoute(("live_config_changed",))
+    CHILD_STARTED = "child_started", _EventRoute(("child_run_events",))
+    CHILD_PROGRESS = "child_progress", _EventRoute(("child_run_events",))
+    CHILD_ENDED = "child_ended", _EventRoute(("child_run_events",))
+    BACKGROUND_TASK_UPDATED = "background_task_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    SESSION_RETENTION = "session_retention", _EventRoute(
+        ("session_retention",), Access.CONTROLLER_READ, legacy_observers=True,
+    )
+    TODO_UPDATED = "todo_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    ZETA_UPDATED = "zeta_updated", _EventRoute(("zeta_updated",), destination="global")
+    SERVER_CLOSING = "server_closing", _EventRoute(destination="global")
+    PARKED_SESSION_CHANGED = "parked_session_changed", _EventRoute(
+        ("session_park",), Access.CONTROLLER_READ, "connection",
+    )
+
+    def __new__(cls, wire: str, route: _EventRoute | None = None) -> Self:
+        route = route or _EventRoute()
+        member = str.__new__(cls, wire)
+        member._value_ = wire
+        member.features = frozenset(route.features)
+        member.excluded_features = frozenset(route.excluded_features)
+        member.access = route.access
+        member.destination = route.destination
+        member.legacy_observers = route.legacy_observers
+        member.field_features = MappingProxyType(
+            {name: frozenset(names) for name, names in route.field_features.items()}
+        )
+        return member
+
+
+if any(
+    not item.features.union(item.excluded_features, *item.field_features.values()) <= set(FEATURES)
+    for item in EventDescriptor
+):
+    raise RuntimeError("event gates must name declared features")
 
 
 PROTOCOL_VERSION = "1.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("1.0", "1.1", PROTOCOL_VERSION)
-# Optional 1.1 features. A client opts in through ``hello.features``; the
-# server echoes the supported subset in ``capabilities.features``.
-_LEGACY_FEATURES = (
-    "mcp_action_revision_v1",
-    "otel",
-    "openai_model_metadata",
-    "session_cwd",
-    "new_session_settings",
-    "user_message_event",
-    "user_message_delivery_id",
-    "send_images_delivery_id",
-    "list_sessions_paging",
-    "memory_updated",
-    "live_config_changed",
-    "ping",
-    "assistant_reset",
-    "model_input_ids",
-    "projects",
-    "projects-memory-v2",
-    "abort_scope",
-    "turn_context",
-    "delivery_id",
-    "serve_observers",
-    "approval_history",
-    "approval_reconnect",
-    "session_history_backward",
-    "session_host_commands",
-    "session_mcp_bindings",
-    "session_history_fidelity",
-    "session_replay_seq",
-    "child_run_history",
-    "child_run_events",
-    "served_turn_end",
-    "content_read",
-    "session_grants",
-    "path_completion",
-    "child_runs",
-    "child_recovery",
-    "delivery_session_guard",
-    "run_work",
-    "zeta_updated",
-    "approval_restart_reason",
-    "session_retention",
-    "mcp_refresh_tools",
-    "resume_attach",
-    "turn_reconnect",
-    "in_flight_replay",
-    "session_park",
-    "tool_approval_origin",
-    "telemetry_read_v1",
-    "state_read_v1",
-)
+
+
+class _Method(NamedTuple):
+    wire: str
+    since: str | None
+    feature: str | None
+    access: Access
+    unavailable: str | None = None
+    control_lane: bool = False
+
+
+# the version error of the feature-less 1.1 methods names no method
+_V11_REQUEST = "request requires protocol 1.1"
+
 
 class MethodDescriptor(Enum):
-    """Frozen legacy capabilities; new requests belong to resource families."""
+    """Frozen legacy capabilities; new requests belong to resource families.
+
+    ``unavailable`` replaces the default version and feature error message;
+    ``control_lane`` methods start while an ordinary request on the same
+    connection runs.
+    """
 
     LIST_SESSIONS = ("list_sessions", None, None, Access.READ)
     NEW_SESSION = ("new_session", None, None, Access.CONTROLLER_WRITE)
     RESUME = ("resume", None, None, Access.CONTROLLER_WRITE)
     SEND = ("send", None, None, Access.DELIVERY)
     STEER = ("steer", None, None, Access.DELIVERY)
-    APPROVE = ("approve", None, None, Access.SESSION_MUTATION)
-    DENY = ("deny", None, None, Access.SESSION_MUTATION)
-    ABORT = ("abort", None, None, Access.SESSION_MUTATION)
+    APPROVE = _Method("approve", None, None, Access.SESSION_MUTATION, control_lane=True)
+    DENY = _Method("deny", None, None, Access.SESSION_MUTATION, control_lane=True)
+    ABORT = _Method("abort", None, None, Access.SESSION_MUTATION, control_lane=True)
     STATUS = ("status", None, None, Access.READ)
-    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION)
-    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE)
-    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION)
-    SESSION_TREE = ("session_tree", "1.1", None, Access.READ)
-    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ)
+    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SESSION_TREE = ("session_tree", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ, _V11_REQUEST)
     SESSION_HISTORY_AND_SUBSCRIBE = (
         "session_history_and_subscribe",
         "1.1",
@@ -358,54 +656,62 @@ class MethodDescriptor(Enum):
     )
     CHILD_RUN_HISTORY = ("child_run_history", "1.1", "child_run_history", Access.READ)
     CHILD_RUN_EVENTS = ("child_run_events", "1.1", "child_run_events", Access.READ)
-    CONTENT_READ = ("content_read", "1.1", "content_read", Access.READ)
-    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION)
-    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION)
-    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ)
-    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ)
-    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION)
-    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION)
-    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY)
+    CONTENT_READ = (
+        "content_read", "1.1", "content_read", Access.READ,
+        "content_read requires the negotiated content_read feature",
+    )
+    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ, _V11_REQUEST)
+    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY, _V11_REQUEST)
     PATH_COMPLETE = (
         "path_complete",
         None,
         "path_completion",
         Access.CONTROLLER_READ,
     )
-    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ)
-    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION)
-    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ)
-    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_START = ("login_start", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_STATUS = ("login_status", "1.1", None, Access.CONTROLLER_READ)
-    LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ)
-    PING = ("ping", "1.1", "ping", Access.READ)
-    SET_TURN_CONTEXT = (
-        "set_turn_context",
-        "1.1",
-        "turn_context",
-        Access.SESSION_MUTATION,
+    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    LOGIN_START = ("login_start", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
+    LOGIN_STATUS = ("login_status", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
+    LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
+    LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
+    PING = _Method("ping", "1.1", "ping", Access.READ, "ping requires the negotiated ping feature", control_lane=True)
+    LIST_PROJECTS = (
+        "list_projects", "1.1", "projects", Access.CONTROLLER_READ,
+        "list_projects requires the negotiated projects feature",
     )
-    LIST_PROJECTS = ("list_projects", "1.1", "projects", Access.CONTROLLER_READ)
-    PROJECT_SHOW = ("project_show", "1.1", "projects", Access.CONTROLLER_READ)
+    PROJECT_SHOW = (
+        "project_show", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_show requires the negotiated projects feature",
+    )
     PROJECT_MEMORY_LOG = (
-        "project_memory_log",
-        "1.1",
-        "projects",
-        Access.CONTROLLER_READ,
+        "project_memory_log", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_memory_log requires the negotiated projects feature",
     )
-    PROJECT_INBOX = ("project_inbox", "1.1", "projects", Access.CONTROLLER_READ)
+    PROJECT_INBOX = (
+        "project_inbox", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_inbox requires the negotiated projects feature",
+    )
     CLEAR_STEERING = ("clear_steering", None, "abort_scope", Access.SESSION_MUTATION)
-    DELIVERY_STATUS = ("delivery_status", None, "delivery_id", Access.READ)
-    SESSION_GRANTS = ("session_grants", "1.1", "session_grants", Access.READ)
+    DELIVERY_STATUS = (
+        "delivery_status", None, "delivery_id", Access.READ,
+        "delivery_status requires negotiated feature 'delivery_id'",
+    )
+    SESSION_GRANTS = (
+        "session_grants", "1.1", "session_grants", Access.READ,
+        "session grants require the negotiated session_grants feature",
+    )
     REVOKE_SESSION_GRANTS = (
-        "revoke_session_grants",
-        "1.1",
-        "session_grants",
-        Access.SESSION_MUTATION,
+        "revoke_session_grants", "1.1", "session_grants", Access.SESSION_MUTATION,
+        "session grants require the negotiated session_grants feature",
     )
     RUN_WORK_LIST = ("run_work_list", None, "run_work", Access.CONTROLLER_READ)
     BACKGROUND_TASK_CANCEL = (
@@ -446,13 +752,16 @@ class MethodDescriptor(Enum):
     TELEMETRY_ERRORS = ("telemetry_errors", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_SERIES = ("telemetry_series", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
+    TELEMETRY_SESSION_DETAIL = ("telemetry_session_detail", None, "telemetry_read_v1", Access.READ)
 
     def __init__(
-        self, wire: str, since: str | None, feature: str | None, access: Access
+        self, wire: str, since: str | None, feature: str | None, access: Access,
+        unavailable: str | None = None, control_lane: bool = False,
     ) -> None:
-        if feature is not None and feature not in _LEGACY_FEATURES:
+        if feature is not None and feature not in FEATURES:
             raise ValueError(f"unknown method feature: {feature}")
         self.wire, self.since, self.feature, self.access = wire, since, feature, access
+        self.unavailable, self.control_lane = unavailable, control_lane
 
     @classmethod
     def for_wire(
@@ -502,68 +811,10 @@ for _extension in RESOURCE_METHODS:
     ):
         raise RuntimeError("serve method extensions must preserve the legacy version and access")
     _METHOD_EXTENSIONS[_extension.wire] = _extension
-FEATURES = tuple(dict.fromkeys((
-    *_LEGACY_FEATURES,
-    *(item.feature for item in RESOURCE_METHODS),
-    "multi_controller",
-    "session_in_scope",
-)))
+if not {item.feature for item in RESOURCE_METHODS} <= set(FEATURES):
+    raise RuntimeError("serve resource families must use a declared FeatureDescriptor")
 
 
-EVENT_ACCESS = {
-    EventDescriptor.BACKGROUND_TASK_UPDATED: Access.CONTROLLER_READ,
-    EventDescriptor.SESSION_RETENTION: Access.CONTROLLER_READ,
-    EventDescriptor.TODO_UPDATED: Access.CONTROLLER_READ,
-    EventDescriptor.PARKED_SESSION_CHANGED: Access.CONTROLLER_READ,
-}
-
-
-CHILD_RUN_EVENTS_PREREQUISITES = frozenset(
-    descriptor.feature
-    for descriptor in (
-        MethodDescriptor.SESSION_HISTORY_AND_SUBSCRIBE,
-        MethodDescriptor.CHILD_RUN_HISTORY,
-        MethodDescriptor.CHILD_RUN_LIST,
-    )
-    if descriptor.feature is not None
-)
-
-
-_LOGIN_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in ("LOGIN_START", "LOGIN_STATUS", "LOGIN_CANCEL", "LOGIN_PROVIDERS")
-)
-_ERGONOMICS_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in (
-        "RENAME_SESSION",
-        "DELETE_SESSION",
-        "REPAIR_TRANSCRIPT",
-        "SESSION_TREE",
-        "SESSION_HISTORY",
-        "CONTENT_READ",
-        "MODEL_CATALOG",
-        "SESSION_SETTINGS",
-        "SET_SETTINGS",
-        "SET_COMPACTION",
-        "SEND_IMAGES",
-        "SWITCH_BRANCH",
-        "FORK_MESSAGE",
-        "SLASH_LIST",
-        "SLASH_RUN",
-        "ACCOUNT_LIST",
-        "ACCOUNT_LOGOUT",
-        "ACCOUNT_REFRESH",
-        "ACCOUNT_SWITCH",
-    )
-)
-_PROJECT_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in ("LIST_PROJECTS", "PROJECT_SHOW", "PROJECT_MEMORY_LOG", "PROJECT_INBOX")
-)
-
-
-MAX_FRAME_BYTES = 1_048_576
 MAX_REQUEST_ID_BYTES = 128
 MAX_NUMERIC_ID_DIGITS = 128
 TOOL_OUTPUT_MAX_BYTES = 8_000
@@ -788,39 +1039,13 @@ def negotiate_protocol_version(requested: object, advertised: object) -> str:
 
 
 def protocol_error(descriptor: MethodDescriptor | ResourceDescriptor) -> ProtocolError:
-    message = {
-        **dict.fromkeys(_LOGIN_METHODS, "login is unavailable on this server"),
-        **dict.fromkeys(_ERGONOMICS_METHODS, "request requires protocol 1.1"),
-        MethodDescriptor.CONTENT_READ: "content_read requires the negotiated content_read feature",
-        MethodDescriptor.PING: "ping requires the negotiated ping feature",
-        MethodDescriptor.SET_TURN_CONTEXT: "set_turn_context requires negotiated turn_context feature",
-        **dict.fromkeys(
-            _PROJECT_METHODS,
-            f"{descriptor.wire} requires the negotiated projects feature",
-        ),
-        MethodDescriptor.SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.REVOKE_SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-    }.get(descriptor, f"{descriptor.wire} requires protocol 1.1")
+    """The negotiated protocol version is older than the method's ``since``."""
+    message = descriptor.unavailable or f"{descriptor.wire} requires protocol {descriptor.since}"
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 
 def feature_error(descriptor: MethodDescriptor | ResourceDescriptor) -> ProtocolError:
-    message = {
-        MethodDescriptor.CLEAR_STEERING: "clear_steering requires the negotiated abort_scope feature",
-        MethodDescriptor.DELIVERY_STATUS: "delivery_status requires negotiated feature 'delivery_id'",
-        MethodDescriptor.SET_TURN_CONTEXT: "set_turn_context requires negotiated turn_context feature",
-        MethodDescriptor.SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.REVOKE_SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.PING: "ping requires the negotiated ping feature",
-        MethodDescriptor.CONTENT_READ: "content_read requires the negotiated content_read feature",
-        **dict.fromkeys(
-            _PROJECT_METHODS,
-            f"{descriptor.wire} requires the negotiated projects feature",
-        ),
-    }.get(
-        descriptor,
-        f"{descriptor.wire} requires the negotiated {descriptor.feature} feature",
-    )
+    message = descriptor.unavailable or f"{descriptor.wire} requires the negotiated {descriptor.feature} feature"
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 
@@ -899,13 +1124,12 @@ class FrameCodec:
         return {"id": raw_request_id, "method": method, "params": params, "trace_context": trace_context}
 
     def response(self, request_id: str | int | None, result: object) -> _Frame:
-        value = {"jsonrpc": "2.0", "id": request_id, "result": result}
-        return self._bounded_json(value, request_id=request_id)
+        return self._bounded_json(result_response(request_id, result), request_id=request_id)
 
     def _result_response(self, request_id: str | int | None, result: object) -> _Frame | None:
         """The result frame, or None when only an error frame could go out."""
         try:
-            payload = self._json_bytes({"jsonrpc": "2.0", "id": request_id, "result": result})
+            payload = self._json_bytes(result_response(request_id, result))
         except (TypeError, UnicodeEncodeError, ValueError, RecursionError):
             return None
         return payload if len(payload) <= MAX_FRAME_BYTES else None
@@ -918,17 +1142,12 @@ class FrameCodec:
     def response_size(self, request_id: str | int | None, result: object) -> int:
         """Return the exact encoded response size without applying a fallback."""
 
-        return self.serialized_size(
-            {"jsonrpc": "2.0", "id": request_id, "result": result}
-        )
+        return self.serialized_size(result_response(request_id, result))
 
     def response_fits(self, request_id: str | int | None, result: object) -> bool:
         """Return whether a response can be sent without a size fallback."""
 
-        try:
-            return self.response_size(request_id, result) <= MAX_FRAME_BYTES
-        except (TypeError, UnicodeEncodeError, ValueError, RecursionError):
-            return False
+        return result_fits(request_id, result, MAX_FRAME_BYTES)
 
     def error_response(
         self,
@@ -1014,17 +1233,7 @@ class FrameCodec:
 
     @staticmethod
     def _json_bytes(value: object) -> _Frame:
-        return _Frame(
-            (
-                json.dumps(
-                    value,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-                + "\n"
-            ).encode("utf-8")
-        )
+        return _Frame(encode_json_line(value))
 
     def _minimal_error(
         self, request_id: str | int | None, descriptor: ErrorDescriptor, message: str

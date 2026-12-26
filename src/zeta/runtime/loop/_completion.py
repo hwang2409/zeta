@@ -19,11 +19,13 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import replace
-from functools import partial
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self
 
 import httpx
 
+from ...accounts import account_provider
+from ...models.catalog import provider_for_model
 from ...protocol.types import (
     ContentBlock,
     ErrorInfo,
@@ -35,38 +37,37 @@ from ...protocol.types import (
     ThinkingContent,
     ToolUseContent,
 )
+from ...protocol.usage import provider_input_tokens
+from ...providers.rate_limit_hold import local_stamp
 
 if TYPE_CHECKING:
-    from ...core.store import ConversationStore
-    from ...core.store._client_delivery import ClientSteeringBatch
+    from ...providers.completion import CompletionRetryBudget
     from ...telemetry import SpanHandle
 
 MAX_ERROR_MESSAGE = 400
 
 
-async def provider_events(
-    completion: AsyncIterator[StreamEvent],
-    on_started: Callable[[], Awaitable[None]],
-) -> AsyncIterator[StreamEvent]:
-    """Run ``on_started`` when provider consumption starts."""
+class ObservedCompletion:
+    """Publish steering, then observe failures from the provider iterator only."""
 
-    await on_started()
-    async for event in completion:
-        yield event
+    def __init__(self) -> None:
+        self.failure: Exception | None = None
 
+    async def events(
+        self,
+        completion: AsyncIterator[StreamEvent],
+        on_started: Callable[[], Awaitable[None]],
+    ) -> AsyncIterator[StreamEvent]:
+        await on_started()
+        try:
+            async for event in completion:
+                yield event
+        except Exception as exc:
+            self.failure = exc
+            raise
 
-def observed_completion(
-    completion: AsyncIterator[StreamEvent],
-    store: ConversationStore,
-    steering: ClientSteeringBatch | None,
-) -> AsyncIterator[StreamEvent]:
-    """Publish steering when provider consumption starts, keeping event order."""
-
-    if steering is None:
-        return completion
-    return provider_events(
-        completion, partial(store.deliver_client_steering, steering)
-    )
+    def error_info(self, exc: Exception) -> ErrorInfo:
+        return _error_info(exc, provider_error=getattr(exc, "provider_error", exc is self.failure))
 
 
 def _is_permission_error(error: BaseException) -> bool:
@@ -84,7 +85,7 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
-def _classify_error(error: BaseException) -> str:
+def _classify_error(error: BaseException, *, provider_error: bool) -> str:
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -106,13 +107,13 @@ def _classify_error(error: BaseException) -> str:
             return "transport_error"
         if isinstance(current, OSError):
             return "os_error"
-    return "backend_error"
+    return "backend_error" if provider_error else "harness_error"
 
 
 def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorInfo:
-    """Normalize provider and transport failures for the transcript."""
+    """Normalize turn failures for the transcript."""
 
-    code = _classify_error(error)
+    code = _classify_error(error, provider_error=provider_error)
     try:
         message = str(error).strip()
     except Exception:  # noqa: BLE001 - malformed exception text is recoverable
@@ -126,15 +127,46 @@ def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorI
         message,
         status_code=getattr(error, "status_code", None),
         provider_error=provider_error,
+        # A locally raised connection exception is not a provider stream payload.
+        local_connection_failure=isinstance(error, ConnectionError) and code == "transport_error",
     )
 
 
-def _sanitize_account_message(message: Message) -> Message:
-    content = [
-        ThinkingContent(block.text) if isinstance(block, ThinkingContent) else block
-        for block in message.content
-        if not isinstance(block, RedactedThinkingContent)
-    ]
+def _issuing_provider(message: Message) -> str | None:
+    provider = message.metadata.get("account_provider")
+    if provider is not None:
+        return provider
+    model = message.metadata.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    try:
+        provider = provider_for_model(model)
+    except ValueError:
+        return None
+    return account_provider(provider) or provider
+
+
+def account_safe_message(message: Message, provider: str, sequence: int) -> Message:
+    """Remove reasoning blobs the active provider account cannot verify."""
+    issuer = _issuing_provider(message)
+    if issuer is not None and issuer != provider:
+        # Only the issuing provider can read its signature or encrypted_content.
+        content = [
+            block
+            for block in message.content
+            if not isinstance(block, (ThinkingContent, RedactedThinkingContent))
+        ]
+    elif sequence and not (
+        message.metadata.get("account_provider") == provider
+        and message.metadata.get("account_switch_sequence") == sequence
+    ):
+        content = [
+            ThinkingContent(block.text) if isinstance(block, ThinkingContent) else block
+            for block in message.content
+            if not isinstance(block, RedactedThinkingContent)
+        ]
+    else:
+        return message
     return Message(
         message.role,
         content,
@@ -151,19 +183,78 @@ async def subscription_limit_failure(
     if account_context is None:
         return provider_error, None
     limit_data = await account_context.subscription_limit_event(source)
+    event = None if limit_data is None else StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data)
     if limit_data is None:
-        return provider_error, None
+        limit = getattr(source, "subscription_limit", None)
+        if limit is None:
+            return provider_error, None
+        # the adapter classified a limit the session cannot record (a forced resume on another
+        # provider): still a subscription limit, so a notification retry does not loop on it
+        limit_data = limit.recovery_event(frozen=True, alternatives=())
     error = replace(
         provider_error,
         code="subscription_limit",
-        message=(
-            f"{limit_data['account']} reached its subscription limit; "
-            f"resets {limit_data['reset_local']}"
-        ),
+        message=f"{limit_data['account']} reached its subscription limit; {_limit_reset_text(limit_data)}",
     )
-    return error, StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data)
+    return error, event
 
 
+def _limit_reset_text(limit_data: dict[str, object]) -> str:
+    if limit_data.get("reset_known") is not False:
+        return f"resets {limit_data['reset_local']}"
+    detail = limit_data.get("detail")
+    return "the provider gave no reset time" + (f" ({detail})" if detail else "")
+
+
+def rate_limit_failure(
+    account_context: Any, account: Any, source: BaseException | ErrorInfo, retry_after: float
+) -> ErrorInfo:
+    """Hold ``account`` for a refused rate-limit hold and report the refused error with its release time."""
+    until = account_context.record_rate_limit(account, retry_after)
+    error = (
+        replace(source, provider_error=True)
+        if isinstance(source, ErrorInfo)
+        else _error_info(source, provider_error=True)
+    )
+    return replace(error, message=f"{account} is rate-limited; retry after {local_stamp(until)}")
+
+
+def held_attempt_failure(
+    budget: CompletionRetryBudget | None, account: object | None, *, ended: str = "stopped during the hold"
+) -> ErrorInfo | None:
+    """Take the budget's hold episode as the failed-turn record of its held attempts, or None.
+
+    The message names the account, the attempt count and time span, how the hold ended,
+    and the latest attempt's redacted provider error, which keeps its request id.
+    """
+    held = None if budget is None else budget.take_held()
+    if held is None:
+        return None
+    source = held.source
+    error = (
+        replace(source, provider_error=True)
+        if isinstance(source, ErrorInfo)
+        else _error_info(source, provider_error=True)  # type: ignore[arg-type]
+    )
+    if held.reason == "subscription_limit":
+        error = replace(error, code="subscription_limit")
+    first = datetime.fromtimestamp(held.first_at, UTC)
+    last = datetime.fromtimestamp(held.last_at, UTC)
+    span = first.strftime("%Y-%m-%d %H:%M")
+    if last != first:
+        span += "–" + last.strftime("%H:%M" if last.date() == first.date() else "%Y-%m-%d %H:%M")
+    who = held.account or account
+    attempts = f"{held.count} held attempt{'' if held.count == 1 else 's'}"
+    message = " · ".join(
+        part for part in (
+            None if who is None else str(who),
+            f"{attempts}, {span} UTC, {ended}",
+            error.message,
+        ) if part
+    )
+    if len(message) > MAX_ERROR_MESSAGE:
+        message = f"{message[: MAX_ERROR_MESSAGE - 3]}..."
+    return replace(error, message=message)
 
 
 def account_generation(loop: Any) -> Callable[[], object]:
@@ -217,11 +308,11 @@ def _usage_tokens(usage: object) -> _Usage | None:
 
     if not isinstance(usage, Mapping):
         return None
-    counts = [
+    cache_read, cache_write, output = (
         value if type(value := usage.get(key)) is int and value >= 0 else None
-        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
-    ]
-    return sum(count or 0 for count in counts[:3]), counts[3] or 0, counts[1], counts[2]
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    )
+    return provider_input_tokens(usage) or 0, output or 0, cache_read, cache_write
 
 
 def _add_usage(left: _Usage, right: _Usage) -> _Usage:
@@ -257,6 +348,7 @@ class InferenceObservation:
     is the span's error; otherwise ``error`` (an exception or an ERROR event's
     ``ErrorInfo``) is. Usage sums every attempt, because retries are one call.
     Time to first token is the span start to the call's first decoded model output.
+    ``request_timing`` is the same call's timing for the assistant row's metadata.
     """
 
     def __init__(self) -> None:
@@ -267,6 +359,8 @@ class InferenceObservation:
         self._model: str | None = None
         self._finish_reason: str | None = None
         self._started_ns = 0
+        self._started_at: datetime | None = None
+        self._ended_ns: int | None = None
         self._ttft_ns: int | None = None
         self._retries = 0
 
@@ -276,6 +370,7 @@ class InferenceObservation:
     def start(self, span: SpanHandle) -> None:
         span.__enter__()
         self._span = span
+        self._started_at = datetime.now(UTC)
         self._started_ns = time.monotonic_ns()
 
     def observe(self, event: StreamEvent) -> None:
@@ -288,6 +383,7 @@ class InferenceObservation:
             if type(model) is str:
                 self._model = model
         elif event.type is StreamEventType.MESSAGE_END:
+            self._ended_ns = time.monotonic_ns()
             self._attempt_usage = _usage_tokens(event.data.get("usage")) or self._attempt_usage
             reason = event.data.get("stop_reason")
             if type(reason) is str:
@@ -307,6 +403,24 @@ class InferenceObservation:
                 self._finished_usage = failed if self._finished_usage is None else _add_usage(self._finished_usage, failed)
             self._attempt_usage = None
             self._finish_reason = None
+            self._ended_ns = None
+
+    def request_timing(self) -> dict[str, object] | None:
+        """Wall start, time to first token, and duration; None before dispatch.
+
+        The duration ends at the last MESSAGE_END, or now when the call ended
+        without one (an abort or a failure). Retries are part of the one call.
+        """
+        if self._started_at is None:
+            return None
+        ended_ns = self._ended_ns if self._ended_ns is not None else time.monotonic_ns()
+        timing: dict[str, object] = {
+            "started_at": self._started_at.isoformat(timespec="milliseconds"),
+            "duration_ms": (ended_ns - self._started_ns) // 1_000_000,
+        }
+        if self._ttft_ns is not None:
+            timing["ttft_ms"] = self._ttft_ns // 1_000_000
+        return timing
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
         span, self._span = self._span, None

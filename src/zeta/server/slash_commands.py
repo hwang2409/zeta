@@ -12,12 +12,18 @@ import asyncio
 import inspect
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from ..accounts.store import rename_account_command
 from ..accounts.usage import format_usage_lines
-from ..attention_decisions import DecisionItem, format_open_decisions, open_decisions
+from ..attention_decisions import (
+    DecisionItem,
+    closed_by_reply,
+    format_closed_decisions,
+    format_open_decisions,
+    open_decisions,
+)
 from ..attention_records import Broken
 from ..config.settings import load_settings
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
@@ -29,18 +35,18 @@ from ..core.slash import (
     SlashStatus,
     SlashStatusSnapshot,
     build_slash_status,
+    compaction_row_text,
     create_slash_registry,
 )
-from ..core.transcript_recovery.runtime import (
-    repair_transcript_for_runtime,
-    transcript_repair_available,
-)
+from ..core.transcript_recovery.runtime import transcript_repair_available
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
 from ..model_input import ModelInputEnvelope
 from ..project_inbox import InboxError, ProjectInbox
 from ..project_memory_commands import run_memory_command
 from ..project_registry import ProjectRegistryError
+from ..resident.health import run_resident_health_slash
+from ..runtime.loop.live_config import refresh_result
 from ..runtime.status import capture_slash_status
 from ..session_retention import (
     disarm_retention,
@@ -49,6 +55,7 @@ from ..session_retention import (
 )
 from ..session_retention.pin import set_retention_pin
 from .handlers import validation
+from .handlers.session import repair_stored_transcript
 from .model_selection import apply as apply_settings
 from .protocol import (
     ErrorDescriptor,
@@ -115,9 +122,11 @@ class ServerSlashSession:
         runtime: ServerRuntime,
         approval_control: _ApprovalProjection | None = None,
         slash_lock: SlashLock | None = None,
+        *, include_relay_assignment_senders: bool = False,
     ) -> None:
         self._runtime = runtime
         self._approval_control = approval_control
+        self._include_relay_assignment_senders = include_relay_assignment_senders
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
 
     # --- runnable server-side ---
@@ -186,6 +195,11 @@ class ServerSlashSession:
             return await self._slash_decisions_batch(
                 remainder, opened.metadata.session_id
             )
+        if command == "closed":
+            closed = await asyncio.to_thread(
+                closed_by_reply, self._runtime.home, opened.metadata.session_id
+            )
+            return format_closed_decisions(closed)
         if command in {"dismiss", "reply"}:
             items = await asyncio.to_thread(
                 open_decisions,
@@ -346,7 +360,7 @@ class ServerSlashSession:
             if self._approval_control is not None
             else ()
         )
-        return capture_slash_status(
+        snapshot = capture_slash_status(
             loop,
             session_id=opened.metadata.session_id,
             provider=opened.metadata.provider,
@@ -361,6 +375,10 @@ class ServerSlashSession:
                 else None
             ),
         )
+
+        if not self._include_relay_assignment_senders:
+            snapshot = replace(snapshot, base=replace(snapshot.base, relay_assignment_senders=()))
+        return snapshot
 
     def slash_status(self) -> SlashStatus:
         return build_slash_status(self.status_snapshot())
@@ -408,7 +426,7 @@ class ServerSlashSession:
             return f"compact {_UNAVAILABLE_NOTICE}"
         before = loop.store.compaction_marker_count()
         try:
-            context = await loop.context_assembler.assemble_context(
+            await loop.context_assembler.assemble_context(
                 backend=loop.backend,
                 force=True,
                 bypass_eviction_hysteresis=True,
@@ -420,14 +438,21 @@ class ServerSlashSession:
         if state is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         state.usage_tracker.record_compaction(state.model)
-        if after == before:
-            return "compact: nothing to compact"
-        marker = loop.store.latest_compaction_marker()
-        return (
-            "compacted entries "
-            f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
-            f"tokens after: {context.token_count}"
+        row = (
+            compaction_row_text(loop.store.latest_compaction_marker())
+            if after != before
+            else None
         )
+        if row is None:
+            return "compact: nothing to compact"
+        return f"{row}; tokens after: {loop.context_assembler.display_context_tokens}"
+
+    async def slash_refresh(self, args: str) -> str:
+        del args
+        loop = self._runtime.loop
+        if loop is None:
+            return f"refresh {_UNAVAILABLE_NOTICE}"
+        return refresh_result(await loop.refresh_live_config())
 
     async def slash_vim(self, args: str) -> str:
         runtime = self._runtime
@@ -487,21 +512,7 @@ class ServerSlashSession:
         if len(parts) not in {2, 3} or parts[-1] != "confirm":
             return "usage: /repair-transcript <session-id> [<child-run-id>] confirm"
         child_run_id = parts[1] if len(parts) == 3 else None
-        result = await repair_transcript_for_runtime(
-            self._runtime.manager,
-            parts[0],
-            child_run_id,
-            parent_store=(
-                self._runtime.opened.store
-                if self._runtime.opened is not None
-                else None
-            ),
-            memory_reconciler=(
-                self._runtime.loop.memory_reconciler
-                if self._runtime.loop is not None
-                else None
-            ),
-        )
+        result = await repair_stored_transcript(self._runtime, parts[0], child_run_id)
         return (
             f"repaired transcript {parts[0]}"
             + (f" child {child_run_id}" if child_run_id is not None else "")
@@ -545,6 +556,14 @@ class ServerSlashSession:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         return await self._runtime.loop.slash_relay_authority(args)
 
+    async def slash_resident_budget(self, args: str) -> str:
+        if self._runtime.loop is None:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
+        return await self._runtime.loop.slash_resident_budget(args)
+
+    async def slash_resident_health(self, args: str) -> str:
+        return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
+
     async def slash_inbox(self, args: str) -> str:
         runtime = self._runtime
         if runtime.loop is None or runtime.opened is None:
@@ -587,20 +606,22 @@ def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
     )
 
 
-async def registry_for_request(runtime: ServerRuntime) -> SlashCommandRegistry:
-    """Refresh live skills and build one registry for a serve request."""
+async def registry_for_request(
+    runtime: ServerRuntime, *, features: frozenset[str] = frozenset(),
+) -> SlashCommandRegistry:
+    """Build one registry for a serve request from the session's catalog snapshot."""
 
-    if runtime.loop is not None:
-        await runtime.loop.refresh_live_config()
-    return await asyncio.to_thread(build_registry, runtime)
+    registry = await asyncio.to_thread(build_registry, runtime)
+    registry.serve_features = features
+    return registry
 
 
 async def list_commands(
-    runtime: ServerRuntime, *, include_unavailable: bool = False
+    runtime: ServerRuntime, *, include_unavailable: bool = False, features: frozenset[str] = frozenset()
 ) -> dict[str, object]:
     """Enumerate runnable commands, with an optional complete catalog."""
 
-    registry = await registry_for_request(runtime)
+    registry = await registry_for_request(runtime, features=features)
     repair_available = transcript_repair_available(runtime.manager)
     entries = [
         entry
@@ -705,7 +726,10 @@ async def run_command(
         return _model_input_result(envelope, register_model_input)
     if name in {entry[0] for entry in registry.mcp_prompt_entries}:
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
-    session = ServerSlashSession(runtime, approval_control, slash_lock=slash_lock)
+    session = ServerSlashSession(
+        runtime, approval_control, slash_lock=slash_lock,
+        include_relay_assignment_senders="relay_assignment_senders_v1" in registry.serve_features,
+    )
     result = await registry.dispatch_async(session, text)
     if result is None:
         return {"kind": SlashResultKindDescriptor.UNKNOWN, "name": name}

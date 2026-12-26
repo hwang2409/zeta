@@ -1,0 +1,59 @@
+name: CI macOS main
+
+# Main-only macOS checks (ZETA-295), on the runner's newest CPython (no pin).
+# main runs macOS on the newest commit only (hosted: at most 5 macOS jobs for
+# the account; self-hosted: two job slots): one run active, one pending, and a
+# newer push replaces the pending run. The group is workflow-level on purpose: a replaced pending
+# run leaves no check runs, while a job-level group leaves cancelled
+# `pytest (macos-latest)` checks that read as red. The merge gate takes a
+# commit's macOS result from the nearest later main commit that ran it.
+# The group is per ref, so a manual dispatch on another branch never
+# replaces a pending main run.
+# `pytest (macos-latest)` is not a required check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-main-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos-shards:
+    name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
+    # While the repository variable MACOS_RUNNER is `self-hosted`, a push to main runs on the
+    # self-hosted macOS runner (ZETA-583). A manual dispatch, and every run while the variable is
+    # unset or anything else, runs on GitHub's macos-latest.
+    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-neenerpro"]') || 'macos-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/workflows/pytest
+        with:
+          shard: ${{ matrix.shard }}
+          shard-count: 2
+      - name: Check old homes and stored format
+        uses: ./.github/workflows/stored-format
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        with:
+          platform: macos-latest
+
+  macos:
+    name: pytest (macos-latest)
+    needs: macos-shards
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.macos-shards.result }}
+        run: test "$SHARD_RESULT" = success

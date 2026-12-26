@@ -21,7 +21,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
@@ -37,16 +37,32 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.core.slash as core_slash
 import zeta.server.handlers.history as history_module
 import zeta.server.protocol as protocol_module
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
-from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.fake_backend import (
+    FakeBackend,
+    OfflineBackend,
+    PerActorFakeBackend,
+    ScriptedTurn,
+)
+from tests.support.notification_fixtures import (
+    ORPHAN_NOTICE_KINDS,
+    bind_notice_owner,
+    notification_payloads,
+    publish_child_notice,
+    seed_child_idle,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
-from tests.support.processes import wait_for_path_command
+from tests.support.processes import readline_ready, wait_for_path_command
+from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
+    EventOwner,
     assert_event_order,
     event_owner,
     frames_for_call,
@@ -129,7 +145,7 @@ from zeta.server.approval_lifecycle import (
 )
 from zeta.server.approval_settlement.approval_grants import GrantPublication
 from zeta.server.approval_settlement.owner import queue_traceback
-from zeta.server.connections import EVENT_FEATURES, Admission
+from zeta.server.connections import Admission
 from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
@@ -200,6 +216,10 @@ def test_every_durable_notification_kind_has_an_explicit_wire_event() -> None:
 def test_every_stream_event_has_a_wire_mapping() -> None:
     assert set(STREAM_EVENT_WIRE_EVENTS) == set(StreamEventType)
     assert all(STREAM_EVENT_WIRE_EVENTS.values())
+    assert STREAM_EVENT_WIRE_EVENTS[StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED] is (
+        EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED
+    )
+    assert EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED not in STREAM_EVENT_WIRE_EVENTS.values()
 
 
 @pytest.mark.asyncio
@@ -816,7 +836,7 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
         expected = [
             ("sub_agent_receipt", kind)
             for kind in NOTIFICATION_KINDS
-            if not EVENT_FEATURES[notification_wire_event(kind, "1.1")].features
+            if not notification_wire_event(kind, "1.1").features
         ]
         assert [
             (frame["params"]["event"], frame["params"]["data"]["kind"])
@@ -858,7 +878,11 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        assert [item["data"] for item in notifications] == live_payloads
+        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        assert [item["data"] for item in notifications] == [
+            {**expected_payloads[kind], "notification_id": entry.id}
+            for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
+        ] + [{"kind": "future_kind"}]
 
         history = (
             await _request(reader, writer, 3, "session_history", {"session_id": session_id})
@@ -867,7 +891,7 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
         # History intentionally rewrites project inbox text, which is not a child notice.
         for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True):
             if kind != "project_inbox":
-                assert by_id[entry.id] == payloads[kind]
+                assert by_id[entry.id] == expected_payloads[kind]
     finally:
         await close_serve(server, writer)
 
@@ -1160,7 +1184,7 @@ class BlockingThenCaptureBackend:
         )
 
 
-class DelegatedApprovalBackend:
+class DelegatedApprovalBackend(OfflineBackend):
     def __init__(
         self,
         parent_call: ToolCall,
@@ -1202,7 +1226,7 @@ class DelegatedApprovalBackend:
             yield event
 
 
-class NestedDelegatedApprovalBackend:
+class NestedDelegatedApprovalBackend(OfflineBackend):
     def __init__(self, target: Path) -> None:
         child = ToolCall(
             "child-agent",
@@ -1234,6 +1258,7 @@ class NestedDelegatedApprovalBackend:
                 ScriptedTurn([TextContent("must not continue")]),
             ]
         )
+        self.child_held = asyncio.Event()
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
@@ -1248,6 +1273,14 @@ class NestedDelegatedApprovalBackend:
             backend = self.grandchild
         elif "child prompt" in prompts:
             backend = self.child
+            if backend.calls:
+                # Hold the child mid-turn until the test cancels it; a child that
+                # finishes on its own settles the grandchild approval before it
+                # is published, and no approval_request ever reaches the client.
+                self.child_held.set()
+                await await_or_fail(
+                    asyncio.Event().wait(), timeout=TIMEOUT, what="child cancel"
+                )
         else:
             backend = self.parent
         async for event in backend.complete(
@@ -1256,7 +1289,7 @@ class NestedDelegatedApprovalBackend:
             yield event
 
 
-class BackgroundChildAndForegroundToolBackend:
+class BackgroundChildAndForegroundToolBackend(OfflineBackend):
     def __init__(self, command: str) -> None:
         self.command = command
         self.child_started = asyncio.Event()
@@ -1791,8 +1824,10 @@ async def test_session_replay_join_admits_response_before_held_events(
         session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"]["session"]
         join = asyncio.create_task(_request(reader, writer, 3, "session_history_and_subscribe", {"session_id": session["session_id"]}))
         await await_or_fail(entered.wait(), what="join response write")
+        control = server.controllers.attached().control
         for _ in range(3):
-            await await_or_fail(server.controllers.attached().control._notify(EventDescriptor.TURN_START, session["session_id"], data={}), what="publish replay event")
+            # admit without waiting for the owner's write: the response write is held
+            server.publish_session_event(control.event_source(session["session_id"]), EventDescriptor.TURN_START, data={})
         release.set()
         assert (await await_or_fail(join, what="join response"))[-1]["result"]["replay"]["history_seq"] == 0
         events = [await await_or_fail(_event(reader, "turn_start"), what="replay event") for _ in range(3)]
@@ -2195,7 +2230,7 @@ async def test_session_history_loads_legacy_approval_abort_without_reason(
     try:
         call = ToolCall("legacy-call", "read", {"path": "legacy.txt"})
         store = server.controllers.attached().runtime.opened.store
-        store.append_approval_request(call.id, call)
+        seed_approval_request(store, call.id, call)
         store.append_approval_resolution(call.id, "abort")
         reopened = (await asyncio.wait_for(_open_session(tmp_path, session_id), 10)).store
         assert "reason" not in resident_entries(reopened)[-1].data
@@ -2421,6 +2456,26 @@ async def test_foreground_and_delegated_same_raw_id_distinct_request_ids_and_mat
         await close_serve(server, writer)
 
 
+def _observe_controller_write(
+    server: ZetaServer, monkeypatch: pytest.MonkeyPatch, owner: EventOwner
+) -> asyncio.Event:
+    controller = server.connections.legacy_controller_holder
+    assert controller is not None
+    connection = controller.connection
+    original_write = connection._write_physical
+    observed = asyncio.Event()
+
+    async def observe_write(payload: bytes) -> bool:
+        written = await original_write(payload)
+        if written and event_owner(json.loads(payload)) == owner:
+            observed.set()
+        return written
+
+    # test-contract: seam only a successful physical write proves wire order
+    monkeypatch.setattr(connection, "_write_physical", observe_write)
+    return observed
+
+
 @pytest.mark.asyncio
 async def test_child_cancel_while_approval_pending_emits_one_matching_approval_end(
     tmp_path: Path,
@@ -2441,45 +2496,20 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         socket_path=_socket_path(tmp_path),
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
-    parent_tool_end_release = asyncio.Event()
-    parent_tool_end_sent = asyncio.Event()
-    approval_end_release = asyncio.Event()
-    notify = server.controllers.attached().control._notify
-
-    async def wait_for_gate(gate: asyncio.Event, name: str) -> None:
-        try:
-            await asyncio.wait_for(gate.wait(), 10)
-        except TimeoutError:
-            pytest.fail(f"{name} was not released within 10 s")
-
-    async def force_parent_tool_end_before_approval_end(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        tool_call = fields.get("tool_call")
-        is_parent_tool_end = (
-            event == "tool_end"
-            and isinstance(tool_call, dict)
-            and tool_call.get("id") == "agent-one"
-        )
-        if is_parent_tool_end:
-            await wait_for_gate(parent_tool_end_release, "parent tool_end release gate")
-        elif event == "approval_end":
-            await wait_for_gate(approval_end_release, "approval_end release gate")
-        published = await notify(event, session_id, **fields)
-        if is_parent_tool_end:
-            parent_tool_end_sent.set()
-        return published
-
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(
-        server.controllers.attached().control, "_notify", force_parent_tool_end_before_approval_end
-    )
     reader, writer = await _ready(server)
     background_wait: asyncio.Task[None] | None = None
     try:
+        parent_tool_owner = (
+            "tool_end", server.controllers.attached().runtime.session_id, agent.id
+        )
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, parent_tool_owner
+        )
         await _request(reader, writer, 3, "send", {"text": "delegate"})
-        approval = await _event(reader, "approval_request")
+        frames = await _frames_until_event(reader, "approval_request")
+        approval = _named_events(frames, "approval_request")[0]
         assert approval["delegated"] is True
+        await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
             approval["agent_instance_id"]
@@ -2488,14 +2518,12 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         background_wait = asyncio.create_task(
             asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
         )
-        frames = await _request(reader, writer, 4, "status")
-        parent_tool_end_release.set()
-        await wait_for_gate(parent_tool_end_sent, "parent tool_end publication gate")
-        approval_end_release.set()
+        frames += await _request(reader, writer, 4, "status")
         try:
             async with asyncio.timeout(10):
                 while not _named_events(frames, "approval_end"):
                     frames.append(await _read(reader))
+                through_approval_end = len(frames)
                 while True:
                     frame = await _read(reader)
                     frames.append(frame)
@@ -2516,11 +2544,15 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         # test-contract: seam exact lifecycle cardinality is the protocol contract
         assert len(ends) == 1
         assert [event["request_id"] for event in ends] == [approval["request_id"]]
+        # A later child completion notice can reuse the parent tool-call id.
+        assert_event_order(
+            frames[:through_approval_end],
+            parent_tool_owner,
+            ("approval_end", approval["session_id"], approval["request_id"]),
+        )
         assert len(backend.child.calls) == 1
     finally:
         test_error = sys.exception()
-        parent_tool_end_release.set()
-        approval_end_release.set()
         try:
             if background_wait is not None:
                 try:
@@ -2558,7 +2590,6 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
     reader, writer = await _ready(server)
     assert server.controllers.attached().runtime.loop is not None
     owner = server.controllers.attached().runtime.loop._background_owner
-    register_attempted = asyncio.Event()
     original_register = owner.register
     deferred_registration: list[tuple[tuple[object, ...], dict[str, object]]] = []
     grandchild_watchers: list[asyncio.Task[object]] = []
@@ -2594,31 +2625,11 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
             deferred_registration.append((args, kwargs))
             assert isinstance(args[2], asyncio.Task)
             grandchild_watchers.append(args[2])
-            register_attempted.set()
             return
         original_register(*args, **kwargs)
 
-    original_notify = server.controllers.attached().control._notify
-
-    async def cancel_before_grandchild_registration(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        if event == "approval_request" and fields.get("agent_instance_id") is not None:
-            await await_or_fail(
-                register_attempted.wait(),
-                timeout=TIMEOUT,
-                what="grandchild registration attempt",
-            )
-            grandchild_id = str(fields["agent_instance_id"])
-            assert owner.cancel(grandchild_id.rsplit(":", 1)[0])
-            args, kwargs = deferred_registration.pop()
-            original_register(*args, **kwargs)
-        return await original_notify(event, session_id, **fields)
-
     # test-contract: force approval publication before the grandchild is registered
     monkeypatch.setattr(owner, "register", defer_grandchild_registration)
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(server.controllers.attached().control, "_notify", cancel_before_grandchild_registration)
     child_watcher: asyncio.Task[object] | None = None
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
@@ -2627,6 +2638,10 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         child_id = grandchild_id.rsplit(":", 1)[0]
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
+        await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
+        assert owner.cancel(child_id)
+        args, kwargs = deferred_registration.pop()
+        original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
         frame_count = len(frames)
 
@@ -2745,7 +2760,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         owner = server.controllers.attached().runtime.loop._background_owner
         child_watcher = owner._watchers[child_id]
         grandchild_watcher = owner._watchers[grandchild_id]
-        grandchild_store = owner._active_stores[grandchild_id][0]
+        grandchild_store = owner._child_stores[grandchild_id]
         resolution_rejected = False
 
         async def reject_resolution(*args: object, **kwargs: object) -> None:
@@ -4348,15 +4363,12 @@ def test_protocol_schema_documents_all_reviewed_event_contracts() -> None:
         "| `frame_too_large` | `-32007` | none | "
         "outbound frame exceeds the size limit |"
     ) in rows
-    assert (
-        "| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, "
-        "`turn_aborted`, `compaction_start`, `compaction_end` | `event` | "
-        "`session_id`, `data: object` |"
-    ) in rows
-    assert (
-        "| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, "
-        "`data: object` | `session_id` |"
-    ) in rows
+    events = json.loads(
+        (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+    )["events"]
+    assert events["tool_output"]["params"]["required"] == ["data", "event", "output", "tool_call"]
+    for name in ("turn_start", "turn_end", "agent_start", "agent_end", "message_start", "compaction_start", "compaction_end"):
+        assert events[name]["params"]["properties"]["data"]["type"] == "object"
     assert "during tool execution or approval waits" in protocol
 
 
@@ -4602,7 +4614,7 @@ async def test_account_warning_waits_for_successful_hello(tmp_path: Path) -> Non
         writers.append(writer)
         hello = await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
         assert hello[-1]["result"]["notices"] == [
-            "could not clean up account directory /secret"
+            "could not clean up account directory /secret",
         ]
     finally:
         await close_serve(server, *writers)
@@ -5306,7 +5318,7 @@ async def test_session_swap_rejects_pending_notification_handoff(
     notification_captured = asyncio.Event()
     release_notification = asyncio.Event()
     original_notify = server.controllers.attached().control._notify
-    original_notification_turn = server.turn_contexts.run_notification_turn
+    original_notification_turn = AgentLoop.run_notification_turn
 
     async def notify(event: str, *args: object, **kwargs: object) -> None:
         await original_notify(event, *args, **kwargs)
@@ -5317,12 +5329,14 @@ async def test_session_swap_rejects_pending_notification_handoff(
     async def gated_notification_turn(*args: object, **kwargs: object):
         notification_captured.set()
         await asyncio.wait_for(release_notification.wait(), TIMEOUT)
-        return await original_notification_turn(*args, **kwargs)
+        async with aclosing(original_notification_turn(*args, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     # test-contract: seam serve has no public agent-end publication gate
     monkeypatch.setattr(server.controllers.attached().control, "_notify", notify)
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )  # test-contract: seam serve has no public notification-turn start gate
     notification_turn: asyncio.Task[None] | None = None
     try:
@@ -5426,7 +5440,7 @@ async def test_session_swap_reserves_child_completion_during_setup(
     original_run_setup = server.controllers.attached().runtime._run_setup
     original_terminate_approvals = server.controllers.attached().control._terminate_pending_approvals
     original_schedule_wake = server.controllers.attached().control._schedule_background_wake
-    original_notification_turn = server.turn_contexts.run_notification_turn
+    original_notification_turn = AgentLoop.run_notification_turn
     setup_calls = 0
     termination_calls = 0
     watcher: asyncio.Task[None] | None = None
@@ -5458,7 +5472,9 @@ async def test_session_swap_reserves_child_completion_during_setup(
     async def gated_notification_turn(*args: object, **kwargs: object):
         notification_captured.set()
         await asyncio.wait_for(release_notification.wait(), TIMEOUT)
-        return await original_notification_turn(*args, **kwargs)
+        async with aclosing(original_notification_turn(*args, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     # test-contract: seam serve has no public session-setup gate
     monkeypatch.setattr(server.controllers.attached().runtime, "_run_setup", gated_run_setup)
@@ -5471,7 +5487,7 @@ async def test_session_swap_reserves_child_completion_during_setup(
         server.controllers.attached().control, "_schedule_background_wake", observe_schedule_wake
     )
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )  # test-contract: seam serve has no public notification-turn start gate
     try:
         await _request(reader, writer, 3, "send", {"text": "start child"})
@@ -5731,7 +5747,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'provider = "codex"\n'
         "token_budget = 12345\n"
@@ -5758,6 +5774,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_seconds: float | None = None,
         stall_retries: int | None = None,
         token_budget: int | None = None,
+        account: AccountId | None = None,
         account_runtime: object | None = None,
     ) -> tuple[FakeInteractiveBackend, str]:
         tui_calls.append(
@@ -5775,6 +5792,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_retries: int | None = None,
         require_credentials: bool = False,
         token_budget: int | None = None,
+        account: AccountId | None = None,
         account_runtime: object | None = None,
     ) -> tuple[ServerFakeBackend, str]:
         assert not require_credentials
@@ -5787,6 +5805,8 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
     monkeypatch.setattr(tui_app, "build_backend", tui_backend)
     monkeypatch.setattr(server_runtime, "default_backend", serve_backend)
     monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER")
+    await asyncio.to_thread(named_account_credentials(home, "codex").save, OAuthTokens("test-access", "test-refresh", 4_000_000_000))
+    await asyncio.to_thread(AccountStore(home).set_default, AccountId("codex", "default"))
     tui = await asyncio.to_thread(
         tui_app.create_app, build_parser().parse_args(["--provider", "codex"])
     )
@@ -5851,7 +5871,7 @@ asyncio.run(run_server(server))
     )
     try:
         assert process.stdout is not None
-        ready = await asyncio.wait_for(process.stdout.readline(), timeout=10)
+        ready = await readline_ready(process.stdout, what="serve script")
         assert ready == b"ready\n"
         reader, writer = await asyncio.open_unix_connection(str(socket_path))
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
@@ -5866,7 +5886,7 @@ asyncio.run(run_server(server))
     finally:
         if process.returncode is None:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), TIMEOUT)
     assert not socket_path.exists()
 
 
@@ -5932,6 +5952,14 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
             )
         )[-1]
 
+    async def context_tokens():
+        text = (await rpc("slash_run", text="/status"))["result"]["text"]
+        return re.search(r"^tokens_in_current_context: (.*)$", text, re.MULTILINE).group(1)
+
+    def branch_estimate():
+        estimate = server.controllers.attached().runtime.loop.store.current_request_estimate()
+        return "unknown" if estimate is None else str(estimate)
+
     try:
         assert (await rpc("session_tree"))["result"] == {"branches": []}
         for text in ("first", "second"):
@@ -5948,6 +5976,7 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
             "branches"
         ]
         assert len(branches) == 2
+        assert await context_tokens() == branch_estimate()
         assert all(branch["depth"] == 1 for branch in branches)
         assert sum(branch["current"] for branch in branches) == 1
         forked = (await rpc("session_history"))["result"]["messages"]
@@ -5957,6 +5986,7 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
         ] == -32602
         branches = (await rpc("switch_branch", head_id=original))["result"]["branches"]
         assert sum(branch["current"] for branch in branches) == 1
+        assert await context_tokens() == branch_estimate()
         restored = (await rpc("session_history"))["result"]["messages"]
         assert restored == history["messages"]
         reopened = await asyncio.wait_for(_open_session(tmp_path, sid), 10)
@@ -6217,6 +6247,7 @@ async def test_session_history_shows_zeta_notice_as_system_message(
         ("auth_error", None, "auth_error"),
         ("model_not_found", None, "model_access_error"),
         ("permission_denied", None, "model_access_error"),
+        ("subscription_limit", 400, "subscription_limit"),
     ],
 )
 async def test_history_projects_bounded_failed_turn_state(
@@ -6274,7 +6305,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -6309,6 +6340,13 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
         receipts = _named_events(frames, "sub_agent_receipt")
         assert receipts[0]["data"]["child_instance_id"] == "child-1"
         assert len(backend.calls) == 1
+        events = [frame.get("params", {}).get("event") for frame in frames]
+        # the receipt comes at acceptance: after the turn starts, before its answer
+        assert (
+            events.index("turn_start")
+            < events.index("sub_agent_receipt")
+            < events.index("message_start")
+        ), events
     finally:
         await close_serve(server, writer)
 
@@ -6344,7 +6382,7 @@ async def test_notification_receipt_is_not_republished_after_canceled_turn(
         return written
 
     monkeypatch.setattr(client.codec, "write", gate_after_receipt_bytes)
-    notification = server.controllers.attached().runtime.opened.store.append_agent_notification(
+    notification = seed_completion(server.controllers.attached().runtime.opened.store,
         "child-retry",
         child_session_path="/tmp/child-retry",
         description="child",
@@ -6403,7 +6441,10 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    task_cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    task_cause = (
+        "task task-1 (printf hi) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     store.append_task_notification(
         task_id="task-1",
         command="printf hi",
@@ -6422,7 +6463,7 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
             "text": "legacy done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",
@@ -6486,7 +6527,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
             reader, writer, 4, "hello", {"protocol_version": "1.2"}
         )
         store = server.controllers.attached().runtime.opened.store
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -6737,7 +6778,6 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
             "plan_mode": False,
-            "relay_authority": "information",
         }
         for model, mode in (("invalid", "ask"), ("gpt-5.6-luna", "invalid")):
             assert (await rpc("set_settings", model=model, approval_mode=mode))[
@@ -6788,7 +6828,6 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
         assert (await rpc("session_settings"))["result"] == {
             **settings,
             "plan_mode": False,
-            "relay_authority": "information",
         }
         assert not (tmp_path / "settings.json").exists()
     finally:
@@ -6981,7 +7020,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
         assert assembler.delivery_notification_budget == (
             512 if target_budget == 8_192 else 8_192
         )
-        runtime.loop.store.append_agent_notification_if_absent(
+        seed_completion_once(runtime.loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -6989,7 +7028,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
             text="done",
         )
         flow = await runtime.loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await close_serve(server, writer)
@@ -7443,6 +7482,12 @@ async def test_cross_provider_missing_credentials_returns_rpc_error(
         else ("codex", "gpt-5.4", "claude-sonnet-4-6")
     )
     server = ZetaServer(home=tmp_path, port=0, provider=source, model=source_model)
+    source_account = "anthropic" if source == "claude" else "codex"
+    await asyncio.to_thread(
+        named_account_credentials(tmp_path, source_account).save,
+        OAuthTokens("test-access", "test-refresh", 4_000_000_000),
+    )
+    await asyncio.to_thread(AccountStore(tmp_path).set_default, AccountId(source_account, "default"))
     reader, writer = await _connect(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
@@ -7633,7 +7678,7 @@ def test_plain_serve_resolves_provider_from_settings(
     from zeta.models.catalog import PROVIDER_MODELS, known_model_names
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(settings_text)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
@@ -8021,6 +8066,8 @@ async def test_unusable_model_reverts_durably_and_next_send_works(
         ("transport_error", None, True, False),
         ("auth_error", 403, False, False),
         ("http_error", None, True, False),
+        # an out-of-usage 400 is a held account, not a model the account cannot use
+        ("subscription_limit", 400, True, False),
     ],
 )
 def test_model_entitlement_error_classification(
@@ -8238,6 +8285,38 @@ async def test_recovery_storage_and_error_codes_respect_wire_version(tmp_path, v
             assert failure["code"] == "model_reverted"
         assert runtime.model == "claude-sonnet-4-6"
         assert runtime.metadata.model_fallback is None
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.0", "1.1"])
+async def test_local_context_failure_reaches_serve_as_harness_error(tmp_path, monkeypatch, version):
+    from zeta.core.context import ContextAssembler
+
+    detail = "local context assembly failed"
+
+    async def fail_context(*args, **kwargs):
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_context)
+    backend = FakeBackend([])
+    server = ZetaServer(
+        home=tmp_path,
+        port=0,
+        provider="claude",
+        model="claude-sonnet-4-6",
+        backend_factory=lambda provider, model, home: (backend, model),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": version})
+        await _request(reader, writer, 2, "new_session")
+        await _request(reader, writer, 3, "send", {"text": "start"})
+        failure = (await _event(reader, "error"))["error"]
+        assert failure == {"code": "harness_error", "message": detail}
+        await _event(reader, "agent_end")
+        assert not backend.calls
     finally:
         await close_serve(server, writer)
 
@@ -8687,7 +8766,7 @@ async def test_session_management_lifecycle_and_active_delete(tmp_path):
             assert (tmp_path / "sessions" / sid).exists()
         assert (
             await _request(reader, writer, 5, "delete_session", {"session_id": sid})
-        )[-1]["result"] == {"session_id": sid}
+        )[-1]["result"] == {"session_id": sid, "index_repair": None}
         assert not (tmp_path / "sessions" / sid).exists()
         assert all(
             row["session_id"] != sid
@@ -8905,7 +8984,7 @@ async def test_runtime_failure_releases_all_session_leases(
         sessions = runtime.manager.list_sessions()
         assert len(sessions) == (2 if failure in {"replace-close", "activate"} else 1)
         for metadata in sessions:
-            runtime.manager.delete(metadata.session_id)
+            await runtime.manager.delete_async(metadata.session_id)
         assert runtime.manager.list_sessions() == []
     finally:
         await runtime.close()
@@ -9061,6 +9140,7 @@ def _seed_slash_fixtures(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     home = tmp_path / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
     skill_dir = home / "skills" / "greet"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
@@ -9085,7 +9165,14 @@ async def _raw_response_line(
     return frames[-1].raw.decode().removesuffix("\n")
 
 
+def _configure_acp_for_wire_baseline(home: Path) -> None:
+    # Keep the byte baseline focused on slash compatibility, without a startup diagnostic.
+    home.mkdir(mode=0o700)
+    (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+
+
 async def _hello_wire_line(home: Path, params: dict[str, Any]) -> str:
+    _configure_acp_for_wire_baseline(home)
     server = ZetaServer(home=home, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
@@ -9221,7 +9308,7 @@ async def test_serve_retention_pin_unsafe_sidecar_fails_closed(tmp_path: Path) -
 @pytest.mark.asyncio
 async def test_slash_run_rejects_pin_mutation_below_retention_epoch(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "storage-format.json").write_text('{"writer_epoch":7}\n')
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
@@ -9255,6 +9342,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         ),
     ]
     observer_home = tmp_path / "hello-observer"
+    _configure_acp_for_wire_baseline(observer_home)
     observer_server = ZetaServer(
         home=observer_home,
         port=0,
@@ -9357,9 +9445,9 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh"
     )
-    assert observed == rows[1:]
+    assert [without_instance_id(line) for line in observed] == rows[1:]
 
 
 @pytest.mark.asyncio
@@ -9487,6 +9575,9 @@ async def test_serve_slash_decisions_lists_and_resolves_attention_kinds(
         )
         assert message is not None
         assert "follow up" in message["body"]
+        # The relayed reply names the attention item it answers.
+        assert message["in_reply_to"] == reply.id
+        assert (await asyncio.to_thread(store.get, reply.id)).status == "resolved"
     finally:
         await close_serve(server, writer)
 
@@ -10048,7 +10139,7 @@ async def test_slash_status_uses_live_hooks_usage_and_cost_over_real_transport(
     from zeta.tui.app import _status_card_lines
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "hooks.toml").write_text(
         '[[hook]]\nevent = "stop"\ncommand = "true"\n', encoding="utf-8"
     )
@@ -11139,12 +11230,16 @@ async def test_slash_run_during_running_turn_applies_busy_policy(
     class PausedBackend(ServerFakeBackend):
         @owned_completion
         async def complete(self, messages, tool_schemas):
-            async for event in super().complete(messages, tool_schemas, control=completion_control()):
-                yield event
-                if event.type == StreamEventType.MESSAGE_UPDATE:
-                    started.set()
-                    # test-contract: seam the whole serve journey owns the hang guard
-                    await release.wait()
+            # the busy turn is cancelled at release.wait(); closing the inner
+            # run then cancels and awaits its attempt producer.
+            inner = super().complete(messages, tool_schemas, control=completion_control())
+            async with aclosing(inner):
+                async for event in inner:
+                    yield event
+                    if event.type == StreamEventType.MESSAGE_UPDATE:
+                        started.set()
+                        # test-contract: seam the whole serve journey owns the hang guard
+                        await release.wait()
 
     server = ZetaServer(
         home=tmp_path,
@@ -11562,7 +11657,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11606,7 +11701,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11668,7 +11763,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11719,7 +11814,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11783,7 +11878,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11843,7 +11938,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11898,7 +11993,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer, _session_id = await _ready_extensions(server)
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11970,7 +12065,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -12010,23 +12105,53 @@ async def test_repeated_resume_does_not_duplicate_notification_turn(
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    summary = "review the patch\n\n" + "detail " * 1000 + "final evidence"
+    notice = seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
         status="completed",
-        text="done",
+        text=f"done: {summary}",
+        report={"status": "done", "summary": summary, "verdict": "pass", "head_sha": "abcdef0"},
     )
     try:
-        await _request(reader, writer, 3, "resume", {"session_id": session_id})
-        await _request(reader, writer, 4, "resume", {"session_id": session_id})
-        await _frames_until_event(reader, "agent_end")
+        frames = await _request(reader, writer, 3, "resume", {"session_id": session_id})
+        frames += await _request(reader, writer, 4, "resume", {"session_id": session_id})
+        if not any(frame.get("params", {}).get("event") == "agent_end" for frame in frames):
+            frames += await _frames_until_event(reader, "agent_end")
         await _request(reader, writer, 5, "resume", {"session_id": session_id})
         async with asyncio.timeout(TIMEOUT):
             while store.agent_notifications():
                 await asyncio.sleep(0)
         assert len(backend.calls) == 1
         assert store.agent_notifications() == []
+        messages, _ = backend.calls[0]
+        delivery, = [m for m in messages if m.metadata.get("zeta_event") == "agent_notifications"]
+        assert delivery.metadata["notifications"] == [{
+            "notification_id": notice.id,
+            "kind": "agent_completion",
+            "child_instance_id": "child",
+            "description": "child",
+            "status": "completed",
+            "report_status": "done",
+            "verdict": "pass",
+            "head_sha": "abcdef0",
+            "summary": " ".join(summary.split())[:300],
+            "full_output": "agent_output child",
+        }]
+        assert "final evidence" not in json.dumps([m.to_dict() for m in messages])
+        live_notice, = [frame["params"]["data"] for frame in frames
+                        if frame.get("params", {}).get("event") == "sub_agent_receipt"]
+        assert live_notice["summary"] == summary
+        assert live_notice["text"] == notice.data["text"]
+        assert live_notice.keys() == notice.data.keys() | {"model", "notification_id", "tui_presented"}
+        history = (await _request(reader, writer, 6, "session_history", {
+            "session_id": session_id,
+        }))[-1]["result"]
+        wire_notice, = [row["notification"] for row in history["messages"] if row.get("notification")]
+        assert wire_notice["summary"] == summary
+        assert wire_notice["text"] == notice.data["text"]
+        assert wire_notice.keys() == notice.data.keys() | {"model"}
     finally:
         await close_serve(server, writer)
 
@@ -12579,8 +12704,8 @@ async def test_serve_cross_provider_model_change_updates_account_context(
         )
         assert runtime.loop.account_context.active_provider == "anthropic"
         assert runtime.loop.account_context.switch_sequence == 1
+        # Codex reasoning never reaches anthropic, not even as unsigned text.
         assert runtime.loop._account_safe_context([native])[0].content == [
-            ThinkingContent("codex"),
             TextContent("answer"),
         ]
         await model_selection.apply(runtime, "gpt-5.4", "ask")
@@ -13011,8 +13136,8 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue_serve(
             {"text": oversized, "delivery_id": "oversized-steering"},
         )
         captured = server.controllers.attached().runtime.loop.store.pending_client_steering()
-        assert captured is not None
-        steering_tokens = assembler.estimate_messages(captured.messages)
+        assert captured
+        steering_tokens = assembler.estimate_messages(captured)
         assert server.controllers.attached().runtime.loop.step_delivery is not None
         await server.controllers.attached().runtime.loop.step_delivery.produce(
             pending_delivery_module.PromptInput(
@@ -13099,12 +13224,13 @@ async def test_low_capacity_notice_wire_path(tmp_path: Path) -> None:
                     "child_session_path": "p" * 200,
                     "description": "d" * 120,
                     "status": "completed",
-                    "text": "x" * 256,
+                    # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+                    "text": "界" * 256,
                     "report": {
                         "status": "done",
                         "verdict": "pass",
                         "head_sha": "a" * 40,
-                        "summary": "x" * 256,
+                        "summary": "界" * 256,
                         "pr_number": 1_111_111_111,
                     },
                 },
@@ -13425,7 +13551,7 @@ async def test_serve_maps_real_descendant_status_tool_result(tmp_path: Path) -> 
     ):
         call = ToolCall(f"agent-{depth}", "agent", {"prompt": "inspect"})
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",
@@ -13515,7 +13641,7 @@ async def test_slash_run_mcp_credential_evidence_recovery(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     initialize_storage_home(home)
     (home / "mcp.json").write_text(
@@ -13729,35 +13855,12 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
     )
 
     reader, writer = await _ready(server)
-    assert server.connections is not None
-    parent_tool_ended = asyncio.Event()
-    release_parent_turn = asyncio.Event()
-    parent_session_id = server.controllers.attached().runtime.session_id
-    control = server.controllers.attached().control
-    notify = control._notify
-
-    async def force_parent_tool_end_first(event, session_id, **fields):
-        if failure == "cancelled" and event == "approval_end":
-            await asyncio.wait_for(parent_tool_ended.wait(), timeout=10)
-        if (
-            failure == "cancelled"
-            and event == "turn_start"
-            and session_id == parent_session_id
-            and parent_tool_ended.is_set()
-        ):
-            await asyncio.wait_for(release_parent_turn.wait(), timeout=10)
-        published = await notify(event, session_id, **fields)
-        tool_call = fields.get("tool_call") or {}
-        if event == "tool_end" and tool_call.get("id") == agent.id:
-            parent_tool_ended.set()
-        return published
-
-    # test-contract: seam no public event exposes controller admission order
-    monkeypatch.setattr(
-        control, "_notify", force_parent_tool_end_first
-    )
     frames: list[dict[str, Any]] = []
     try:
+        parent_session_id = server.controllers.attached().runtime.session_id
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, ("tool_end", parent_session_id, agent.id)
+        )
         async with asyncio.timeout(10):
             await _request(reader, writer, 3, "send", {"text": "delegate"})
             frames += await read_until(
@@ -13787,6 +13890,7 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             await asyncio.wait_for(history_write_started.wait(), timeout=10)
             owner = None
             if failure == "cancelled":
+                await asyncio.wait_for(parent_tool_end_written.wait(), 10)
                 record = server.controllers.attached().control._approvals.state.records[
                     (approval["agent_instance_id"], child_call.id)
                 ]
@@ -13859,10 +13963,8 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             if any(event_owner(frame) == child_tool_owner for frame in frames):
                 assert_event_order(frames, approval_owner, child_tool_owner)
             assert key not in server.controllers.attached().control._approvals.state.records
-            release_parent_turn.set()
     finally:
         history_release.set()
-        release_parent_turn.set()
         await asyncio.wait_for(close_serve(server, writer), timeout=10)
 
 
@@ -14020,3 +14122,90 @@ async def test_session_history_returns_broken_sent_ledger_activation_notice(
             await close_serve(server)
         else:
             await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("surface", ["live", "history"])
+@pytest.mark.asyncio
+async def test_orphaned_notice_field_in_live_event_and_history(
+    tmp_path: Path, surface: str,
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        hello = (
+            await _request(
+                reader,
+                writer,
+                1,
+                "hello",
+                {"protocol_version": "1.2", "features": ["child_runs"]},
+            )
+        )[-1]["result"]
+        assert hello["protocol_version"] == "1.2"
+        await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        runtime = server.controllers.attached().runtime
+        session_id = runtime.session_id
+        dead_lead = f"{session_id}:1"
+        orphan_child = f"{session_id}:1:1"
+        runtime.loop.set_background_wake_callback(None)
+        runtime.loop.set_background_event_sink(None)
+        owner = runtime.loop._background_owner
+        channel = owner.conversation_channel
+        store = runtime.opened.store
+        with (
+            closing(await asyncio.to_thread(ConversationStore, tmp_path / "lead")) as lead_store,
+            closing(await asyncio.to_thread(ConversationStore, tmp_path / "worker")) as worker_store,
+        ):
+            watcher = asyncio.create_task(asyncio.sleep(0))
+            await await_or_fail(watcher, what="fixture watcher")
+            owner.register(dead_lead, lambda: None, watcher, parent_store=store)
+            owner.register(
+                orphan_child, lambda: None, watcher,
+                parent_store=lead_store, parent_instance_id=dead_lead,
+            )
+            bind_notice_owner(owner, worker_store, orphan_child)
+            owner.adopt(orphan_child, store)
+            owner.unregister(dead_lead)
+            try:
+                for kind in ORPHAN_NOTICE_KINDS:
+                    await publish_child_notice(channel, kind, orphan_child, str(worker_store.session_dir))
+            finally:
+                owner.unregister(orphan_child)
+        entries = store.agent_notifications()
+        assert [entry.data["kind"] for entry in entries] == list(ORPHAN_NOTICE_KINDS)
+
+        if surface == "live":
+            for entry in entries:
+                await server.controllers.attached().control._event(
+                    StreamEvent(
+                        StreamEventType.AGENT_NOTIFICATION,
+                        data={**entry.data, "notification_id": entry.id},
+                    ),
+                    session_id=session_id,
+                )
+            notifications = [(await _read(reader))["params"] for _ in entries]
+            assert [item["event"] for item in notifications] == [
+                NOTIFICATION_WIRE_EVENTS[kind] for kind in ORPHAN_NOTICE_KINDS
+            ]
+            for item in notifications:
+                assert item["data"].get("orphaned_from") == dead_lead
+        else:
+            history = (
+                await _request(reader, writer, 3, "session_history", {"session_id": session_id})
+            )[-1]["result"]["messages"]
+            by_id = {row["id"]: row["notification"] for row in history if "notification" in row}
+            for entry in entries:
+                assert by_id[entry.id].get("orphaned_from") == dead_lead
+
+        schema = json.loads(
+            (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )["events"]
+        for event_name in ("child_idle", "child_question", "child_hold", "child_stall"):
+            props = schema[event_name]["params"]["properties"]["data"]["properties"]
+            assert "orphaned_from" in props
+        receipt_variants = schema["sub_agent_receipt"]["params"]["properties"]["data"]["anyOf"]
+        assert "orphaned_from" in receipt_variants[0]["properties"]
+    finally:
+        await close_serve(server, writer)

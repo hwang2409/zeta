@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from ..memory.entry_store import EntryMemorySnapshot
-from ..project_errors import ProjectRegistryError
+from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_memory_history import MemoryContextEntry
 from ..project_schema import MAX_PROJECTS, PROJECT_ID_PATTERN
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ..project_registry import Project, ProjectRegistry
 
 _T = TypeVar("_T")
+NO_REGISTRY_MESSAGE = "no project registry yet"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,9 @@ class ProjectContextHealth:
 
     @property
     def summary(self) -> str:
+        if self.message == NO_REGISTRY_MESSAGE:
+            # A new home is a normal state, not an error: no code, one short line.
+            return self.message
         details = "/".join(
             value for value in (self.project_id, self.source) if value is not None
         )
@@ -206,13 +210,17 @@ class ProjectContextProjectionMixin:
                 health=finding,
             )
 
-        except (OSError, ProjectRegistryError):
+        except (OSError, ProjectRegistryError) as exc:
+            health = _health("project_registry_unavailable")
+            if isinstance(exc, ProjectNotFoundError):
+                # A new home has no registry yet: "try again later" would not help.
+                health = replace(health, message=NO_REGISTRY_MESSAGE)
             return ProjectContextProjection(
                 session_project=None,
                 projects=(),
                 memory=(),
                 entry_memory=None,
-                health=_health("project_registry_unavailable"),
+                health=health,
             )
 
 

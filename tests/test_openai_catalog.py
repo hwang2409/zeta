@@ -201,7 +201,7 @@ async def test_direct_openai_start_uses_configured_window(tmp_path, monkeypatch)
     from zeta.tui import app as tui_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(LOCAL)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
@@ -237,7 +237,7 @@ async def test_direct_openai_start_uses_configured_window(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(ROUTER)
     credentials = StaticCredentials(AccountStore(home), AccountId("openai", "work"))
     await asyncio.to_thread(credentials.save, "fixture-key")
@@ -282,7 +282,7 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
                     assert settings["model_metadata"]["context_window"] == 8192
                     assert MODEL in catalog["models"]
                 else:
-                    assert set(settings) == {"model", "approval_mode", "plan_mode", "relay_authority"}
+                    assert set(settings) == {"model", "approval_mode", "plan_mode"}
                 switched = await client.request("switch", "set_settings", {
                     "session_id": session_id, "model": MODEL, "approval_mode": "ask",
                 })

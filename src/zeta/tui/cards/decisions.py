@@ -15,9 +15,15 @@ from collections.abc import Sequence
 
 from prompt_toolkit.utils import get_cwidth
 
-from ...attention_decisions import DecisionItem
+from ...attention_decisions import (
+    DecisionItem,
+    ProjectAttentionItem,
+    closed_reply_line,
+    unverified_reply_lines,
+)
 from ...attention_records import Broken
 from .. import overlay, theme
+from ..hyperlinks import link_wrapped
 from ..overlay_text_field import OverlayTextField
 from .shared import wrap_by_cells
 
@@ -26,6 +32,7 @@ from .shared import wrap_by_cells
 CONTENT_WIDTH = 68
 # A long custom answer is cut in the row; the staged reply keeps the full text.
 _STAGED_REPLY_WIDTH = 16
+_CLOSED_FOOTER_ROWS = 5
 
 Fragment = tuple[str, str]
 FragmentLine = list[Fragment]
@@ -38,34 +45,46 @@ def _cells(text: str) -> int:
 def _truncate_text(text: str, width: int) -> str:
     if width <= 1:
         return "…"[:width]
-    result = ""
-    for character in text:
-        if _cells(result + character + "…") > width:
-            break
-        result += character
-    return result + "…"
+    if text.isascii() and text.isprintable():
+        return text[: width - 1] + "…"
+    cells = _cells("…")
+    for index, character in enumerate(text):
+        cells += max(0, get_cwidth(character))
+        if cells > width:
+            return text[:index] + "…"
+    return text + "…"
+
+
+def _dim_line(text: str) -> FragmentLine:
+    width = CONTENT_WIDTH - 2
+    return [overlay.value(text if _cells(text) <= width else _truncate_text(text, width), theme.DIM)]
 
 
 def _labelled_text(label: str, text: str, width: int, style: str) -> list[FragmentLine]:
-    lines = wrap_by_cells(text, width - len(label) - 2)
+    lines = link_wrapped(
+        text, wrap_by_cells(text, width - len(label) - 2), overlay.value("")[0]
+    )
     return [
-        [overlay.value(f"{label}: ", style), overlay.value(line)]
+        [overlay.value(f"{label}: ", style), *line]
         if index == 0
-        else [overlay.value(" " * (len(label) + 2)), overlay.value(line)]
+        else [overlay.value(" " * (len(label) + 2)), *line]
         for index, line in enumerate(lines)
     ]
 
 
 def _option_lines(index: int, text: str, width: int) -> list[FragmentLine]:
     prefix = f"{index}. "
+    lines = link_wrapped(
+        text, wrap_by_cells(text, width - len(prefix)), overlay.value("")[0]
+    )
     return [
         [
             overlay.value(
                 prefix if line_index == 0 else " " * len(prefix), theme.ACCENT
             ),
-            overlay.value(line),
+            *line,
         ]
-        for line_index, line in enumerate(wrap_by_cells(text, width - len(prefix)))
+        for line_index, line in enumerate(lines)
     ]
 
 
@@ -77,6 +96,7 @@ class DecisionsPanel:
         self._fyi = False
         self._items: tuple[DecisionItem, ...] = ()
         self._staged: dict[str, str] = {}
+        self._closed: tuple[ProjectAttentionItem, ...] = ()
         self._selected_id: str | None = None
         self._mode: str = "list"
         self.answer_field = answer_field
@@ -84,11 +104,16 @@ class DecisionsPanel:
     # -- snapshot ingestion -------------------------------------------------
 
     def set_items(
-        self, items: Sequence[DecisionItem], staged: dict[str, str] | None = None
+        self,
+        items: Sequence[DecisionItem],
+        staged: dict[str, str] | None = None,
+        *,
+        closed: Sequence[ProjectAttentionItem] = (),
     ) -> None:
-        """Show ``items``; ``staged`` maps an item id to its staged reply."""
+        """Show ``items``; ``staged`` maps an item id to its staged reply; ``closed`` feeds the footer."""
         self._snapshot = tuple(items)
         self._staged = dict(staged or {})
+        self._closed = tuple(closed)
         self._select_list()
 
     @property
@@ -113,6 +138,10 @@ class DecisionsPanel:
     @property
     def items(self) -> tuple[DecisionItem, ...]:
         return self._items
+
+    def session_ids(self) -> tuple[str, ...]:
+        """Sessions of every item in the snapshot, across both tabs."""
+        return tuple({item.session_id for item in self._snapshot})
 
     @property
     def mode(self) -> str:
@@ -174,11 +203,20 @@ class DecisionsPanel:
             text = "loading…" if loading else empty
             lines.append([overlay.value(text, theme.DIM)])
             lines.append(overlay.rule())
+            if not loading:
+                lines.extend(self._closed_footer())
             lines.append(overlay.hint("esc close"))
             return lines
+        group = None
         for item in self._items:
+            if item.other_project and item.project_id != group:
+                group = item.project_id
+                lines.append([overlay.value(f"other project · {item.project_name}", theme.DIM)])
             lines.append(self._list_row(item))
+            if not isinstance(item.record, Broken):
+                lines.extend(_dim_line(f"  {line}") for line in unverified_reply_lines(item.record))
         lines.append(overlay.rule())
+        lines.extend(self._closed_footer())
         selection = self.selected
         if selection is not None:
             lines.extend(self._detail(selection))
@@ -191,6 +229,17 @@ class DecisionsPanel:
         if self._mode == "answer":
             lines.extend(self.answer_field.lines(CONTENT_WIDTH - 2, prefix="answer ❯ "))
         return lines
+
+    def _closed_footer(self) -> list[FragmentLine]:
+        """Up to five items a reply closed recently; read-only, never selectable."""
+        if not self._closed:
+            return []
+        rows = self._closed[:_CLOSED_FOOTER_ROWS]
+        return [
+            [overlay.value("closed by reply", theme.DIM)],
+            *(_dim_line(f"  {closed_reply_line(item)}") for item in rows),
+            overlay.rule(),
+        ]
 
     def _list_row(self, item: DecisionItem) -> FragmentLine:
         selected = item.record.id == self._selected_id

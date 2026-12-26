@@ -17,7 +17,7 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
-from zeta.agent.pending_delivery import send_to_run
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -172,6 +172,7 @@ async def test_live_config_adds_profile_to_next_agent_schema_and_spawn(
 
         # test-contract: seam no public event exposes the transcript at MCP setup entry
         monkeypatch.setattr(loop, "_ensure_mcp_servers", observe_mcp_setup)
+        await _refresh(loop)
         _ = [event async for event in loop.run_turn("start", origin=MessageOrigin.USER)]
 
         assert before_mcp[0] == [
@@ -212,6 +213,7 @@ async def test_live_added_profile_remains_hidden_and_blocked_at_depth_cap(
         "focused specialist",
     )
 
+    await _refresh(loop)
     _ = [event async for event in loop.run_turn("start", origin=MessageOrigin.USER)]
 
     assert "specialist" in loop.tool_registry.agent_catalog.names()
@@ -228,42 +230,45 @@ async def test_live_added_profile_remains_hidden_and_blocked_at_depth_cap(
     await loop.close()
 
 
+def _prefix(call) -> tuple[str, str]:
+    messages, schemas = call
+    assert messages[0].role is MessageRole.SYSTEM
+    return json.dumps(messages[0].to_dict()), json.dumps(schemas)
+
+
+def _skill_refresh_notices(messages) -> list[str]:
+    return [
+        assistant_text(message) for message in messages
+        if message.role is MessageRole.SYSTEM
+        and assistant_text(message).startswith("[zeta] skill refresh:")
+    ]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("new_body", ["new worker profile body", ""], ids=["changed", "invalid"])
-async def test_running_child_refreshes_selected_profile_before_next_request(
-    tmp_path: Path, new_body: str,
-) -> None:
-    old_body = "old profile body"
+async def test_running_child_keeps_its_prefix_across_profile_edits(tmp_path: Path) -> None:
     spawn = ToolCall(
         "worker-1", "agent",
         {"prompt": "work", "description": "worker", "preset": "worker", "background": True},
-    )
-    delegate = ToolCall(
-        "delegate-1", "agent",
-        {"prompt": "delegate", "description": "delegate task", "preset": "delegate"},
     )
     backend = PerActorFakeBackend(
         [ScriptedTurn(tool_calls=[spawn]), ScriptedTurn([TextContent("started")])],
         {
             "work": [
                 ScriptedTurn(tool_calls=[ToolCall("read-1", "read", {"path": "missing"})]),
-                ScriptedTurn(tool_calls=[delegate]),
+                ScriptedTurn(tool_calls=[ToolCall("read-2", "read", {"path": "missing"})]),
                 ScriptedTurn([TextContent("worker done")]),
             ],
-            "delegate": [ScriptedTurn([TextContent("delegate done")])],
         },
         parent_prompt="start",
         parent_waits_for_children=False,
         gated_child_prompts={"work"},
     )
-    loop, home, _project = _loop(tmp_path, backend)
+    home = tmp_path / "home"
+    header = "---\nname: worker\ndescription: worker\naccepts_follow_ups: true\n---\n"
     profile = home / "agents" / "worker.md"
     profile.parent.mkdir(parents=True)
-    header = "---\nname: worker\ndescription: worker\naccepts_follow_ups: true\n---\n"
-    profile.write_text(header + old_body + "\n", encoding="utf-8")
-    peer = tmp_path / "worker-link.md"
-    os.link(profile, peer)
-    inode = profile.stat().st_ino
+    profile.write_text(header + "old profile body\n", encoding="utf-8")
+    loop, home, _project = _loop(tmp_path, backend)
 
     async def start() -> None:
         _ = [event async for event in loop.run_turn("start", origin=MessageOrigin.USER)]
@@ -271,42 +276,77 @@ async def test_running_child_refreshes_selected_profile_before_next_request(
     try:
         await await_or_fail(start(), what="worker spawn")
         await await_or_fail(backend.child_started["work"].wait(), what="first worker request")
-        peer.write_text(header + new_body + "\n", encoding="utf-8")
-        assert profile.stat().st_ino == inode
+        profile.write_text(header + "new profile body\n", encoding="utf-8")
         _write_agent(home / "agents" / "delegate.md", "delegate", "delegated specialist")
+        _write_skill(home / "skills" / "fresh.md", "fresh")
         handle, = loop.store.agent_children()
         owner = loop._background_owner
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             loop.store, handle, "also check the tests",
             owner=owner, channel=owner.conversation_channel,
-        ) is None
+        ), FollowUpQueued)
         backend.release_children.set()
         await wait_background_owner(loop)
 
         first, second, third = backend.children["work"].calls
-        old_contribution = f"\n\n{old_body}"
-        expected_contribution = f"\n\n{new_body or old_body}"
-        base_prompt = assistant_text(backend.parent.calls[0][0][0])
-        assert assistant_text(first[0][0]) == base_prompt + old_contribution
         assert any(
             message.role is MessageRole.USER and assistant_text(message) == "also check the tests"
             for message in second[0]
         ), "follow-up did not reach the next model request"
-        assert assistant_text(second[0][0]) == base_prompt + expected_contribution, (
-            "next worker request did not use the last valid profile contribution"
-        )
-        assert "delegate" in _agent_enums(second[1])[0]
-        assert backend.children["delegate"].calls, "running child rejected the new delegate profile"
-        assert second[0][0] == third[0][0]
-        notice_text = "updated worker" if new_body else "has an empty prompt body"
-        notices = [
-            assistant_text(message) for message in third[0]
-            if message.role is MessageRole.SYSTEM and notice_text in assistant_text(message)
-        ]
-        assert len(notices) == 1
-        assert any(assistant_text(message) == notices[0] for message in second[0])
+        assert "old profile body" in assistant_text(first[0][0])
+        assert _prefix(second) == _prefix(first), "a profile edit changed a running child's prefix"
+        assert _prefix(third) == _prefix(first)
+        assert "delegate" not in _agent_enums(third[1])[0]
+        assert _skill_refresh_notices(third[0]) == []
     finally:
         backend.release_children.set()
+        await loop.close()
+        loop.store.close()
+
+
+@pytest.mark.asyncio
+async def test_child_spawned_after_an_edit_uses_the_parent_snapshot(tmp_path: Path) -> None:
+    worker = ToolCall("worker-1", "agent", {"prompt": "work", "description": "worker", "preset": "worker"})
+    plain = ToolCall("plain-1", "agent", {"prompt": "plain", "description": "plain task"})
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn([TextContent("first")]),
+            ScriptedTurn(tool_calls=[worker]),
+            ScriptedTurn(tool_calls=[plain]),
+            ScriptedTurn([TextContent("done")]),
+        ],
+        {
+            "work": [ScriptedTurn([TextContent("worker done")])],
+            "plain": [ScriptedTurn([TextContent("plain done")])],
+        },
+        parent_prompt={"one", "two"},
+        parent_waits_for_children=False,
+        gated_child_prompts=set(),
+    )
+    home = tmp_path / "home"
+    profile = home / "agents" / "worker.md"
+    _write_agent(profile, "worker", "worker", "old profile body")
+    loop, home, _project = _loop(tmp_path, backend)
+
+    async def turn(text: str) -> None:
+        _ = [event async for event in loop.run_turn(text, origin=MessageOrigin.USER)]
+
+    try:
+        await await_or_fail(turn("one"), what="first parent turn")
+        _write_agent(profile, "worker", "worker", "new profile body")
+        _write_agent(home / "agents" / "delegate.md", "delegate", "delegated specialist")
+        await await_or_fail(turn("two"), what="spawning parent turn")
+
+        (worker_call,) = backend.children["work"].calls
+        worker_prompt = assistant_text(worker_call[0][0])
+        assert "old profile body" in worker_prompt and "new profile body" not in worker_prompt
+        assert "delegate" not in _agent_enums(worker_call[1])[0]
+        assert "delegate" not in _agent_enums(backend.parent.calls[1][1])[0]
+        (plain_call,) = backend.children["plain"].calls
+        assert _skill_refresh_notices(worker_call[0]) == []
+        assert _skill_refresh_notices(plain_call[0]) == [], "a child announced a pending change"
+        assert len(_skill_refresh_notices(branch_messages(loop.store))) == 1
+    finally:
         await loop.close()
         loop.store.close()
 
@@ -328,7 +368,6 @@ async def test_live_config_invalid_profile_keeps_last_good_and_commits_independe
 
     profile.write_text("not a profile", encoding="utf-8")
     _write_agent(home / "agents" / "independent.md", "independent", "valid profile")
-    await _refresh(loop)
     await _refresh(loop)
 
     assert loop.tool_registry.agent_catalog.find("specialist").prompt_suffix == (
@@ -437,8 +476,8 @@ async def test_live_config_rejects_candidate_when_prompt_changes_in_flight(
     assert watcher is not None
     original = watcher.prepare
 
-    def paused(base, *, force: bool = False):
-        candidate = original(base, force=force)
+    def paused(base):
+        candidate = original(base)
         entered.set()
         assert release.wait(timeout=10)
         return candidate
@@ -496,8 +535,8 @@ async def test_equal_mcp_schema_refresh_keeps_prepared_live_candidate(
     assert watcher is not None
     original = watcher.prepare
 
-    def paused(base, *, force: bool = False):
-        candidate = original(base, force=force)
+    def paused(base):
+        candidate = original(base)
         entered.set()
         assert release.wait(timeout=10)
         return candidate
@@ -543,7 +582,7 @@ async def test_live_config_initial_manifest_is_not_read_during_loop_construction
     loop, _home, _project = _loop(tmp_path)
 
     assert observed == [], "loop construction read the live-config filesystem"
-    await loop.refresh_live_config(force=True)
+    await loop._announce_pending_live_config()
     assert observed and all(thread != event_thread for thread in observed)
     loop.store.close()
     await loop.close()
@@ -600,9 +639,9 @@ async def test_live_config_prepares_schema_and_prompt_off_loop(
     original_prepare = watcher.prepare
     original_commit = watcher.commit
 
-    def prepare(base, *, force: bool = False):
+    def prepare(base):
         prepare_threads.append(threading.get_ident())
-        return original_prepare(base, force=force)
+        return original_prepare(base)
 
     def commit(candidate):
         commit_threads.append(threading.get_ident())
@@ -610,12 +649,16 @@ async def test_live_config_prepares_schema_and_prompt_off_loop(
 
     watcher.prepare = prepare
     watcher.commit = commit
+    await loop._announce_pending_live_config()
+
+    assert len(prepare_threads) == 1 and prepare_threads[0] != event_thread
+    assert commit_threads == [], "the pending check committed a candidate"
+    assert "specialist" not in loop.tool_registry.agent_catalog.names()
+
     await _refresh(loop)
 
-    assert prepare_threads == [prepare_threads[0]]
-    assert prepare_threads[0] != event_thread
-    if commit_threads:
-        assert commit_threads == [event_thread]
+    assert len(prepare_threads) == 2 and event_thread not in prepare_threads
+    assert commit_threads == [event_thread]
     assert "specialist" in loop.tool_registry.agent_catalog.names(), (
         "off-loop preparation omitted the agent catalog"
     )
@@ -768,3 +811,84 @@ async def test_config_changed_projection_is_byte_exact(tmp_path: Path) -> None:
     assert encoded == expected
     loop.store.close()
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp_path):
+    loop, home, _ = _loop(tmp_path)
+    profile = home / 'agents' / 'neon-review.md'
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text('---\nname: neon-review\ndescription: offline review\nharness: agy\n---\nReview.\n')
+    try:
+        await _refresh(loop)
+        registered = loop.tool_registry.definitions_by_name['agent'].schema()['parameters']
+        assert 'neon-review' in registered['properties']['preset']['enum']
+        assert 'allOf' not in registered
+        schema = next(tool for tool in loop._active_tool_schemas() if tool['name'] == 'agent')
+        assert 'allOf' not in schema['parameters']
+        assert 'neon-review' in schema['parameters']['properties']['preset']['enum']
+        models = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+        assert f"neon-review: model required, one of: {', '.join(models)}" in schema['description']
+        policy = loop.child_model_policy()
+        for model in models:
+            assert policy.admit({'agent_type': 'neon-review', 'model': model}).effective_model == model
+            assert policy.admit({'model': model}).error
+        assert policy.admit({'preset': 'neon-review'}).error
+    finally:
+        await loop.close()
+        loop.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_live_config_source_mirror(tmp_path, monkeypatch):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        loop, home, _ = _loop(tmp_path)
+        try:
+            loop.capture_recorder = env.recorder
+            _write_skill(home / 'skills' / 'added.md', 'added')
+            _write_agent(home / 'agents' / 'specialist.md', 'specialist', 'local agent')
+            await _refresh(loop)
+            await _refresh(loop)  # No publication on the unchanged scan.
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            row, = [row for row in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                    if row['operation_kind'] == 'session']
+            assert row['terminal_kind'] == 'success'
+            actual = {record['scalar']['dimension']: record['scalar']['value']
+                      for record in row['records'] if record['record_kind'] == 'version'}
+            installed = {
+                'agent_catalog': loop.agent_catalog.to_snapshot(),
+                'skill_catalog': loop.tool_registry.skill_catalog.to_snapshot(),
+                'tool_schema': loop.tool_schemas,
+            }
+            assert actual == {key: canonicalize(value).hash.removeprefix('v2:') for key, value in installed.items()}
+            watcher = loop._live_config_watcher
+            assert watcher is not None
+
+            def fail_preparation(_base):
+                raise OSError('candidate read failed')
+
+            # test-contract: preparation I/O fails before the live commit cut.
+            monkeypatch.setattr(watcher, 'prepare', fail_preparation)
+            with pytest.raises(OSError, match='candidate read failed'):
+                await _refresh(loop)
+            assert loop.tool_schemas is installed['tool_schema']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            committed, failed = [entry for entry in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                                 if entry['operation_kind'] == 'session']
+            assert committed == row
+            assert failed['terminal_kind'] == 'failed'
+            assert {record['scalar']['dimension']: (record['scalar']['value'], record['scalar']['reason'])
+                    for record in failed['records'] if record['record_kind'] == 'version'} == {
+                        key: (None, 'unavailable') for key in installed
+                    }
+        finally:
+            loop.store.close()
+            await loop.close()

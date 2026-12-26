@@ -19,6 +19,7 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, owned_app
@@ -516,7 +517,7 @@ def test_tui_command_loading_skips_host_home_without_configured_home(
             reads.append(path)
         return original_read_text(path, *args, **kwargs)
 
-    monkeypatch.delenv("ZETA_HOME", raising=False)
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "isolated-zeta"))
     monkeypatch.setenv("HOME", str(sentinel_home))
     monkeypatch.setattr(Path, "home", lambda: sentinel_home)
     monkeypatch.setattr(Path, "read_text", read_text)
@@ -944,6 +945,82 @@ async def test_custom_inline_shell_preserves_typed_authorship(tmp_path: Path) ->
     assert envelope.origin is MessageOrigin.SLASH_EXPANSION
 
 
+async def test_prompt_macro_arguments_are_data_and_never_inline_shell(
+    tmp_path: Path,
+) -> None:
+    _write_command(tmp_path / "commands", "review", "Please review: $ARGUMENTS")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    ran: list[tuple[str, ...]] = []
+
+    async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
+        ran.append(commands)
+        return tuple("OUT" for _ in commands)
+
+    typed = "/review check !`id`"
+    envelope = await registry.resolve_for_model(typed, runner)
+
+    assert ran == []
+    assert envelope is not None
+    assert envelope.text == "Please review: check !`id`"
+    assert not registry.needs_inline_shell_resolution(typed)
+
+
+@pytest.mark.parametrize(
+    ("span", "arguments", "printed"),
+    [
+        ("echo $1 f", "a;b", "a;b f"),
+        ('echo "$ARGUMENTS" f', "$(echo PWNED)", "$(echo PWNED) f"),
+        ("echo '$1' f", "$(echo${IFS}PWNED)", "$1 f"),
+        ('echo --grep="$1"', "a`echo${IFS}PWNED`", "--grep=a`echo${IFS}PWNED`"),
+        ('echo "$ARGUMENTS"', "hello world", "hello world"),
+    ],
+)
+async def test_file_span_expands_prompt_macro_arguments_as_shell_data(
+    tmp_path: Path, span: str, arguments: str, printed: str
+) -> None:
+    _write_command(tmp_path / "commands", "run", f"$1 !`{span}` end")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    ran: list[tuple[str, ...]] = []
+
+    def run_shell(command: str) -> str:
+        return subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
+        ran.append(commands)
+        return (await asyncio.to_thread(run_shell, *commands),)
+
+    envelope = await registry.resolve_for_model(f"/run {arguments}", runner)
+
+    assert envelope is not None
+    assert envelope.text == f"{arguments.split()[0]} {printed} end"
+    # The approved command shows the arguments it will receive.
+    assert len(ran) == 1 and shlex.quote(arguments) in ran[0][0]
+
+
+def test_prompt_macro_keeps_argument_lines_after_the_first(tmp_path: Path) -> None:
+    _write_command(tmp_path / "commands", "review", "Please review: $ARGUMENTS")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+
+    envelope = registry.input_for_model("/review a\nline two")
+
+    assert envelope.text == "Please review: a\nline two"
+    assert envelope.display_text == "/review a\nline two"
+
+
 async def test_tui_always_allow_remembers_only_the_current_action(
     tmp_path: Path,
 ) -> None:
@@ -1085,11 +1162,15 @@ async def test_inline_shell_approval_covers_the_complete_batch(
         owner.task(task)
         await asyncio.wait_for(approval_presented.wait(), timeout=10)
         assert len(app.pending_approvals) == 1
+        assert app.pending_approvals[0].tool_call.arguments["command"] == (
+            "printf first\nprintf second"
+        )
+        assert not backend.calls
         assert "printf first" in output.getvalue()
         assert "printf second" in output.getvalue()
         assert policy.approve(app.pending_approvals[0].key)
-        await task
-        await app._active_task
+        await asyncio.wait_for(task, 10)
+        await asyncio.wait_for(app._active_task, 10)
 
         user_message = next(
             message
@@ -1225,7 +1306,7 @@ async def test_unmapped_durable_approval_is_finalized(
     _write_command(home / "commands", "inspect", "value !`printf ready`")
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
     old_call = ToolCall("old-request", "danger", {})
-    store.append_approval_request(old_call.id, old_call)
+    seed_approval_request(store, old_call.id, old_call)
     policy = ApprovalPolicy(store=store, default=ApprovalDecision.ASK)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
 
@@ -1605,14 +1686,52 @@ async def test_scoped_inline_abort_keeps_other_submission_alive(
     async with owned_app(app) as owner:
         app._input_loop_active = True
 
-        approvals_presented = _approval_presentation_event(
+        first_presented = _approval_presentation_event(
+            monkeypatch, app, app.console.file, "printf first"
+        )
+        second_presented = _approval_presentation_event(
             monkeypatch, app, app.console.file, "printf second"
         )
-        first_task = asyncio.create_task(app._handle_prompt_value("/first"))
-        owner.task(first_task)
-        second_task = asyncio.create_task(app._handle_prompt_value("/second"))
-        owner.task(second_task)
-        await asyncio.wait_for(approvals_presented.wait(), timeout=10)
+        first_resolution_started = asyncio.Event()
+        release_first_resolution = asyncio.Event()
+        resolve_inline_shell = app._submissions._resolve_inline_shell
+
+        async def gated_resolve_inline_shell(
+            submission: Any,
+            commands: tuple[str, ...],
+            signal: Any,
+        ) -> Any:
+            if commands == ("printf first",):
+                first_resolution_started.set()
+                await await_or_fail(
+                    release_first_resolution.wait(),
+                    what="first inline-shell gate release",
+                )
+            return await resolve_inline_shell(submission, commands, signal)
+
+        # test-contract: seam force concurrent approval publication order before assertion.
+        monkeypatch.setattr(
+            app._submissions, "_resolve_inline_shell", gated_resolve_inline_shell
+        )
+        try:
+            first_task = asyncio.create_task(app._handle_prompt_value("/first"))
+            owner.task(first_task)
+            await await_or_fail(
+                first_resolution_started.wait(),
+                what="first inline-shell resolution start",
+            )
+            second_task = asyncio.create_task(app._handle_prompt_value("/second"))
+            owner.task(second_task)
+            await await_or_fail(
+                second_presented.wait(),
+                what="second approval presentation",
+            )
+        finally:
+            release_first_resolution.set()
+        await await_or_fail(
+            first_presented.wait(),
+            what="first approval presentation",
+        )
         assert len(app.pending_approvals) == 2
 
         first_id, second_id = app._inline_abort_signals
@@ -1631,11 +1750,18 @@ async def test_scoped_inline_abort_keeps_other_submission_alive(
         await app._handle_prompt_value(
             f"/approve {app.pending_approvals[0].key}"
         )
-        await asyncio.gather(first_task, second_task)
-        await asyncio.gather(
-            *app._preprocessing_tasks.values(), return_exceptions=True
+        await await_or_fail(
+            asyncio.gather(first_task, second_task),
+            what="concurrent command submissions",
         )
-        await app._active_task
+        await await_or_fail(
+            asyncio.gather(
+                *app._preprocessing_tasks.values(), return_exceptions=True
+            ),
+            what="command preprocessing drain",
+        )
+        assert app._active_task is not None
+        await await_or_fail(app._active_task, what="surviving command turn")
 
         user_message = next(
             message
@@ -1710,6 +1836,31 @@ async def test_inline_shell_denial_prevents_later_commands(tmp_path: Path) -> No
         assert lifecycle_calls
 
 
+async def test_inline_shell_policy_denies_batch_before_execution(tmp_path: Path) -> None:
+    first_marker = tmp_path / "first-ran"
+    later_marker = tmp_path / "later-ran"
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        policy = ApprovalPolicy(
+            store=store, default=ApprovalDecision.ALLOW,
+            always_allow={"bash(touch first-ran)"}, always_deny={"bash(touch later-ran)"},
+        )
+        registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
+        try:
+            outputs = await await_or_fail(
+                run_inline_shell_batch(
+                    registry, ("touch first-ran", "touch later-ran"),
+                    lifecycle_sink=lambda _kind, _call: None,
+                ),
+                what="inline shell batch policy denial",
+            )
+        finally:
+            await registry.close()
+
+    assert not later_marker.exists(), "the explicitly denied later span executed"
+    assert not first_marker.exists(), "the first span ran before the whole batch was authorized"
+    assert outputs == ("[inline shell failed: denied]",) * 2
+
+
 async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) -> None:
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
@@ -1719,6 +1870,26 @@ async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) ->
     )
 
     assert not (tmp_path / "None").exists()
+
+
+async def test_inline_shell_preserves_cwd_and_runs_each_span_hook(tmp_path: Path) -> None:
+    target = tmp_path / "child"
+    target.mkdir()
+    hooked: list[object] = []
+
+    def hook(_tool: str, arguments: dict[str, object]) -> None:
+        hooked.append(arguments["command"])
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), pre_execute_hook=hook)
+    try:
+        outputs = await run_inline_shell_batch(
+            registry, ("cd child", "pwd"), lifecycle_sink=lambda _kind, _call: None,
+        )
+    finally:
+        await registry.close()
+
+    assert outputs == ("", f"{target.resolve()}\n")
+    assert hooked == ["cd child", "pwd"]
 
 
 async def test_inline_shell_caps_spans_output_and_batch_time(tmp_path: Path) -> None:
@@ -2026,6 +2197,7 @@ def test_exec_macro_approval_card_keeps_script_and_every_argv_value() -> None:
             "bash",
             {"command": "sh -c 'printf ...'"},
             trusted_display=trusted,
+            execution_display=(None, None),
         )
     )
 
@@ -2047,7 +2219,7 @@ def test_render_approval_card_ignores_provider_supplied_display_fields() -> None
 
     output = StringIO()
     Console(file=output, force_terminal=False, width=120).print(
-        render_approval_card("bash", arguments)
+        render_approval_card("bash", arguments, execution_display=(None, None))
     )
 
     card = output.getvalue()

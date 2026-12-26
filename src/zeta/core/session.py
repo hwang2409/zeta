@@ -9,18 +9,25 @@ import json
 import logging
 import os
 import pwd
+import sys
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Mapping
+from typing import IO, Mapping
 
+from ..locking import execution_lock
+from ..relay.address import canonical_relay_assignment_senders
 from ..skills import SkillCatalog
-from ..storage_format import advance, mapping_mutations, open_writer, release_later
+from ..session_incarnation import create_incarnation
+from ..storage_format import (
+    StorageFeature, StorageFormatError, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    storage_upgrade,
+)
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
@@ -40,6 +47,19 @@ from .session_execution import (
     session_owner_status,
 )
 from .store.prompt_composition import PromptCompositionMixin
+from .session_publication import (
+    OwnedPublicationAttempt,
+    SessionPublicationInProgressError,
+    owned_publication_attempt,
+    try_owned_publication_attempt,
+)
+from .session_operation import (
+    OPERATION_FILE, OperationIdentity, SessionGeneration,
+    SessionGenerationChangedError, SessionOperationCollisionError, prove_directory, read_operation,
+)
+from .session_operation.transaction import (
+    OpenedOperationSession, PreparedInitialSession, check_epoch, create_or_recover, finalize, pin_directory, prove,
+)
 from .session_files import (
     SessionError,
     SessionIdAmbiguousError,
@@ -47,13 +67,14 @@ from .session_files import (
     SessionNotFoundError,
     SessionReferenceAuthority,
     reference_publication,
-    retained_reference_publication,
+    require_off_loop_lock,
     open_session_file,
     mutate_session_metadata,
     read_session_file,
     session_directory,
     session_root,
     session_metadata_lock,
+    atomic_publish_file,
     child_directory,
     copy_session_metadata,
     write_session_file,
@@ -64,6 +85,7 @@ from ..runtime.project_registry_state import (
     available_project_registry,
 )
 from .store.session_preferences import SessionPreferenceMixin
+from .thread_call import run_must_complete_thread_call
 from ..transcript_search.index import delete_indexed_session
 from ..session_display import (
     SESSION_NAME_MAX_LENGTH,
@@ -72,7 +94,10 @@ from ..session_display import (
     preview_text as _preview_text,
 )
 from .store.preview import first_user_message
-from .session_metadata import META_VERSION, OpenedSession, SessionMetadata
+from .session_metadata import (
+    META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, prepare_metadata_publication,
+    warn_legacy_relay_authority,
+)
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,
@@ -101,7 +126,12 @@ class SessionPreview:
 def env_home() -> Path:
     """Return zeta's home, honoring the test and local override."""
 
-    return Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
+    value = os.environ.get("ZETA_HOME")
+    if "pytest" in sys.modules and (not value or not os.environ.get("ZETA_TEST_LIVE_HOME")):
+        raise RuntimeError("pytest must set an isolated ZETA_HOME before resolving zeta home")
+    if value is not None:
+        return Path(value).expanduser().absolute()
+    return Path.home() / ".zeta"
 
 
 def login_home() -> Path:
@@ -157,10 +187,7 @@ def read_session_metadata(
                 raise SessionError(f"session {session_id} could not be accessed") from exc
     path = sessions_dir / session_id / "meta.json"
     try:
-        with os.fdopen(
-            open_session_file(directory_fd, "meta.json", os.O_RDONLY), "rb"
-        ) as handle:
-            value = load_session_json(handle.read())
+        value = load_session_json(read_session_file(directory_fd, "meta.json"))
     except FileNotFoundError as exc:
         raise SessionError(f"session {session_id} has no meta.json") from exc
     except (ConversationIntegrityError, OSError) as exc:
@@ -169,10 +196,21 @@ def read_session_metadata(
         raise SessionError(f"session metadata is not an object: {path}")
     metadata = SessionMetadata.from_dict(value, path=path)
     if metadata.session_id != session_id:
-        raise SessionError(
+        raise SessionOperationCollisionError(
             f"session metadata id mismatch for {session_id}: {metadata.session_id}"
         )
     return metadata
+
+
+def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout: float | None = None) -> SessionMetadata:
+    """Read session metadata while holding its per-session metadata lock."""
+    validate_session_id(session_id)
+    with session_metadata_lock(
+        sessions_dir, session_id, blocking=True, timeout=timeout,
+        authority=None, after_shape=None, loop_error=SessionLoopThreadLockError,
+    ) as directory_fd:
+        assert directory_fd is not None
+        return read_session_metadata(sessions_dir, session_id, directory_fd=directory_fd)
 
 
 def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
@@ -184,6 +222,8 @@ def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]
         except FileNotFoundError:
             return []
         for name in os.listdir(root_fd):
+            if name.startswith("."):
+                continue  # private staging and coordination are not session entries
             with ExitStack() as child:
                 try:
                     fd = child.enter_context(child_directory(root_fd, name))
@@ -230,6 +270,17 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
     def observed_storage_epoch(self) -> int:
         return self._storage_lease.observed_epoch
 
+    async def create_or_recover_operation(
+        self, operation_id: str, params: Mapping[str, object], *,
+        prepare: Callable[[], PreparedInitialSession], resident: OpenedSession | None = None,
+    ) -> OpenedOperationSession:
+        """Return a pinned complete generation. Prepare runs off-loop only after absence.
+
+        The caller closes the result after use; a reused resident store is borrowed.
+        """
+        return await create_or_recover(self, OperationIdentity.from_wire(operation_id, params),
+                                       prepare, resident)
+
     def create(
         self,
         *,
@@ -258,12 +309,12 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         tool_allow_layers: tuple[tuple[str, ...], ...] = (),
         auto_project: bool = True,
         _session_id: str | None = None,
-        _reference_authority: SessionReferenceAuthority | None = None,
-        _reference_stack: ExitStack | None = None,
-        _reference_authorities: list[SessionReferenceAuthority] | None = None,
+        _publication_attempt: OwnedPublicationAttempt | None = None,
+        _pending_operation: bytes | None = None,
         _before_reference_publication: Callable[[OpenedSession], None] | None = None,
     ) -> OpenedSession:
-        resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
+        resolved_cwd = (str(cwd) if _pending_operation is not None
+                        else str(Path(cwd or Path.cwd()).expanduser().resolve()))
         if project_role is not None and project_role not in _PROJECT_ROLES:
             raise SessionError("invalid project role")
         if project_id is None and auto_project and self.project_registry is not None:
@@ -284,8 +335,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 project_id = None
         with session_root(self.sessions_dir, create=True):
             pass
-        for _ in range(8):
-            session_id = _session_id or uuid.uuid4().hex
+        collisions = 0
+        referenced_ids = (parent_session_id,) if parent_session_id else ()
+        while collisions < 8:
+            session_id = uuid.uuid4().hex if _session_id is None else _session_id
             metadata = SessionMetadata.new(
                 session_id=session_id,
                 provider=provider,
@@ -323,68 +376,94 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     _storage_lease=staged._storage_lease,
                 ).close()
                 staged._write(metadata)
-                # mkdir atomically claims the ID without replacing any existing
-                # path, including a non-cooperating creator's empty directory.
-                with session_root(self.sessions_dir) as root_fd:
-                    try:
-                        os.mkdir(session_id, mode=0o700, dir_fd=root_fd)
-                    except FileExistsError:
+                if feature_enabled(self.observed_storage_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staged.sessions_dir / session_id)
+                if _pending_operation is not None:
+                    with session_directory(staged.sessions_dir, session_id) as (_, fd):
+                        atomic_publish_file(fd, OPERATION_FILE, _pending_operation)
+                if _publication_attempt is None:
+                    attempt = try_owned_publication_attempt(
+                        self.home, self._storage_lease, session_id,
+                        referenced_ids=referenced_ids,
+                    )
+                    if attempt is None:
+                        if _session_id is not None:
+                            raise SessionPublicationInProgressError("session is changing; retry")
                         continue
-                    with child_directory(root_fd, session_id) as destination_fd:
-                        execution_lease = SessionExecutionLease.acquire(
-                            destination_fd,
-                            session_id=session_id,
-                            owner=OwnerHint(self._owner_surface),
-                            home=self.home,
-                        )
-                    referenced_ids = (parent_session_id,) if parent_session_id else ()
-                    if _reference_authority is not None:
-                        execution_authority, publication = (
-                            nullcontext(),
-                            nullcontext(_reference_authority),
-                        )
-                    else:
-                        execution_authority, publication = retained_reference_publication(
-                            self.home,
-                            self._storage_lease,
-                            _reference_stack,
-                            _reference_authorities,
-                            installed_ids=(session_id,),
-                            referenced_ids=referenced_ids,
-                        )
+                    publication = attempt
+                else:
+                    publication = nullcontext(_publication_attempt)
+                with publication as attempt:
+                    opened = self._publish_staged_candidate(
+                        staged, metadata, attempt, _before_reference_publication,
+                        operation=_pending_operation is not None,
+                    )
+                if opened is not None:
+                    return opened
+                if _session_id is not None:
+                    raise SessionError("session id already exists")
+                collisions += 1
+        raise SessionError("could not allocate a unique session id")
+
+    def _publish_staged_candidate(
+        self, staged: SessionManager, metadata: SessionMetadata,
+        attempt: OwnedPublicationAttempt,
+        before_reference_publication: Callable[[OpenedSession], None] | None, *, operation: bool,
+    ) -> OpenedSession | None:
+        session_id = metadata.session_id
+        parent_id = metadata.parent_session_id
+        with execution_lock(), session_root(self.sessions_dir) as root_fd:
+            authority = attempt.reference(self.home, session_id)
+            authority.validate((parent_id,) if parent_id else ())
+            authority.mark_installed((session_id,))
+            # Never replace another creator's entry, even a non-cooperating one.
+            try:
+                os.mkdir(session_id, mode=0o700, dir_fd=root_fd)
+            except FileExistsError:
+                return None
+            with child_directory(root_fd, session_id) as destination_fd:
+                claimed = os.fstat(destination_fd)
+                try:
+                    execution_lease = SessionExecutionLease.acquire(
+                        destination_fd, session_id=session_id,
+                        owner=OwnerHint(self._owner_surface), home=self.home,
+                    )
                     try:
-                        with execution_authority, publication as authority:
-                            assert authority is not None
-                            return self._publish_created_session(
-                                root_fd=root_fd, staged=staged, metadata=metadata,
-                                session_id=session_id,
-                                parent_session_id=parent_session_id,
-                                project_id=project_id, project_role=project_role,
-                                execution_lease=execution_lease, authority=authority,
-                                before_reference_publication=_before_reference_publication,
-                            )
+                        return self._publish_created_session(
+                            root_fd=root_fd, destination_fd=destination_fd,
+                            staged=staged, metadata=metadata,
+                            session_id=session_id, parent_session_id=parent_id,
+                            project_id=metadata.project_id, project_role=metadata.project_role,
+                            execution_lease=execution_lease, authority=authority,
+                            before_reference_publication=before_reference_publication, operation=operation,
+                        )
                     finally:
                         execution_lease.close()
-        raise SessionError("could not allocate a unique session id")
+                except BaseException:
+                    # Metadata is the last move. Keep a discoverable operation for repair.
+                    if not operation or "meta.json" not in os.listdir(destination_fd):
+                        self._discard_claimed_session(session_id, attempt, claimed)
+                    raise
 
     def _publish_created_session(
         self,
         *,
-        root_fd: int, staged: SessionManager, metadata: SessionMetadata,
+        root_fd: int, destination_fd: int, staged: SessionManager, metadata: SessionMetadata,
         session_id: str, parent_session_id: str | None,
         project_id: str | None, project_role: str | None,
         execution_lease: SessionExecutionLease,
         authority: SessionReferenceAuthority,
         before_reference_publication: Callable[[OpenedSession], None] | None,
+        operation: bool,
     ) -> OpenedSession:
         authority.validate((session_id, *((parent_session_id,) if parent_session_id else ())))
-        with child_directory(root_fd, session_id) as destination_fd, session_directory(
-            staged.sessions_dir, session_id
-        ) as (_, source_fd):
+        with session_directory(staged.sessions_dir, session_id) as (_, source_fd):
             for filename in sorted(
                 (name for name in os.listdir(source_fd) if name != RUNTIME_LEASE_NAME),
                 key=lambda item: item == "meta.json",
             ):
+                if operation and filename == "meta.json":
+                    os.fsync(destination_fd)  # The pending binding precedes discovery.
                 os.replace(
                     filename,
                     filename,
@@ -393,6 +472,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 )
             os.fsync(destination_fd)
             os.fsync(root_fd)
+        generation = read_operation(session_id, destination_fd)[0] if operation else None
         store = ConversationStore(
             self.sessions_dir,
             session_id=session_id,
@@ -400,10 +480,13 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             _storage_lease=self._storage_lease,
             _execution_lease=execution_lease,
             _owner_surface=self._owner_surface,
+            _expected_directory=os.fstat(destination_fd),
             _initialization_execution_ranked=False,
         )
         metadata._execution_lease = store.execution_lease
         try:
+            if generation is not None:
+                prove(self, session_id, store.directory_fd, generation)
             if before_reference_publication is not None:
                 before_reference_publication(OpenedSession(metadata, store))
             store._rank_execution = True
@@ -421,8 +504,17 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return OpenedSession(metadata, store)
         except BaseException:
             store.close()
-            self.delete(session_id)
             raise
+
+    def _discard_claimed_session(
+        self, session_id: str, attempt: OwnedPublicationAttempt, claimed: os.stat_result,
+    ) -> None:
+        try:
+            warning = self._delete_generation(session_id, attempt, expected=claimed)
+        except SessionError as exc:
+            warning = str(exc)
+        if warning is not None:
+            logger.warning("could not fully remove failed session %s: %s", session_id, warning)
 
     def associate_project(self, metadata: SessionMetadata, project_id: str) -> SessionMetadata:
         return associate_project_link(self, metadata, project_id)
@@ -468,44 +560,49 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 )
             return OpenedSession(metadata, store)
 
-        existing_metadata = self.read_metadata(session_id)
-        with session_root(self.sessions_dir) as root_fd, child_directory(
-            root_fd, session_id
-        ) as directory_fd:
-            execution_lease = SessionExecutionLease.acquire(
-                directory_fd,
-                session_id=session_id,
-                owner=OwnerHint(self._owner_surface),
-                home=self.home,
-            )
+        with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
+            return self._open_with_authority(session_id, attempt.reference(self.home, session_id))
+
+    def _open_with_authority(self, session_id, authority):
+        with pin_directory(self, session_id) as fd:
+            if fd is None:
+                raise SessionNotFoundError(f"session {session_id} was not found")
+            generation, _ = read_operation(session_id, fd)
+            opened, _ = self._open_published(session_id, fd, authority, generation)
+            return opened
+
+    def _open_published(
+        self, session_id: str, fd: int, authority: SessionReferenceAuthority,
+        generation: SessionGeneration,
+    ) -> tuple[OpenedSession, SessionGeneration]:
+        artifact = prove(self, session_id, fd, generation)
+        if artifact is not None:
+            check_epoch(self)
+            if artifact.identity.session_id != session_id:
+                raise SessionOperationCollisionError("session operation does not own this ID")
+            if artifact.state == "pending":
+                replace(artifact, state="complete").encode()
+        existing_metadata = self._read(session_id, directory_fd=fd)
+        execution_lease = SessionExecutionLease.acquire(
+            fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
+        )
         opened_metadata: SessionMetadata | None = None
-        reference_authority: SessionReferenceAuthority | None = None
-        @contextmanager
-        def initialize_authority():
-            nonlocal reference_authority
-            with reference_publication(
-                self.home,
-                self._storage_lease,
-                referenced_ids=(session_id,),
-            ) as authority:
-                reference_authority = authority
-                yield authority
 
         def initialize(store: ConversationStore) -> None:
             nonlocal opened_metadata
-            assert reference_authority is not None
+            prove(self, session_id, store.directory_fd, generation)
             metadata = existing_metadata
             if store.cwd != metadata.cwd:
                 raise SessionError(
                     f"session {session_id} cwd does not match its metadata"
                 )
             metadata._execution_lease = store.execution_lease
-            if metadata.project_id is not None and self.project_registry is not None:
-                self._reconcile_project_link(
-                    session_id, _reference_authority=reference_authority
-                )
+            self._reconcile_project_link(
+                session_id, _reference_authority=authority
+            )
+            if metadata.project_id is not None:
                 self._reconcile_child_links(
-                    session_id, _reference_authority=reference_authority
+                    session_id, _reference_authority=authority
                 )
             opened_metadata = metadata
 
@@ -517,7 +614,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 _storage_lease=self._storage_lease,
                 _execution_lease=execution_lease,
                 _owner_surface=self._owner_surface,
-                _initialization_authority=initialize_authority(),
+                _expected_directory=os.fstat(fd),
                 _on_initialized=initialize,
             )
         except (SessionError, SessionOwnedError, TranscriptLoadError):
@@ -527,8 +624,25 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         finally:
             execution_lease.close()
         assert opened_metadata is not None
-        self._complete_root_recovery(opened_metadata, store)
-        return OpenedSession(opened_metadata, store)
+        try:
+            opened = OpenedSession(opened_metadata, store)
+            if generation.artifact is not None:
+                opened, generation = finalize(self, opened, generation)
+            if (
+                opened.metadata._legacy_relay_authority is not None
+                and feature_enabled(self.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+            ):
+                migrated = self._mutate(
+                    session_id, lambda current: current,
+                    execution_lease=store.execution_lease,
+                )
+                self._copy_metadata(opened.metadata, migrated)
+            self._complete_root_recovery(opened.metadata, store)
+            prove(self, session_id, store.directory_fd, generation)
+            return opened, generation
+        except BaseException:
+            store.close()
+            raise
 
     def repair_transcript(
         self,
@@ -568,7 +682,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     result,
                     resident_memory_commit=resident_memory_commit,
                 )
-            return result
+            from .transcript_recovery.runtime import child_repair_notice
+
+            return replace(result, child_notice=child_repair_notice(store, result))
         finally:
             store.close()
 
@@ -658,70 +774,29 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self,
         session_id: str,
         *,
-        _reference_authority: SessionReferenceAuthority | None = None,
+        _reference_authority: SessionReferenceAuthority,
     ) -> None:
-        publication = (
-            nullcontext(_reference_authority)
-            if _reference_authority is not None
-            else reference_publication(
-                self.home,
-                self._storage_lease,
-                referenced_ids=(session_id,),
-            )
-        )
-        with publication as authority:
-            assert authority is not None
-            self._reconcile_project_link_gated(session_id, authority)
-
-    def _reconcile_project_link_gated(
-        self, session_id: str, authority: SessionReferenceAuthority
-    ) -> None:
+        """Replay an existing root-link intent under write authority."""
         registry = self.project_registry
         if registry is None:
             return
         try:
             while True:
-                with (
-                    session_directory(self.sessions_dir, session_id) as (
-                        _,
-                        directory_fd,
-                    ),
-                    project_links_lock(directory_fd),
+                # Intent writes are atomic. Recheck under the link lock once
+                # the project locks are held, before publishing either row.
+                with session_directory(self.sessions_dir, session_id) as (
+                    _, directory_fd
                 ):
                     try:
-                        value = json.loads(
-                            read_session_file(
-                                directory_fd, "project_link_pending.json"
-                            )
+                        pending = json.loads(
+                            read_session_file(directory_fd, "project_link_pending.json")
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        value = None
-                    if valid_pending_link(value):
-                        pending = value
-                    else:
-                        metadata = self._read(session_id, directory_fd=directory_fd)
-                        if metadata.project_id is None:
-                            return
-                        pending = {
-                            "project_id": metadata.project_id,
-                            "previous_project_id": None,
-                            "role": metadata.project_role or "session",
-                            "parent_session_id": metadata.parent_session_id,
-                            "transcript_path": str(self.sessions_dir / session_id),
-                        }
-                        write_session_file(
-                            directory_fd,
-                            "project_link_pending.json",
-                            json.dumps(pending, sort_keys=True).encode("utf-8"),
-                        )
+                    except FileNotFoundError:
+                        return
+                if not valid_pending_link(pending):
+                    return
 
-                authority.validate(
+                _reference_authority.validate(
                     tuple(
                         value
                         for value in (session_id, pending.get("parent_session_id"))
@@ -747,15 +822,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                                 directory_fd, "project_link_pending.json"
                             )
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        continue
-                    if current != pending or not valid_pending_link(current):
+                    except FileNotFoundError:
+                        return
+                    if current != pending:
                         continue
                     fd_by_project = {
                         value: project_fd
@@ -793,6 +862,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             ProjectRegistryError,
             OSError,
             SessionError,
+            RecursionError,
             TypeError,
             ValueError,
         ) as exc:
@@ -818,10 +888,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
 
     def list_sessions(self) -> list[SessionMetadata]:
-        sessions = self.list_sessions_read_only()
-        for metadata in sessions:
-            self._reconcile_project_link(metadata.session_id)
-        return sessions
+        return self.list_sessions_read_only()
 
     def list_sessions_read_only(self) -> list[SessionMetadata]:
         return list_session_metadata_read_only(self.sessions_dir)
@@ -834,7 +901,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         if limit <= 0:
             return []
         if sessions is None:
-            sessions = self.list_sessions()
+            sessions = self.list_sessions_read_only()
         previews: list[SessionPreview] = []
         for metadata in sessions[:limit]:
             try:
@@ -867,7 +934,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     def find_most_recent(self, *, cwd: str | Path | None = None) -> SessionMetadata:
         resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-        matches = [item for item in self.list_sessions() if item.cwd == resolved_cwd]
+        matches = [
+            item for item in self.list_sessions_read_only() if item.cwd == resolved_cwd
+        ]
         if not matches:
             raise SessionError(f"no prior zeta session found in {resolved_cwd}")
         return matches[0]
@@ -888,13 +957,24 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
 
-    def set_relay_authority(self, metadata: SessionMetadata, authority: str) -> None:
-        def update(item: SessionMetadata) -> SessionMetadata:
-            item.relay_authority = authority
-            return item
+    def set_relay_assignment_senders(self, metadata: SessionMetadata, senders: Sequence[str]) -> str | None:
+        epoch = self._storage_lease.observed_epoch
+        if not feature_enabled(epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS):
+            upgrade = storage_upgrade(epoch)
+            raise StorageFormatError(upgrade.notice() if upgrade is not None else "relay_assignment_senders requires epoch 21")
+        canonical = canonical_relay_assignment_senders(senders)
+        warning: str | None = None
 
-        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
-        self._copy_metadata(metadata, current)
+        def update(item: SessionMetadata) -> SessionMetadata:
+            nonlocal warning
+            if not item.project_id or item.parent_session_id is not None:
+                raise SessionError("relay authority requires a top-level project session")
+            if item._legacy_relay_authority == "trusted_assignment":
+                warning = legacy_relay_authority_warning(item.session_id)
+            item.relay_assignment_senders, item._relay_assignment_senders_stored = canonical, True
+            return item
+        self._copy_metadata(metadata, self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease))
+        return warning
 
     def refresh_recency(
         self,
@@ -1035,16 +1115,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         )
         self._copy_metadata(metadata, current)
 
-    def rename(
-        self,
-        session_id: str,
-        name: str,
-        execution_lease: SessionExecutionLease | None = None,
-    ) -> SessionMetadata:
+    def rename(self, session_id: str, name: str) -> SessionMetadata:
         """Set a display name; whitespace clears it to the derived preview."""
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
-        metadata._execution_lease = execution_lease
         self.record_name(
             metadata, name=normalize_session_name(name) if name.strip() else ""
         )
@@ -1064,7 +1138,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 candidates = [
                     entry.name
                     for entry in entries
-                    if entry.is_dir(follow_symlinks=False) or entry.is_symlink()
+                    if not entry.name.startswith(".")
+                    and (entry.is_dir(follow_symlinks=False) or entry.is_symlink())
                 ]
             if session_id in candidates:
                 return session_id
@@ -1100,24 +1175,57 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
         return matches[0]
 
-    def delete(self, session_id: str) -> None:
-        """Remove a session directory and its contents."""
+    def delete(self, session_id: str) -> str | None:
+        """Remove a session directory; return a link or index repair warning.
 
+        Removing the directory is the commit point: a later project-link or
+        index cleanup failure is returned, not raised, so callers never retry
+        a done delete.
+        """
+
+        require_off_loop_lock("session publication")
+        full_id = session_id
+        try:
+            with ExitStack() as pin:
+                with reference_publication(self.home, self._storage_lease):
+                    full_id = self.resolve_id(session_id)
+                    with session_root(self.sessions_dir) as root_fd:
+                        fd = pin.enter_context(child_directory(root_fd, full_id))
+                    identity = os.fstat(fd)
+                    artifact = _delete_artifact_token(full_id, fd)
+                # Keep the inode pin (not a directory flock) across admission.
+                with owned_publication_attempt(self.home, self._storage_lease, full_id) as attempt:
+                    return self._delete_generation(full_id, attempt, expected=identity, artifact=artifact)
+        except SessionInUseError:
+            raise
+        except (OSError, SessionError) as exc:
+            raise SessionError(f"session {full_id} could not be deleted: {exc}") from exc
+
+    async def delete_async(self, session_id: str) -> str | None:
+        """Run one complete deletion attempt off the event loop."""
+        return await run_must_complete_thread_call(lambda: self.delete(session_id))
+
+    def _delete_generation(
+        self, full_id: str, attempt: OwnedPublicationAttempt, *,
+        expected: os.stat_result | None = None, artifact: tuple | None = None,
+    ) -> str | None:
         import shutil
 
-        full_id = session_id
+        attempt.reference(self.home, full_id)
         project_id: str | None = None
         try:
-            full_id = self.resolve_id(session_id)
-            try:
-                project_id = self._read(full_id).project_id
-            except SessionError:
-                # Keep deletion available for corrupt sessions; cleanup is best effort.
-                pass
             with session_directory(self.sessions_dir, full_id, exclusive=True) as (
                 root_fd,
                 session_fd,
             ):
+                if expected is not None and (not os.path.samestat(expected, os.fstat(session_fd))
+                        or (artifact is not None and artifact != _delete_artifact_token(full_id, session_fd))):
+                    raise SessionGenerationChangedError("session generation changed; retry")
+                try:
+                    project_id = self._read(full_id, directory_fd=session_fd).project_id
+                except SessionError:
+                    # Keep deletion available for corrupt sessions.
+                    pass
                 lock_fd = open_session_file(session_fd, ".lock", os.O_RDWR | os.O_CREAT)
                 try:
                     try:
@@ -1126,26 +1234,73 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                         raise SessionInUseError(
                             "session is currently open or in use"
                         ) from exc
+                    prove_directory(self.sessions_dir, full_id, session_fd)
                     # fd-based rmtree unlinks nested symlinks without following them.
                     shutil.rmtree(full_id, dir_fd=root_fd)
+                    os.fsync(root_fd)
                 finally:
                     os.close(lock_fd)
-            if project_id is not None and self.project_registry is not None:
-                delete_indexed_session(self.project_registry.root, project_id, full_id)
         except SessionInUseError:
             raise
         except (OSError, SessionError) as exc:
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
+        if project_id is None or self.project_registry is None:
+            return None
+        warnings = []
+        try:
+            self.project_registry.remove_session_links(
+                (project_id,), (full_id,), charge=lambda: None
+            )
+        except (OSError, ProjectRegistryError) as exc:
+            warnings.append(
+                f"project {project_id} still links deleted session {full_id} "
+                f"({exc}); transcript search skips it"
+            )
+        index_repair = delete_indexed_session(
+            self.project_registry.root, project_id, full_id
+        )
+        if index_repair is not None:
+            warnings.append(index_repair)
+        return "; ".join(warnings) or None
 
-    def export(self, session_id: str) -> str:
-        """Return the session as portable JSONL (metadata header + entries)."""
+    @contextmanager
+    def _publication_export(self, session_id: str):
+        """Pin exactly one exportable generation through the caller's staging copy."""
+        with (
+            owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt,
+            pin_directory(self, session_id) as fd,
+        ):
+            if fd is None:
+                raise SessionNotFoundError(f"session {session_id} was not found")
+            generation, artifact = read_operation(session_id, fd)
+            if artifact is not None:
+                check_epoch(self)
+                if artifact.identity.session_id != session_id:
+                    raise SessionOperationCollisionError("session operation does not own this ID")
+                if artifact.state == "pending":
+                    opened, generation = self._open_published(
+                        session_id, fd, attempt.reference(self.home, session_id), generation,
+                    )
+                    opened.store.close()
+                else:
+                    os.fsync(fd)
+            with session_directory(self.sessions_dir, session_id) as (_, directory_fd):
+                prove(self, session_id, directory_fd, generation)
+                yield self.sessions_dir / session_id
+                prove(self, session_id, directory_fd, generation)
+
+    def export(self, session_id: str, sink: IO[str]) -> None:
+        """Write the session to ``sink`` as portable JSONL (metadata header + entries).
+
+        Rows stream one at a time; a malformed row raises after earlier rows were written.
+        """
 
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
         header = {"type": "session_export", "metadata": metadata.to_dict()}
-        lines = [json.dumps(header, separators=(",", ":"), sort_keys=True)]
+        sink.write(json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n")
         try:
             with (
                 session_directory(self.sessions_dir, full_id) as (_, directory_fd),
@@ -1157,7 +1312,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 for line in handle:
                     if line.strip():
                         row = load_session_json(line)
-                        lines.append(json.dumps(row, separators=(",", ":")))
+                        sink.write(json.dumps(row, separators=(",", ":")) + "\n")
         except (ConversationIntegrityError, OSError) as exc:
             try:
                 ConversationStore(
@@ -1178,7 +1333,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             except (ConversationIntegrityError, OSError):
                 pass
             raise SessionError(f"session {full_id} could not be exported") from exc
-        return "\n".join(lines) + "\n"
 
     @staticmethod
     def _touch(metadata: SessionMetadata) -> SessionMetadata:
@@ -1256,31 +1410,30 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
     def _write_unlocked(self, metadata: SessionMetadata, *, directory_fd: int) -> None:
         self._publish_metadata(directory_fd, metadata)
 
-    def _publish_metadata(
-        self, directory_fd: int, metadata: SessionMetadata, *, sync: bool = True
-    ) -> None:
-        value = metadata.to_storage_dict()
-        # Refuse a shape the reader would reject, so no writer leaves an
-        # unreadable meta.json behind.
-        SessionMetadata.from_dict(
-            value, path=self.sessions_dir / metadata.session_id / "meta.json"
+    def _publish_metadata(self, directory_fd: int, metadata: SessionMetadata, *, sync: bool = True) -> None:
+        relay_enabled = feature_enabled(self._storage_lease.observed_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+        value, delete = prepare_metadata_publication(
+            metadata, relay_enabled=relay_enabled, path=self.sessions_dir / metadata.session_id / "meta.json"
         )
-        delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
+        if relay_enabled:
+            try:
+                raw = load_session_json(read_session_file(directory_fd, "meta.json"))
+            except FileNotFoundError:
+                pass  # First publication has no legacy state.
+            else:
+                warn_legacy_relay_authority(raw, metadata.session_id)
+                if isinstance(raw, Mapping) and "relay_authority" in raw:
+                    sync = True  # The deletion is the durable migration marker.
         self._storage_lease.publish_json(
-            directory_fd,
-            "meta.json",
+            directory_fd, "meta.json",
             mapping_mutations(
-                value,
-                delete=delete,
-                broad=(
-                    "prompt_components",
-                    "selected_accounts",
-                    "account_switch_sequences",
-                    "native_context_boundaries",
-                ),
+                value, delete=delete,
+                broad=("prompt_components", "selected_accounts", "account_switch_sequences", "native_context_boundaries"),
             ),
             lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
         )
+        if relay_enabled:
+            metadata._legacy_relay_authority = None
 
     def _metadata_lock(self, session_id: str, **kwargs):
         validate_session_id(session_id)
@@ -1292,23 +1445,33 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         )
 
 
-async def persist_metadata_change(
-    manager: SessionManager,
-    metadata: SessionMetadata,
-    change: Callable[[SessionMetadata], None],
-) -> None:
+def _delete_artifact_token(session_id: str, directory_fd: int) -> tuple:
+    try:
+        generation, _ = read_operation(session_id, directory_fd)
+        return (generation.artifact,)
+    except SessionError:
+        try:
+            info = os.stat(OPERATION_FILE, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return (None,)
+        return (info.st_dev, info.st_ino, info.st_ctime_ns)
+
+
+async def persist_metadata_change[T](
+    manager: SessionManager, metadata: SessionMetadata, change: Callable[[SessionMetadata], T],
+) -> T:
     """Run durable metadata work off-loop, then apply its result on-loop."""
 
     candidate = copy.deepcopy(metadata)
     candidate._execution_lease = metadata._execution_lease
-    persistence = asyncio.create_task(asyncio.to_thread(change, candidate))
     try:
-        await asyncio.shield(persistence)
+        result = await run_must_complete_thread_call(lambda: change(candidate))
     except asyncio.CancelledError:
-        await persistence
+        # the change completed before the cancel propagates: keep its result
         manager._copy_metadata(metadata, candidate)
         raise
     manager._copy_metadata(metadata, candidate)
+    return result
 
 
 __all__ = [
@@ -1325,9 +1488,11 @@ __all__ = [
     "env_home",
     "find_most_recent",
     "format_relative_age",
+    "legacy_relay_authority_warning",
     "list_sessions",
     "normalize_session_name",
     "persist_metadata_change",
+    "read_session_metadata_locked",
 ]
 
 

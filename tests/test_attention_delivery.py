@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.processes import wait_ready
 from zeta.agent.receipt import receipt_tool_result
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
@@ -29,6 +30,7 @@ from zeta.server.event_contract import tool_end
 from zeta.skills import SkillCatalog
 from zeta.tools.registry import ToolRegistry
 from zeta.tools.resolve_attention import register_fork
+from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 
@@ -39,7 +41,9 @@ def _render_receipt(call: ToolCall, result: StructuredToolResult):
         tool_result=receipt_tool_result(call.id, result),
     )
     console = Console(record=True, width=120, file=StringIO())
-    console.print(render_event(event))
+    rendered = render_event(event)
+    # The open card: a finished card folds to one line until the user opens it.
+    console.print(rendered.full if isinstance(rendered, Fold) else rendered)
     return console.export_text(), tool_end(event, fidelity=True)["tool_result"]
 
 
@@ -129,6 +133,9 @@ def test_resolve_attention_targets_only_original_and_resolves_record(
     assert inbox.new_ids(project.project_id, session_id=other.store.session_id) == ()
     message = inbox.list(project.project_id)["new"][0]
     assert message["origin"] == "agent"
+    # The reply names its item, and both calls report that one message.
+    assert message["in_reply_to"] == record.id
+    assert result["structuredContent"]["message_id"] == message["id"]
     assert message["authority"] == "information"
     assert "Decision: Use SQLite." in message["body"]
     resolved = AttentionStore(original.store.session_dir, writer_epoch=5).get(record.id)
@@ -585,16 +592,16 @@ def test_resolve_attention_refuses_owner_that_starts_after_lookup(
     )
     from zeta.tools import resolve_attention as resolve_module
 
-    real_matches = resolve_module._foreign_matches
+    real_owner = resolve_module.foreign_owner
 
-    def start_owner_after_lookup(registry, attention_id):
-        matches = real_matches(registry, attention_id)
+    def start_owner_after_lookup(*args, **kwargs):
+        matches = real_owner(*args, **kwargs)
         process.start()
-        assert ready.wait(10), "timed out waiting for the predecessor to restart"
+        wait_ready(ready, what="restarted predecessor")
         return matches
 
     # test-contract: seam force the predecessor startup after exact-id lookup
-    monkeypatch.setattr(resolve_module, "_foreign_matches", start_owner_after_lookup)
+    monkeypatch.setattr(resolve_module, "foreign_owner", start_owner_after_lookup)
     registry = ToolRegistry(
         tmp_path,
         session_store=current.store,

@@ -26,8 +26,9 @@ from pathlib import Path
 from . import project_schema
 from .core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     atomic_publish_file,
-    open_session_file,
+    read_session_file,
     reference_publication,
     write_session_file_if_absent,
 )
@@ -298,6 +299,11 @@ class ProjectRegistry(
         return registry
 
     @property
+    def writer_root(self) -> Path:
+        """Identify the writer root by its canonical home without following the root itself."""
+        return self._storage_lease.home / self.root.name
+
+    @property
     def observed_storage_epoch(self) -> int:
         """The stored-format epoch observed when this registry opened its lease."""
         if self._read_epoch is not None:
@@ -376,46 +382,27 @@ class ProjectRegistry(
 
     @staticmethod
     def _read_fd(directory_fd: int, name: str) -> dict[str, object]:
-        try:
-            fd = open_session_file(directory_fd, name, os.O_RDONLY)
-        except (OSError, SessionError) as exc:
-            raise ProjectRegistryError(f"cannot read project record {name}") from exc
-        try:
-            info = os.fstat(fd)
+        def check_private(info: os.stat_result) -> None:
             if stat.S_IMODE(info.st_mode) & 0o077:
                 raise ProjectRegistryError(
                     f"project record {name} is not a private regular file"
                 )
-            if info.st_size > MAX_RECORD_SIZE:
-                raise ProjectRegistryError(f"project record {name} is too large")
-        except BaseException:
-            os.close(fd)
-            raise
+
         try:
-            stream = os.fdopen(fd, "rb")
-        except BaseException:
-            os.close(fd)
-            raise
+            data = read_session_file(directory_fd, name, limit=MAX_RECORD_SIZE, check=check_private)
+        except SessionFileTooLarge as exc:
+            raise ProjectRegistryError(f"project record {name} is too large") from exc
+        except (OSError, SessionError) as exc:
+            raise ProjectRegistryError(f"cannot read project record {name}") from exc
         try:
-            with stream:
-                data = stream.read(info.st_size + 1)
-                if len(data) > MAX_RECORD_SIZE or stream.read(1):
-                    raise ProjectRegistryError(f"project record {name} is too large")
-                decoder = json.JSONDecoder(
-                    object_pairs_hook=lambda pairs: ProjectRegistry._unique_object(
-                        pairs
-                    )
-                )
-                text = data.decode("utf-8")
-                value, end = decoder.raw_decode(text)
-                if text[end:].strip():
-                    raise ProjectRegistryError(f"malformed project record {name}")
+            decoder = json.JSONDecoder(object_pairs_hook=ProjectRegistry._unique_object)
+            text = data.decode("utf-8")
+            value, end = decoder.raw_decode(text)
+            if text[end:].strip():
+                raise ProjectRegistryError(f"malformed project record {name}")
         except ProjectRegistryError:
             raise
         except (
-            OSError,
-            UnicodeDecodeError,
-            json.JSONDecodeError,
             ValueError,
             RecursionError,
         ) as exc:
@@ -934,7 +921,7 @@ class ProjectRegistry(
             raise ProjectRegistryError("project session reference is too large")
         try:
             return cls._decode_session_link(json.loads(line.decode("utf-8")))
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, KeyError) as exc:
             raise ProjectRegistryError("malformed project session reference") from exc
 
     @classmethod
@@ -1150,15 +1137,14 @@ class ProjectRegistry(
             for record in retained
             if not _is_represented_child_record(record, root_ids)
         ]
-        return filtered, root_ids, filtered != existing
+        return filtered, root_ids, filtered != retained
 
     @staticmethod
     def _apply_session_upserts(
         retained: list[dict[str, object]],
         root_ids: set[str],
         records: list[dict[str, object]],
-    ) -> tuple[list[dict[str, object]], bool]:
-        changed = False
+    ) -> list[dict[str, object]]:
         positions = {
             str(record["session_id"]): index
             for index, record in enumerate(retained)
@@ -1173,7 +1159,6 @@ class ProjectRegistry(
                     raise ProjectRegistryError("project session reference limit exceeded")
                 positions[session_id] = len(retained)
                 retained.append(record)
-                changed = True
                 continue
             current = retained[position]
             business = {
@@ -1184,8 +1169,7 @@ class ProjectRegistry(
             }
             if current_business != business:
                 retained[position] = record
-                changed = True
-        return retained, changed
+        return retained
 
     @classmethod
     def _coalesce_session_records(
@@ -1198,8 +1182,8 @@ class ProjectRegistry(
         retained, root_ids, compacted = cls._filter_represented_session_records(
             existing, remove_ids, records
         )
-        retained, changed = cls._apply_session_upserts(retained, root_ids, records)
-        return retained, compacted, compacted or changed
+        retained = cls._apply_session_upserts(retained, root_ids, records)
+        return retained, compacted, retained != existing
 
     def _update_sessions_locked(
         self,

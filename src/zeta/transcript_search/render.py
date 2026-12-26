@@ -55,12 +55,25 @@ class _Turn:
     completed: bool = False
 
 
-def render_transcript_units(
+@dataclass(frozen=True, slots=True)
+class RenderedTranscript:
+    """Search units plus the first seq of the turn still open at the end."""
+
+    units: tuple[TranscriptUnit, ...]
+    open_turn_seq: int | None
+
+
+def render_transcript(
     project_id: str,
     session_id: str,
     rows: Iterable[Mapping[str, Any]],
-) -> tuple[TranscriptUnit, ...]:
-    """Render completed turns and parent-visible child reports deterministically."""
+) -> RenderedTranscript:
+    """Render completed turns and parent-visible child reports deterministically.
+
+    A turn starts at the first message after a completed turn (a user prompt or
+    a background-notification nudge), so rendering any suffix that starts at a
+    turn boundary yields the same units as rendering the whole transcript.
+    """
 
     entries = sorted(
         (
@@ -82,25 +95,21 @@ def render_transcript_units(
         message = _message(row)
         if message is None:
             continue
+        if turn is not None and turn.completed:
+            units.extend(_turn_units(project_id, session_id, turn))
+            turn = None
+        if turn is None:
+            turn = _Turn([], [], [], [], [])
+        turn.rows.append(row)
         role = message.get("role")
         if role == "user":
-            if turn is not None and turn.completed:
-                units.extend(_turn_units(project_id, session_id, turn))
-                turn = None
-            if turn is None:
-                turn = _Turn([], [], [], [], [])
-            turn.rows.append(row)
             text = _message_text(message)
             if text:
                 if _is_human(message, row):
                     turn.human.append(text)
                 else:
                     turn.inputs.append(text)
-            continue
-        if turn is None:
-            continue
-        turn.rows.append(row)
-        if role == "assistant":
+        elif role == "assistant":
             text = _message_text(message)
             if (
                 text
@@ -118,10 +127,19 @@ def render_transcript_units(
             result = message.get("tool_result")
             if isinstance(result, Mapping):
                 turn.tools.append(_tool_result_digest(result, call_names))
-    if turn is not None and turn.completed:
-        units.extend(_turn_units(project_id, session_id, turn))
-    return tuple(
-        sorted(units, key=lambda unit: (unit.seq_start, unit.kind, unit.chunk_index))
+    open_turn_seq = None
+    if turn is not None:
+        if turn.completed:
+            units.extend(_turn_units(project_id, session_id, turn))
+        else:
+            open_turn_seq = int(turn.rows[0]["seq"])
+    return RenderedTranscript(
+        tuple(
+            sorted(
+                units, key=lambda unit: (unit.seq_start, unit.kind, unit.chunk_index)
+            )
+        ),
+        open_turn_seq,
     )
 
 
@@ -156,6 +174,9 @@ def _is_human(message: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
 
 
 def _completed_assistant(message: Mapping[str, Any]) -> bool:
+    # Tool calls are persisted as completed before they run; their results follow.
+    if _tool_calls(message):
+        return False
     metadata = message.get("metadata")
     metadata = metadata if isinstance(metadata, Mapping) else {}
     state = metadata.get("response_state")

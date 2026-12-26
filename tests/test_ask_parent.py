@@ -1,21 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-from io import StringIO
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail
 from zeta.agent.background_owner import BackgroundAgentOwner
-from zeta.agent.pending_delivery import StepDeliveryFlow
+from zeta.agent.pending_delivery import FollowUpQueued, StepDeliveryFlow, send_to_run
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.skills.catalog import SkillCatalog
-from zeta.tools.agent_send import send_to_run
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.render import render_event
@@ -43,6 +41,7 @@ def _setup(tmp_path: Path):
         parent_store=parent,
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = getattr(owner, "conversation_channel", None)
     if channel is not None:
         channel.register_loop(handle)
@@ -171,7 +170,7 @@ async def test_ordinary_agent_send_is_not_consumed_as_question_answer(
         ),
         what="ordinary child follow-up",
     )
-    assert send_error is None
+    assert isinstance(send_error, FollowUpQueued)
     prompts = await await_or_fail(
         asyncio.to_thread(child.pending_prompts),
         what="read child prompts",
@@ -187,23 +186,67 @@ async def test_ask_parent_schema_and_handler_reject_oversized_question(
 ) -> None:
     _parent, _child, registry, _handle, owner = _setup(tmp_path)
     schema = next(item for item in registry.schemas if item["name"] == "ask_parent")
-    assert schema["parameters"]["properties"]["question"]["maxLength"] == 4_000
+    properties = schema["parameters"]["properties"]
+    assert properties["question"]["maxLength"] == 4_000
+    assert properties["kind"]["enum"] == ["question", "note", "decision", "blocker"]
 
     result = await registry.execute(
         ToolCall("ask-1", "ask_parent", {"question": "x" * 4_001})
     )
     assert result["isError"] is True
     assert "too long" in result["content"][0]["text"]
-    note = await registry.execute(
-        ToolCall(
-            "ask-2",
-            "ask_parent",
-            {"question": "done", "kind": "note", "options": ["ok"]},
-        )
-    )
-    assert note["isError"] is True
-    assert "options apply only to questions" in note["content"][0]["text"]
     owner.cancel_all()
+
+
+@pytest.mark.parametrize("kind", ["note", "decision", "blocker"])
+@pytest.mark.asyncio
+async def test_no_reply_note_delivery_and_retry(tmp_path: Path, kind: str) -> None:
+    parent, child, registry, handle, owner = _setup(tmp_path)
+    channel = owner.conversation_channel
+    await channel.unregister_delivery_flow(None)
+    flow = StepDeliveryFlow(parent)
+    channel.register_delivery_flow(None, flow)
+    live = []
+    owner.event_sink = live.append
+    arguments = {"question": "Full update for the parent\nsecond line", "kind": kind}
+    try:
+        bad = await registry.execute(ToolCall("bad", "ask_parent", {**arguments, "options": ["A"]}))
+        assert bad["isError"] and "options apply only to questions" in bad["content"][0]["text"]
+        assert not parent.agent_notifications(pending_only=False)
+        result = await registry.execute(ToolCall("update", "ask_parent", arguments))
+        assert not result["isError"] and result["structuredContent"] is None
+        assert not channel.has_pending_question(handle)
+        [row] = parent.agent_notifications(pending_only=False)
+        assert row.data["kind"] == "child_idle"
+        assert row.data["text"].endswith(arguments["question"])
+        assert parent.agent_latest_updates()[handle] == row.data["text"]
+        priority = kind != "note"
+        assert ("display_only" not in row.data) == priority
+        assert flow.has_pending_edge == priority
+        assert flow.pending_ids() == ((row.id,) if priority else ())
+        assert (await flow.admit_terminal("idle_wake")).pending == priority
+        first = await flow.prepare_request("idle_start", [])
+        retry = await flow.prepare_request("retry", [])
+        assert first.messages == retry.messages
+        assert first.notification_ids == retry.notification_ids == ((row.id,) if priority else ())
+        if priority:
+            assert not live
+            assert any(
+                item["text"] == row.data["text"]
+                for message in retry.messages for item in message.metadata.get("notifications", ())
+            )
+            assert len((await flow.acknowledge_active()).notifications) == 1
+        else:
+            assert not first.messages
+            [event] = live
+            assert event.data == {"notification_id": row.id, **row.data}
+            assert event.row_seq == row.seq
+        assert not flow.pending_ids()
+    finally:
+        owner.cancel_all()
+        await registry.close()
+        child.close()
+        parent.close()
 
 
 @pytest.mark.asyncio
@@ -220,24 +263,19 @@ async def test_child_finish_and_cancel_withdraw_pending_questions(
                 question=f"Question before {reason}?",
                 options=None,
             )
+            assert channel.has_pending_question(handle)
+            assert (handle, reason) in parent.delivery_fold.question_cards
             assert await channel.close_questions(handle, reason=reason) == 1
+            assert not channel.has_pending_question(handle)
+            assert (handle, reason) not in parent.delivery_fold.question_cards
 
         pending = parent.agent_notifications()
         assert [entry.data["kind"] for entry in pending] == [
             "child_question_withdrawn",
             "child_question_withdrawn",
         ]
-        rendered = []
         for entry in pending:
-            output = StringIO()
-            Console(file=output, width=80, color_system=None).print(
-                render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)
-                )
-            )
-            rendered.append(output.getvalue())
-        assert all("worker :1" in output for output in rendered)
-        assert all("child :1" not in output for output in rendered)
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)) is None
         assert [entry.data["text"] for entry in pending] == [
             "question withdrawn: child finished",
             "question withdrawn: child canceled",
@@ -356,6 +394,7 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
         ),
     )
 
+    bind_notice_owner(owner, grandchild, "root:1:1")
     await channel.publish_question(
         child_instance_id="root:1:1",
         question_id="direct",
@@ -368,7 +407,6 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
     ]
     assert root.agent_notifications() == []
 
-    channel.unregister_loop("root:1")
     owner.unregister("root:1")
     await channel.publish_question(
         child_instance_id="root:1:1",
@@ -379,7 +417,8 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
     routed = root.agent_notifications()
     assert [entry.data["question_id"] for entry in routed] == ["adopted"]
     assert routed[0].data["agent_description"] == "background task"
-    assert "next live ancestor" in routed[0].data["routing_note"]
+    assert routed[0].data["orphaned_from"] == "root:1"
+    assert "routing_note" not in routed[0].data
     child_task.cancel()
 
 
@@ -405,6 +444,7 @@ def _setup_without_loop(tmp_path: Path):
         description="worker",
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = owner.conversation_channel
     channel.register_delivery_flow(
         None,

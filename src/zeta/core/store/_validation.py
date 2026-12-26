@@ -2,19 +2,36 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ...agent.receipt import valid_killed_task_fields
-from ...protocol.types import Message, MessageRole
+from ...core.child_lifecycle import resolve_recorded_child_model, valid_provider_switch
+from ...protocol.terminal_error import read_terminal_error
+from ...protocol.types import (
+    Message,
+    MessageRole,
+    _validate_json_value,
+    bounded_child_harness,
+)
 from ...storage_format import reject_unknown_keys
+from ..delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    public_notification_fields,
+    read_policy_bounds,
+)
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
+_MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
 CHILD_IDLE_NOTIFICATION_KIND = "child_idle"
 CHILD_HOLD_NOTIFICATION_KIND = "child_hold"
+CHILD_STALL_NOTIFICATION_KIND = "child_stall"
 TASK_EXITED_NOTIFICATION_KIND = "task_exited"
 PROJECT_INBOX_NOTIFICATION_KIND = "project_inbox"
 CHILD_QUESTION_NOTIFICATION_KIND = "child_question"
@@ -92,25 +109,30 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid explicit finish report")
 
 
+def _validate_notice_harness(data: Mapping[str, Any]) -> None:
+    if "harness" in data and bounded_child_harness(data["harness"]) is None:
+        raise ValueError("invalid child notification harness")
+
+
+def _validate_orphaned_from(data: Mapping[str, Any]) -> None:
+    if "orphaned_from" in data:
+        handle = data["orphaned_from"]
+        if type(handle) is not str or not 0 < len(handle) <= _MAX_ORPHANED_FROM_LENGTH:
+            raise ValueError("invalid orphaned_from handle")
+
+
 def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the bounded schema for a nonterminal child-idle notice."""
 
+    if "orphaned_from" in data:
+        # Optional routing metadata is validated outside the epoch-tracked shape.
+        _validate_orphaned_from(data)
+        data = {key: value for key, value in data.items() if key != "orphaned_from"}
     reject_unknown_keys(data, "child_idle_notification")
-    allowed = {
-        "origin",
-        "kind",
-        "child_instance_id",
-        "child_session_path",
-        "description",
-        "status",
-        "text",
-        "ask_parent_question_id",
-        "display_only",
-    }
+    _validate_notice_harness(data)
     question_id = data.get("ask_parent_question_id")
     if (
-        set(data) - allowed
-        or data.get("origin") != "notification"
+        data.get("origin") != "notification"
         or data.get("kind") != CHILD_IDLE_NOTIFICATION_KIND
         or data.get("status") != CHILD_IDLE_NOTIFICATION_KIND
         or type(data.get("child_instance_id")) is not str
@@ -134,6 +156,8 @@ def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
     """Check a child's long provider hold; the shape stays open like child_question."""
+    _validate_notice_harness(data)
+    _validate_orphaned_from(data)
 
     if (
         data.get("origin") != "notification"
@@ -154,8 +178,37 @@ def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
         or len(data["text"]) > MAX_AGENT_NOTIFICATION_TEXT
         or type(data.get("account")) not in {str, type(None)}
         or type(data.get("retry_after")) not in {int, float}
+        or ("provider_switch" in data and not valid_provider_switch(data["provider_switch"]))
     ):
         raise ValueError("invalid child hold notification")
+
+
+def validate_child_stall_notification_data(data: Mapping[str, Any]) -> None:
+    """Check a running child's no-progress notice; the shape stays open like child_hold."""
+    _validate_notice_harness(data)
+    _validate_orphaned_from(data)
+
+    if (
+        data.get("origin") != "notification"
+        or data.get("kind") != CHILD_STALL_NOTIFICATION_KIND
+        or data.get("status") != "stalled"
+        or any(
+            type(data.get(key)) is not str or not data[key]
+            for key in (
+                "child_instance_id",
+                "child_session_path",
+                "description",
+                "last_progress_at",
+                "text",
+            )
+        )
+        or len(data["text"]) > MAX_AGENT_NOTIFICATION_TEXT
+        or type(data.get("stalled_seconds")) is not int
+        or data["stalled_seconds"] < 0
+        or type(data.get("current_step")) not in {str, type(None)}
+    ):
+        raise ValueError("invalid child stall notification")
+
 
 
 def validate_project_inbox_notification_data(data: Mapping[str, Any]) -> None:
@@ -175,6 +228,9 @@ def validate_project_inbox_notification_data(data: Mapping[str, Any]) -> None:
 
 
 def validate_child_question_notification_data(data: Mapping[str, Any]) -> None:
+    _validate_notice_harness(data)
+    if data.get("kind") == CHILD_QUESTION_NOTIFICATION_KIND:
+        _validate_orphaned_from(data)
     if (
         data.get("origin") != "notification"
         or data.get("kind")
@@ -215,6 +271,8 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
+    resolve_recorded_child_model(data)
+    _validate_orphaned_from(data)
 
     if (
         data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
@@ -233,13 +291,36 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
         or ("display_only" in data and data["display_only"] is not True)
         or not valid_killed_task_fields(data)
         or not _valid_explicit_finish_fields(data)
+        or ("terminal_error" in data and (
+            data["status"] != "error" or read_terminal_error(data["terminal_error"]) is None
+        ))
     ):
         raise ValueError("invalid agent notification")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class _ValidatedAgentNotification:
+    """A completion payload that can cross to the durable writer unchanged."""
+
+    child_instance_id: str
+    payload: bytes
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        snapshot = copy.deepcopy(data)
+        if type(snapshot) is not dict:
+            raise ValueError("agent notification must be a JSON object")
+        _validate_json_value(snapshot)
+        validate_notification_data(snapshot)
+        object.__setattr__(self, "child_instance_id", snapshot["child_instance_id"])
+        object.__setattr__(self, "payload", json.dumps(
+            snapshot, allow_nan=False, ensure_ascii=True, separators=(",", ":"), sort_keys=True,
+        ).encode("utf-8"))
 
 
 def validate_child_recovered(data: Mapping[str, Any]) -> None:
     from ...storage_format import reject_unknown_keys
 
+    _validate_notice_harness(data)
     kind = data.get("kind")
     suspended = kind == "child_suspended"
     if suspended:
@@ -265,6 +346,7 @@ NOTIFICATION_VALIDATORS = {
     AGENT_COMPLETION_NOTIFICATION_KIND: validate_agent_notification_data,
     CHILD_IDLE_NOTIFICATION_KIND: validate_child_idle_notification_data,
     CHILD_HOLD_NOTIFICATION_KIND: validate_child_hold_notification_data,
+    CHILD_STALL_NOTIFICATION_KIND: validate_child_stall_notification_data,
     TASK_EXITED_NOTIFICATION_KIND: validate_task_exited_notification_data,
     PROJECT_INBOX_NOTIFICATION_KIND: validate_project_inbox_notification_data,
     CHILD_QUESTION_NOTIFICATION_KIND: validate_child_question_notification_data,
@@ -286,6 +368,9 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if DELIVERY_POLICY_BOUNDS in data:
+        read_policy_bounds(data)
+        data = public_notification_fields(data)
     if "origin" not in data:
         data = {**data, "origin": "notification"}
     validator(data)

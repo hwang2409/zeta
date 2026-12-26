@@ -8,10 +8,10 @@ from rich.text import Text
 
 from zeta.tui.cards.base import UNSAFE_CONTROL_RE, safe_text, strip_terminal_controls
 
-# Reference: the implementation before the clean-text fast path, kept verbatim.
-_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
-_ESC_RE = re.compile(r"\x1b(?:[PX^_].*?\x1b\\|\][^\x07]*(?:\x07|\x1b\\))")
-_C1_DCS_RE = re.compile(r"\x90.*?(?:\x9c|\x1b\\)", re.DOTALL)
+# Reference: the same strip without the clean-text fast path.
+_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)")
+_ESC_RE = re.compile(r"\x1b[PX^_][^\x1b\n]*\x1b\\")
+_C1_DCS_RE = re.compile(r"\x90[^\x90\x9c\x1b]*(?:\x9c|\x1b\\)")
 _CSI_UNSUPPORTED_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?!m)[@-~]")
 _CSI_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
 
@@ -91,6 +91,19 @@ def test_mixed_controls_and_escape_sequences_match_reference() -> None:
     for _ in range(20_000):
         value = "".join(rng.choice(pieces) for _ in range(rng.randrange(0, 12)))
         assert strip_terminal_controls(value) == _reference(value), repr(value)
+
+
+def test_many_unterminated_sequence_starts_keep_text_and_drop_controls() -> None:
+    # Each regex once rescanned to the end from every unterminated start (quadratic).
+    cases = [
+        (("\x1bPx" + "y" * 8) * 20_000, ("Px" + "y" * 8) * 20_000),
+        (("\x90" + "y\n" * 4) * 20_000, "y\n" * 4 * 20_000),
+        (("\x9d" + "y" * 8) * 20_000, "y" * 8 * 20_000),
+    ]
+    for value, expected in cases:
+        stripped = strip_terminal_controls(value)
+        assert stripped == expected
+        assert UNSAFE_CONTROL_RE.search(stripped) is None
 
 
 def test_safe_text_clean_card_lines_skip_ansi_parser(monkeypatch) -> None:

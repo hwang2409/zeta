@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 from pathlib import Path
 
 import httpx
 import pytest
 
 from tests.support.storage_homes import initialize_storage_home
-from zeta.accounts import AccountError, AccountId
+from zeta._unix_permissions import UnsafeDirectory
+from zeta.accounts import AccountCredentialLockTimeoutError, AccountError, AccountId
 from zeta.oauth import OAuthTokens, ProviderLoginRequiredError
 from zeta.providers.codex import CodexBackend
 from zeta.server.runtime import ServerRuntime
@@ -35,6 +35,7 @@ async def test_account_home_identity(
     monkeypatch.delenv("ZETA_ALLOW_API_KEY", raising=False)
     home = tmp_path / "parent" / "home"
     other = tmp_path / "other"
+    home.parent.mkdir(mode=0o700)
     for path in (home, other):
         await asyncio.to_thread(initialize_storage_home, path)
     monkeypatch.chdir(tmp_path)
@@ -51,6 +52,10 @@ async def test_account_home_identity(
         runtime._build_backend, "codex", None, home, account=account
     )
     try:
+        if alias == "ancestor":
+            with pytest.raises(UnsafeDirectory, match=r"\(symlink\): .*/link: symlink owned by uid"):
+                await asyncio.to_thread(runtime.sibling()._build_backend, "codex", None, alternate, account=account)
+            return
         second, _ = await asyncio.to_thread(
             runtime.sibling()._build_backend, other_provider, None, alternate,
             account=AccountId("anthropic" if other_provider == "claude" else "codex", "work"),
@@ -150,13 +155,21 @@ async def test_account_home_rejects_unverified_directory(tmp_path: Path):
         bound = await asyncio.to_thread(homes.open, home)
         home.rename(tmp_path / "moved")
         home.symlink_to(other, target_is_directory=True)
-        with pytest.raises(OSError) as error:
+        with pytest.raises(UnsafeDirectory, match="symlink"):
             await asyncio.to_thread(homes.open, home)
-        assert error.value.errno in {errno.ELOOP, errno.ENOTDIR}
         home.unlink()
         other.rename(home)
         with pytest.raises(AccountError, match="account home directory was replaced"):
             await asyncio.to_thread(bound.store.list_display)
+
+        def enter_timed_guard():
+            with bound.store.lifecycle_guard(AccountId("codex", "work"), timeout=0.1):
+                pytest.fail("timed guard admitted a replaced account home")
+
+        with pytest.raises(AccountError) as error:
+            await asyncio.to_thread(enter_timed_guard)
+        assert not isinstance(error.value, AccountCredentialLockTimeoutError), str(error.value)
+        assert str(error.value) == "account home directory was replaced"
         assert await asyncio.to_thread(homes.open, home) is not bound
     finally:
         await homes.close()

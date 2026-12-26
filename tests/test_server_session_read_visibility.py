@@ -23,7 +23,7 @@ from zeta.core.session_files import child_directory, session_root
 from zeta.project_registry import ProjectRegistry
 from zeta.server.handlers import lifecycle
 from zeta.server.session_controllers import _MultiGrace
-from zeta.server.session_visibility import require_stored_visible
+from zeta.server.session_visibility import ReadScope, require_stored_visible
 
 FEATURES = [
     "serve_observers", "session_history_read_v1", "state_read_v1", "session_cwd",
@@ -267,6 +267,46 @@ async def test_resume_with_unresolved_launch_scope_is_unavailable(tmp_path: Path
         await close_serve(harness.server, *harness.writers)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "invalid", "valid"), [
+    pytest.param("rename_session", {"name": None}, {"name": "renamed"}, id="rename-type"),
+    pytest.param("rename_session", {"name": "x" * 61}, {"name": "renamed"}, id="rename-length"),
+    pytest.param(
+        "repair_transcript", {"confirm": True, "child_run_id": 42}, {"confirm": True},
+        id="repair-child-type",
+    ),
+    pytest.param(
+        "repair_transcript", {"confirm": True, "child_run_id": "bad"}, {"confirm": True},
+        id="repair-child-id",
+    ),
+    pytest.param(
+        "state_session", {"collection": "agents", "limit": 0}, {"collection": "agents"},
+        id="state-session-limit",
+    ),
+    pytest.param("state_agents", {"limit": 0}, {}, id="state-agents-limit"),
+    pytest.param("state_background_tasks", {"limit": 0}, {}, id="state-background-tasks-limit"),
+])
+async def test_invalid_session_params_precede_unavailable_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, invalid: dict, valid: dict,
+) -> None:
+    def unavailable(_projects, _cwd):
+        raise OSError("launch scope discovery failed")
+
+    monkeypatch.setattr(ReadScope, "at_launch", unavailable)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False, registry=False)
+    try:
+        target = await asyncio.to_thread(harness.session, None, 1)
+        await harness.server.start()
+        controller = await connect(harness)
+        reply = await controller.request("invalid", method, {"session_id": target, **invalid})
+        assert reply["error"]["code"] == -32602, reply
+        reply = await controller.request("valid", method, {"session_id": target, **valid})
+        assert reply["error"]["code"] == -32005, reply
+        assert outcome(reply) == "state_unavailable"
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
 MOVES = {  # registration -> does the None scope move to the registered project
     "exact_root_init": True,  # achilles' first run: serve starts in the pages root, then project_init of it
     "symlinked_launch_cwd": True,  # serve starts through a symlink; the real root is registered (realpath on both sides)
@@ -467,7 +507,7 @@ async def test_delete_exempts_only_corrupt_meta_bytes(tmp_path: Path, case: str)
         reply = await controller.request("delete", "delete_session", {"session_id": target})
         exists = await asyncio.to_thread(directory.exists)
         if want == "deleted":
-            assert reply.get("result") == {"session_id": target}, reply
+            assert reply.get("result") == {"session_id": target, "index_repair": None}, reply
             assert not exists
         elif want == "session_out_of_scope":
             assert reply.get("error") == out_of_scope(target, harness.project), reply
@@ -491,6 +531,29 @@ async def test_repair_with_a_malformed_id_is_invalid_params(tmp_path: Path) -> N
         reply = await controller.request("repair", "repair_transcript", {"session_id": "../x", "confirm": True})
         assert reply.get("error", {}).get("code") == -32602, reply
         assert reply["error"].get("data", {}).get("code") != "state_unavailable", reply
+        assert "invalid session id" in reply["error"]["message"]
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_slash_repair_transcript_has_the_request_checks(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    try:
+        other = await asyncio.to_thread(harness.session, harness.other_project, 1)
+        await harness.server.start()
+        controller = await connect(harness)
+        active = (await controller.request("new", "new_session", {}))["result"]["session"]["session_id"]
+        before = await asyncio.to_thread(_files, harness.server.home, other)
+        reply = await controller.request(
+            "slash-other", "slash_run", {"session_id": active, "text": f"/repair-transcript {other} confirm"},
+        )
+        assert reply.get("error") == out_of_scope(other, harness.project), reply
+        assert await asyncio.to_thread(_files, harness.server.home, other) == before
+        reply = await controller.request(
+            "slash-malformed", "slash_run", {"session_id": active, "text": "/repair-transcript ../x confirm"},
+        )
+        assert reply.get("error", {}).get("code") == -32602, reply
         assert "invalid session id" in reply["error"]["message"]
     finally:
         await close_serve(harness.server, *harness.writers)

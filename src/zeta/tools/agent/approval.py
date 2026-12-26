@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ...core.approval import (
     ApprovalAbortPolicy,
@@ -14,11 +15,18 @@ from ...core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovedExecution,
+    Authorization,
+    BashApprovalBatch,
 )
+from ...core.bash_commands import _bash_subjects
 from ...core.store import ConversationStore
 from ...protocol.types import ToolCall
+from .._action_metadata import ApprovalBinding, ResolvedCapability
 from .._shared.sandbox import resolve_shell_cwd
 from ..registry import AbortSignal
+
+if TYPE_CHECKING:
+    from ...agent.child_run_owner import ChildRunTransitionOwner
 
 
 class ChildApprovalPolicy(ApprovalAbortPolicy):
@@ -114,6 +122,13 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
+    async def explicit_deny(self, capability: ApprovalCapability) -> Authorization | None:
+        return await self.root.explicit_deny(
+            capability, delegated_cwd=(self.rule_cwd, lambda: os.fspath(
+                self._effective_cwd(capability.tool, capability.arguments)
+            )),
+        )
+
     async def prepare(
         self, tool_call: ToolCall, *, capability: ApprovalCapability,
     ) -> ApprovalRequest | None:
@@ -136,6 +151,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         persist_request: bool = True, execution_token: str | None = None,
         capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
+        force_ask: bool = False, check: Callable[[], bool] | None = None,
     ) -> ApprovalDecision | None:
         del persist_request  # Delegated requests always use the child store.
         return await self.root.authorize_request(
@@ -145,8 +161,62 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             persist_request=True, execution_token=execution_token, on_pending=on_pending,
             on_resolved=on_resolved, label=f"{self.description}: {tool_call.name}",
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
-            abort_child=lambda: abort_signal.abort(),
+            abort_child=lambda: abort_signal.abort(), force_ask=force_ask, check=check,
         )
+
+    async def _request_external_approval(
+        self, operation: dict[str, Any], abort_signal: AbortSignal,
+        publish: Callable[[str, ToolCall], None],
+        owner: ChildRunTransitionOwner,
+    ) -> ApprovalDecision | None:
+        subject, remembered = external_operation_subject(operation)
+        capability = ResolvedCapability(
+            "external_operation", None, True, None if subject is None else "subject", subject,
+            ApprovalBinding.NONE, None, operation,
+        )
+        # Decided exactly like zeta's own tools: a deny rule denies and an allow rule or allow
+        # mode allows, with no prompt and no approval record; an ask rule still asks.
+        decision = self.root.decide(capability)
+        if decision is ApprovalDecision.DENY:
+            return ApprovalDecision.DENY
+        if decision is ApprovalDecision.ALLOW and offered_option_id(operation["options"], "allow_once"):
+            return ApprovalDecision.ALLOW
+        identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
+        request_id = uuid.uuid4().hex
+        shown = subject.commands[0] if isinstance(subject, BashApprovalBatch) else subject
+        arguments = operation if shown is None else {"subject": shown, **operation}
+        request = ApprovalRequest(
+            request_id, ToolCall(request_id, "external_operation", arguments),
+            label=f"{self.description}: {operation['title']}",
+            child_instance_id=self.child_instance_id, capability_resolved=remembered is not None,
+            harness=identity.get("harness"), subject=remembered,
+        )
+
+        async def settle_abort() -> ApprovalDecision | None:
+            admitted = self._request_serve_abort(request_id)
+            if admitted is not None:
+                resolution = await admitted
+            else:
+                await self.child_store._to_thread_store(lambda: self.child_store.resolve_approval(
+                    request_id, "abort", reason="child_cleanup",
+                ))
+                resolution = self.child_store.approval_resolution_now(request_id)
+            return _approval_decision(resolution["decision"] if resolution is not None else None)
+
+        started = False
+
+        def pending() -> None:
+            nonlocal started
+            started = True
+            publish("approval_start", request.tool_call)
+
+        try:
+            return await self.root._request_delegated_decision(
+                self.child_store, request, abort_signal, settle_abort, pending,
+            )
+        finally:
+            if started:
+                publish("approval_end", request.tool_call)
 
     def abort(self, request_id: str) -> bool:
         self.root.discard_authorization((self.child_instance_id, request_id))
@@ -224,3 +294,45 @@ def _approval_decision(value: str | None) -> ApprovalDecision | None:
     if value == ApprovalDecision.DENY.value:
         return ApprovalDecision.DENY
     return None
+
+
+EXTERNAL_SUBJECT_LIMIT = 1000
+
+
+def external_operation_subject(operation: Mapping[str, Any]) -> tuple[object, str | None]:
+    """Return an ACP permission request's rule subject and the subject a grant may remember.
+
+    An ``execute`` request is its command line (``rawInput.CommandLine``, else its title), split
+    into simple commands like ``bash``: deny and ask rules match any command, allow rules must
+    match every one, and only a single readable command can be remembered. Any other request is
+    ``<kind>:<title>``, matched whole. A subject that is empty, longer than
+    ``EXTERNAL_SUBJECT_LIMIT``, or not one printable line is ``None``: it is never rewritten, so
+    a hidden tail or line can not match a rule written for the visible part.
+    """
+    tool_call = operation["tool_call"]
+    kind = tool_call.get("kind") or "other"
+    title = tool_call.get("title")
+    raw = tool_call.get("rawInput")
+    command = raw.get("CommandLine") if isinstance(raw, dict) else None
+    if kind == "execute":
+        subject = command if isinstance(command, str) and command.strip() else title
+    else:
+        subject = f"{kind}:{title}" if isinstance(title, str) else None
+    if not isinstance(subject, str):
+        return None, None
+    subject = subject.strip()
+    if not subject or len(subject) > EXTERNAL_SUBJECT_LIMIT or not subject.isprintable():
+        return None, None
+    if kind != "execute":
+        return subject, subject
+    _, commands, opaque = _bash_subjects(subject, restrictive=True)
+    remembered = commands[0] if len(commands) == 1 and not opaque else None
+    return BashApprovalBatch((subject,)), remembered
+
+
+def offered_option_id(options: list[dict[str, object]], kind: str | None) -> str | None:
+    """Return the one unambiguous offered ACP option ID of ``kind``; never infer another scope."""
+    candidates = [option["optionId"] for option in options if option["kind"] == kind]
+    if len(candidates) != 1 or not candidates[0] or sum(o["optionId"] == candidates[0] for o in options) != 1:
+        return None
+    return cast(str, candidates[0])

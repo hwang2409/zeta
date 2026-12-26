@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import ClassVar
 
@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 import zeta.mcp.http as mcp_http
+from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail
 from zeta.core.abort import AbortSignal
 from zeta.mcp.client import make_error_result
@@ -99,7 +100,7 @@ class _SlowToolHandler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self) -> None:
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), _SlowToolHandler)
+        self.http = LoopbackHTTPServer(("127.0.0.1", 0), _SlowToolHandler)
         self.url = f"http://127.0.0.1:{self.http.server_port}"
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()

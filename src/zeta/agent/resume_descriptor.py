@@ -2,12 +2,56 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..storage_format import ACCEPTED_KEY_SETS
+from ..core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    current_policy_bounds,
+    read_policy_bounds,
+)
+from ..protocol.types import bounded_child_harness
+from ..storage_format import ACCEPTED_KEY_SETS, CLOSED_VARIANTS
 from .presets import AgentPreset, valid_max_turns
 
+if TYPE_CHECKING:
+    from ..acp._child import _ExternalChild
+    from ..providers.completion import CompletionBackend
+    from ..runtime.loop.agent import AgentLoop
+
+
+def child_resume_descriptor(
+    loop: AgentLoop, external: _ExternalChild | None, backend: CompletionBackend | None,
+    preset: AgentPreset, requested_model: str | None, model: str | None,
+    requested_max_turns: object, effective_max_turns: int | None, depth: int, cwd: str,
+    description: str, *, background: bool, follow_up: bool, explicit_finish: bool,
+    selected_accounts: Mapping[str, object],
+) -> dict[str, Any] | None:
+    if external is not None:
+        return external.resume_descriptor(cwd, description, depth, effective_max_turns)
+    binding = loop.tool_registry.delivery_policy
+    if not background or not loop.store.child_recovery_enabled or (
+        binding is not None and not loop.store.child_delivery_policy_enabled
+    ):
+        return None
+    bounds = current_policy_bounds(binding)
+    if len(bounds) > 1 and not loop.store.deferred_delivery_policy_enabled:
+        return None
+    policy = (
+        {} if not bounds else {"delivery_tool_policy": bounds[0].to_stored()} if len(bounds) == 1
+        else {DELIVERY_POLICY_BOUNDS: [bound.to_stored() for bound in bounds]}
+    )
+    return {
+        "preset": preset_snapshot(preset), "requested_model": requested_model,
+        "model": model, "provider": getattr(backend, "provider", None) or "unconfigured",
+        "requested_max_turns": requested_max_turns, "effective_max_turns": effective_max_turns,
+        "depth": depth, "cwd": cwd, "description": description, "background": background,
+        "follow_up": follow_up, "explicit_finish": explicit_finish, "account_pins": "selected",
+        "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
+        **policy,
+    }
 
 def preset_snapshot(preset: AgentPreset) -> dict[str, Any]:
     return {
@@ -23,6 +67,23 @@ def restore_preset(data: dict[str, Any]) -> AgentPreset:
     )
 
 
+def valid_external_session_id(value: object) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= 256:
+        return False
+    try:
+        return len(value.encode()) <= 256
+    except UnicodeError:
+        return False
+
+
+def child_policy_bounds(value: Mapping[str, Any]) -> tuple[PolicyRevision, ...]:
+    if "delivery_tool_policy" in value:
+        if DELIVERY_POLICY_BOUNDS in value:
+            raise ValueError("child resume descriptor has conflicting policy bounds")
+        return (PolicyRevision.from_stored(value["delivery_tool_policy"]),)
+    return read_policy_bounds(value)
+
+
 def validate_child_resume(value: object) -> None:
     # Account sessions import the store, which uses this decoder.
     from ..accounts.pins import pin_key_provider
@@ -31,6 +92,27 @@ def validate_child_resume(value: object) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
 
+    if type(value) is dict and child_policy_bounds(value):
+        # Recovery fails an external marker with a cause closed; it must stay loadable.
+        binding_fields = ACCEPTED_KEY_SETS["child_resume_policy_binding"]
+        value = {key: item for key, item in value.items() if key not in binding_fields}
+    if type(value) is dict and "harness" in value:
+        require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
+        require(bounded_child_harness(value["harness"]) is not None)
+        require(type(value["depth"]) is int and value["depth"] > 0)
+        require(type(value["cwd"]) is str and Path(value["cwd"]).is_absolute())
+        require(type(value["description"]) is str and bool(value["description"]))
+        # The process owner treats unprovable identity as a recoverable failure,
+        # not as permission to drop the entire child marker on load.
+        require(value["process"] is None or type(value["process"]) is dict)
+        session_id = value["session_id"]
+        require(session_id is None or valid_external_session_id(session_id))
+        seq, state = value["prompt_seq"], value["prompt_state"]
+        require(type(seq) is int and seq >= 0)
+        require(state is None if not seq else type(state) is str and state in CLOSED_VARIANTS["external_child_resume.prompt_state"])
+        require(value["effective_max_turns"] is None or valid_max_turns(value["effective_max_turns"]))
+        require(not seq or session_id is not None)
+        return
     require(type(value) is dict and set(value) == ACCEPTED_KEY_SETS["child_resume"])
     assert isinstance(value, dict)
     preset = value["preset"]

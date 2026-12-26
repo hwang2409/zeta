@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
 
-from ..core.session_files import SessionFileReplaced, child_directory
+from ..core.session_files import child_directory
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -26,7 +26,9 @@ from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
 
-_PROVIDERS = cast(frozenset[str], CLOSED_VARIANTS["account.provider"])
+_PROVIDERS = frozenset({"anthropic", "codex", "openai"})
+# Stored providers that no writer creates any more; load skips their entries.
+_RETIRED_PROVIDERS = cast(frozenset[str], CLOSED_VARIANTS["account.provider"]) - _PROVIDERS
 _MAX_SWEEP_WARNING_PATHS = 5
 _SLUG = re.compile(r"^[a-z0-9_-]{1,32}$")
 
@@ -89,6 +91,10 @@ def _registry_reference_index(
     if set(labels) - set(accounts):
         raise ValueError
     return references
+
+
+def _retired_key(key: object) -> bool:
+    return isinstance(key, str) and key.split(":", 1)[0] in _RETIRED_PROVIDERS
 
 
 class AccountError(RuntimeError):
@@ -175,8 +181,9 @@ def _read_publication_pending(directory_fd: int) -> dict[str, str] | None:
 class _AccountRegistry:
     """Read accounts.json and guard account directories against orphan sweeps."""
 
+    @staticmethod
     def _list_orphan_directories(
-        self, home_fd: int, registered: set[str]
+        home_fd: int, registered: set[str]
     ) -> list[tuple[str, str, str, set[str]]]:
         orphans: list[tuple[str, str, str, set[str]]] = []
         for root in ("accounts", "account-locks"):
@@ -303,7 +310,8 @@ class _AccountRegistry:
             raise AccountRegistryMissingError
         return value
 
-    def _load_registry(self, home_fd: int) -> tuple[_Registry, dict[str, Any]]:
+    @staticmethod
+    def _load_registry(home_fd: int) -> tuple[_Registry, dict[str, Any]]:
         """Read accounts.json; the value is an empty registry unless LOADED."""
 
         empty: dict[str, Any] = {
@@ -313,13 +321,7 @@ class _AccountRegistry:
             "labels": {},
         }
         try:
-            for attempt in range(5):
-                try:
-                    raw = _read_optional(home_fd, "accounts.json")
-                    break
-                except SessionFileReplaced:
-                    if attempt == 4:
-                        raise
+            raw = _read_optional(home_fd, "accounts.json")
             if raw is None:
                 return _Registry.MISSING, empty
             value = json.loads(raw)
@@ -337,6 +339,11 @@ class _AccountRegistry:
             accounts = dict(value["accounts"])
             defaults = dict(value["defaults"])
             labels = dict(value.get("labels", {}))
+            for key in [key for key in accounts if _retired_key(key)]:
+                del accounts[key]
+                labels.pop(key, None)
+            for provider in _RETIRED_PROVIDERS:
+                defaults.pop(provider, None)
             normalized = {
                 "version": 1,
                 "accounts": accounts,
@@ -351,7 +358,7 @@ class _AccountRegistry:
                 if key not in accounts or not key.startswith(f"{provider}:"):
                     raise ValueError
             return _Registry.LOADED, normalized
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             # any other failed read is BROKEN: startup warns and keeps the file
             raise_if_out_of_files(exc, "account registry")
             return _Registry.BROKEN, empty

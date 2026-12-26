@@ -12,20 +12,40 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ...read_page import InvalidParams, Key, resume
+from ...read_page import InvalidParams, Key, TooLarge, resume
+from ...session_incarnation import current_owner
+from .. import OTLP_URL
+from ..effects import is_effect_group, validate_effect_series
+from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
+from ..owner import CaptureOwner, SessionOwner, owner_liveness
 from ..runtime import _SESSION_ID
+from ..spool import UnsafeSpoolError
+from ..viewer import (
+    _ORDER,
+    _SCHEMA,
+    OperationDetail,
+    OperationNotFound,
+    SessionDetailPage,
+    _parse,
+)
+from . import content, facts
+from .capacity import low_water_bytes, measure_retained_files, normal_overshoot_bytes
 from .page import keyset_page
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, used_bytes
-from .process import OTLP_URL, receiver_ready
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path
+from .process import home_health
 from .store import (
     BUSY_TIMEOUT_MS,
     DAY_NS,
     HOUR_NS,
+    SCALAR_PROJECTION_VERSION,
     SCHEMA_VERSION,
+    storage_usage,
 )
 
 DEFAULT_RANGE_NS = 24 * 3600 * 10**9
@@ -95,17 +115,30 @@ class SchemaMismatch(Exception):
 Fits = Callable[[dict[str, Any]], bool]
 
 
-def status(home: Path, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def status(home: Path, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """``TelemetryStatus``; ``endpoint`` is the configured ``[otel].endpoint``, ``live`` the serve process's
     receiver and export snapshot. Without a supervised receiver, this checks the receiver's health itself.
 
     Never raises for a missing database: enabled means configured and a database exists.
     """
+    live = with_receiver_health(home, live)
     try:
-        oldest = _snapshot(home, _oldest)
+        return _snapshot(home, lambda connection: _status(home, endpoint, live, connection))
     except Unavailable:
-        oldest = None
-    return _status(home, endpoint, live, oldest)
+        return _status(home, endpoint, live, None)
+    except SchemaMismatch:
+        if not _version_differs(live):
+            raise
+        return _status(home, endpoint, live, None)
+
+
+def _version_differs(live: Mapping[str, Any]) -> bool:
+    """A receiver of another capture protocol owns the database, so its schema can differ from this build's.
+
+    The status then carries the live fields and ``receiver_version`` (which says what fixes it), and no stored part.
+    """
+    version = live["receiver_version"]
+    return version is not None and version["state"] != "compatible"
 
 
 def sessions(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
@@ -181,7 +214,7 @@ def trace(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
     return _snapshot(home, read)
 
 
-def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """Status, range totals, model/tool key counts, and one page of ``bucket`` points ordered by start."""
     _only(params, {"start_ns", "end_ns", "bucket", "limit", "cursor"})
     bucket = params.get("bucket", "hour")
@@ -194,6 +227,8 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
     begin, end = start.pinned
     size = _BUCKETS[bucket]
 
+    live = with_receiver_health(home, live)
+
     def read(connection: sqlite3.Connection) -> dict[str, Any]:
         split = _split(connection, begin, end)
         sql, args = _series(split, "none", size)
@@ -201,7 +236,7 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
         row = connection.execute(totals_sql + " SELECT * FROM series", totals_args).fetchone()
         totals = _point(row, begin, end) if row else _point(None, begin, end)
         head = {
-            "status": _status(home, endpoint, live, _oldest(connection)),
+            "status": _status(home, endpoint, live, connection),
             "totals": totals,
             "active_models": _active(connection, split, "model"),
             "active_tools": _active(connection, split, "tool"),
@@ -215,7 +250,15 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
             },
         )
 
-    return _snapshot(home, read)
+    try:
+        return _snapshot(home, read)
+    except SchemaMismatch:
+        if not _version_differs(live):
+            raise
+        return {
+            "status": _status(home, endpoint, live, None), "totals": _point(None, begin, end), "series": [],
+            "active_models": 0, "active_tools": 0, "next_cursor": None,
+        }
 
 
 def models(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
@@ -549,26 +592,284 @@ def _oldest(connection: sqlite3.Connection) -> tuple[int | None, int | None]:
     )
 
 
-def _status(home: Path, endpoint: str | None, live: dict[str, Any], oldest: tuple[int | None, int | None] | None) -> dict[str, Any]:
-    """``oldest`` is ``(oldest_raw_ns, oldest_rollup_ns)``, or None when there is no database."""
-    used = used_bytes(home)
+def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
+    if live["receiver"] is not None:
+        return live
+    receiver = home_health(home)
+    if receiver is None:
+        return {**live, "receiver": "stopped"}
+    return {**live, "receiver": receiver.state, "receiver_version": receiver.version, "health": {
+        **live["health"], "receiver": receiver.health, "storage": receiver.storage, "capture": receiver.capture,
+    }}
+
+
+def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
+    sample = live["health"]["storage"]
+    usage = {} if connection is None else storage_usage(connection, oldest_raw_ns, time.time_ns())
+    if sample is not None and (sample.get("capacity_state") is not None or sample.get("last_measurement_ns") is not None):
+        merged = {**dict.fromkeys(STORAGE_NUMBERS), **usage, **sample}
+        if sample.get("logical_bytes") is None and "logical_bytes" in usage:
+            merged["logical_bytes"] = usage["logical_bytes"]
+        if sample.get("raw_retained_ns") is None and "raw_retained_ns" in usage:
+            merged["raw_retained_ns"] = usage["raw_retained_ns"]
+        return {
+            **{key: merged.get(key) for key in STORAGE_NUMBERS},
+            "cap_state": sample.get("cap_state"),
+            "capacity_state": sample.get("capacity_state"),
+            "capacity_warning": sample.get("capacity_warning"),
+            "volume_7d": sample.get("volume_7d"),
+        }
+
+    path = database_path(home)
+    try:
+        measurement = measure_retained_files(path, require_db=False, missing_dir_ok=True)
+    except (OSError, UnsafeSpoolError):
+        merged = {
+            **dict.fromkeys(STORAGE_NUMBERS),
+            **(sample or {}),
+            **usage,
+            "used_bytes": None,
+            "max_bytes": MAX_BYTES,
+            "low_water_bytes": low_water_bytes(MAX_BYTES),
+            "normal_overshoot_bytes": normal_overshoot_bytes(MAX_BYTES),
+        }
+        return {
+            **{key: merged.get(key) for key in STORAGE_NUMBERS},
+            "cap_state": CapState.OVER_CAP,
+            "capacity_state": None,
+            "capacity_warning": CapacityWarning.MEASUREMENT_FAILED,
+            "volume_7d": None if sample is None else sample.get("volume_7d"),
+        }
+    if not measurement.used_bytes and connection is None and sample is None:
+        return None
+    cap = CapState.OVER_CAP if measurement.used_bytes > MAX_BYTES else CapState.WITHIN_CAP
+    if cap == CapState.OVER_CAP and sample and sample["cap_state"] in (CapState.PRUNING, CapState.RECLAIM_REQUIRED):
+        cap = sample["cap_state"]
+    merged = {
+        **dict.fromkeys(STORAGE_NUMBERS),
+        **(sample or {}),
+        **measurement.as_file_dict(),
+        **usage,
+        "max_bytes": MAX_BYTES,
+        "low_water_bytes": low_water_bytes(MAX_BYTES),
+        "normal_overshoot_bytes": normal_overshoot_bytes(MAX_BYTES),
+    }
     return {
-        "enabled": oldest is not None and endpoint is not None,
-        "receiver": live["receiver"] or ("ready" if receiver_ready(home) else "stopped"),
+        **{key: merged.get(key) for key in STORAGE_NUMBERS},
+        "cap_state": cap,
+        "capacity_state": None if sample is None else sample.get("capacity_state"),
+        "capacity_warning": None if sample is None else sample.get("capacity_warning"),
+        "volume_7d": None if sample is None else sample.get("volume_7d"),
+    }
+
+
+def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Enrich a /status snapshot on its worker; a locked or old DB cannot break the card."""
+    live = with_receiver_health(home, live)
+    if live["health"]["storage"] is not None:
+        return live
+    try:
+        storage = _snapshot(home, lambda c: _storage(home, live, c, _oldest(c)[0]), busy_timeout_ms=0)
+    except (Unavailable, SchemaMismatch, sqlite3.Error):
+        storage = _storage(home, live, None, None)
+    return {**live, "health": {**live["health"], "storage": storage}}
+
+
+def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connection: sqlite3.Connection | None) -> dict[str, Any]:
+    oldest_raw, oldest_rollup = (None, None) if connection is None else _oldest(connection)
+    storage = _storage(home, live, connection, oldest_raw)
+    max_bytes = storage["max_bytes"] if (storage is not None and storage.get("max_bytes") is not None) else MAX_BYTES
+    if storage is None:
+        used: int | None = 0
+        over_cap = False
+    else:
+        used = storage["used_bytes"]
+        over_cap = (
+            storage.get("capacity_state") in (CapacityState.REFUSING, CapacityState.RECLAIMING, CapacityState.RECLAIM_STALLED)
+            or used is None
+            or used > max_bytes
+        )
+    return {
+        "enabled": connection is not None and endpoint is not None,
+        "receiver": live["receiver"],
+        "receiver_version": live["receiver_version"],
         "endpoint": None if endpoint is None else "builtin" if endpoint == OTLP_URL else "external",
         "last_export": live["last_export"],
         "last_export_ns": live["last_export_ns"],
         "raw_days": RAW_DAYS,
         "rollup_days": ROLLUP_DAYS,
-        "max_bytes": MAX_BYTES,
+        "max_bytes": max_bytes,
         "used_bytes": used,
-        "oldest_raw_ns": None if oldest is None else oldest[0],
-        "oldest_rollup_ns": None if oldest is None else oldest[1],
-        "over_cap": used > MAX_BYTES,
+        "oldest_raw_ns": oldest_raw,
+        "oldest_rollup_ns": oldest_rollup,
+        "over_cap": over_cap,
+        "volume_7d": None if storage is None else storage.get("volume_7d"),
+        "health": {**live["health"], "storage": storage},
     }
 
 
-def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T]) -> T:
+_DETAIL_SELECT = """SELECT operation_id, operation_sequence, operation_kind,
+    parent_id AS parent_operation_id, turn_id, turn_number, started_wall AS started_ns,
+    terminal_kind, completeness AS fact_completeness, order_state FROM fact_operations"""
+_DETAIL_SCOPE = """JOIN fact_generations USING (generation)
+    WHERE owner_scope='session' AND owner_id=? AND incarnation=?"""
+_DETAIL_SQL = f"{_DETAIL_SELECT} {_DETAIL_SCOPE} AND operation_id=?"
+_DETAIL_PAGE_SCOPE = f"{_DETAIL_SCOPE} AND operation_sequence<=?"
+# Pin the v10 indexes so a filtered page cannot walk the full owner range.
+_DETAIL_OWNER_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_owner_page {_DETAIL_PAGE_SCOPE}"
+_DETAIL_TURN_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_turn_page {_DETAIL_PAGE_SCOPE} AND turn_id=?"
+_DETAIL_PARENT_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_parent_page {_DETAIL_PAGE_SCOPE} AND parent_id=?"
+
+
+class TelemetryDetailReader:
+    """One synchronous, metadata-only read for the current root session owner."""
+
+    def __init__(self, home: Path) -> None:
+        self._home = home
+
+    def session_detail(self, params: Mapping[str, object], fits: Fits) -> SessionDetailPage:
+        query = _parse(params)
+        owner: SessionOwner | None = None
+        sequence: int | None = None
+
+        def shape(items: list[OperationDetail], next_cursor: str | None) -> SessionDetailPage:
+            return {
+                "schema": _SCHEMA, "session_id": query.session_id, "owner_state": "live",
+                "as_of_sequence": sequence, "items": items, "next_cursor": next_cursor,
+            }
+
+        def read(db: sqlite3.Connection) -> SessionDetailPage | None:
+            nonlocal owner, sequence
+            owner = current_owner(self._home, query.session_id)
+            if owner is None:
+                return None
+            committed = db.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
+            key = (owner.source_session_id, owner.source_incarnation_id)
+            start = query.cursor
+            fingerprint = int.from_bytes(sha256(owner.source_incarnation_id.encode("ascii")).digest(), "big")
+            if start.position is None:
+                start = replace(start, pinned=(committed, fingerprint))
+            sequence, pinned_owner = start.pinned
+            if pinned_owner != fingerprint or sequence > committed:
+                raise InvalidParams("invalid cursor")
+            if query.operation_id is not None:
+                rows = db.execute(_DETAIL_SQL, (*key, query.operation_id)).fetchall()
+                if not rows:
+                    raise OperationNotFound(query.operation_id)
+                result = shape(_detail_operations(db, rows), None)
+                if not fits(result):
+                    raise TooLarge("one operation does not fit the frame")
+                return result
+            sql, args = _DETAIL_OWNER_PAGE, [*key, sequence]
+            if query.turn_id is not None:
+                sql = _DETAIL_TURN_PAGE
+                args.append(query.turn_id)
+            elif query.parent_operation_id is not None:
+                sql = _DETAIL_PARENT_PAGE
+                args.append(query.parent_operation_id)
+            return keyset_page(
+                db, sql, args, _ORDER, start, limit=query.limit, fits=fits, shape=shape,
+                project=lambda rows: _detail_operations(db, rows),
+            )
+
+        try:
+            result = _snapshot(self._home, read)
+        except (InvalidParams, OperationNotFound, TooLarge):
+            if owner is None or owner.liveness(self._home) == "live":
+                raise
+        else:
+            if result is not None and owner is not None and owner.liveness(self._home) == "live":
+                return result
+        return {
+            "schema": _SCHEMA, "session_id": query.session_id, "owner_state": "deleted",
+            "as_of_sequence": None, "items": [], "next_cursor": None,
+        }
+
+
+def _detail_operations(db: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[OperationDetail]:
+    operations = {row["operation_id"]: {**dict(row), "facts": []} for row in rows}
+    for record in facts._records(db, tuple(operations)):
+        value = record["scalar"]
+        if record["record_kind"] == "open":
+            # Expose only the operation metadata, not physical owner fields.
+            value = {k: value[k] for k in ("kind", "parent_id", "turn_id", "turn_number", "attempt_ordinal") if k in value}
+        operations[record["operation_id"]]["facts"].append({
+            "ordinal": record["ordinal"], "kind": record["record_kind"], "subtype": record["subtype"],
+            "offset_ns": record["offset_ns"], "value": value,
+        })
+    return list(operations.values())
+
+
+def iter_operations(home: Path, owner: facts.FactOwner, *, after: tuple[int, str] = (0, ""),
+                    limit: int = 100, turn_id: str | None = None,
+                    parent_operation_id: str | None = None) -> list[dict]:
+    """Fetch indexed facts for one exact live owner, without reading content blobs."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("invalid fact page limit")
+    if turn_id is not None and parent_operation_id is not None:
+        raise ValueError("choose at most one fact filter")
+    if facts.liveness(owner, home) != "live":
+        return []
+    rows = _snapshot(home, lambda db: facts.page(db, owner, after, limit, turn_id, parent_operation_id))
+    return rows if facts.liveness(owner, home) == "live" else []
+
+
+def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: str, ordinal: int,
+                        *, load: Callable[[content.TranscriptRef], content.SourceValue | None] | None = None
+                        ) -> content.Result:
+    """Read one owned observation off-loop, with no stale preview/hash fallback."""
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    if kind == "attempt_output":
+        return content.Result("unavailable")
+    return _snapshot(home, lambda connection: content.read(
+        connection, home, owner, group_id, kind, ordinal, load,
+    ))
+
+
+def attempt_output_link(home: Path, owner: SessionOwner, attempt: str,
+                        load: Callable[[content.TranscriptRef], content.SourceValue | None]) -> content.Result:
+    return _snapshot(home, lambda db: content.read_output_link(db, home, owner, attempt, load))
+
+
+def completed_attempt_output(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:
+    """Read all validated terminal output in one snapshot. Call off the event loop."""
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    try:
+        result = _snapshot(home, lambda db: content._read_completed_output(db, owner, attempt))
+    except Unavailable:
+        result = content.Result("unavailable")
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    if is_effect_group(attempt) and isinstance(result.content, content.CompletedAttemptOutput):
+        output = result.content
+        if output.incomplete_reason is not None:
+            return content.Result("unavailable", output.incomplete_reason)
+        try:
+            validate_effect_series(output.records, output.terminal)
+        except (ValueError, TypeError):
+            return content.Result("unavailable", "content_invalid")
+    return result
+
+
+def attempt_output_state(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:
+    """Read the owned series lifecycle and high-water mark, including process loss."""
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    return _snapshot(home, lambda db: content.read_output_state(db, home, owner, attempt))
+
+
+def attempt_manifest(home: Path, owner: CaptureOwner, attempt_id: str) -> tuple[str, content.AttemptManifest | None]:
+    """Read one owned v2 attempt manifest off-loop with exact owner liveness checks."""
+    if owner_liveness(owner, home) != "live":
+        return "deleted", None
+    return _snapshot(home, lambda connection: content.read_attempt_manifest(
+        connection, home, owner, attempt_id,
+    ))
+
+
+def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> T:
     """Run ``read`` in one read transaction after checking the schema. Never creates the file."""
     path = database_path(home)
     try:
@@ -579,15 +880,16 @@ def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T]) -> T:
         raise Unavailable from None
     try:
         connection.row_factory = sqlite3.Row
-        connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
         connection.execute("BEGIN")
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             meta = version == SCHEMA_VERSION and connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'viewer_meta'"
             ).fetchone()
-            stored = connection.execute("SELECT schema_version FROM viewer_meta").fetchone() if meta else None
-            if stored is None or stored[0] != SCHEMA_VERSION:
+            stored = connection.execute("SELECT * FROM viewer_meta").fetchone() if meta else None
+            if (stored is None or "schema_version" not in tuple(stored.keys())
+                    or stored["schema_version"] != SCALAR_PROJECTION_VERSION):
                 raise SchemaMismatch(f"telemetry schema {version} is not {SCHEMA_VERSION}")
             return read(connection)
         finally:

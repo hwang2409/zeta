@@ -5,19 +5,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import load_settings
+from ..config import home_instruction
+from ..config.settings import (
+    ResolvedConfig,
+    SettingsError,
+    load_settings,
+    resolve_approval_default,
+)
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
 from ..core.project_context import (
+    ProjectDiscovery,
     associate_project_discovery,
+    compose_project_context,
     discover_project,
     load_project_context,
     project_context_projection_for_discovery,
@@ -31,11 +40,30 @@ from ..core.session import (
     login_home,
     persist_metadata_change,
 )
+from ..core.session_operation import (
+    InitialSessionSettings,
+    SessionGenerationChangedError,
+)
+from ..core.session_operation.transaction import (
+    OpenedOperationSession,
+    PreparedInitialSession,
+)
+from ..core.session_tree_budget import (
+    BudgetEnableBusy,
+    BudgetLimits,
+    BudgetWindowPolicy,
+    BudgetWindowSnapshot,
+    SessionTreeBudget,
+    compare_budget_config,
+)
 from ..core.slash import (
     UsageTracker,
     effective_budget_for_model,
 )
-from ..models.catalog import REMOVED_PROVIDER_ERROR
+from ..core.store.prompt_composition import PromptComposition, PromptReplaceResult
+from ..core.thread_call import run_must_complete_thread_call
+from ..first_run import LaunchInput, NeedsSetup, Ready, SetupRequired, check
+from ..models.catalog import REMOVED_PROVIDER_ERROR, default_model
 from ..project_context.projection import compose_with_stable_projection
 from ..project_registry import ProjectRegistryError
 from ..protocol.types import (
@@ -51,6 +79,7 @@ from ..runtime import RuntimeComposition, compose_runtime
 from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
 from ..runtime.loop import AgentLoop
+from ..runtime.loop.live_config import HomeInstructionRefreshOutcome
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..skills import discover_session_skills
@@ -152,6 +181,9 @@ class SessionState:
     project_dir: Path
     repo_root: Path
     project_registry_busy: bool = False
+    home_instruction_revision: str | None = None
+    project_discovery: ProjectDiscovery | None = None
+    inbox_enabled: bool = True
     usage: dict[str, Any] = field(default_factory=dict)
     usage_tracker: UsageTracker = field(init=False)
     status: str = "idle"
@@ -170,6 +202,9 @@ class SessionState:
             project_dir=composition.project_dir,
             repo_root=composition.repo_root,
             project_registry_busy=composition.project_registry_busy,
+            home_instruction_revision=composition.home_instruction_revision,
+            project_discovery=composition.project_discovery,
+            inbox_enabled=composition.inbox_enabled,
         )
 
     @property
@@ -228,9 +263,11 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
     ) -> None:
-        self.home = Path(home).expanduser().resolve()
+        self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
+        if provider == "fake":
+            raise SettingsError(REMOVED_PROVIDER_ERROR)
         self._server_provider = provider
         self._server_model = model
         self._server_tools = tools
@@ -238,9 +275,12 @@ class ServerRuntime:
         self._require_tools = require_tools
         self._allow_hooks = allow_hooks
         self._auto_memory = auto_memory
-        self._cli_yolo = cli_yolo
+        self.cli_yolo = cli_yolo
         self._max_turns = max_turns
-        self._server_provider = self._config(None, None).provider
+        # Keep the hello guarantee true for sessions created after an on-disk edit.
+        self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
+        if self.enforce_approvals and cli_yolo is not None:
+            raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self.manager = SessionManager(self.home, owner_surface="serve")
@@ -304,9 +344,10 @@ class ServerRuntime:
         policy: ApprovalPolicy,
         project_dir: Path,
         repo_root: Path,
+        cli_yolo: bool | None = None,
     ) -> ServerRuntime:
         runtime = cls.__new__(cls)
-        runtime.home = Path(home).expanduser().resolve()
+        runtime.home = Path(home).expanduser()
         runtime.account_homes = AccountHomes()
         runtime.cwd = Path.cwd().resolve()
         runtime._server_provider = opened.metadata.provider
@@ -316,7 +357,8 @@ class ServerRuntime:
         runtime._require_tools = False
         runtime._allow_hooks = None
         runtime._auto_memory = None
-        runtime._cli_yolo = None
+        runtime.cli_yolo = cli_yolo
+        runtime.enforce_approvals = loop.tool_registry.enforce_approvals
         runtime._max_turns = None
         runtime._test_scripted_provider = False
         runtime.backend_factory = None
@@ -341,7 +383,8 @@ class ServerRuntime:
         for name in (
             "home", "cwd", "account_homes", "_server_provider", "_server_model", "_server_tools",
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
-            "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
+            "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
+            "enforce_approvals",
             "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
@@ -462,12 +505,31 @@ class ServerRuntime:
         if self._state is not None:
             self._bind_background_event_sink(self._state)
 
+    @property
+    def requires_account(self) -> bool:
+        return self.backend_factory is None and not self._test_scripted_provider
+
+    def prepare_session(self, cwd: Path | None, provider: str | None, model: str | None) -> Ready | NeedsSetup:
+        return check(LaunchInput(
+            home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
+            user_home=login_home(), cli_provider=provider if provider is not None else self._server_provider,
+            cli_model=model if model is not None else self._server_model, cli_yolo=self.cli_yolo,
+            cli_tools=self._server_tools, cli_disallowed_tools=self._server_disallowed_tools,
+            cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
+            enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
+        ))
+
     async def create_session(
         self,
         *,
         provider: str | None = None,
         model: str | None = None,
         cwd: Path | None = None,
+        budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
+        launch: Ready | None = None,
+        home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
         """Create a session in ``cwd``, or in the server launch directory.
 
@@ -476,13 +538,20 @@ class ServerRuntime:
         context files, skills, agents, and project association.
         """
 
-        session_cwd = cwd if cwd is not None else self.cwd
+        if launch is None:
+            result = await asyncio.to_thread(self.prepare_session, cwd, provider, model)
+            if isinstance(result, NeedsSetup):
+                raise SetupRequired(result)
+            launch = result
         composition = await self._run_setup(
-            session_cwd,
-            provider=provider,
-            model=model,
+            launch.discovery.cwd, launch=launch, home_yolo=home_yolo,
         )
-        await self._replace(composition)
+        await self._replace(
+            composition,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
         return self.metadata
 
     async def capture_launch_scope(self) -> None:
@@ -514,11 +583,15 @@ class ServerRuntime:
         return scope
 
     def _new_session_project(
-        self, session_cwd: Path, provider: str | None, model: str | None
+        self, launch: Ready, home_yolo: bool | None | Literal["reload"],
     ):
-        discovery = discover_project(session_cwd, user_home=login_home())
+        discovery = launch.discovery
         repo_root = discovery.primary_root or discovery.cwd
-        config = self._config(provider, model, project_root=repo_root)
+        config = launch.config
+        if home_yolo != "reload":
+            config = replace(config, yolo=resolve_approval_default(
+                home_yolo, self.cli_yolo, config.enforce_approvals,
+            ) == "allow")
         registry = self.manager.project_registry
         if registry is not None and config.auto_project:
             try:
@@ -541,11 +614,12 @@ class ServerRuntime:
         return discovery, repo_root, config, projection, session_project or cwd_project, cwd_project
 
     def _prepare_new_session(
-        self, session_cwd: Path, provider: str | None, model: str | None
+        self, launch: Ready, home_yolo: bool | None | Literal["reload"],
     ) -> tuple[object, object, object, object, object, object]:
         discovery, repo_root, config, projection, session_project, cwd_project = (
-            self._new_session_project(session_cwd, provider, model)
+            self._new_session_project(launch, home_yolo)
         )
+        session_cwd = discovery.cwd
         skill_catalog = discover_session_skills(home=self.home, project_dir=repo_root)
         agent_catalog = discover_session_agents(home=self.home, project_dir=repo_root)
         registry = self.manager.project_registry
@@ -575,11 +649,11 @@ class ServerRuntime:
         )
 
     def _prepare_resumed_session(
-        self, opened: OpenedSession, session_cwd: Path
+        self, opened: OpenedSession, session_cwd: Path, prepared_config: ResolvedConfig | None = None,
     ) -> tuple[object, object, object]:
         discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
-        config = self._config(
+        config = prepared_config or self._config(
             opened.metadata.provider,
             opened.metadata.model,
             project_root=repo_root,
@@ -619,6 +693,7 @@ class ServerRuntime:
             project_features_enabled=registry is not None,
             registry=self.manager.project_registry_state,
             project_projection=projection,
+            capture_home=self.telemetry.capture_home() if self.telemetry is not None else None,
         )
         return config, resumed_prompt, discovery
 
@@ -630,8 +705,148 @@ class ServerRuntime:
             )
         return session_cwd
 
+    def prepare_operation_settings(
+        self, *, cwd: Path, provider: str | None, model: str | None,
+        approval_mode: str | None, budget_limits: BudgetLimits | None,
+        home_yolo: bool | None, window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
+    ) -> tuple[PreparedInitialSession, ResolvedConfig]:
+        """Resolve the first creator's defaults; never called for a classified retry."""
+        launch = self.prepare_session(cwd, provider, model)
+        if isinstance(launch, NeedsSetup):
+            raise SetupRequired(launch)
+        discovery, _, config, _, project, _ = self._new_session_project(launch, home_yolo)
+        model = config.model or default_model(config.provider) or "unknown"
+        mode = approval_mode or ("allow" if config.yolo and not config.enforce_approvals else "ask")
+        budget, pinned, _ = prepare_session_budget(
+            self.home, config.openai_endpoints, config.provider, model, override=config.token_budget,
+        )
+        project = discovery.project or project
+        return PreparedInitialSession(
+            InitialSessionSettings(
+                config.provider, model, str(cwd), mode, budget_limits, window_policy, assignment_limit,
+            ),
+            project_id=project.project_id if project is not None else None,
+            tool_allow=config.tool_allow, tool_deny=config.tool_deny, tool_allow_layers=config.tool_allow_layers,
+            compaction_budget=budget, budget_pinned=pinned,
+        ), config
+
+    async def resume_operation(
+        self, operation: OpenedOperationSession, *, force: bool = False,
+        prepared_config: ResolvedConfig | None = None,
+    ) -> None:
+        """Use the proved store, not a fresh lookup of the deterministic path."""
+        if self.opened is not None and self.session_id == operation.generation.session_id:
+            if not operation.matches(self.opened):
+                raise SessionGenerationChangedError("session operation generation changed; retry")
+            if not force:
+                return
+        opened = operation.take_opened()
+        composition = await self._await_setup(
+            self._compose_opened(opened, Path(opened.metadata.cwd), prepared_config=prepared_config),
+            owned_opened=opened,
+        )
+        await self._replace(composition)
+
+    async def refresh_home_instruction(self, control: Any) -> HomeInstructionRefreshOutcome:
+        """Refresh the active resident session's default prompt from ``$ZETA_HOME/AGENTS.md``."""
+        from .protocol import ErrorDescriptor, resource_error
+
+        async with control.idle_state_change(
+            busy_error=lambda: resource_error(ErrorDescriptor.HOME_INSTRUCTION_REFRESH_BUSY),
+        ):
+            state = self._state
+            if state is None:
+                raise resource_error(ErrorDescriptor.NO_ACTIVE_SESSION)
+            loop = state.loop
+            metadata = state.opened.metadata
+            store = state.opened.store
+            repo_root = state.project_dir
+
+            def persist() -> PromptReplaceResult:
+                cached_instruction: home_instruction.HomeInstruction | None = None
+
+                def compose(current: SessionMetadata) -> PromptComposition | None:
+                    nonlocal cached_instruction
+                    if current.prompt_recipe != "default":
+                        return None
+                    if cached_instruction is None:
+                        cached_instruction = home_instruction.read_or_seed_for_composition(
+                            self.home
+                        )
+                    session_cwd = Path(current.cwd)
+                    discovery = (
+                        state.project_discovery
+                        if state.project_discovery is not None
+                        else discover_project(session_cwd, user_home=login_home())
+                    )
+                    skills = discover_session_skills(home=self.home, project_dir=repo_root)
+                    agents = discover_session_agents(home=self.home, project_dir=repo_root)
+                    registry = self.manager.project_registry
+                    projection = (
+                        registry.project_context_projection(current.project_id)
+                        if registry is not None and not discovery.registry_busy
+                        else None
+                    )
+
+                    def _compose_once(current_projection):
+                        session_project = (
+                            current_projection.session_project
+                            if current_projection is not None
+                            else None
+                        )
+                        cwd_project = (
+                            resolve_project_context_from_projects(
+                                discovery, current_projection.projects
+                            )
+                            if current_projection is not None
+                            else None
+                        )
+                        return compose_project_context(
+                            cwd=session_cwd,
+                            repo_root=repo_root,
+                            zeta_home=self.home,
+                            home_identity_text=cached_instruction.text,
+                            home_instruction_revision=cached_instruction.revision,
+                            catalog=skills,
+                            session_project=session_project,
+                            cwd_project=cwd_project,
+                            inbox_enabled=state.inbox_enabled,
+                            registry=self.manager.project_registry_state,
+                            project_projection=current_projection,
+                        )
+
+                    context, _ = compose_with_stable_projection(
+                        registry, current.project_id, projection, _compose_once
+                    )
+                    if context.prompt_recipe != "default":
+                        return None
+                    return PromptComposition(
+                        system_prompt=context.system_prompt,
+                        context_files=tuple(str(path) for path in context.files),
+                        skill_catalog=skills,
+                        agent_catalog=agents,
+                        prompt_recipe=context.prompt_recipe,
+                        prompt_components=context.prompt_components,
+                        project_memory_offset=context.memory_offset,
+                        project_memory_length=context.memory_length,
+                        project_memory_digest=context.memory_digest,
+                        notices=context.notices,
+                        home_instruction_revision=cached_instruction.revision,
+                    )
+
+                return self.manager.replace_prompt_composition(metadata, store, compose)
+
+            def record_revision(revision: str) -> None:
+                state.home_instruction_revision = revision
+
+            return await loop.refresh_home_instruction(
+                persist, on_committed=record_revision
+            )
+
     async def resume_session(
-        self, session_id: str, *, force: bool = False
+        self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
     ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
@@ -643,8 +858,19 @@ class ServerRuntime:
             raise ValueError(REMOVED_PROVIDER_ERROR)
         session_cwd = await self._session_cwd(metadata)
 
-        composition = await self._run_setup(session_cwd, session_id=session_id)
-        await self._replace(composition)
+        composition = await self._run_setup(
+            session_cwd,
+            session_id=session_id,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
+        await self._replace(
+            composition,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
         return self.metadata
 
     @staticmethod
@@ -656,67 +882,105 @@ class ServerRuntime:
         session_cwd: Path,
         *,
         session_id: str | None = None,
-        provider: str | None = None,
-        model: str | None = None,
+        budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
+        launch: Ready | None = None,
+        home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
-        async def setup() -> RuntimeComposition:
-            opened = None
-            try:
-                if session_id is not None:
-                    opened = await asyncio.to_thread(self.manager.open, session_id)
-                    prepared = await asyncio.to_thread(
-                        self._prepare_resumed_session, opened, session_cwd
-                    )
-                    config, resumed_prompt, discovery = prepared
-                    kwargs = {
-                        "config": config,
-                        "provider": opened.metadata.provider,
-                        "model": opened.metadata.model,
-                        "project_context": resumed_prompt.context,
-                        "skill_catalog": resumed_prompt.skill_catalog,
-                        "agent_catalog": resumed_prompt.agent_catalog,
-                        "opened": opened,
-                        "project_id": opened.metadata.project_id,
-                        "project_discovery": discovery,
-                    }
-                else:
-                    prepared = await asyncio.to_thread(
-                        self._prepare_new_session, session_cwd, provider, model
-                    )
-                    (
-                        config,
-                        skill_catalog,
-                        agent_catalog,
-                        context,
-                        session_project,
-                        discovery,
-                    ) = prepared
-                    kwargs = {
-                        "config": config,
-                        "provider": config.provider,
-                        "model": config.model,
-                        "project_context": context,
-                        "skill_catalog": skill_catalog,
-                        "agent_catalog": agent_catalog,
-                        "project_id": (
-                            session_project.project_id
-                            if session_project is not None
-                            else None
-                        ),
-                        "project_discovery": discovery,
-                    }
-                return await asyncio.to_thread(
-                    self._compose,
-                    cwd=session_cwd,
-                    max_turns=self._max_turns,
-                    **kwargs,
-                )
-            except BaseException:
-                if opened is not None:
-                    await asyncio.to_thread(opened.store.close)
-                raise
+        if session_id is not None:
+            return await self._await_setup(
+                self._open_and_compose(session_id, session_cwd, budget_limits, window_policy, assignment_limit)
+            )
+        assert launch is not None
+        return await self._await_setup(self._compose_new(launch, home_yolo))
 
-        setup_task = asyncio.create_task(setup())
+    async def _compose_new(self, launch: Ready, home_yolo) -> RuntimeComposition:
+        config, skill_catalog, agent_catalog, context, project, discovery = await asyncio.to_thread(
+            self._prepare_new_session, launch, home_yolo,
+        )
+        return await asyncio.to_thread(
+            self._compose,
+            cwd=launch.discovery.cwd,
+            max_turns=self._max_turns,
+            config=config,
+            provider=config.provider,
+            model=config.model,
+            project_context=context,
+            skill_catalog=skill_catalog,
+            agent_catalog=agent_catalog,
+            project_id=project.project_id if project is not None else None,
+            project_discovery=discovery,
+        )
+
+    async def _open_and_compose(
+        self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
+        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
+    ) -> RuntimeComposition:
+        opened = await asyncio.to_thread(self.manager.open, session_id)
+        try:
+            if budget_limits is not None:
+                # Check before composition repairs interrupted children or schedules recovery.
+                store = opened.store
+                candidate = SessionTreeBudget(self.home, session_id, store.execution_lease.epoch)
+                current = await candidate.snapshot()
+                upgrading = (
+                    current is not None
+                    and assignment_limit is not None
+                    and isinstance(current, BudgetWindowSnapshot)
+                    and current.assignments is None
+                )
+                if current is None:
+                    if await asyncio.to_thread(self._budget_recovery_busy, store):
+                        raise BudgetEnableBusy("session tree is not idle")
+                else:
+                    compare_budget_config(
+                        current, budget_limits, window_policy,
+                        assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
+                    )
+                    if upgrading and await asyncio.to_thread(self._budget_recovery_busy, store):
+                        raise BudgetEnableBusy("session tree is not idle")
+        except BaseException:
+            await asyncio.to_thread(opened.store.close)
+            raise
+        return await self._compose_opened(opened, session_cwd)
+
+    async def _compose_opened(
+        self, opened: OpenedSession, session_cwd: Path, *, prepared_config: ResolvedConfig | None = None,
+    ) -> RuntimeComposition:
+        try:
+            prepare = self._prepare_resumed_session
+            if prepared_config is not None:
+                prepare = partial(prepare, prepared_config=prepared_config)
+            config, resumed_prompt, discovery = await asyncio.to_thread(prepare, opened, session_cwd)
+            return await asyncio.to_thread(
+                self._compose,
+                cwd=session_cwd,
+                max_turns=self._max_turns,
+                config=config,
+                provider=opened.metadata.provider,
+                model=opened.metadata.model,
+                project_context=resumed_prompt.context,
+                skill_catalog=resumed_prompt.skill_catalog,
+                agent_catalog=resumed_prompt.agent_catalog,
+                opened=opened,
+                project_id=opened.metadata.project_id,
+                project_discovery=discovery,
+            )
+        except BaseException:
+            await asyncio.to_thread(opened.store.close)
+            raise
+
+    async def _await_setup(
+        self, call: Coroutine[Any, Any, RuntimeComposition], *, owned_opened: OpenedSession | None = None,
+    ) -> RuntimeComposition:
+        try:
+            setup_task = asyncio.create_task(call)
+        except BaseException:
+            call.close()
+            if owned_opened is not None:
+                await run_must_complete_thread_call(owned_opened.store.close)
+            raise
         try:
             return await asyncio.shield(setup_task)
         except asyncio.CancelledError:
@@ -726,6 +990,10 @@ class ServerRuntime:
             self._setup_reapers.add(reaper)
             reaper.add_done_callback(self._setup_reapers.discard)
             raise
+
+    @staticmethod
+    def _budget_recovery_busy(store) -> bool:
+        return bool(store.agent_children() or store.pending_approval_page_now(limit=1).items)
 
     async def _reap_setup(self, setup_task: asyncio.Task[RuntimeComposition]) -> None:
         try:
@@ -801,9 +1069,18 @@ class ServerRuntime:
                 len(self._setup_reapers),
             )
 
-    async def _replace(self, composition: RuntimeComposition) -> None:
+    async def _replace(
+        self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
+    ) -> None:
         state = SessionState.from_composition(composition)
         try:
+            if budget_limits is not None:
+                await state.loop.configure_session_tree_budget(
+                    budget_limits, window_policy=window_policy, assignment_limit=assignment_limit,
+                )
+            else:
+                await state.loop.prepare_session_tree_budget()
             await self.close()
             self._set_state(state)
             self.attachment_generation += 1
@@ -919,9 +1196,7 @@ class ServerRuntime:
             project_id=project_id,
             on_plan_mode_change=persist_plan_mode,
             telemetry=self.telemetry,
-            require_selected_account=(
-                self.backend_factory is None and not self._test_scripted_provider
-            ),
+            require_selected_account=self.requires_account,
             **kwargs,
         )
         metadata = composition.opened.metadata
@@ -945,8 +1220,6 @@ class ServerRuntime:
         if use_backend_factory and self.backend_factory is not None:
             return self.backend_factory(provider, model, home)
         if self._test_scripted_provider:
-            from ..models.catalog import default_model
-
             selected = model or default_model(provider)
             if selected is None:
                 raise ValueError(f"no default model for provider {provider!r}")
@@ -978,10 +1251,10 @@ class ServerRuntime:
         project_dir = (project_root if project_root is not None else self.cwd) / ".zeta"
         settings = load_settings(home=self.home, project_dir=project_dir)
         return resolve_settings(
-            settings.settings,
+            replace(settings.settings, enforce_approvals=self.enforce_approvals),
             cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model,
-            cli_yolo=self._cli_yolo,
+            cli_yolo=self.cli_yolo,
             cli_token_budget=None,
             cli_tools=self._server_tools,
             cli_disallowed_tools=self._server_disallowed_tools,

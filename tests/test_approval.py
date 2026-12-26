@@ -1,27 +1,33 @@
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from random import Random
-from threading import Event
+from threading import Event, get_ident
 from typing import Any
 
 import pytest
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from zeta.core import approval
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
+    BashApprovalBatch,
     parse_approval_rule,
 )
+from zeta.core.approval import _bash as approval_bash
 from zeta.core.store import ConversationIntegrityError, ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -113,7 +119,7 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
     signal = AbortGenerationRegistry().new_generation()
     call = ToolCall("gate-call", "danger", {})
 
-    result, execution_signal = await gate.run(
+    outcome = await gate.run(
         call,
         {},
         signal,
@@ -121,14 +127,130 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
         capability=_capability("danger", {}),
     )
 
-    assert result == ToolResult(call.id, "tool execution denied", True)
-    assert execution_signal is signal
+    assert outcome.result == ToolResult(call.id, "tool execution denied", True)
+    assert outcome.signal is signal
     assert not called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_during", ["evaluation", "write"])
+async def test_an_abort_during_the_always_recheck_never_runs_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abort_during: str,
+) -> None:
+    # ZETA-491: call-2's row is stored with its reply; an /always answer to call-1
+    # then covers it. An abort while that re-check runs must cancel call-2.
+    store = ConversationStore(tmp_path)
+    try:
+        await _abort_during_recheck(store, monkeypatch, abort_during)
+    finally:
+        store.close()
+
+
+async def _abort_during_recheck(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch, abort_during: str,
+) -> None:
+    policy = ApprovalPolicy(default="ask", store=store)
+    call = ToolCall("call-2", "echo", {"text": "second"})
+    capability = _capability("echo", {"text": "second"})
+    assert await policy.prepare(call, capability=capability) is not None
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    policy.remember_allow(ApprovalRequest("call-1", ToolCall("call-1", "echo", {"text": "first"})))
+    registry = AbortGenerationRegistry()
+    signal = registry.new_generation()
+    if abort_during == "evaluation":
+        evaluate = policy._evaluate_now
+
+        async def abort_while_evaluating(*args: Any, **kwargs: Any) -> Any:
+            authorization = await evaluate(*args, **kwargs)
+            signal.abort()
+            return authorization
+
+        # test-contract: seam the abort lands in the re-check's evaluation hop
+        monkeypatch.setattr(policy, "_evaluate_now", abort_while_evaluating)
+    else:
+        resolve = store.resolve_approval_async
+
+        async def abort_while_writing(*args: Any, **kwargs: Any) -> Any:
+            resolved = await resolve(*args, **kwargs)
+            signal.abort()
+            return resolved
+
+        monkeypatch.setattr(store, "resolve_approval_async", abort_while_writing)
+
+    outcome = await await_or_fail(
+        ApprovalGate(policy, hook=None).authorize(
+            call, signal, lambda _aborted: registry.new_generation(), capability=capability,
+        ),
+        what="the re-checked call's authorization",
+    )
+
+    assert outcome.result == approval.canceled_result(call.id), (
+        f"a call ran after an abort that landed during the re-check {abort_during}"
+    )
+    if abort_during == "evaluation":
+        assert store.approval_state_now(call.id)[1] != "allow", (
+            "an abort before the write still stored an allow for the aborted call"
+        )
+
+
+@pytest.mark.parametrize("tier", ["deny", "ask", "allow"])
+async def test_exempt_bash_batch_deny_matching_runs_off_loop(tier, monkeypatch):
+    loop_thread = get_ident()
+    match_threads = []
+    bash_subjects = approval_bash._bash_subjects
+
+    def record_thread(command, *, restrictive):
+        match_threads.append(get_ident())
+        return bash_subjects(command, restrictive=restrictive)
+
+    # test-contract: seam observe the thread without replacing shell matching
+    monkeypatch.setattr(approval_bash, "_bash_subjects", record_thread)
+    policy = ApprovalPolicy(
+        default=ApprovalDecision.ASK,
+        always_deny={"bash(echo deny)"},
+        always_ask={"bash(echo ask)"},
+        always_allow={"bash(echo allow)"},
+    )
+    commands = ("echo first", f"echo {tier}")
+    arguments = {"command": "\n".join(commands)}
+    call = ToolCall("exempt-bash", "bash", arguments)
+    capability = replace(_capability("bash", arguments), subject_value=BashApprovalBatch(commands))
+    gate = ApprovalGate(policy, hook=None)
+
+    result = await gate.run(
+        call, arguments, AbortGenerationRegistry().new_generation(), lambda current: current,
+        skip_approval=True, capability=capability,
+    )
+
+    assert match_threads and loop_thread not in match_threads, "bash matching ran on the event loop or did not run"
+    assert result.result == (ToolResult(call.id, "tool execution denied", True) if tier == "deny" else None)
 
 
 @pytest.fixture(scope="module")
 def approval_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("approval")
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        (("printf one", "printf two"), ApprovalDecision.ALLOW),
+        (("printf one", "pwd"), ApprovalDecision.ASK),
+        (("pwd", "false"), ApprovalDecision.DENY),
+    ],
+)
+def test_bash_batch_approval_uses_most_restrictive_span(
+    commands: tuple[str, ...], expected: ApprovalDecision,
+) -> None:
+    policy = ApprovalPolicy(
+        always_allow={"bash(printf *)"}, always_ask={"bash(pwd)"},
+        always_deny={"bash(false)"}, default=ApprovalDecision.ALLOW,
+    )
+    batch = replace(_capability("bash", {}), subject_value=BashApprovalBatch(commands))
+
+    assert policy.decide(batch) == expected
 
 
 def test_policy_rules_and_default_decision() -> None:
@@ -285,14 +407,16 @@ async def test_abort_pending_request_cancels_and_closes_tool_call_history(
     registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
     registry.register("step", lambda arguments: "ran")
     approval_published = asyncio.Event()
-    append_with_approvals = store.append_message_with_approval_requests
+    append_with_approvals = store.append_message_with_approval_requests_async
 
-    def publish_approval(*args: object, **kwargs: object) -> object:
-        result = append_with_approvals(*args, **kwargs)
+    async def publish_approval(*args: object, **kwargs: object) -> object:
+        result = await append_with_approvals(*args, **kwargs)
         approval_published.set()
         return result
 
-    monkeypatch.setattr(store, "append_message_with_approval_requests", publish_approval)
+    monkeypatch.setattr(
+        store, "append_message_with_approval_requests_async", publish_approval
+    )
     task = asyncio.create_task(
         collect(
             AgentLoop(
@@ -352,7 +476,7 @@ skill_catalog=SkillCatalog.empty(),
 
 @pytest.mark.asyncio
 async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
-    approval_root: Path,
+    approval_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call = ToolCall("call-1", "echo", {})
     store = ConversationStore(approval_root)
@@ -360,19 +484,22 @@ async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
     policy = ApprovalPolicy(default="ask", store=store)
     registry = ToolRegistry(approval_root, approval_policy=policy, register_builtin=False, skill_catalog=SkillCatalog.empty())
     registry.register("echo", lambda arguments: "must not run")
-    original_write = store._write_line
+    original_write = ConversationStore._write_line
 
-    def torn_write(row: dict[str, object]) -> None:
+    def torn_write(writer: ConversationStore, line: bytes) -> None:
+        # The approval append runs on the store's off-loop durable writer.
+        row = json.loads(line)
         if row.get("type") == "message" and row.get("data", {}).get(
             "approval_requests"
         ):
-            with store.path.open("ab") as handle:
+            with writer.path.open("ab") as handle:
                 handle.write(b'{"seq":2,"id":"torn"')
                 handle.flush()
             raise RuntimeError("simulated crash")
-        original_write(row)
+        original_write(writer, line)
 
-    store._write_line = torn_write  # type: ignore[method-assign]
+    # test-contract: durability tear the request row on the off-loop writer
+    monkeypatch.setattr(ConversationStore, "_write_line", torn_write)
     events: list[StreamEvent] = []
     with pytest.raises(RuntimeError, match="simulated crash"):
         async for event in AgentLoop(
@@ -398,7 +525,8 @@ def test_resolution_rejects_a_parent_outside_the_request_ancestry(
 ) -> None:
     store = ConversationStore(approval_root, session_id="invalid-resolution-parent")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
-    store.append_approval_request(
+    seed_approval_request(
+        store,
         "call-1",
         ToolCall("call-1", "echo", {}),
         parent_id=root.id,
@@ -420,7 +548,7 @@ def test_resolution_rejects_a_parent_outside_the_request_ancestry(
 def test_approval_resolution_reason_is_bounded_and_abort_only(approval_root: Path) -> None:
     store = ConversationStore(approval_root, session_id="reason")
     call = ToolCall("reason-call", "echo", {})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     store.append_approval_resolution(call.id, "abort", reason="controller_disconnected")
     assert resident_entries(store)[-1].data["reason"] == "controller_disconnected"
     with pytest.raises(ValueError):
@@ -430,7 +558,7 @@ def test_approval_resolution_reason_is_bounded_and_abort_only(approval_root: Pat
 def test_unknown_approval_resolution_reason_is_rejected(approval_root: Path) -> None:
     store = ConversationStore(approval_root, session_id="unknown-reason")
     call = ToolCall("unknown-reason-call", "echo", {})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     with pytest.raises(ValueError):
         store.append_approval_resolution(call.id, "abort", reason="not-a-reason")
 
@@ -740,7 +868,7 @@ async def test_parallel_pre_aborted_approved_calls_share_one_abort_generation(
         started_count += 1
         if started_count == len(calls):
             started.set()
-        await abort_signal.wait()
+        await asyncio.wait_for(abort_signal.wait(), 10)
         canceled.add(call_id)
         return "canceled"
 
@@ -749,7 +877,7 @@ async def test_parallel_pre_aborted_approved_calls_share_one_abort_generation(
         FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
     )
     task = asyncio.create_task(
-        collect(dispatch_tool_calls(loop, calls, _validated_tool_result))
+        collect(dispatch_tool_calls(ToolBatchOutcome(loop, calls, _validated_tool_result)))
     )
     await asyncio.wait_for(started.wait(), timeout=1)
 
@@ -790,34 +918,38 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
     loop = AgentLoop(
         FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
     )
+    try:
 
-    event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
-    approval_events = [await anext(event_stream), await anext(event_stream)]
-    assert {event.tool_call.id for event in approval_events if event.tool_call} == {
-        call.id for call in calls
-    }
-    assert all(
-        event.type is StreamEventType.TOOL_APPROVAL_START
-        for event in approval_events
-    )
-    assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
-        call.id for call in calls
-    }
+        event_stream = dispatch_tool_calls(ToolBatchOutcome(loop, calls, _validated_tool_result))
+        approval_events = [await anext(event_stream), await anext(event_stream)]
+        assert {event.tool_call.id for event in approval_events if event.tool_call} == {
+            call.id for call in calls
+        }
+        assert all(
+            event.type is StreamEventType.TOOL_APPROVAL_START
+            for event in approval_events
+        )
+        assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
+            call.id for call in calls
+        }
 
-    registry.abort()
+        registry.abort()
 
-    events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
-    results = [
-        event.tool_result
-        for event in events
-        if event.type is StreamEventType.TOOL_EXECUTION_END
-    ]
-    assert [result.content for result in results if result is not None] == [
-        "tool execution canceled",
-        "tool execution canceled",
-    ]
-    assert all(result is not None and result.is_error for result in results)
-    assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+        events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
+        results = [
+            event.tool_result
+            for event in events
+            if event.type is StreamEventType.TOOL_EXECUTION_END
+        ]
+        assert [result.content for result in results if result is not None] == [
+            "tool execution canceled",
+            "tool execution canceled",
+        ]
+        assert all(result is not None and result.is_error for result in results)
+        assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -865,7 +997,7 @@ def test_abandoned_branch_approval_does_not_leak_into_active_branch(
     call = ToolCall("dead-call", "echo", {})
     store = ConversationStore(approval_root)
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
-    store.append_approval_request(call.id, call, parent_id=root.id)
+    seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("active")]), parent_id=root.id)
 
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -932,7 +1064,7 @@ def test_append_uses_the_target_parent_branch(
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call_a = ToolCall("target-a", "echo", {})
     call_b = ToolCall("target-b", "echo", {})
-    target = store.append_approval_request(call_a.id, call_a, parent_id=root.id)
+    target = seed_approval_request(store, call_a.id, call_a, parent_id=root.id)
     store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
@@ -988,13 +1120,13 @@ def test_abandoned_exact_sibling_is_not_deduped(
     store = ConversationStore(approval_root, session_id="approval-exact-sibling")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("exact-sibling-call", "echo", {})
-    abandoned = store.append_approval_request(call.id, call, parent_id=root.id)
+    abandoned = seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
     )
 
-    current = store.append_approval_request(call.id, call, parent_id=root.id)
+    current = seed_approval_request(store, call.id, call, parent_id=root.id)
 
     assert current.id != abandoned.id
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -1007,13 +1139,13 @@ def test_off_branch_duplicate_request_is_not_reused(
     store = ConversationStore(approval_root, session_id="approval-off-branch")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("off-branch-call", "echo", {})
-    abandoned = store.append_approval_request(call.id, call, parent_id=root.id)
+    abandoned = seed_approval_request(store, call.id, call, parent_id=root.id)
     active = store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
     )
 
-    current = store.append_approval_request(call.id, call, parent_id=active.id)
+    current = seed_approval_request(store, call.id, call, parent_id=active.id)
 
     assert current.id != abandoned.id
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -1026,7 +1158,7 @@ def test_rewound_resolution_reopens_with_active_branch_scope(
     store = ConversationStore(approval_root, session_id="approval-rewind")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("rewound-call", "echo", {})
-    request = store.append_approval_request(call.id, call, parent_id=root.id)
+    request = seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_approval_resolution(call.id, "allow", parent_id=request.id)
     rewind = store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("rewound")]),
@@ -1366,6 +1498,30 @@ def test_bash_command_policy_limits_parsing() -> None:
     assert ApprovalPolicy(default=ALLOW, always_ask={"bash(rm *)"}).decide(restricted) is ASK
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (r"\rm -rf x", DENY),
+        ("command rm -rf x", DENY),
+        ("sudo -u root env FOO=1 rm -rf x", DENY),
+        ("echo \"a;b\" && 'rm' -rf x", ASK),
+        ("x=rm; $x -rf x", ASK),
+        ("bash -c 'rm -rf x'", ASK),
+        ("eval rm -rf x", ASK),
+        ("git status", ALLOW),
+    ],
+)
+def test_bash_deny_rules_fail_toward_stricter_on_hidden_commands(
+    command: str, expected: ApprovalDecision
+) -> None:
+    capability = _capability("bash", {"command": command})
+
+    assert ApprovalPolicy(**(_BARE_BASH | _RM_DENY)).decide(capability) is expected
+    assert ApprovalPolicy(default=ALLOW, **_RM_DENY).decide(capability) is expected
+    # Without deny or ask rules nothing changes.
+    assert ApprovalPolicy(**_BARE_BASH).decide(capability) is ALLOW
+
+
 def test_bare_rules_still_match_any_valid_subject() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}
@@ -1497,6 +1653,18 @@ def test_parent_unresolvable_path_cannot_use_default_allow(tmp_path: Path) -> No
     assert policy.decide(_capability("write", {"path": str(loop / "new.txt")})) is ASK
 
 
+@pytest.mark.parametrize("tier", ["always_allow", "always_deny"])
+def test_unresolvable_path_rule_keeps_default_deny(tmp_path: Path, tier: str) -> None:
+    broken = tmp_path / "broken"
+    broken.symlink_to(tmp_path / "nope" / "deeper")
+    target = tmp_path / "f.txt"
+    target.write_text("")
+    capability = _capability("read", {"path": str(target)})
+
+    assert ApprovalPolicy(default=DENY, **{tier: {f"read({broken}/*)"}}).decide(capability) is DENY
+    assert ApprovalPolicy(default=ALLOW, **{tier: {f"read({broken}/*)"}}).decide(capability) is ASK
+
+
 async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
@@ -1505,7 +1673,7 @@ async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> Non
     policy = ApprovalPolicy(always_allow={"write(notes/*)"})
     registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
     try:
-        registry.update_bash_cwd(str(alias))
+        await registry.update_bash_cwd(str(alias))
         capability = registry.resolve_call("write", {"path": str(target / "notes" / "new.txt")})
         assert policy.decide(capability) is ALLOW
         capability = registry.resolve_call("write", {"path": "./notes/new.txt"})
@@ -1765,15 +1933,17 @@ async def test_terminal_approval_claims_do_not_accumulate_across_turns(
     )
     registry.register("echo", lambda arguments: "ran")
     approval_published = asyncio.Event()
-    append_with_approvals = store.append_message_with_approval_requests
+    append_with_approvals = store.append_message_with_approval_requests_async
 
-    def publish_approval(*args: object, **kwargs: object) -> object:
-        result = append_with_approvals(*args, **kwargs)
+    async def publish_approval(*args: object, **kwargs: object) -> object:
+        result = await append_with_approvals(*args, **kwargs)
         if len(args) > 1 and args[1]:
             approval_published.set()
         return result
 
-    monkeypatch.setattr(store, "append_message_with_approval_requests", publish_approval)
+    monkeypatch.setattr(
+        store, "append_message_with_approval_requests_async", publish_approval
+    )
     loop = AgentLoop(
         backend,
         store,
@@ -1985,3 +2155,236 @@ async def test_approved_tool_rejects_a_different_definition_kind(
     finally:
         await asyncio.wait_for(registry.close(), 10)
         store.close()
+
+
+class _StopTool:
+    """One tool call whose state is fixed when its batch is stopped."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode  # "value", "raise", "wait", or "slow-cancel"
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.on_return: Callable[[], None] = lambda: None
+
+    async def __call__(self, arguments, abort_signal, stream_publisher) -> str:
+        del arguments, abort_signal
+        self.started.set()
+        stream_publisher.publish("progress\n", "stdout")
+        if self.mode == "value":
+            self.on_return()
+            return "ran"
+        if self.mode == "raise":
+            self.on_return()
+            raise ValueError("boom")
+        try:
+            # 30 s, so the row-level 10 s guards fire first
+            await asyncio.wait_for(asyncio.Event().wait(), 30)
+            return "unreachable"
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if self.mode == "slow-cancel":
+                await asyncio.wait_for(self.release.wait(), 10)
+            raise
+
+
+def _saved_results(store: ConversationStore, calls: list[ToolCall]) -> list[list[str]]:
+    def summary(result: ToolResult) -> str:
+        if result.is_canceled:
+            return "canceled"
+        return f"error:{result.content}" if result.is_error else result.content
+
+    return [
+        [
+            summary(message.tool_result)
+            for message in branch_messages(store)
+            if message.tool_result is not None and message.tool_result.tool_call_id == call.id
+        ]
+        for call in calls
+    ]
+
+
+async def _stop_turn(tmp_path: Path, route: str, tools: list[_StopTool]) -> list[list[str]]:
+    """Stop run_turn by closing it at a yield or by cancelling its task."""
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+    calls = []
+    for index, tool in enumerate(tools):
+        registry.register(f"work{index}", tool, requires_approval=False)
+        calls.append(ToolCall(f"stop-call-{index}", f"work{index}", {}))
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn(tool_calls=calls), ScriptedTurn([TextContent("after")])]),
+        store,
+        registry=registry,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    turn = loop.run_turn("start", origin=MessageOrigin.USER)
+    first = tools[0]
+    try:
+        if route == "close":
+            returned = asyncio.Event()
+            first.on_return = returned.set
+            try:
+                async for event in turn:
+                    if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                        if first.mode in {"value", "raise"}:
+                            # the tool ends while its update is held here
+                            await await_or_fail(returned.wait(), what="tool returned")
+                        break
+            finally:
+                await asyncio.wait_for(turn.aclose(), 10)
+        elif route == "close, then cancel the close":
+            async for event in turn:
+                if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                    break
+            close = asyncio.create_task(turn.aclose())
+            await await_or_fail(first.cancelled.wait(), what="tool sees its cancel")
+            close.cancel()
+            first.release.set()
+            await await_or_fail(asyncio.wait({close}), what="close ends")
+        else:
+            consumer = asyncio.create_task(collect(turn))
+
+            def stop() -> None:
+                for _ in range(2 if route == "cancel twice" else 1):
+                    consumer.cancel()
+
+            if first.mode in {"value", "raise"}:
+                first.on_return = stop
+            else:
+                await await_or_fail(first.started.wait(), what="tool started")
+                stop()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, 10)
+        return _saved_results(store, calls)
+    finally:
+        await asyncio.wait_for(loop.close(), 10)
+        store.close()
+
+
+async def _abort_resumed_tool(tmp_path: Path, tool: _StopTool) -> list[list[str]]:
+    """Abort an approved durable request through the submission pipeline."""
+    from types import SimpleNamespace
+
+    from zeta.core.session import SessionManager
+    from zeta.submission.pipeline import SubmissionPipeline
+
+    opened = await asyncio.to_thread(
+        SessionManager(tmp_path / "zeta-home").create,
+        provider="codex",
+        model="offline",
+        cwd=tmp_path,
+    )
+    store = opened.store
+    policy = ApprovalPolicy(store=store)
+    loop = AgentLoop(
+        FakeBackend([]),
+        store,
+        tools={"work0": tool},
+        approval_policy=policy,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    host = SimpleNamespace(
+        loop=loop,
+        _approval_policy=policy,
+        _print_system=lambda _text: None,
+        _print_unit=lambda _row: None,
+        _echo_in_child_view=lambda _text: None,
+        _present_pending_approvals=lambda: None,
+        _invalidate_prompt=lambda: None,
+        _handle_tool_event=lambda _event: None,
+    )
+    pipeline = SubmissionPipeline(host)
+    call = ToolCall("stop-call-0", "work0", {})
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    try:
+        if tool.mode == "not started":
+            approve = asyncio.create_task(
+                pipeline.approval_action_wait(ApprovalDecision.ALLOW, call.id)
+            )
+            await asyncio.sleep(0)
+            # queued behind the approval: the consumer drains both in one pass,
+            # so the abort cancels the resume task before its first step
+            pipeline.abort()
+            await await_or_fail(approve, what="approval")
+            assert not tool.started.is_set()
+        else:
+            tool.on_return = pipeline.abort
+            await await_or_fail(
+                pipeline.approval_command(ApprovalDecision.ALLOW, call.id), what="approval"
+            )
+            if tool.mode == "wait":
+                await await_or_fail(tool.started.wait(), what="tool started")
+                pipeline.abort()
+        # the pipeline forgets the resume task once its end is processed
+        resume = pipeline._durable_tasks.get(call.id)
+        if resume is not None:
+            await await_or_fail(asyncio.wait({resume}), what="resume ends")
+        return _saved_results(store, [call])
+    finally:
+        await asyncio.wait_for(pipeline.close(), 10)
+        await asyncio.wait_for(loop.close(), 10)
+        store.close()
+
+
+async def _cancel_serve_resume_before_first_step(tmp_path: Path) -> list[list[str]]:
+    from tests.support.serve_close import close_serve
+    from tests.test_server_approval_reservation import (
+        _approval_server,
+        _decide,
+        _start_event,
+    )
+
+    server, _reader, writer, call = await _approval_server(tmp_path)
+    try:
+        control = server.controllers.attached().control
+        store = server.controllers.attached().runtime.opened.store
+        await control._event(_start_event(call))
+        await _decide(server, "approve", call.id)
+        resume = control._turn_task
+        assert resume is not None
+        resume.cancel()
+        await await_or_fail(asyncio.wait({resume}), what="resume ends")
+        return _saved_results(store, [call])
+    finally:
+        await close_serve(server, writer)
+
+
+_STOP_ROWS = [
+    pytest.param("close", ("value",), [["ran"]], id="close-finished"),
+    pytest.param("close", ("wait",), [["canceled"]], id="close-running"),
+    pytest.param("close", ("wait", "value"), [["canceled"], ["canceled"]], id="close-not-started"),
+    pytest.param("close", ("raise",), [["error:boom"]], id="close-raised"),
+    pytest.param("cancel", ("value",), [["ran"]], id="cancel-finished"),
+    pytest.param("cancel", ("wait",), [["canceled"]], id="cancel-running"),
+    pytest.param("cancel", ("wait", "value"), [["canceled"], ["canceled"]], id="cancel-not-started"),
+    pytest.param("cancel", ("raise",), [["error:boom"]], id="cancel-raised"),
+    pytest.param("pipeline", ("value",), [["ran"]], id="pipeline-abort-finished"),
+    pytest.param("pipeline", ("wait",), [["canceled"]], id="pipeline-abort-running"),
+    pytest.param("pipeline", ("not started",), [["canceled"]], id="pipeline-abort-before-first-step"),
+    pytest.param("pipeline", ("raise",), [["error:boom"]], id="pipeline-abort-raised"),
+    pytest.param("serve", (), [["canceled"]], id="serve-cancel-before-first-step"),
+    pytest.param("close, then cancel the close", ("slow-cancel",), [["canceled"]], id="close-raises-on-second-cancel"),
+    pytest.param("cancel twice", ("wait",), [["canceled"]], id="duplicate-stop"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "modes", "expected"), _STOP_ROWS)
+async def test_every_stop_route_records_one_real_outcome_per_tool_call(
+    tmp_path: Path, route: str, modes: tuple[str, ...], expected: list[list[str]]
+) -> None:
+    tools = [_StopTool(mode) for mode in modes]
+    try:
+        if route == "pipeline":
+            saved = await _abort_resumed_tool(tmp_path, tools[0])
+        elif route == "serve":
+            saved = await _cancel_serve_resume_before_first_step(tmp_path)
+        else:
+            saved = await _stop_turn(tmp_path, route, tools)
+    finally:
+        for tool in tools:
+            tool.release.set()
+    assert saved == expected

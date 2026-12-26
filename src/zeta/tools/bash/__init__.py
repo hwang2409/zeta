@@ -16,7 +16,18 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
+from ...core.delivery_tool_policy import current_policy_bounds
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...protocol.types import StructuredToolResult
+from ...telemetry.effects import (
+    ProcessCancelled,
+    ProcessEffectSpec,
+    ProcessFailed,
+    ProcessStarted,
+    ProcessSuccess,
+    normalize_path,
+)
+from ...telemetry.final_body import begin_current_effect, current_effect_link
 from .._results import _spill_preview
 from .._shared import tool_process_record
 from .._shared.background_spawn import _kill_and_reap
@@ -27,7 +38,7 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
-from .._shared.tool_spawn import create_tool_subprocess_shell
+from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -53,12 +64,15 @@ class BashArguments(TypedDict, total=False):
 
 
 class _OutputCapture:
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, save_limit: int) -> None:
         self.limit = limit
+        # Bytes saved for the spill artifact; later bytes are counted but dropped.
+        self.save_limit = save_limit
         self._data = bytearray()
         self._tail = bytearray()
         self._full = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()
         self.full_size = 0
+        self.saved_size = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.truncated = False
 
@@ -71,12 +85,20 @@ class _OutputCapture:
         return self._full
 
     @property
+    def unsaved_note(self) -> bytes:
+        dropped = self.full_size - self.saved_size
+        return f"\n[{dropped} later bytes not saved]".encode() if dropped else b""
+
+    @property
     def tail_text(self) -> str:
         return self._tail.decode("utf-8", errors="replace")
 
     def append(self, chunk: bytes) -> None:
         self.full_size += len(chunk)
-        self._full.write(chunk)
+        if self.saved_size < self.save_limit:
+            kept = chunk[: self.save_limit - self.saved_size]
+            self._full.write(kept)
+            self.saved_size += len(kept)
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
@@ -90,12 +112,15 @@ class _OutputCapture:
         self._full.close()
 
     def _append_text(self, text: str) -> None:
-        for character in text:
-            encoded = character.encode("utf-8")
-            if len(self._data) + len(encoded) > self.limit:
-                self.truncated = True
-                break
-            self._data.extend(encoded)
+        remaining = self.limit - len(self._data)
+        encoded = text.encode("utf-8")
+        if len(encoded) > remaining:
+            self.truncated = True
+            # Drop the partial character at the end of this decoded chunk.
+            while remaining and encoded[remaining] & 0xC0 == 0x80:
+                remaining -= 1
+            encoded = encoded[:remaining]
+        self._data.extend(encoded)
 
 
 def _shell_env_overrides(
@@ -279,7 +304,7 @@ async def _bash(
         else None
     )
     output_limit = arguments.get(
-        "max_output", min(registry.max_output_chars, MAX_OUTPUT_BYTES)
+        "max_output", min(output_budget(registry, execution_context), MAX_OUTPUT_BYTES)
     )
     if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_BYTES:
         raise ValueError(f"max_output must be an integer from 1 to {MAX_OUTPUT_BYTES}")
@@ -304,6 +329,7 @@ async def _bash(
             notify_on_exit=False,
             owner="background_macro",
             environment=_shell_env_overrides(execution_context, start_cwd),
+            policy_bounds=current_policy_bounds(registry.delivery_policy),
         )
         message = f"background task {task_id} started (pid {pid})"
         return _success_result(
@@ -349,18 +375,25 @@ async def _bash(
     command = shlex.join(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
-    process: asyncio.subprocess.Process | None = None
-    stdout_capture = _OutputCapture(output_limit)
-    stderr_capture = _OutputCapture(output_limit)
+    process: ToolProcess | None = None
+    # Each stream saves at most a quarter of the spill size target, so one result
+    # cannot fill the session spill budget or evict every older artifact.
+    save_limit = registry.spills.max_bytes // 4
+    stdout_capture = _OutputCapture(output_limit, save_limit)
+    stderr_capture = _OutputCapture(output_limit, save_limit)
     stdout_reader: asyncio.Task[None] | None = None
     stderr_reader: asyncio.Task[None] | None = None
     process_wait: asyncio.Task[int] | None = None
     abort_wait: asyncio.Task[None] | None = None
     timeout_wait: asyncio.Task[None] | None = None
     timed_out = False
+    reaping = False
     started = time.monotonic()
     # The command inherits this record's lock, so recovery can find it if zeta dies mid-call.
     record: tool_process_record.ToolProcessRecord | None = None
+    effect = None
+    effect_started = 0
+    effect_finished = False
     try:
         try:
             environment = await asyncio.to_thread(
@@ -387,12 +420,21 @@ async def _bash(
                 spawn = create_tool_subprocess_shell(
                     command, cwd_fd=cwd_fd, **spawn_kwargs
                 )
+            if current_effect_link() is not None:
+                effect = begin_current_effect(ProcessEffectSpec(
+                    "process", "execute", "shell",
+                    normalize_path(start_cwd, cwd=registry.bash_cwd, home=os.environ.get("HOME", "")),
+                    tuple(sorted(environment)), False,
+                ))
+                effect_started = time.monotonic_ns()
             process = await spawn_background(
                 spawn,
                 require_open=lambda: None,
                 term_grace=0.1,
                 cleanup_timeout=1.0,
             )
+            if effect is not None:
+                effect.observe(ProcessStarted(process.pid))
         finally:
             os.close(cwd_fd)
             cwd_fd = -1
@@ -415,22 +457,40 @@ async def _bash(
         pending: set[asyncio.Task[Any]] = set(process_tasks) | {abort_wait, timeout_wait}
         while True:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            if abort_wait in done and abort_signal.is_set():
-                await _kill_and_reap(process, process_tasks)
-                return _error_result("tool execution canceled")
-            if all(task.done() for task in process_tasks):
+            aborted = abort_wait in done and abort_signal.is_set()
+            if not aborted and all(task.done() for task in process_tasks):
+                process_wait.result()
                 break
-            if timeout_wait in done:
-                timed_out = True
+            if aborted or timeout_wait in done:
+                timed_out = not aborted
+                reaping = True
                 await _kill_and_reap(process, process_tasks)
+                reaping = False
+                if aborted:
+                    if effect is not None:
+                        code, signal = _process_exit_facts(process.returncode)
+                        effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
+                    return _error_result("tool execution canceled")
                 break
 
+        if effect is not None:
+            duration = time.monotonic_ns() - effect_started
+            code, signal = _process_exit_facts(process.returncode)
+            if timed_out:
+                effect.finish(ProcessFailed("failed", "timeout", code, signal, True, duration))
+            elif any(reader.cancelled() or reader.exception() is not None for reader in (stdout_reader, stderr_reader)):
+                effect.finish(ProcessFailed("failed", "output_pipe", code, signal, False, duration))
+            elif code == 0:
+                effect.finish(ProcessSuccess("success", 0, duration))
+            else:
+                effect.finish(ProcessFailed("failed", "exit", code, signal, False, duration))
+            effect_finished = True
         reported_cwd = _read_cwd_channel(read_fd, nonce)
         stdout = stdout_capture.data.decode(errors="replace")
         stderr = stderr_capture.data.decode(errors="replace")
         cwd_after = reported_cwd if Path(reported_cwd).is_absolute() else start_cwd
         if cwd_after != start_cwd:
-            registry.update_bash_cwd(cwd_after)
+            await registry.update_bash_cwd(cwd_after)
         exit_code = process.returncode if process.returncode is not None else 1
         marker = (
             f"[timed out after {timeout:g}s; process group killed]"
@@ -459,6 +519,8 @@ async def _bash(
                 if execution_context is not None
                 else "bash"
             )
+            stdout_note = stdout_capture.unsaved_note
+            stderr_note = stderr_capture.unsaved_note
             spill_path = await registry.spills.awrite_parts(
                 "bash",
                 call_id,
@@ -467,8 +529,10 @@ async def _bash(
                     marker_prefix.encode(),
                     b"stdout:\n",
                     stdout_capture.full_output,
+                    stdout_note,
                     b"\nstderr:\n",
                     stderr_capture.full_output,
+                    stderr_note,
                 ),
             )
             combined_tail = (
@@ -483,6 +547,11 @@ async def _bash(
                 combined_full_size,
                 output_limit,
                 tail=combined_tail,
+                partial=(
+                    f"partial: first {save_limit} bytes of each stream"
+                    if stdout_note or stderr_note
+                    else None
+                ),
             )
             content = text_block(
                 shown + hint_suffix,
@@ -511,11 +580,36 @@ async def _bash(
             "structuredContent": structured_content,
         }
     except asyncio.CancelledError:
-        if process is not None and stdout_reader is not None and stderr_reader is not None and process_wait is not None:
-            await _kill_and_reap(process, (process_wait, stdout_reader, stderr_reader))
+        # If cancellation came from _kill_and_reap, cleanup already finished.
+        if (
+            not reaping
+            and process is not None
+            and stdout_reader is not None
+            and stderr_reader is not None
+            and process_wait is not None
+        ):
+            try:
+                await _kill_and_reap(process, (process_wait, stdout_reader, stderr_reader))
+            finally:
+                if effect is not None and not effect_finished and process.returncode is not None:
+                    code, signal = _process_exit_facts(process.returncode)
+                    effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
+                    effect_finished = True
+        if effect is not None and not effect_finished:
+            # spawn_background only delivers caller cancellation after its owned cleanup.
+            code, signal = _process_exit_facts(process.returncode if process is not None else None)
+            effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
         raise
-    except OSError as exc:
-        raise ValueError(f"could not execute command: {exc}") from exc
+    except BaseException as exc:
+        if effect is not None and not effect_finished:
+            code, signal = _process_exit_facts(process.returncode if process is not None else None)
+            effect.finish(ProcessFailed(
+                "failed", "spawn" if process is None else "output_pipe", code, signal, False,
+                time.monotonic_ns() - effect_started,
+            ))
+        if isinstance(exc, OSError):
+            raise ValueError(f"could not execute command: {exc}") from exc  # noqa: TRY004 - retain product error
+        raise
     finally:
         for waiter in (abort_wait, timeout_wait):
             if waiter is not None and not waiter.done():
@@ -535,6 +629,10 @@ async def _bash(
                 record.remove()
             else:
                 record.close_parent_fd()
+
+
+def _process_exit_facts(returncode: int | None) -> tuple[int | None, int | None]:
+    return (None, -returncode) if returncode is not None and returncode < 0 else (returncode, None)
 
 
 def register(registry: ToolRegistry) -> None:

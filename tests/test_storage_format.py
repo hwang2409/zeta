@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import hang_guard
+from tests.support.processes import join_spawned, wait_ready
 from zeta import storage_format
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.workspace import WorkspaceSnapshotStore
@@ -49,15 +51,16 @@ def _first_open(home: str, connection) -> None:
         connection.close()
 
 
-def _try_exclusive_lock(home: str, result: multiprocessing.Queue[str]) -> None:
+def _try_exclusive_lock(home: str) -> str:
+    # flock binds to the open file description, so this fresh fd conflicts with
+    # a lease of this process exactly as with a lease of another process
     fd = os.open(Path(home) / ".storage-format.lock", os.O_RDWR)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            result.put("active writers")
-        else:
-            result.put("exclusive lock acquired")
+            return "active writers"
+        return "exclusive lock acquired"
     finally:
         os.close(fd)
 
@@ -97,7 +100,7 @@ def _closed_owner_allows_exclusive_lock(home: str, owner: str, result) -> None:
         except ConversationIntegrityError:
             pass
     root_lease.close()
-    _try_exclusive_lock(home, result)
+    result.put(_try_exclusive_lock(home))
 
 
 def _assert_closed_owner_allows_exclusive_lock(tmp_path: Path, owner: str) -> None:
@@ -108,8 +111,7 @@ def _assert_closed_owner_allows_exclusive_lock(tmp_path: Path, owner: str) -> No
         args=(str(tmp_path), owner, result),
     )
     process.start()
-    process.join(10)
-    assert process.exitcode == 0
+    assert join_spawned(process, what="closed owner lock probe") == 0
     assert result.get(timeout=1) == "exclusive lock acquired"
     result.close()
     result.join_thread()
@@ -225,11 +227,9 @@ def test_first_start_waits_for_a_concurrent_bootstrap_then_opens(
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
 
 
-@pytest.mark.parametrize(
-    ("held", "notices", "alive"), [(2.0, 1, True), (0.05, 0, True), (2.0, 1, False)]
-)
+@pytest.mark.parametrize(("slow", "alive"), [(True, True), (False, True), (True, False)])
 def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
-    tmp_path: Path, held: float, notices: int, alive: bool
+    tmp_path: Path, slow: bool, alive: bool
 ) -> None:
     pid = os.getpid()
     if not alive:  # a crashed holder's pid: the process is gone
@@ -238,6 +238,8 @@ def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
         pid = dead.pid
     holder = _hold_exclusive_lock(tmp_path)
     os.pwrite(holder, f"{pid}\n".encode(), 0)
+    lines: list[str] = []
+    noticed = threading.Event()
     try:
         started = subprocess.Popen(
             [
@@ -252,22 +254,44 @@ def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
             stderr=subprocess.PIPE,
             text=True,
         )
+
+        def read_stderr() -> None:
+            assert started.stderr is not None
+            for line in started.stderr:
+                lines.append(line)
+                if "waiting for another zeta process" in line:
+                    noticed.set()
+            noticed.set()  # the child exited without a notice
+
+        reader = threading.Thread(target=read_stderr, daemon=True)
+        reader.start()
         try:
-            time.sleep(held)
+            if slow:
+                # hold until the child says it waits: a slow child start must not
+                # end the hold before its own notice threshold has passed.
+                noticed.wait(hang_guard(10))
+                # test-contract: latency hold one more notice interval so a repeat would show
+                time.sleep(storage_format._BOOTSTRAP_NOTICE_SECONDS)
+            else:
+                # test-contract: latency a bootstrap far below the 1 s notice threshold
+                time.sleep(0.05)
             (tmp_path / "storage-format.json").write_text(
                 json.dumps({"writer_epoch": storage_format.WRITER_EPOCH}) + "\n"
             )
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
-        _stdout, stderr = started.communicate(timeout=30)
+        started.wait(hang_guard(30))
+        reader.join(hang_guard(10))
     finally:
         os.close(holder)
+    stderr = "".join(lines)
     assert started.returncode == 0, stderr
     named = f" (pid {pid})" if alive else ""
     expected = (
         f"zeta: waiting for another zeta process{named} "
         f"to finish creating {tmp_path.resolve()}"
     )
+    notices = 1 if slow else 0
     assert stderr.splitlines().count(expected) == notices, stderr
     assert stderr.count("waiting for another zeta process") == notices, stderr
 
@@ -278,9 +302,9 @@ def test_bootstrap_names_its_pid_in_the_lock_only_while_publishing(
     publish = storage_format._publish_manifest
     seen: list[str] = []
 
-    def observed(home: Path, epoch: int) -> None:
-        seen.append((home / ".storage-format.lock").read_text())
-        publish(home, epoch)
+    def observed(home_fd: int, epoch: int) -> None:
+        seen.append((tmp_path / ".storage-format.lock").read_text())
+        publish(home_fd, epoch)
 
     # test-contract: seam observe the lock payload a concurrent first start would read
     monkeypatch.setattr(storage_format, "_publish_manifest", observed)
@@ -327,7 +351,7 @@ def test_data_bearing_home_still_refuses_after_waiting(tmp_path: Path) -> None:
 
 
 def test_writer_creates_and_bootstraps_a_missing_home(tmp_path: Path) -> None:
-    home = tmp_path / "not" / "yet"
+    home = tmp_path / "not-yet"
 
     with open_writer(home):
         pass
@@ -352,7 +376,7 @@ def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None
         for parent, _child in connections:
             parent.send("start")
         for parent, _child in connections:
-            assert parent.poll(15), "first-open process did not report an outcome"
+            wait_ready(parent, what="first-open process reports an outcome")
             outcomes.append(parent.recv())
     finally:
         for parent, _child in connections:
@@ -383,17 +407,10 @@ def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None
 def test_advance_is_exclusive_across_processes(tmp_path: Path) -> None:
     advance(tmp_path, expected_epoch=0)
     lease = open_writer(tmp_path)
-    context = multiprocessing.get_context("spawn")
-    result = context.Queue()
-    process = context.Process(target=_try_exclusive_lock, args=(str(tmp_path), result))
-    process.start()
-    process.join(10)
-    assert process.exitcode == 0
-    assert result.get(timeout=1) == "active writers"
-    result.close()
-    result.join_thread()
-    process.close()
-    lease.close()
+    try:
+        assert _try_exclusive_lock(str(tmp_path)) == "active writers"
+    finally:
+        lease.close()
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
 
 
@@ -515,7 +532,15 @@ def test_registry_matches_queued_steer_validator_shape() -> None:
         "delivery_id": "d" * 8,
         "method": "steer",
         "status": "queued",
-        "outcome": {"accepted": True},
+        "outcome": {"accepted": True, "delivery_tool_policy": {
+            "active": True, "tools": "narrowed", "approval_mode": "base", "source": "local",
+        }},
+        "policy_request_digest": "b" * 64,
+        "delivery_tool_policy": {
+            "version": 1, "root_session_id": "session", "causal_policy_id": "a" * 32,
+            "revision": 2, "previous_revision": 1, "tools": [], "approval_mode": "allow",
+            "policy_request_digest": "b" * 64,
+        },
         "accepted_message": accepted,
     }
     validate_client_delivery_data(payload, "session")

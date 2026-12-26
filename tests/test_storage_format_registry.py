@@ -1,27 +1,48 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import inspect
 import json
 import os
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
+from zeta.acp.config import load_acp_config
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
-from zeta.attention_records import AttentionRecord
+from zeta.attention_records import AttentionRecord, ResolvedBy, UnverifiedReply
 from zeta.context_eviction._fact_floor import validate_fact_floor
 from zeta.context_eviction.receipt_constructors import (
     _valid_persisted_reasoning_receipt_metadata,
 )
+from zeta.core.agent_state import _validate_worktree
 from zeta.core.checkpoints import ConversationEntry
+from zeta.core.child_spawn_operation import (
+    WorktreeReservation,
+    validate_aggregate_mapping,
+)
 from zeta.core.hooks import _parse_hooks
+from zeta.core.session_operation import _canonical, _decode_operation
+from zeta.core.session_tree_budget import (
+    _V4Ledger,
+    _window_event_id,
+    _WindowLedger,
+    parse_window_event,
+    validate_committed_result,
+    window_event_id_v2,
+)
+from zeta.core.session_tree_budget._receipts import parse_receipt
 from zeta.core.store import ConversationStore
 from zeta.core.store._approval_display import (
     validated_approval_display,
@@ -55,6 +76,7 @@ from zeta.protocol.types import (
     _validate_image_block,
     _validate_resource_block,
     _validate_text_block,
+    _validate_tool_content_meta,
 )
 from zeta.remote_sync.memory import (
     _valid_entry_sync_state,
@@ -68,8 +90,10 @@ from zeta.remote_sync.project_publish import (
 )
 from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
-    _read_manifest,
+    StorageFormatError,
+    WriterLease,
     compare_registry_dumps,
+    open_writer,
     reject_unknown_keys,
     validate_retention_arm,
     validate_retention_history,
@@ -77,8 +101,89 @@ from zeta.storage_format import (
     validate_retention_preview,
     validate_retention_reservation,
     validate_retention_state,
+    verify,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
+
+# Retired shapes keep their registry entry so stored data stays readable; no code reads them.
+_RETIRED_KEY_SETS = {"oauth.google"}
+
+
+@pytest.mark.parametrize("race", ["double-close", "retain-vs-close"])
+def test_writer_lease_reference_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    barrier = threading.Barrier(2)
+    retain_at_lock = threading.Event()
+    resume_retain = threading.Event()
+    registry_lock = storage_format._REGISTRY_LOCK
+    caller = threading.current_thread()
+    worker = threading.local()
+
+    class ScheduledLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() is not caller and not getattr(worker, "scheduled", False):
+                worker.scheduled = True
+                if race == "double-close":
+                    barrier.wait(timeout=10)
+                else:
+                    retain_at_lock.set()
+                    assert resume_retain.wait(10), "retain was not released"
+            registry_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            registry_lock.__exit__(*exc)
+
+    class ScheduledLease(WriterLease):
+        def __setattr__(self, name: str, value: object) -> None:
+            # Lock-entry scheduling alone cannot pause both old closes before either sets the flag.
+            if (
+                name == "_closed"
+                and value is True
+                and threading.current_thread() is not caller
+                and not storage_format._STATE.held
+            ):
+                barrier.wait(timeout=10)
+            super().__setattr__(name, value)
+
+    async def reopen_on_event_loop() -> None:
+        # Reusing a registered writer is allowed here; taking a new file lock is not.
+        with open_writer(tmp_path):
+            pass
+
+    if race == "double-close":
+        monkeypatch.setattr(storage_format, "WriterLease", ScheduledLease)
+    with (
+        open_writer(tmp_path) as lease,
+        monkeypatch.context() as schedule,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        # test-contract: seam choose which worker reaches the real registry lock first.
+        schedule.setattr(storage_format, "_REGISTRY_LOCK", ScheduledLock())
+        if race == "double-close":
+            with lease.retain():
+                first = pool.submit(lease.close)
+                second = pool.submit(lease.close)
+                first.result(timeout=10)
+                second.result(timeout=10)
+                try:
+                    asyncio.run(reopen_on_event_loop())
+                except StorageFormatError as exc:
+                    pytest.fail(f"double close detached a live lease: {exc}")
+        else:
+            retaining = pool.submit(lease.retain)
+            try:
+                assert retain_at_lock.wait(10), "retain did not reach the registry lock"
+                lease.close()
+            finally:
+                resume_retain.set()
+            with pytest.raises(StorageFormatError, match="lease is closed"):
+                stale = retaining.result(timeout=10)
+                # On the old path the detached descriptor is already invalid.
+                with suppress(ValueError):
+                    stale.close()
+                pytest.fail("retain returned a lease after its entry was detached")
+
 
 Validator = Callable[[dict[str, object]], object]
 
@@ -88,10 +193,6 @@ class ShapeCase:
     validator: Validator
     valid: dict[str, object]
     required: frozenset[str]
-
-
-def _assert_valid(result: object) -> None:
-    assert result is not False
 
 
 def _assert_invalid(
@@ -131,14 +232,16 @@ def test_every_registry_name_has_one_production_owner() -> None:
                 name_node.value, str
             ), f"{path}:{node.lineno} must use a literal stored-shape name"
             owners[name_node.value] = (str(path), node.lineno)
-    expected_owners = set(ACCEPTED_KEY_SETS)
+    expected_owners = set(ACCEPTED_KEY_SETS) - _RETIRED_KEY_SETS
     assert set(owners) == expected_owners, {
         "missing_owners": sorted(expected_owners - set(owners)),
         "unregistered_owners": sorted(set(owners) - expected_owners),
     }
 
 
-def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> None:
+def test_strict_production_validators_are_bound_to_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ConversationStore(tmp_path / "session")
 
     def store_entry(entry_type: str) -> Validator:
@@ -148,6 +251,15 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             return True
 
         return validate
+
+    def acp_root(payload: dict[str, object]) -> object:
+        (tmp_path / "acp.json").write_text(json.dumps(payload), encoding="utf-8")
+        with monkeypatch.context() as env:
+            env.setenv("ZETA_HOME", str(tmp_path))
+            return load_acp_config()
+
+    def acp_agent(payload: dict[str, object]) -> object:
+        return acp_root({"agents": {"test-agent": payload}})
 
     def hook_root(payload: dict[str, object]) -> object:
         return _parse_hooks(payload, tmp_path / "hooks.toml")
@@ -177,6 +289,20 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             return client(value)
 
         return validate
+
+    registration = {
+        "version": 1, "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
+        "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z",
+    }
+    from zeta.core.store.notification_context import validate_matches
+
+    match = {
+        "registration_row_id": "registration", "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "ref", "notification_ids": ["notification"],
+    }
+    claim = {"version": 1, "matches": [match]}
+    validate_registration = store_entry("notification_context_registered")
 
     def exact(label: str, fields: set[str]) -> Validator:
         return lambda payload: _exact_dict(payload, fields, label)
@@ -272,11 +398,11 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         return validate_fact_floor({"version": 1, "oldest": [aggregate], "newest": []})
 
     manifest_home = tmp_path / "manifest"
-    manifest_home.mkdir()
+    manifest_home.mkdir(mode=0o700)
 
     def manifest(payload: dict[str, object]) -> object:
         (manifest_home / "storage-format.json").write_text(json.dumps(payload))
-        return _read_manifest(manifest_home)
+        return verify(manifest_home)
 
     def session_reference(payload: dict[str, object]) -> object:
         return ProjectRegistry._decode_session_link(payload)
@@ -481,6 +607,10 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "description": "work", "background": True, "follow_up": True, "explicit_finish": False,
         "account_pins": "selected", "selected_accounts": {},
     }
+    external = {
+        "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None,
+        "harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work",
+    }
     recovered = {
         "kind": "child_recovered", "origin": "notification", "logical_id": "child-recovered:root:1:1",
         "child_instance_id": "root:1", "episode": 1, "child_session_path": "/tmp/agents/1",
@@ -492,10 +622,42 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "question_id": "q", "state": "answered", "question": "continue?", "options": [],
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
+    from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+    patch = PolicyRequest.from_wire({"approval_mode": "ask"})
+    binding = PolicyRevision("0" * 32, "root", 1, 0, patch.admit_send(), patch.digest()).to_stored()
+    window_limits = {"request_limit": 20, "token_limit": 100, "provider_turn_limit": 20}
+    window_policy = {"kind": "utc_day", "warning_percents": [70, 90]}
+    window_settings = {"provider": "claude", "model": "model", "cwd": "/path", "approval_mode": "ask",
+                       "session_tree_budget": window_limits, "session_tree_budget_window": window_policy}
+    operation_v2 = {"version": 2, "operation_digest": "a" * 64, "request_identity_digest": "b" * 64,
+                    "initial_settings": window_settings, "initial_settings_state": "pending"}
+    counters = {"requests": 20, "tokens": 100, "provider_turns": 20}
+    window_event = {
+        "transition": "renewal", "window_id": "2026-12-17", "previous_window_id": "2026-12-16",
+        "skipped_windows": 0, "session_tree_budget_window": {
+            "root_session_id": "root", "state": "active", **window_policy, "window_id": "2026-12-17",
+            "starts_at": "2026-12-17T00:00:00Z", "ends_at": "2026-12-18T00:00:00Z",
+            "limits": counters, "used": dict.fromkeys(counters, 0), "remaining": counters,
+            "in_flight": 0, "exhausted": [], "updated_at": "2026-12-17T00:00:00.000000Z",
+            "next_warning_percent": 70,
+        },
+    }
+    window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     cases = [
+        ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
+        ShapeCase(
+            "acp_agent_config",
+            acp_agent,
+            {"command": "agent", "args": [], "enabled": True},
+            frozenset({"command", "args"}),
+        ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
+        ShapeCase("child_resume_policy_binding", lambda data: validate_child_resume({**resume, **data}),
+                  {"delivery_tool_policy": binding}, frozenset()),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
+        ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),
@@ -517,6 +679,36 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             todo,
             {"content": "ship", "status": "pending"},
             frozenset({"content", "status"}),
+        ),
+        ShapeCase(
+            "zeta.notification_context_v1",
+            lambda payload: validate_matches("root", payload),
+            claim,
+            frozenset({"version", "matches"}),
+        ),
+        ShapeCase(
+            "notification_context_match",
+            lambda payload: validate_matches("root", {**claim, "matches": [payload]}),
+            match,
+            frozenset(match),
+        ),
+        ShapeCase(
+            "notification_context_registered",
+            validate_registration,
+            registration,
+            frozenset({"version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at"}),
+        ),
+        ShapeCase(
+            "notification_context_work",
+            lambda payload: validate_registration({**registration, "work": payload}),
+            {"kind": "background_task", "id": "task-000000000001"},
+            frozenset({"kind", "id"}),
+        ),
+        ShapeCase(
+            "notification_context_envelope",
+            lambda payload: validate_registration({**registration, "context": payload}),
+            {"data": {"untrusted_arbitrary_key": True}, "label": "test"},
+            frozenset({"data"}),
         ),
         ShapeCase(
             "notification_marker",
@@ -1155,6 +1347,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
                 "next_offset": 1,
                 "spill_path": "/x",
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "text", "truncated", "full_size"}),
         ),
@@ -1171,6 +1364,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
                 "height": 1,
                 "size": 1,
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "data", "mimeType"}),
         ),
@@ -1181,6 +1375,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
                 "type": "resource",
                 "resource": {"uri": "x", "text": "x"},
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "resource"}),
         ),
@@ -1197,6 +1392,12 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             lambda value: _validate_annotations("x", value),
             {"audience": ["user"], "priority": 1.0, "lastModified": timestamp},
             frozenset(),
+        ),
+        ShapeCase(
+            "tool_result_meta",
+            lambda value: _validate_tool_content_meta("x", value),
+            {"io.github.hwang2409.zeta/memory": "exclude"},
+            frozenset({"io.github.hwang2409.zeta/memory"}),
         ),
         ShapeCase(
             "attention_record",
@@ -1217,6 +1418,21 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
                     "status",
                 }
             ),
+        ),
+        ShapeCase(
+            "attention_resolved_by",
+            ResolvedBy.from_dict,
+            {"message_id": "b" * 32, "from_project": "p", "from_session": "s"},
+            frozenset({"message_id", "from_project", "from_session"}),
+        ),
+        ShapeCase(
+            "attention_unverified_reply",
+            UnverifiedReply.from_dict,
+            {
+                "message_id": "b" * 32, "via": "inbox", "from_project": "p",
+                "from_session": "s", "received_at": timestamp,
+            },
+            frozenset({"message_id", "via", "from_project", "from_session", "received_at"}),
         ),
         ShapeCase(
             "attention_fork_meta",
@@ -1411,6 +1627,380 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             ),
         ),
         ShapeCase(
+            "zeta.session_tree_budget_windows_v1",
+            lambda row: _WindowLedger.parse(row, "root"),
+            {
+                "version": 2, "root_session_id": "root", "current_window_id": "2026-12-17",
+                "config": {"limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                           "policy": {"kind": "utc_day", "warning_percents": [70, 90]}},
+                "windows": {"2026-12-17": {"used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                                           "updated_at": "2026-12-17T00:00:00.000000Z"}},
+                "in_flight_attempts": [], "outbox": [],
+            },
+            frozenset({"version", "root_session_id", "config", "current_window_id", "windows",
+                       "in_flight_attempts", "outbox"}),
+        ),
+        ShapeCase("zeta.session_tree_budget_window_event_v1", parse_window_event,
+                  window_event, frozenset(window_event)),
+        ShapeCase(
+            "zeta.session_tree_budget_window_event_v2",
+            parse_window_event,
+            {
+                **window_event,
+                "generation_id": 1,
+                "event_id": window_event_id_v2("root", 1, "2026-12-17", "renewal", window_event),
+            },
+            frozenset({*window_event, "generation_id"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4",
+            lambda row: _V4Ledger.parse(row, "root"),
+            {
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [],
+                        "in_flight_attempts": [],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            },
+            frozenset({
+                "version", "root_session_id", "state", "configuration_revision",
+                "active_generation_id", "continuation_lineage_id",
+                "next_generation_id", "next_lineage_id",
+                "lineages", "generations", "last_mutation", "updated_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.last_mutation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 1,
+                "active_generation_id": None,
+                "continuation_lineage_id": None,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [],
+                "generations": [],
+                "last_mutation": row,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "operation_digest": "a" * 64,
+                "request_identity_digest": "b" * 64,
+                "committed": {
+                    "session_id": "root",
+                    "duplicate": False,
+                    "change_id": "c" * 64,
+                    "configuration_revision": 1,
+                    "prior_state": "active",
+                    "state": "cleared",
+                    "generation_id": None,
+                    "session_tree_budget": None,
+                    "session_tree_budget_window": None,
+                    "committed_at": timestamp,
+                },
+            },
+            frozenset({"operation_digest", "request_identity_digest", "committed"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.committed",
+            lambda row: validate_committed_result(row, "root"),
+            {
+                "session_id": "root",
+                "duplicate": False,
+                "change_id": "c" * 64,
+                "configuration_revision": 1,
+                "prior_state": "active",
+                "state": "cleared",
+                "generation_id": None,
+                "session_tree_budget": None,
+                "session_tree_budget_window": None,
+                "committed_at": timestamp,
+            },
+            frozenset({
+                "session_id", "duplicate", "change_id", "configuration_revision",
+                "prior_state", "state", "generation_id",
+                "session_tree_budget", "session_tree_budget_window", "committed_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.lineage_cumulative",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 0,
+                "active_generation_id": None,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [row],
+                "generations": [],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": 1,
+                "mode": "cumulative",
+                "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                "updated_at": timestamp,
+            },
+            frozenset({"id", "mode", "used", "updated_at"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.lineage_utc_day",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 0,
+                "active_generation_id": None,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [row],
+                "generations": [],
+                "last_mutation": None,
+                "updated_at": "2026-12-17T00:00:00.000000Z",
+            }, "root"),
+            {
+                "id": 1,
+                "mode": "utc_day",
+                "current_window_id": "2026-12-17",
+                "windows": {
+                    "2026-12-17": {
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": "2026-12-17T00:00:00.000000Z",
+                    }
+                },
+            },
+            frozenset({"id", "mode", "current_window_id", "windows"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.generation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [row],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": 1,
+                "lineage_id": 1,
+                "status": "active",
+                "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                "policy": None,
+                "admitted_turns": [],
+                "in_flight_attempts": [],
+                "outbox": [],
+                "created_at": timestamp,
+            },
+            frozenset({
+                "id", "lineage_id", "status", "limits", "policy",
+                "admitted_turns", "in_flight_attempts", "outbox", "created_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.admitted_turn",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 1},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [row],
+                        "in_flight_attempts": [],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": "a" * 32,
+                "generation_id": 1,
+                "lineage_id": 1,
+                "owner_incarnation": "b" * 32,
+                "source_session_id": "root",
+                "source_kind": "foreground",
+                "created_at": timestamp,
+            },
+            frozenset({
+                "id", "generation_id", "lineage_id", "owner_incarnation",
+                "source_session_id", "source_kind", "created_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.marker",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 1, "tokens": 0, "provider_turns": 1},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [],
+                        "in_flight_attempts": [row],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": "a" * 32,
+                "generation_id": 1,
+                "owner_incarnation": "b" * 32,
+                "source_session_id": "root",
+                "source_kind": "foreground",
+                "created_at": timestamp,
+                "window_id": None,
+            },
+            frozenset({
+                "id", "generation_id", "owner_incarnation",
+                "source_session_id", "source_kind", "created_at", "window_id",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_set_operation_v1",
+            lambda row: parse_receipt(row, "root", validate_committed_result),
+            {
+                "version": 1,
+                "operation_digest": "a" * 64,
+                "request_identity_digest": "b" * 64,
+                "state": "pending",
+                "committed": None,
+            },
+            frozenset({
+                "version", "operation_digest", "request_identity_digest", "state", "committed",
+            }),
+        ),
+        ShapeCase("zeta.new_session_operation_v2", lambda row: _decode_operation(_canonical(row)),
+                  operation_v2, frozenset(operation_v2)),
+        ShapeCase("zeta.new_session_operation_initial_settings_v2",
+                  lambda row: _decode_operation(_canonical({**operation_v2, "initial_settings": row})),
+                  window_settings, frozenset(window_settings)),
+        ShapeCase(
+            "zeta.new_session_operation_v1",
+            lambda row: _decode_operation(_canonical(row)),
+            {"version": 1, "operation_digest": "a" * 64, "request_identity_digest": "b" * 64,
+             "initial_settings": {"provider": "claude", "model": "model", "cwd": "/path",
+                                  "approval_mode": "ask", "session_tree_budget": None},
+             "initial_settings_state": "pending"},
+            frozenset({"version", "operation_digest", "request_identity_digest",
+                       "initial_settings", "initial_settings_state"}),
+        ),
+        ShapeCase(
+            "zeta.child_run_spawn_operation_v1",
+            validate_aggregate_mapping,
+            {"version": 1, "records": {}},
+            frozenset({"version", "records"}),
+        ),
+        ShapeCase(
+            "zeta.child_run_spawn_operation_v1.worktree",
+            WorktreeReservation.from_mapping,
+            {
+                "name": "wt-1",
+                "path": "/repo/.worktrees/wt-1",
+                "branch": "feat/wt-1",
+                "base": "origin/main",
+                "base_sha": "a" * 40,
+            },
+            frozenset({"name", "path", "branch", "base", "base_sha"}),
+        ),
+        ShapeCase(
+            "agent_lifecycle.worktree",
+            lambda row: _validate_worktree({"worktree": row}),
+            {
+                "name": "wt-1",
+                "path": "/repo/.worktrees/wt-1",
+                "branch": "feat/wt-1",
+                "base": "origin/main",
+                "base_sha": "a" * 40,
+                "state": "removed",
+            },
+            frozenset({"name", "path", "branch"}),
+        ),
+        ShapeCase(
             "sent_message_ledger.v2_root",
             _v2.decode_root,
             {
@@ -1431,7 +2021,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
 
     try:
         assert {case.name for case in cases} == (
-            set(ACCEPTED_KEY_SETS)
+            set(ACCEPTED_KEY_SETS) - _RETIRED_KEY_SETS
         )
         for case in cases:
             result = case.validator(dict(case.valid))
@@ -1474,3 +2064,130 @@ def test_registry_delta_requires_epoch_and_names_the_fix() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(predecessor, candidate)
+
+
+def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
+    recognized = {"io.github.hwang2409.zeta/memory": "exclude"}
+    for name in ("tool_result_text", "tool_result_image", "tool_result_resource"):
+        assert "_meta" in ACCEPTED_KEY_SETS[name]
+    assert ACCEPTED_KEY_SETS["tool_result_meta"] == frozenset(
+        {"io.github.hwang2409.zeta/memory"}
+    )
+    assert storage_format.CLOSED_VARIANTS["tool_result_meta.memory"] == frozenset(
+        {"exclude"}
+    )
+
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    validators: tuple[tuple[str, Callable[[dict[str, object]], object], dict[str, object]], ...] = (
+        (
+            "text",
+            lambda value: _validate_text_block("x", value),
+            {"type": "text", "text": "x", "truncated": False, "full_size": 1},
+        ),
+        (
+            "image",
+            lambda value: _validate_image_block("x", value, complete_image=False),
+            {"type": "image", "data": png, "mimeType": "image/png"},
+        ),
+        (
+            "resource",
+            lambda value: _validate_resource_block("x", value),
+            {"type": "resource", "resource": {"uri": "file:///x", "text": "x"}},
+        ),
+    )
+    for label, validator, base in validators:
+        accepted = validator({**base, "_meta": dict(recognized)})
+        assert isinstance(accepted, dict) and accepted["_meta"] == recognized
+        for bad_meta in (
+            {},
+            {"other.server/flag": True},
+            {"io.github.hwang2409.zeta/memory": "keep"},
+            {**recognized, "extra": 1},
+            "exclude",
+            None,
+        ):
+            _assert_invalid(
+                validator,
+                {**base, "_meta": bad_meta},
+                f"{label} invalid _meta {bad_meta!r}",
+            )
+
+    current = storage_format.registry_dump()
+    pre_meta_keys = {
+        name: sorted(keys - {"_meta"})
+        if name in {"tool_result_text", "tool_result_image", "tool_result_resource"}
+        else sorted(keys)
+        for name, keys in ACCEPTED_KEY_SETS.items()
+        if name != "tool_result_meta"
+    }
+    pre_meta_variants = {
+        name: sorted(values, key=repr)
+        for name, values in storage_format.CLOSED_VARIANTS.items()
+        if name != "tool_result_meta.memory"
+    }
+    same_epoch_predecessor = {
+        **current,
+        "accepted_key_sets": pre_meta_keys,
+        "closed_variants": pre_meta_variants,
+    }
+    with pytest.raises(
+        ValueError, match="bump the epoch in src/zeta/storage_format.py"
+    ):
+        compare_registry_dumps(same_epoch_predecessor, current)
+    prior_epoch_predecessor = {
+        **same_epoch_predecessor,
+        "writer_epoch": 20,
+    }
+    assert current["writer_epoch"] == 24  # feature/openai-compat development epoch
+    compare_registry_dumps(prior_epoch_predecessor, current)
+
+
+def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
+    assert ACCEPTED_KEY_SETS["zeta.child_run_spawn_operation_v1"] == frozenset(
+        {"version", "records"}
+    )
+    assert ACCEPTED_KEY_SETS["zeta.child_run_spawn_operation_v1.worktree"] == frozenset(
+        {"name", "path", "branch", "base", "base_sha"}
+    )
+    assert ACCEPTED_KEY_SETS["agent_lifecycle.worktree"] == frozenset(
+        {"name", "path", "branch", "base", "base_sha", "state"}
+    )
+    assert {
+        storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
+        storage_format.StorageFeature.MCP_MEMORY_EXCLUSION: 21,
+        storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
+    }.items() <= storage_format.FEATURE_EPOCHS.items()
+
+    current = storage_format.registry_dump()
+    epoch_21_shapes = {
+        "tool_result_meta",
+        "zeta.child_run_spawn_operation_v1",
+        "zeta.child_run_spawn_operation_v1.worktree",
+        "agent_lifecycle.worktree",
+    }
+    pre_epoch_21_keys = {
+        name: sorted(keys - {"_meta"})
+        if name in {"tool_result_text", "tool_result_image", "tool_result_resource"}
+        else sorted(keys)
+        for name, keys in ACCEPTED_KEY_SETS.items()
+        if name not in epoch_21_shapes
+    }
+    pre_epoch_21_variants = {
+        name: sorted(values, key=repr)
+        for name, values in storage_format.CLOSED_VARIANTS.items()
+        if name != "tool_result_meta.memory"
+    }
+    same_epoch_predecessor = {
+        **current,
+        "accepted_key_sets": pre_epoch_21_keys,
+        "closed_variants": pre_epoch_21_variants,
+    }
+    with pytest.raises(
+        ValueError, match="bump the epoch in src/zeta/storage_format.py"
+    ):
+        compare_registry_dumps(same_epoch_predecessor, current)
+    assert current["writer_epoch"] == 24  # feature/openai-compat development epoch
+    compare_registry_dumps(
+        {**same_epoch_predecessor, "writer_epoch": 20},
+        current,
+    )

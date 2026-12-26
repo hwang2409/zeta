@@ -51,7 +51,8 @@ class AgentListControl(UIControl):
                 entry = page_entries[index]
                 selected = list_focused and entry_index == self.navigator.selected_index
                 marker = ">" if selected else " "
-                label = f"{entry.label} · {entry.agent_type} · {entry.state}"
+                parts = (entry.label, entry.agent_type, self.navigator.entry_state(entry))
+                label = " · ".join(part for part in parts if part)
                 if entry.path == self.navigator.transcript_control.loading_path:
                     # First, so a long label cannot push it off screen.
                     label = f"loading… {label}"

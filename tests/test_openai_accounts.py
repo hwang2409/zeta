@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from tests.support.completion import completion_control
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountError, AccountId, AccountStore
 from zeta.accounts.home import AccountHomes
 from zeta.accounts.login import login_named_account
@@ -69,8 +69,8 @@ def test_invalid_account_id_is_not_a_path(provider, label):
 
 def test_static_key_refuses_unsafe_storage_and_old_format(tmp_path):
     old = tmp_path / "old"
-    advance(old, expected_epoch=0, target_epoch=13)
-    with pytest.raises(AccountError, match="stored format 14"):
+    advance(old, expected_epoch=0, target_epoch=23)
+    with pytest.raises(AccountError, match="stored format 24"):
         StaticCredentials(AccountStore(old), ACCOUNT).save(secrets.token_hex(32))
     assert not (old / "accounts").exists()
 
@@ -108,7 +108,7 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
     def prompt(text):
         assert text == "API key (hidden): "
         waiting.set()
-        assert release.wait(10), "timed out waiting for competing login"
+        assert release.wait(hang_guard(10)), "timed out waiting for competing login"
         return key
 
     def paste():
@@ -121,12 +121,12 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
     worker = threading.Thread(target=paste)
     worker.start()
     try:
-        assert waiting.wait(10), "paste prompt did not start"
+        assert waiting.wait(hang_guard(10)), "paste prompt did not start"
         with pytest.raises(AccountError, match="already in progress"):
             login_named_account(tmp_path / ".", "openai", "test", profile="fixture")
     finally:
         release.set()
-        worker.join(10)
+        worker.join(hang_guard(10))
     assert not worker.is_alive() and exits == [0]
     with pytest.raises(AccountError, match="--replace"):
         login_named_account(tmp_path, "openai", "test", paste=True)
@@ -190,7 +190,7 @@ def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, c
             def interrupted_await(*args, **kwargs):
                 save(*args, **kwargs)
                 loop.call_soon_threadsafe(published.set)
-                assert release.wait(10), "publication test did not release worker"
+                assert release.wait(hang_guard(10)), "publication test did not release worker"
 
             monkeypatch.setattr(provider.credential_store, "save", interrupted_await)
         ready = asyncio.get_running_loop().create_future()
@@ -507,6 +507,8 @@ def test_logout_refuses_live_openai_session_pin(tmp_path, owner):
     opened = manager.create(provider="openai", model=MODEL, cwd=tmp_path)
     with opened.store:
         context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
+        # Backend composition resolves, and so pins, the session's account.
+        context.backend_kwargs("openai", MODEL)
         if owner == "root":
             with pytest.raises(AccountError, match="pinned by a live session"):
                 store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
@@ -519,6 +521,7 @@ def test_logout_refuses_live_openai_session_pin(tmp_path, owner):
             handle=f"{opened.metadata.session_id}:1", started_at="2026-01-01T00:00:00Z",
             depth=1, agent_type="worker", description="child inherits parent's account",
             selected_accounts={provider: str(account) for provider, account in pins.items()},
+            model=MODEL,
         )
         with pytest.raises(AccountError, match="pinned by a live session"):
             store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
@@ -568,6 +571,8 @@ async def test_openai_child_and_model_switch_require_target_profile_account(tmp_
 
     with opened.store:
         context = await asyncio.to_thread(SessionAccountContext.load, tmp_path, manager, opened.metadata)
+        # Backend composition resolves, and so pins, the session's account.
+        await asyncio.to_thread(context.backend_kwargs, "openai", MODEL)
         initial, _ = await asyncio.to_thread(build_backend, "openai", MODEL, home=tmp_path)
         loop = AgentLoop(initial, opened.store, skill_catalog=SkillCatalog.empty())
         loop.account_context = context

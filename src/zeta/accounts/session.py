@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,16 +21,23 @@ from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from ..runtime.backend_state import PreparedBackendState
 from .availability import AccountDisplay
-from .exhaustion import classify_subscription_limit, recovery_alternatives
+from .exhaustion import classify_subscription_limit
 from .home import AccountHome
 from .pins import account_pin_key, account_provider, pin_key_provider
 from .static import StaticCredentials
-from .status import AccountStatus, account_status, spawn_hold_refusal
-from .store import AccountError, AccountId, AccountStore
+from .status import (
+    AccountStatus,
+    account_status,
+    pick_child_account,
+    recovery_alternatives,
+    spawn_hold_refusal,
+)
+from .store import AccountCredentials, AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
 
 if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
+    from ..telemetry.recorder import ObservationRecorder
 
 
 ACCOUNT_SWITCH_LOCK_TIMEOUT_SECONDS = OAUTH_REFRESH_TIMEOUT_SECONDS
@@ -42,6 +49,10 @@ def api_key_mode(provider: str) -> bool:
         provider in {"claude", "anthropic"}
         and os.environ.get("ZETA_ALLOW_API_KEY") == "1"
     )
+
+
+class ModelSwitchUnauthorized(AccountError):
+    """The caller no longer has authority to commit a model/settings change."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +70,9 @@ class _PreparedAccountState:
     switch_sequences: dict[str, int]
     active_pin_key: str | None
     backend_state: Any
+    authorize_commit: Callable[[], bool] | None = None
+    # a persisted provider rejection of the new active account, read off the loop
+    limit_seed: tuple[AccountId, datetime] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +95,8 @@ class SessionAccountContext:
     _switch_sequences: dict[str, int] = field(default_factory=dict)
     _account_state_unknown: bool = False
     _unavailable_accounts: tuple[str, ...] = ()
+    # in memory only: when each account the provider rejected for its subscription limit may serve again
+    _limit_holds: dict[AccountId, datetime] = field(default_factory=dict)
     _unknown_state: _UnknownAccountState | None = field(
         default=None, init=False, repr=False
     )
@@ -95,7 +111,6 @@ class SessionAccountContext:
         manager: SessionManager,
         metadata: SessionMetadata,
         *,
-        validate: bool = True,
         account_runtime: AccountHome | None = None,
     ) -> SessionAccountContext:
         path = Path(home)
@@ -113,16 +128,12 @@ class SessionAccountContext:
             _switch_sequences=dict(metadata.account_switch_sequences),
         )
         context._active_pin_key = context._pin_key(metadata.provider, metadata.model)
-        if validate:
-            context._validate_pins()
-        if (
-            validate
-            and context._active_pin_key is not None
-            and not api_key_mode(metadata.provider)
-        ):
-            context.resolve(metadata.provider, metadata.model)
-        if validate:
-            context._refresh_account_availability()
+        # Pins are checked by resolve() for the provider a caller actually uses, so a
+        # stale pin for another provider (or a forced-away one) never blocks resume.
+        context._refresh_account_availability()
+        active = pins.get(context._active_pin_key) if context._active_pin_key else None
+        if active is not None and (until := context._limit_seed(context.store, active)) is not None:
+            context._limit_holds[active] = until
         return context
 
     @property
@@ -164,14 +175,14 @@ class SessionAccountContext:
             return 0
         return self._switch_sequences.get(self._active_pin_key, 0)
 
-    def _validate_pins(self) -> None:
-        for account in self._pins.values():
-            if api_key_mode(account.provider):
-                continue
-            if not self.store.contains(account):
-                raise AccountError(
-                    f"session account {account} no longer exists; choose another with /accounts"
-                )
+    def _require_pinned(self, account: AccountId) -> None:
+        if not self.store.contains(account):
+            # The session may not be open (resume), so name a shell command too.
+            raise AccountError(
+                f"session account {account} no longer exists; log in again with "
+                f"`zeta accounts login {account.provider} {account.name}`, "
+                "or choose another with /accounts in an open session"
+            )
 
     def _openai_endpoint(self, model: str | None) -> OpenAIEndpoint:
         profile = OpenAIModelName.parse(model or "").profile
@@ -193,18 +204,43 @@ class SessionAccountContext:
             raise StaticCredentials(self.store, selected).login_required_error()
         return selected, registered
 
-    def resolve(self, provider: str, model: str | None = None) -> AccountId:
+    def resolve(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> AccountId:
+        def observed(account: AccountId, *, pinned_before: bool, pinned_after: bool) -> AccountId:
+            if recorder is not None:
+                from ..telemetry.fact_versions import artifact
+                from ..telemetry.facts import (
+                    Decision,
+                    DecisionFact,
+                    Dimension,
+                    Kind,
+                    Operation,
+                    OperationOutcome,
+                    Result,
+                    VersionFact,
+                )
+
+                trigger = (Decision.ACCOUNT_PIN_REUSED if pinned_before else
+                           Decision.ACCOUNT_PIN_COMMITTED if pinned_after else Decision.ACCOUNT_UNPINNED)
+                op = recorder.begin_operation(Operation(Kind.SESSION))
+                op.decision(DecisionFact(trigger))
+                op.version(artifact(Dimension.ACCOUNT, str(account)))
+                op.version(VersionFact(Dimension.PROVIDER, account.provider))
+                op.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
+            return account
+
         model = model or self.metadata.model
         key = self._pin_key(provider, model)
-        if key is None or api_key_mode(provider):
+        if key is None:
             raise ValueError("provider does not use a named account")
+        if api_key_mode(provider):
+            raise ValueError("API-key authentication does not use a named account")
         selected = self._pins.get(key)
         if selected is not None:
-            if not self._frozen and not self.store.contains(selected):
-                raise AccountError(
-                    f"session account {selected} no longer exists; choose another with /accounts"
-                )
-            return selected
+            if not self._frozen:
+                self._require_pinned(selected)
+            return observed(selected, pinned_before=True, pinned_after=True)
         if self._frozen:
             raise AccountError(
                 f"child account snapshot has no {key} account; start a new child"
@@ -217,22 +253,26 @@ class SessionAccountContext:
                     self.metadata, selected, boundary=0, pin_key=key
                 )
                 self._pins[key] = selected
-        return selected
+        return observed(selected, pinned_before=False, pinned_after=key in self._pins)
 
-    def require_active_available(self, provider: str, model: str | None = None) -> None:
+    def require_active_available(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> None:
         model = model or self.metadata.model
-        if self._pin_key(provider, model) is None:
+        if self._pin_key(provider, model) is None or api_key_mode(provider):
             return
-        selected = self.resolve(provider, model)
+        selected = self.resolve(provider, model, recorder=recorder)
         if self.store.contains(selected):
             self.store.require_available(selected)
 
-    def backend_kwargs(self, provider: str, model: str | None = None) -> dict[str, object]:
+    def backend_kwargs(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> dict[str, object]:
         result: dict[str, object] = {"home": self.home}
         model = model or self.metadata.model
         key = self._pin_key(provider, model)
         if key is not None and not api_key_mode(provider):
-            self.resolve(provider, model)
+            self.resolve(provider, model, recorder=recorder)
             if self.account_runtime is not None:
                 result["account_runtime"] = self.account_runtime
             if (account := self._pins.get(key)) is not None:
@@ -311,13 +351,20 @@ class SessionAccountContext:
 
         return await asyncio.to_thread(load)
 
-    def child_snapshot(self, provider: str | None, model: str | None = None) -> SessionAccountContext:
+    def child_snapshot(
+        self, provider: str | None, model: str | None = None, *, spread: bool = False,
+    ) -> SessionAccountContext:
+        """Freeze a child's pins; ``spread`` moves its provider to the account with most headroom."""
         model = model or self.metadata.model
         key = self._pin_key(provider or "", model)
+        # Only the child's own OpenAI endpoint selection is carried; others belong to the parent.
         child_pins = {name: pin for name, pin in self._pins.items() if pin.provider != "openai"}
         child_pins["codex"] = self.resolve("codex")
         if key is not None and not api_key_mode(provider or ""):
             child_pins[key] = self.resolve(provider or "", model)
+        # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
+        if spread and key in {"anthropic", "codex"} and key in child_pins:
+            child_pins[key] = self._most_headroom(child_pins[key])
         return SessionAccountContext(
             self.home,
             self.store,
@@ -331,6 +378,20 @@ class SessionAccountContext:
             _unavailable_accounts=self._unavailable_accounts,
         )
 
+    def _most_headroom(self, current: AccountId) -> AccountId:
+        """Cached usage only, never the network; unknown usage keeps ``current``."""
+        try:
+            chosen = pick_child_account(
+                current, self.store.list_display(), datetime.now(UTC),
+                default=self.store.default(current.provider),
+            )
+            if chosen is None or chosen == current:
+                return current
+            # the same crash recovery the default gets; a busy or broken pick keeps current
+            return self.store.resolve_account(chosen.provider, chosen)
+        except (AccountError, OSError, ValueError):
+            return current
+
     def restore_child_snapshot(
         self, provider: str, pins: dict[str, str], model: str | None = None
     ) -> SessionAccountContext:
@@ -341,8 +402,10 @@ class SessionAccountContext:
             _frozen=True, _active_pin_key=key,
         )
         if key is not None and key in pins:
-            context._pins[key] = AccountId(*pins[key].split(":", 1))
-            context._validate_pins()
+            account = AccountId(*pins[key].split(":", 1))
+            context._pins[key] = account
+            if not api_key_mode(provider):
+                context._require_pinned(account)
         # Auxiliary accounts are useful but must not prevent the saved model from running.
         for name, value in pins.items():
             if name == key or pin_key_provider(name) == "openai":
@@ -411,7 +474,9 @@ class SessionAccountContext:
         *,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
+        authorize_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
+        """Switch settings; authorize_commit, if supplied, runs under the metadata lock off-loop."""
         def prepare_selection(metadata: SessionMetadata) -> SessionMetadata:
             metadata = prepare(metadata)
             key = self._pin_key(metadata.provider, metadata.model)
@@ -424,7 +489,12 @@ class SessionAccountContext:
                     )
             return metadata
 
-        return await self._switch(loop, prepare=prepare_selection, build_backend=build_backend)
+        return await self._switch(
+            loop,
+            prepare=prepare_selection,
+            build_backend=build_backend,
+            authorize_model_commit=authorize_commit,
+        )
 
     async def _switch(
         self,
@@ -433,6 +503,7 @@ class SessionAccountContext:
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
         authorize_commit: Callable[[], bool] | None = None,
+        authorize_model_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
         async with self._switch_lock:
             if self._account_state_unknown:
@@ -450,6 +521,8 @@ class SessionAccountContext:
                 if backend is not loop.backend and is_owned_completion_backend(backend):
                     await loop.close_backend(backend, stage="replacement_failure")
                 raise asyncio.CancelledError
+            if authorize_model_commit is not None:
+                new = replace(new, authorize_commit=authorize_model_commit)
             return await self._commit_and_apply(loop, new, build_backend)
 
     async def _commit_and_apply(
@@ -472,8 +545,11 @@ class SessionAccountContext:
 
         def commit(
             directory_fd: int,
-        ) -> tuple[SessionMetadata, Callable[[], Any], Any]:
-            metadata = self._commit_locked(new, directory_fd)
+        ) -> tuple[SessionMetadata | None, Callable[[], Any], Any]:
+            try:
+                metadata = self._commit_locked(new, directory_fd)
+            except ModelSwitchUnauthorized:
+                return None, lambda: discard, discard
             if metadata is None:
                 return new.previous_metadata, mark_unknown, discard
             if self._metadata_equal(metadata, new.metadata):
@@ -483,13 +559,25 @@ class SessionAccountContext:
                 return metadata, mark_unknown, discard
             return metadata, lambda: discard, discard
 
-        return await self._run_locked_apply(
+        # Guard only the pins this switch writes or runs on; an untouched stale pin
+        # of another provider stays and fails when that provider is resolved.
+        previous_pins = new.previous_metadata.selected_accounts
+        guarded = {
+            key: account
+            for key, account in new.pins.items()
+            if key == new.active_pin_key
+            or previous_pins.get(key) != str(account)
+        }
+        metadata = await self._run_locked_apply(
             loop,
             build_backend,
             commit,
-            pins=new.pins,
+            pins=guarded,
             discard_backend=discard,
         )
+        if metadata is None:
+            raise ModelSwitchUnauthorized
+        return metadata
 
     def _mark_unknown(self, build_backend: Callable[[SessionMetadata], Any]) -> None:
         self._account_state_unknown = True
@@ -539,16 +627,20 @@ class SessionAccountContext:
             backend_state = replace(
                 backend_state, token_budget=metadata.compaction_budget
             )
+        pins = {
+            provider: AccountId(*value.split(":", 1))
+            for provider, value in metadata.selected_accounts.items()
+        }
+        active = pins.get(active_pin_key) if active_pin_key is not None else None
+        until = self._limit_seed(self.store, active) if active is not None else None
         return _PreparedAccountState(
             previous,
             metadata,
-            {
-                provider: AccountId(*value.split(":", 1))
-                for provider, value in metadata.selected_accounts.items()
-            },
+            pins,
             dict(metadata.account_switch_sequences),
             active_pin_key,
             backend_state,
+            limit_seed=None if until is None else (active, until),
         )
 
     def _commit_locked(
@@ -559,7 +651,11 @@ class SessionAccountContext:
         execution_lease = self.metadata._execution_lease
         current = self.manager._read(session_id, directory_fd=directory_fd)
         current._execution_lease = execution_lease
-        if not self._metadata_equal(current, state.previous_metadata):
+        matches = self._metadata_equal(current, state.previous_metadata)
+        # Authorize at commit, after waiting for storage and before writing anything.
+        if state.authorize_commit is not None and not state.authorize_commit():
+            raise ModelSwitchUnauthorized
+        if not matches:
             return current
         # Recency refreshes write ``updated_at`` without touching this copy;
         # keep the newer disk value so the switch never moves recency back.
@@ -706,15 +802,53 @@ class SessionAccountContext:
             dict(metadata.account_switch_sequences),
             state.active_pin_key,
             state.backend_state,
+            limit_seed=state.limit_seed,
         )
 
     def _apply(self, loop: Any, state: _PreparedAccountState) -> Any:
         for name in self.metadata.__slots__:
             setattr(self.metadata, name, getattr(state.metadata, name))
+        previous_account = self._pins.get(self._active_pin_key) if self._active_pin_key else None
         self._pins = state.pins
         self._switch_sequences = state.switch_sequences
         self._active_pin_key = state.active_pin_key
+        # seed only a newly active account: a model switch on the same account must not
+        # revive a hold that a later success already cleared
+        if state.limit_seed is not None and state.limit_seed[0] != previous_account:
+            account, until = state.limit_seed
+            self._limit_holds[account] = max(until, self._limit_holds.get(account, until))
+        # before the backend change: capacity_changed wakes the notification gate inside it
         retired = loop.apply_backend_state(state.backend_state)
+        recorder = getattr(loop, 'capture_recorder', None)
+        if recorder is not None:
+            from ..telemetry.fact_versions import artifact
+            from ..telemetry.facts import (
+                Decision,
+                DecisionFact,
+                Dimension,
+                Kind,
+                Operation,
+                OperationOutcome,
+                Result,
+                VersionFact,
+            )
+
+            old, new = state.previous_metadata, state.metadata
+            triggers = []
+            if old.selected_accounts != new.selected_accounts:
+                triggers.append(Decision.ACCOUNT_SWITCH)
+            if (old.provider, old.model) != (new.provider, new.model):
+                triggers.append(Decision.MODEL_SWITCH)
+            if triggers:
+                operation = recorder.begin_operation(Operation(Kind.SESSION))
+                for trigger in triggers:
+                    operation.decision(DecisionFact(trigger))
+                operation.version(VersionFact(Dimension.PROVIDER, new.provider))
+                operation.version(VersionFact(Dimension.MODEL, new.model))
+                account = state.pins.get(state.active_pin_key) if state.active_pin_key is not None else None
+                operation.version(artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                                  VersionFact(Dimension.ACCOUNT, reason='not_observable'))
+                operation.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
         self._account_state_unknown = False
         self._unknown_state = None
         return retired
@@ -743,32 +877,84 @@ class SessionAccountContext:
 
         def recover(
             directory_fd: int,
-        ) -> tuple[None, Callable[[], None], None]:
+        ) -> tuple[None, Callable[[], Any], Any]:
             assert self.manager is not None
             metadata = self.manager._read(
                 previous.session_id, directory_fd=directory_fd
             )
-
-            def apply() -> None:
-                state = self._prepare_from_metadata(
-                    loop, previous, metadata, build_backend
-                )
-                self._apply(loop, state)
-
-            return None, apply, None
+            # Backend preparation may probe Ollama; only publication belongs on the loop.
+            state = self._prepare_from_metadata(
+                loop, previous, metadata, build_backend
+            )
+            backend = getattr(state.backend_state, "backend", state.backend_state)
+            discard = (
+                backend
+                if backend is not loop.backend and is_owned_completion_backend(backend)
+                else None
+            )
+            return None, lambda: self._apply(loop, state), discard
 
         await self._run_locked_apply(loop, build_backend, recover)
 
     async def subscription_limit_event(
         self, failure: object
     ) -> dict[str, object] | None:
-        return await asyncio.to_thread(self._subscription_limit_event, failure)
+        event = await asyncio.to_thread(self._subscription_limit_event, failure)
+        limit = getattr(failure, "subscription_limit", None)
+        if event is not None and limit is not None:
+            # lazy: importing accounts must not load the provider package (websearch boundary)
+            from ..providers.rate_limit_hold import subscription_limit_wait
+
+            now = datetime.now(UTC)
+            wait = subscription_limit_wait(limit.hold_until.timestamp(), now.timestamp())
+            self._limit_holds[limit.account] = now + timedelta(seconds=wait)
+        return event
+
+    def rate_limit_account(self, credentials: object) -> AccountId | None:
+        """The account a rate limit on ``credentials`` can hold for the notification gate, or None:
+        the active pin, never in api-key mode."""
+        account = credentials.account if isinstance(credentials, AccountCredentials) else None
+        if account is None or api_key_mode(account.provider) or self._active_pin_key is None:
+            return None
+        return account if self._pins.get(self._active_pin_key) == account else None
+
+    def record_rate_limit(self, account: AccountId, retry_after: float) -> datetime:
+        """Hold ``account`` until its Retry-After, in memory only; return the release time."""
+        until = datetime.now(UTC) + timedelta(seconds=retry_after)
+        until = max(until, self._limit_holds.get(account, until))
+        self._limit_holds[account] = until
+        return until
+
+    def held_until(self, now: datetime) -> datetime | None:
+        """When the active account may serve again after a rate- or subscription-limit rejection, or None."""
+        account = self._pins.get(self._active_pin_key) if self._active_pin_key else None
+        until = self._limit_holds.get(account) if account is not None else None
+        return until if until is not None and until > now else None
+
+    def clear_limit_hold(self, account: AccountId) -> bool:
+        """The account served a request; return whether it was held. Memory only."""
+        self.store.extra_usage_rejections.clear(account)
+        return self._limit_holds.pop(account, None) is not None
+
+    @staticmethod
+    def _limit_seed(store: AccountStore, account: AccountId) -> datetime | None:
+        """A persisted provider rejection still in force; a polled 100% window is not proof."""
+        now = datetime.now(UTC)
+        state = read_usage(store, account, now=now)
+        if state.snapshot is None or state.snapshot.source != "provider_error":
+            return None
+        return state.exhausted_until(now)
 
     def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
         provider = self.active_provider
         if provider not in {"anthropic", "codex"} or api_key_mode(provider):
             return None
-        account = self.resolve(provider)
+        try:
+            account = self.resolve(provider)
+        except AccountError:
+            # A forced resume runs another provider until its first success; a stale
+            # pin of the stored provider must not replace that provider's own error.
+            return None
         limit = classify_subscription_limit(provider, account, failure)
         if limit is None:
             return None
@@ -776,11 +962,8 @@ class SessionAccountContext:
         now = datetime.now(UTC)
         state = limit.usage_state(now)
         assert state.snapshot is not None
+        if limit.extra_usage:
+            self.store.extra_usage_rejections.reject(self.store, account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
-        states = {
-            item: read_usage(self.store, item, now=now)
-            for item in self.store.list()
-            if item.provider == provider
-        }
-        alternatives = recovery_alternatives(account, states, now)
+        alternatives = recovery_alternatives(account, self.store.list_display(), now)
         return limit.recovery_event(frozen=self._frozen, alternatives=alternatives)

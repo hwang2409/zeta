@@ -16,8 +16,13 @@ from rich.console import Console
 import zeta.tools.agent as agent_tools
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
-from tests.support.processes import owned_child_process
+from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
+    owned_child_process,
+    wait_ready,
+)
 from zeta.agent.adoption import adopt_agent_children
 from zeta.agent.receipt import (
     build_agent_receipt,
@@ -29,7 +34,7 @@ from zeta.agent.tool_results import validated_tool_result
 from zeta.core import agent_progress, tool_dispatch
 from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -483,17 +488,19 @@ async def test_agent_output_read_does_not_block_event_loop(
         parent.session_dir / "agents", session_id="1", _storage_lease=parent._storage_lease
     )
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("answer")]))
+    from zeta.core.transcript_recovery import stream as stream_module
+
     started = threading.Event()
     ticked_after_start = threading.Event()
     release = threading.Event()
-    original_load = agent_tools.load_session_json
+    original_load = stream_module.load_session_json
 
     def blocked_load(row: bytes) -> object:
         started.set()
         release.wait(10)
         return original_load(row)
 
-    monkeypatch.setattr(agent_tools, "load_session_json", blocked_load)
+    monkeypatch.setattr(stream_module, "load_session_json", blocked_load)
     _record_output_child(parent, child)
     registry = SimpleNamespace(
         max_output_chars=10_000,
@@ -553,15 +560,17 @@ async def test_agent_output_reuses_unchanged_transcript_and_refreshes_after_appe
     child = ConversationStore(parent.session_dir / "agents", session_id="1")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("first")]))
     _record_output_child(parent, child)
+    from zeta.core.transcript_recovery import stream as stream_module
+
     parsed = 0
-    load = agent_tools.load_session_json
+    load = stream_module.load_session_json
 
     def counting_load(row: bytes) -> object:
         nonlocal parsed
         parsed += 1
         return load(row)
 
-    monkeypatch.setattr(agent_tools, "load_session_json", counting_load)
+    monkeypatch.setattr(stream_module, "load_session_json", counting_load)
     registry = SimpleNamespace(
         max_output_chars=10_000,
         session_store=parent,
@@ -619,44 +628,22 @@ async def test_agent_output_does_not_cache_append_during_read(
     child = ConversationStore(parent.session_dir / "agents", session_id="1")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("old")]))
     _record_output_child(parent, child)
-    # test-contract: seam inject an append between read and post-read fstat
-    original_fdopen = agent_tools.os.fdopen
+    from zeta.tools.agent import subtree
+
+    original_open = subtree._open_snapshot
     injected = False
+    child_dir = child.session_dir.absolute()
 
-    class ReadAndAppend:
-        def __init__(self, handle):
-            self.handle = handle
+    def open_and_append(path: Path, **kwargs: object) -> ConversationStore:
+        nonlocal injected
+        store = original_open(path, **kwargs)
+        if not injected and path.absolute() == child_dir:
+            injected = True
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("new")]))
+        return store
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return self.handle.__exit__(*args)
-
-        def fileno(self):
-            return self.handle.fileno()
-
-        def read(self):
-            nonlocal injected
-            raw = self.handle.read()
-            if not injected:
-                injected = True
-                child.append_message(Message(MessageRole.ASSISTANT, [TextContent("new")]))
-            return raw
-
-        def __getattr__(self, name):
-            return getattr(self.handle, name)
-
-    child_inode = child.path.stat().st_ino
-    monkeypatch.setattr(
-        agent_tools.os,
-        "fdopen",
-        lambda fd, mode: (
-            ReadAndAppend(original_fdopen(fd, mode))
-            if os.fstat(fd).st_ino == child_inode
-            else original_fdopen(fd, mode)
-        ),
-    )
+    # test-contract: seam inject an append between read and post-read fstat
+    monkeypatch.setattr(subtree, "_open_snapshot", open_and_append)
     registry = SimpleNamespace(
         max_output_chars=10_000,
         session_store=parent,
@@ -720,7 +707,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     child = ConversationStore(parent.session_dir / "agents", session_id="1")
     handle = "parent:1"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -765,7 +752,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     )
     receipt_text = receipt["content"][0]["text"]
     assert "2 turns" in receipt_text
-    assert "1 tool calls" in receipt_text
+    assert "1 tool call · " in receipt_text
     assert "error=false" in receipt_text
     assert "canceled=false" in receipt_text
 
@@ -777,7 +764,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     ).tool_registry.execute(ToolCall("status-call", "agent_status", {"handle": handle}))
     status_text = status["content"][0]["text"]
     assert "2 turns" in status_text
-    assert "1 tool calls" in status_text
+    assert "1 tool call · " in status_text
     assert "error=false" in status_text
     assert "canceled=false" in status_text
 
@@ -877,7 +864,7 @@ def test_receipt_shows_terminal_stats() -> None:
 def test_foreground_receipt_shows_lifecycle_stats(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -945,9 +932,9 @@ async def _terminal_agent_event(
     events = [
         event
         async for event in dispatch_tool_calls(
-            loop,
-            [ToolCall("agent-terminal", "agent", {})],
-            validated_tool_result,
+            ToolBatchOutcome(
+                loop, [ToolCall("agent-terminal", "agent", {})], validated_tool_result
+            )
         )
     ]
     return loop, next(
@@ -961,7 +948,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1005,7 +992,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
         )
         assert isinstance(lifecycle_read, agent_tools.LoadedAgentLifecycle)
         return agent_tools._project_agent_status(
-            lifecycle_read.value, "parent:1", notifications=()
+            lifecycle_read.value, "parent:1", child.session_dir
         )
 
     first = asyncio.create_task(asyncio.to_thread(read_status))
@@ -1029,7 +1016,7 @@ async def test_terminal_result_construction_never_reads_lifecycle_on_event_loop(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1040,8 +1027,10 @@ async def test_terminal_result_construction_never_reads_lifecycle_on_event_loop(
     )
     loop_thread = threading.get_ident()
     read_threads: list[int] = []
+    from zeta.tools.agent import subtree
+
     core_load = agent_progress.load_session_json
-    tool_load = agent_tools.load_session_json
+    tool_load = subtree.load_session_json
     def tracked_core_load(*args: object, **kwargs: object) -> object:
         read_threads.append(threading.get_ident())
         return core_load(*args, **kwargs)
@@ -1051,7 +1040,7 @@ async def test_terminal_result_construction_never_reads_lifecycle_on_event_loop(
         return tool_load(*args, **kwargs)
 
     monkeypatch.setattr(agent_progress, "load_session_json", tracked_core_load)
-    monkeypatch.setattr(agent_tools, "load_session_json", tracked_tool_load)
+    monkeypatch.setattr(subtree, "load_session_json", tracked_tool_load)
     loop, _ = await _terminal_agent_event(tmp_path, child)
     assert read_threads and loop_thread not in read_threads
     await loop.close()
@@ -1125,7 +1114,7 @@ async def test_tui_receipt_render_never_reads_lifecycle_on_event_loop(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1151,7 +1140,7 @@ async def test_durable_terminal_receipt_survives_repeated_renders(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1302,7 +1291,7 @@ async def test_agent_output_reads_adopted_background_descendant_notification(
     reopened_root = ConversationStore(tmp_path, session_id="parent")
     assert reopened_root.agent_children()["parent:1:1"]["turns_used"] == 4
     reopened_root.close()
-    root.append_agent_notification(
+    seed_completion(root,
         "parent:1:1",
         child_session_path=str(grandchild.session_dir),
         description="grandchild",
@@ -1493,7 +1482,7 @@ def _record_running_child(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at=f"2026-11-08T00:00:0{depth}+00:00",
         depth=depth,
         agent_type="general",
@@ -1606,7 +1595,9 @@ async def test_agent_output_reads_and_fits_off_event_loop(
     entered = asyncio.Event()
     release = threading.Event()
     read_threads: list[int] = []
-    original = agent_tools._read_agent_transcript
+    from zeta.tools.agent import subtree
+
+    original = subtree._observe_output_child
 
     def controlled_read(*args: object, **kwargs: object) -> object:
         read_threads.append(threading.get_ident())
@@ -1616,7 +1607,7 @@ async def test_agent_output_reads_and_fits_off_event_loop(
 
     asyncio_loop = asyncio.get_running_loop()
     # test-contract: seam deterministic transcript I/O thread identity
-    monkeypatch.setattr(agent_tools, "_read_agent_transcript", controlled_read)
+    monkeypatch.setattr(subtree, "_observe_output_child", controlled_read)
     task = asyncio.create_task(
         loop.tool_registry.execute(
             ToolCall("output-thread", "agent_output", {"handle": "root:1"})
@@ -1716,8 +1707,10 @@ def _create_nested_child_in_process(
             Message(MessageRole.ASSISTANT, [TextContent("cross-process answer")])
         )
         ready.send("ready")
-        if not ready.poll(10):
-            raise TimeoutError("parent did not close the child process within 10 seconds")
+        if not ready.poll(SPAWN_DEADLINE_SECONDS):
+            raise TimeoutError(
+                f"parent did not close the child process within {SPAWN_DEADLINE_SECONDS}s"
+            )
         ready.recv()
     finally:
         grandchild.close()
@@ -1757,9 +1750,7 @@ async def test_resident_root_discovers_descendant_created_by_second_process(
                 FakeBackend([]), root, max_turns=1, skill_catalog=SkillCatalog.empty()
             )).close
         )
-        ready = await asyncio.to_thread(parent_pipe.poll, 10)
-        if not ready:
-            pytest.fail("child process did not become ready within 10 seconds")
+        await asyncio.to_thread(wait_ready, parent_pipe, what="nested child process")
         assert parent_pipe.recv() == "ready"
         status = await loop.tool_registry.execute(
             ToolCall("process-status", "agent_status", {"handle": "root:1:1"})
@@ -1790,7 +1781,7 @@ async def test_nested_reader_rejects_outside_and_malformed_handles_before_file_o
 
     child = ConversationStore(tmp_path / "root" / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1909,14 +1900,14 @@ async def test_visited_child_with_undecodable_payload_still_fails(
         child.close()
         original = subtree._open_snapshot
 
-        def open_with_undecodable_payload(path: Path) -> ConversationStore:
-            store = original(path)
+        def open_with_undecodable_payload(path: Path, **kwargs) -> ConversationStore:
+            store = original(path, **kwargs)
             if path.absolute() == child_dir:
 
-                def undecodable(_ref: object) -> object:
+                def undecodable(_refs: object, **_kwargs: object) -> object:
                     raise ConversationIntegrityError("payload cannot be decoded")
 
-                store.entry = undecodable
+                store.stream_rows = undecodable
             return store
 
         # test-contract: seam a payload that fails to decode after a valid open
@@ -1970,14 +1961,14 @@ async def test_unauthenticated_started_child_with_undecodable_payload_is_skipped
         broken.close()
         original = subtree._open_snapshot
 
-        def open_with_undecodable_payload(path: Path) -> ConversationStore:
-            store = original(path)
+        def open_with_undecodable_payload(path: Path, **kwargs) -> ConversationStore:
+            store = original(path, **kwargs)
             if path.absolute() == broken_dir:
 
-                def undecodable(_ref: object) -> object:
+                def undecodable(_refs: object, **_kwargs: object) -> object:
                     raise ConversationIntegrityError("payload cannot be decoded")
 
-                store.entry = undecodable
+                store.stream_rows = undecodable
             return store
 
         # test-contract: seam a payload that fails to decode after a valid open
@@ -1998,3 +1989,63 @@ async def test_unauthenticated_started_child_with_undecodable_payload_is_skipped
         good.close()
         broken.close()
         root.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_output_single_read_handles_normal_and_torn_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core import session_files
+    from zeta.core.transcript_recovery import stream as stream_module
+
+    parent = ConversationStore(tmp_path, session_id="parent")
+    child = ConversationStore(parent.session_dir / "agents", session_id="1")
+    loop = None
+    try:
+        child.append_message(Message(MessageRole.ASSISTANT, [TextContent("valid prefix")]))
+        _record_output_child(parent, child)
+        child_inode = child.path.stat().st_ino
+        opens = 0
+        decoded_rows = 0
+        original_open = session_files._open_session_file
+        original_load = stream_module.load_session_json
+
+        def counted_open(directory_fd: int, name: str, flags: int, *, whole_read: bool) -> int:
+            nonlocal opens
+            fd = original_open(directory_fd, name, flags, whole_read=whole_read)
+            if name == "conversation.jsonl" and os.fstat(fd).st_ino == child_inode:
+                opens += 1
+            return fd
+
+        def counted_load(row: bytes) -> object:
+            nonlocal decoded_rows
+            decoded_rows += 1
+            return original_load(row)
+
+        # test-contract: seam count child transcript opens through both file readers
+        monkeypatch.setattr(session_files, "_open_session_file", counted_open)
+        # test-contract: seam count JSON decodes in the transcript stream
+        monkeypatch.setattr(stream_module, "load_session_json", counted_load)
+
+        loop = AgentLoop(FakeBackend([]), parent, max_turns=1, skill_catalog=SkillCatalog.empty())
+        normal = await loop.tool_registry.execute(ToolCall("normal", "agent_output", {"handle": "parent:1"}))
+        assert normal["isError"] is False
+        assert normal["content"][0]["text"] == "assistant: valid prefix\n"
+        assert opens == 1
+        assert decoded_rows == 2  # header + 1 message row, decoded once
+
+        # Append a torn final line (no trailing newline): still one open and one pass.
+        with child.path.open("ab") as handle:
+            handle.write(b'{"seq": 2, "id": "torn"')
+        opens = 0
+        decoded_rows = 0
+        torn = await loop.tool_registry.execute(ToolCall("torn", "agent_output", {"handle": "parent:1"}))
+        assert torn["isError"] is False
+        assert torn["content"][0]["text"] == "assistant: valid prefix\n"
+        assert opens == 1
+        assert decoded_rows == 3  # header + 1 message + 1 torn final row, each once
+    finally:
+        if loop is not None:
+            await loop.close()
+        child.close()
+        parent.close()

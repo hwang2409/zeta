@@ -8,13 +8,19 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..context_eviction.notification_lanes import PendingQuestionSnapshot
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
+from ..core.delivery_tool_policy._deferred import DeferredPolicies
+from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
+from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
 from ..providers.recovery_schedule import ProviderRecoveryCoordinator
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
 
-_AGENT_CANCEL_CONFIRM_TIMEOUT = 1.0
+# The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
+AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
 _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT = 5.0
 
 
@@ -38,6 +44,15 @@ class CancellationOutcome:
 class _CancellationConfirmation:
     instance_id: str
     task: asyncio.Task[bool] | asyncio.Task[None]
+
+
+async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
+    """Close a released store after every delivery still producing into it."""
+    if deliveries:
+        # wait, not gather: canceling the close must not cancel the producer.
+        await asyncio.wait(deliveries)
+    await store._to_thread_store(store.close)
+
 
 class BackgroundAgentOwner:
     """Own cancellation and watcher state for one complete agent tree."""
@@ -65,6 +80,7 @@ class BackgroundAgentOwner:
         ):
             raise ValueError("finish_gate_task_timeout must be positive")
         self.notification_store = notification_store
+        self.deferred_policies = DeferredPolicies(notification_store)
         self.provider_recovery = ProviderRecoveryCoordinator()
         self._child_recovery_enabled = notification_store.child_recovery_enabled
         self.finish_gate_max_turns = finish_gate_max_turns
@@ -83,6 +99,8 @@ class BackgroundAgentOwner:
         self._setup_tasks: set[asyncio.Task[Any]] = set()
         self._setup_closed = False
         self._registrations: set[asyncio.Task[Any]] = set()
+        self._lifecycle_generation = 0
+        self._ready_views: set[ConversationStore] = set()
         self._runs: dict[str, ChildRunTransitionOwner] = {}
         self._cancellation_tasks: set[asyncio.Task[Any]] = set()
         self._cancellers: dict[
@@ -90,9 +108,12 @@ class BackgroundAgentOwner:
         ] = {}
         self._watchers: dict[str, asyncio.Task[Any]] = {}
         self._parent_stores: dict[str, ConversationStore] = {}
-        self._active_stores: dict[str, tuple[ConversationStore, ...]] = {}
+        self._child_stores: dict[str, ConversationStore] = {}
         self.project_context_loops: dict[str, Any] = {}
+        self._loops_by_run: dict[str, Any] = {}
         self._descriptions: dict[str, str] = {}
+        # idle children that published their stall, with their own wake check
+        self._stalled: dict[str, Callable[[], bool]] = {}
         self._canceling = False
         self._cancel_requested: set[str] = set()
         self._cancel_confirmations: dict[
@@ -101,8 +122,24 @@ class BackgroundAgentOwner:
         self._parent_ids: dict[str, str | None] = {}
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
+        self.first_storage_failure: SessionFileIntegrityError | None = None
+        self.event_sink: Callable[[StreamEvent], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
         self.conversation_channel = ConversationChannel(self, notification_store)
+
+    def report_storage_failure(self, error: SessionFileIntegrityError) -> None:
+        if self.first_storage_failure is not None:
+            return
+        self.first_storage_failure = error
+        self.publish_event(StreamEvent(
+            StreamEventType.ERROR,
+            error=ErrorInfo("session_storage_integrity", str(error)),
+        ))
+
+    def publish_event(self, event: StreamEvent) -> None:
+        """Publish through the root's background sink; every child sink forwards there."""
+        if self.event_sink is not None:
+            self.event_sink(event)
 
     def _notify_frontend(self) -> None:
         if self._wake_callback is not None:
@@ -168,7 +205,7 @@ class BackgroundAgentOwner:
             return CancellationOutcome("confirmed")
         done, pending = await asyncio.wait(
             [confirmation.task for confirmation in confirmations],
-            timeout=_AGENT_CANCEL_CONFIRM_TIMEOUT,
+            timeout=AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS,
         )
         by_task = {confirmation.task: confirmation for confirmation in confirmations}
         error: str | None = None
@@ -284,10 +321,9 @@ class BackgroundAgentOwner:
 
         self._stores.append(store)
 
-    def finish_store(self, instance_id: str, store: ConversationStore) -> None:
-        """Schedule a finished child store while its watcher remains owned."""
+    def finish_store(self, store: ConversationStore) -> None:
+        """Schedule a finished child store; close it once nothing references it."""
 
-        self._active_stores.pop(instance_id, None)
         self.mark_store_finished(store)
         self.release_unused_stores()
 
@@ -303,9 +339,7 @@ class BackgroundAgentOwner:
         that descendant's own completion.
         """
 
-        referenced = set(self._parent_stores.values())
-        for stores in self._active_stores.values():
-            referenced.update(stores)
+        referenced = {*self._parent_stores.values(), *self._child_stores.values()}
         for store in self._stores:
             if store not in self._pending_stores or store in referenced:
                 continue
@@ -326,11 +360,33 @@ class BackgroundAgentOwner:
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
             close_task = asyncio.create_task(
-                store._to_thread_store(store.close),
+                _close_store(store, self.conversation_channel.released_deliveries(store)),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)
             self._store_close_stores[close_task] = store
+
+    def notification_lifecycle_changed(self) -> None:
+        self.notification_store._assert_owner_thread()
+        self._lifecycle_generation += 1
+
+    def notification_recovery_ready(self, store: ConversationStore) -> None:
+        store._assert_owner_thread()
+        self._ready_views.add(store)
+
+    def pending_for_view(self, store: ConversationStore, include_pending: bool) -> PendingQuestionSnapshot:
+        store._assert_owner_thread()
+        ready = store in self._ready_views
+        if include_pending and not ready:
+            raise RuntimeError("notification recovery is not ready for context assembly")
+        pending = frozenset()
+        if include_pending:
+            target = self.conversation_channel._target_for_store(store)
+            pending = frozenset(
+                (handle, q["question_id"]) for handle, owner in self._runs.items()
+                for q in owner.pending_questions() if target in q["ancestor_target_ids"]
+            ) | self.conversation_channel.pending_legacy_for_view(store)
+        return PendingQuestionSnapshot(int(ready), self._lifecycle_generation, pending, ready)
 
     def run_transition(self, run_id: str) -> ChildRunTransitionOwner | None:
         return self._runs.get(run_id)
@@ -348,9 +404,11 @@ class BackgroundAgentOwner:
         description: str | None,
         explicit_finish: bool,
         background: bool,
+        delivery_policy: DeliveryPolicyBinding | None = None,
     ) -> ChildRunTransitionOwner:
         owner = ChildRunTransitionOwner(
             store, tool_call_id, explicit_finish=explicit_finish, background=background,
+            delivery_policy=delivery_policy,
         )
         owner.attach_setup(self, setup_task, prepare_cancel)
         owner.run_id = instance_id
@@ -360,6 +418,7 @@ class BackgroundAgentOwner:
             active_store=store, description=description,
         )
         self._runs[instance_id] = owner
+        self.notification_lifecycle_changed()
         if self._setup_closed and owner.recoverable:
             owner.quiesce()
         return owner
@@ -386,26 +445,46 @@ class BackgroundAgentOwner:
             self._parent_stores[instance_id] = parent_store
         self._parent_ids[instance_id] = parent_instance_id
         self._original_parent_ids[instance_id] = parent_instance_id
-        self._active_stores[instance_id] = tuple(
-            store for store in (active_store, parent_store) if store is not None
-        )
+        if active_store is not None:
+            self._child_stores[instance_id] = active_store
         if description is not None:
             self._descriptions[instance_id] = description
-        parent_run_id, separator, _ = instance_id.rpartition(":")
-        parent_is_child = bool(separator and ":" in parent_run_id)
-        if parent_is_child and (
-            parent_run_id not in self._cancellers
-            or parent_run_id in self._cancel_requested
+        # A child whose parent child has ended or is canceling starts canceled.
+        # The live parent edge decides, not the id: a child re-homed at restart
+        # keeps its id but runs under a surviving ancestor.
+        if parent_instance_id is not None and (
+            parent_instance_id not in self._cancellers
+            or parent_instance_id in self._cancel_requested
         ):
             self._request_cancellation(instance_id)
 
+    def running_cwds(self, excluding: str) -> tuple[str, ...]:
+        """The starting directory of every other child run whose store is still active."""
+        return tuple(str(store.cwd) for child, store in self._child_stores.items() if child != excluding)
+
+    def attach_loop(self, loop: Any) -> None:
+        """Record a built child loop for project-context reads; ``unregister`` drops it."""
+        self.project_context_loops[loop.store.session_id] = loop
+        if loop.agent_instance_id is not None:
+            self._loops_by_run[loop.agent_instance_id] = loop
+
+    def loop_for_run(self, run_id: str) -> Any | None:
+        return self._loops_by_run.get(run_id)
+
     def unregister(self, instance_id: str) -> None:
-        self._runs.pop(instance_id, None)
+        """Release every registration of one child; synchronous and idempotent."""
+        self.conversation_channel.release(instance_id)
+        if self._runs.pop(instance_id, None) is not None:
+            self.notification_lifecycle_changed()
         self._cancellers.pop(instance_id, None)
         self._watchers.pop(instance_id, None)
         self._parent_stores.pop(instance_id, None)
-        self._active_stores.pop(instance_id, None)
+        self._loops_by_run.pop(instance_id, None)
+        if (store := self._child_stores.pop(instance_id, None)) is not None:
+            self.project_context_loops.pop(store.session_id, None)
+            self._ready_views.discard(store)
         self._descriptions.pop(instance_id, None)
+        self._stalled.pop(instance_id, None)
         parent_id = self._parent_ids.pop(instance_id, None)
         self._original_parent_ids.pop(instance_id, None)
         self._cancel_requested.discard(instance_id)
@@ -445,7 +524,13 @@ class BackgroundAgentOwner:
         return self.parent_edge(instance_id, default)[0]
 
     async def close_children(self) -> None:
-        """Stop admission and cancel and join the whole child tree."""
+        """Stop admission and cancel and join the whole child tree.
+
+        A failure does not stop the join: the caller closes the child-store
+        leases next, so every watcher must end first. The first failure is
+        raised after the join. A registration still stuck at the timeout is
+        not waited on; its setup is canceled and the timeout is raised.
+        """
         self._setup_closed = True
         if not self._child_recovery_enabled:
             self.cancel_all()
@@ -454,13 +539,15 @@ class BackgroundAgentOwner:
         for owner in self._runs.values():
             owner.quiesce()
         await self.provider_recovery.close()
+        errors: list[Exception] = []
+        pending: set[asyncio.Task[Any]] = set()
         # asyncio.wait never propagates shutdown cancellation into a marker commit.
         if self._registrations:
             _, pending = await asyncio.wait(
                 tuple(self._registrations), timeout=_CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
             )
             if pending:
-                raise TimeoutError("child registration did not settle at shutdown")
+                errors.append(TimeoutError("child registration did not settle at shutdown"))
         owned_setups = set(self._watchers.values())
         for setup in self._setup_tasks - owned_setups:
             setup.cancel()
@@ -475,13 +562,21 @@ class BackgroundAgentOwner:
                 watcher = self._watchers.get(child)
                 owner = self._runs.get(child)
                 if owner is not None and owner.recoverable:
-                    await owner.suspend()
+                    try:
+                        await owner.suspend()
+                    except Exception as error:  # noqa: BLE001 - raised after the join
+                        errors.append(error)
                 else:
                     self._request_cancellation(child)
                 if watcher is not None and watcher is not current:
                     await asyncio.gather(asyncio.shield(watcher), return_exceptions=True)
             remaining -= leaves
-        await self.wait()
+        if not pending:  # wait() joins setups too, and a stuck registration holds its setup
+            await self.wait()
+        if errors:
+            for later in errors[1:]:
+                errors[0].add_note(f"another child suspension also failed: {later!r}")
+            raise errors[0]
 
     def cancel_all(self) -> None:
         if self._canceling:
@@ -513,6 +608,20 @@ class BackgroundAgentOwner:
             (instance_id, self._descriptions.get(instance_id, "background task"))
             for instance_id in self._cancellers
             if self._parent_ids.get(instance_id) == parent_instance_id
+        )
+
+    def mark_stalled(self, instance_id: str, can_wake_again: Callable[[], bool]) -> None:
+        """Record an idle child that published its stall; it waits until cleared."""
+        self._stalled[instance_id] = can_wake_again
+
+    def clear_stalled(self, instance_id: str) -> None:
+        self._stalled.pop(instance_id, None)
+
+    def owns_wake_source(self, parent_instance_id: str) -> bool:
+        """Whether an owned child runs or can still wake; a stalled idle child cannot."""
+        return any(
+            (check := self._stalled.get(child)) is None or check()
+            for child, _description in self.owned_running(parent_instance_id)
         )
 
     async def wait_for_store_closes(self) -> None:

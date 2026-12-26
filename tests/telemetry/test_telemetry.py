@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
 from zeta import telemetry
 from zeta.telemetry.errors import ERROR_CODES
 
@@ -110,8 +111,8 @@ def test_transport_ignores_proxy_and_does_not_follow_redirects(monkeypatch: pyte
         def log_message(self, *_args):
             return
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
-    redirected_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectedHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirected_server = LoopbackHTTPServer(("127.0.0.1", 0), RedirectedHandler)
     server.daemon_threads = True
     redirected_server.daemon_threads = True
     server.block_on_close = False
@@ -235,7 +236,7 @@ def test_batch_queue_and_shared_logger_are_owned(monkeypatch: pytest.MonkeyPatch
     old = (logger.disabled, logger.propagate)
     instance = telemetry.Telemetry.configure("http://127.0.0.1:4318/v1/traces")
     try:
-        processor = instance._implementation._provider._active_span_processor._span_processors[0]
+        processor = instance._implementation._provider._active_span_processor._span_processors[0]._delegate
         assert processor._batch_processor._max_queue_size == 2048
         assert logger.disabled is True
         assert logger.propagate is False
@@ -362,9 +363,12 @@ def memory_telemetry():
         def shutdown(self):
             pass
 
+    # module scope: patch only around configure, so other tests in this module export over the real transport
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(trace_exporter, "OTLPSpanExporter", MemoryExporter)
         instance = telemetry.Telemetry.configure("http://127.0.0.1:4318/v1/traces")
+    # test-contract: seam this module emits hundreds of invoke_agent spans for one conversation; test_span_rate_limit owns the run bound
+    instance._implementation._provider._active_span_processor._span_processors[0].run_buckets = {}
     try:
         yield instance, exported
     finally:
@@ -433,6 +437,8 @@ def test_table_covers_every_route_and_string_parameter() -> None:
 def _source_retry_reasons() -> set[str]:
     import httpx
 
+    from zeta.accounts import AccountId
+    from zeta.accounts.exhaustion import SubscriptionLimit
     from zeta.accounts.store import AccountCredentialLockTimeoutError
     from zeta.providers.codex import _stream_inconsistent
     from zeta.providers.completion import (
@@ -443,7 +449,8 @@ def _source_retry_reasons() -> set[str]:
     )
     from zeta.providers.stream_errors import decode_stream_error
 
-    limit = SimpleNamespace(subscription_limit=SimpleNamespace(resets_at=datetime.now(UTC)))
+    now = datetime.now(UTC)
+    limit = SimpleNamespace(subscription_limit=SubscriptionLimit(AccountId("codex", "x"), now, 300))
     errors = (
         PrematureCompletionError(), ProviderStallError("stream", 1.0), _stream_inconsistent("x"),
         AccountCredentialLockTimeoutError(), SimpleNamespace(status_code=500), httpx.ConnectError("x"), RuntimeError(),

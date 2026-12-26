@@ -19,6 +19,11 @@ from ..event_contract import STREAM_EVENT_WIRE_EVENTS, assistant_message
 from ..protocol import EventDescriptor, bounded
 from . import ReplayScopeId
 
+# Child stream events serve publishes; the TUI also gets tool starts, which serve leaves out.
+_PUBLISHED_STREAM_EVENTS = frozenset({
+    StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET,
+})
+
 
 def parent_scope(row: dict[str, object]) -> ReplayScopeId:
     """The immediate parent's scope, where a run's lifecycle events go."""
@@ -95,6 +100,8 @@ class ChildRunProjection:
         )
 
     def stream(self, run_id: str, event: StreamEvent, delta: str) -> None:
+        if event.type not in _PUBLISHED_STREAM_EVENTS:
+            return
         # Enqueue on the same loop as the lifecycle rows, including in borrowed serve.
         try:
             self._loop.call_soon_threadsafe(self._publish_stream, run_id, event, delta)

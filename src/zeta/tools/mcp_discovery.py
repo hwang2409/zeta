@@ -20,9 +20,10 @@ async def _discover(
     arguments: dict[str, object],
     abort: AbortSignal,
 ) -> StructuredToolResult:
-    mount = registry._mcp_mount
-    if mount is None:
+    if registry._mcp_mount is None:
         return _text("No MCP servers are mounted.")
+    # Every action uses this session view, which hides excluded servers.
+    mount = registry._mcp_mount.discovery(registry)
     action = arguments.get("action", "search")
     if type(action) is not str:
         return _text("action must be search, activate, resources, or read_resource")
@@ -48,7 +49,7 @@ async def _discover(
             return _text(f"names must contain 1-{MAX_DISCOVERY_RESULTS} tool names")
         if any(type(name) is not str for name in names):
             return _text("names must contain strings")
-        activated, rejected = mount.activate_tools(registry, names)
+        activated, rejected = mount.activate_tools(names)
         message = []
         if activated:
             message.append("Activated for the next turn: " + ", ".join(activated))

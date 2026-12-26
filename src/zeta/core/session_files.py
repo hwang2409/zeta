@@ -14,11 +14,11 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import BinaryIO
 
 from ..locking import (
     RETENTION_HOME_ID,
     domain_authority,
-    execution_lock,
     open_created,
     shape_lock,
 )
@@ -32,6 +32,14 @@ from ..storage_format import (
 
 class SessionError(ValueError):
     """Raised when a session cannot be accessed safely."""
+
+
+class SessionFileIntegrityError(SessionError):
+    """Raised when a session file is not regular or has another hard link."""
+
+
+class SessionFileTooLarge(SessionError):
+    """Raised when a whole-file read exceeds its byte limit."""
 
 
 class SessionNotFoundError(SessionError):
@@ -61,6 +69,8 @@ class SessionReferenceUnavailable(SessionError):
 _READ_RETRIES = 3
 SESSION_REFERENCE_GENERATION = "session-reference-generation"
 REFERENCES_DOMAIN = "references"
+# A leaf lock: writes can nest this under the destination directory lease.
+GENERATION_DOMAIN = "references-generation"
 
 
 def reservation_path(home: Path, session_id: str) -> Path:
@@ -82,6 +92,13 @@ class SessionReferenceAuthority:
     def validate(self, session_ids: tuple[str, ...] | list[str]) -> None:
         self.gate.validate(session_ids)
 
+    def mark_installed(self, session_ids: tuple[str, ...]) -> None:
+        if not self.session_ids.issuperset(session_ids):
+            raise SessionError("install is outside the owned reference authority")
+        self.validate(session_ids)
+        if session_ids:
+            self.gate.bump_generation()
+
 
 class SessionReferenceGate:
     """Coordinate all durable session references with retention."""
@@ -96,7 +113,7 @@ class SessionReferenceGate:
     @contextmanager
     def _locked(
         self, *, exclusive: bool, unavailable_id: str | None = None,
-        timeout: float | None = None,
+        timeout: float | None = None, transferable: bool = False,
     ):
         if not self._enabled():
             yield self
@@ -120,7 +137,8 @@ class SessionReferenceGate:
                         RETENTION_HOME_ID,
                         REFERENCES_DOMAIN,
                         exclusive=exclusive,
-                        nonblocking=on_loop or timeout is not None,
+                        nonblocking=on_loop or timeout is not None or transferable,
+                        transferable=transferable,
                     )
                 )
                 if exclusive:
@@ -139,22 +157,11 @@ class SessionReferenceGate:
                         observed_epoch=self.lease.observed_epoch,
                     )
             except BlockingIOError as exc:
-                if timeout is not None and not on_loop:
-                    deadline = time.monotonic() + timeout
-                    while time.monotonic() < deadline:
-                        try:
-                            with domain_authority(
-                                self.home, RETENTION_HOME_ID, REFERENCES_DOMAIN,
-                                exclusive=exclusive, nonblocking=True,
-                            ):
-                                yield self
-                                return
-                        except BlockingIOError:
-                            time.sleep(min(0.01, deadline - time.monotonic()))
-                session_id = unavailable_id or "unknown"
-                raise SessionReferenceUnavailable(
-                    f"session reference unavailable: {session_id} is being deleted"
-                ) from exc
+                if timeout is None or on_loop or not _retry_until(enter, timeout):
+                    session_id = unavailable_id or "unknown"
+                    raise SessionReferenceUnavailable(
+                        f"session reference unavailable: {session_id} is being deleted"
+                    ) from exc
             except OSError as exc:
                 raise SessionError(
                     "session reference authority is unsafe or unavailable"
@@ -168,11 +175,17 @@ class SessionReferenceGate:
         installed_ids: tuple[str, ...],
         referenced_ids: tuple[str, ...],
     ):
-        ids = (*installed_ids, *referenced_ids)
-        with self._locked(exclusive=False, unavailable_id=ids[0] if ids else None):
+        with self._admit((*installed_ids, *referenced_ids)) as authority:
+            authority.mark_installed(installed_ids)
+            yield authority
+
+    @contextmanager
+    def _admit(self, ids: tuple[str, ...], *, transferable: bool = False):
+        with self._locked(
+            exclusive=False, unavailable_id=ids[0] if ids else None,
+            transferable=transferable,
+        ):
             self.validate(ids)
-            if installed_ids:
-                self.bump_generation()
             yield SessionReferenceAuthority(self, frozenset(ids))
 
     def exclusive(self, *, session_id: str | None = None, timeout: float | None = None):
@@ -193,32 +206,47 @@ class SessionReferenceGate:
     def bump_generation(self) -> int:
         if not self._enabled():
             return 0
-        path = self.home / SESSION_REFERENCE_GENERATION
-        try:
-            raw = path.read_text(encoding="ascii")
-        except FileNotFoundError:
-            value = 0
-        else:
-            if not raw.endswith("\n") or not raw[:-1].isdigit():
-                raise SessionError("session reference generation is malformed")
-            value = int(raw[:-1])
+        # writers hold the references gate only shared: serialize the
+        # read-modify-write so two bumps never write back the same value.
+        with domain_authority(
+            self.home, RETENTION_HOME_ID, GENERATION_DOMAIN, exclusive=True, leaf=True
+        ):
+            value = read_reference_generation(self.home)
             if value > 2**63 - 2:
                 raise SessionError("session reference generation is out of range")
-        value += 1
-        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, f"{value}\n".encode("ascii"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temporary, path)
-        directory_fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            value += 1
+            path = self.home / SESSION_REFERENCE_GENERATION
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.write(fd, f"{value}\n".encode("ascii"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            directory_fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         return value
+
+
+def _retry_until(enter: Callable[[], object], timeout: float) -> bool:
+    """Poll a nonblocking ``enter`` until it succeeds or ``timeout`` passes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            enter()
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
 
 
 def read_reference_generation(home: Path) -> int:
@@ -258,25 +286,6 @@ def reference_publication(
         referenced_ids=referenced_ids,
     ) as authority:
         yield authority
-
-
-def retained_reference_publication(
-    home: Path,
-    lease: WriterLease,
-    stack: ExitStack | None,
-    authorities: list[SessionReferenceAuthority] | None,
-    **publication_ids,
-):
-    """Keep execution and reference admission alive for a larger transaction."""
-    if stack is None:
-        return execution_lock(), reference_publication(home, lease, **publication_ids)
-    stack.enter_context(execution_lock())
-    authority = stack.enter_context(
-        reference_publication(home, lease, **publication_ids)
-    )
-    if authorities is not None:
-        authorities.append(authority)
-    return nullcontext(), nullcontext(authority)
 
 
 def copy_session_metadata(target, source) -> None:
@@ -350,9 +359,10 @@ def session_metadata_lock(
                 if directory_fd is not None:
                     yield directory_fd
                     return
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise SessionError("session metadata lock acquisition timed out")
-            time.sleep(min(0.05, deadline - time.monotonic()))
+            time.sleep(min(0.05, remaining))
     with (
         authority or nullcontext(),
         session_root(sessions_dir) as root_fd,
@@ -525,9 +535,52 @@ def session_root(path: Path, *, create: bool = False):
         os.close(fd)
 
 
-def read_session_file(directory_fd: int, name: str) -> bytes:
-    with os.fdopen(open_session_file(directory_fd, name, os.O_RDONLY), "rb") as handle:
-        return handle.read()
+def read_session_file(
+    directory_fd: int,
+    name: str,
+    *,
+    limit: int | None = None,
+    check: Callable[[os.stat_result], None] | None = None,
+) -> bytes:
+    """Read a complete published copy, including after exhausted replace retries.
+
+    ``check`` may reject the opened inode before reading any bytes. A bounded
+    read rejects both an oversized stat and any excess bytes observed during I/O.
+    """
+    fd = _open_session_file(directory_fd, name, os.O_RDONLY, whole_read=True)
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle as stream:
+        if limit is None and check is None:
+            return stream.read()
+        info = os.fstat(fd)
+        if check is not None:
+            check(info)
+        if limit is None:
+            return stream.read()
+        return _read_bounded(stream, name, info.st_size, limit)
+
+
+def _read_bounded(handle: BinaryIO, name: str, size: int, limit: int) -> bytes:
+    if size > limit:
+        raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
+    data = handle.read(size + 1)
+    if len(data) <= size:
+        return data
+
+    # The file grew after fstat. Continue in chunks without allocating the cap.
+    chunks = [data]
+    total = len(data)
+    while total <= limit:
+        chunk = handle.read(min(64 * 1024, limit + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+    raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
 
 
 def write_session_file(
@@ -637,6 +690,10 @@ def atomic_publish_file(
 
 def open_session_file(directory_fd: int, name: str, flags: int) -> int:
     """Open one regular, unshared file without following a link or blocking on a FIFO."""
+    return _open_session_file(directory_fd, name, flags, whole_read=False)
+
+
+def _open_session_file(directory_fd: int, name: str, flags: int, *, whole_read: bool) -> int:
     _component(name)
     for attempt in range(_READ_RETRIES):
         fd = open_created(
@@ -647,15 +704,24 @@ def open_session_file(directory_fd: int, name: str, flags: int) -> int:
         )
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                raise SessionError(
-                    f"session file must be a regular, unshared file: {name}"
+            if not stat.S_ISREG(info.st_mode):
+                raise SessionFileIntegrityError(f"session file must be a regular file: {name}")
+            if info.st_nlink > 1:
+                raise SessionFileIntegrityError(
+                    f"session file {name} has link count {info.st_nlink}: "
+                    "another hard link to this file exists. "
+                    "Remove that copy, never the session's own file."
                 )
             if info.st_nlink == 0:
                 read_only = flags & os.O_ACCMODE == os.O_RDONLY
                 if read_only and attempt + 1 < _READ_RETRIES:
                     os.close(fd)
                     continue
+                if whole_read:
+                    # Session files are published by atomic replace, so a replaced inode is
+                    # one complete earlier version. Linux path lookup can keep returning it
+                    # until the writer's rename finishes, however often the open is retried.
+                    return fd
                 error = f"session file was replaced while opening: {name}"
                 if read_only:
                     raise SessionFileReplaced(error)

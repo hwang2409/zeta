@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_questions import answer_question_id
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -17,6 +19,7 @@ from ._validation import (
     CHILD_IDLE_NOTIFICATION_KIND,
     CHILD_QUESTION_NOTIFICATION_KIND,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
+    CHILD_STALL_NOTIFICATION_KIND,
     NOTIFICATION_KINDS,
     PROJECT_INBOX_NOTIFICATION_KIND,
     TASK_EXITED_NOTIFICATION_KIND,
@@ -34,6 +37,7 @@ type DeliveryKind = Literal[
     "inbox",
     "child_idle",
     "child_hold",
+    "child_stall",
     "child_question",
     "child_question_close",
     "child_question_reroute",
@@ -57,6 +61,7 @@ type NotificationSelector = Callable[
         Sequence[ConversationEntry],
         int | None,
         Callable[[Sequence[Message]], int] | None,
+        bool,
     ],
     tuple[list[ConversationEntry], Message | None, bool],
 ]
@@ -106,6 +111,7 @@ TERMINAL_DISPOSITION: Mapping[str, TerminalRoute] = MappingProxyType(
         "child_recovered": TerminalRoute("keep", "keep"),
         "child_suspended": TerminalRoute("keep", "keep"),
         CHILD_HOLD_NOTIFICATION_KIND: TerminalRoute("keep", "reroute"),
+        CHILD_STALL_NOTIFICATION_KIND: TerminalRoute("keep", "reroute"),
         PROJECT_INBOX_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
         TASK_EXITED_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
         CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
@@ -172,6 +178,7 @@ class StagedDelivery:
     more_prompts: bool
     more_notifications: bool
     publications: DeliveryPublications
+    notification_source: tuple[str, int] | None = None
 
 
 def _run_after_commit(item: NotificationInput, *, default: bool) -> bool:
@@ -216,7 +223,7 @@ def _commit_delivery_input(
     with store._append_lock(deadline=item.deadline):
         store.pending_prompt_queue._check_deadline(item.deadline)
         if (
-            store.pending_prompt_queue._drained
+            store.pending_prompt_queue.seal.drained
             and TERMINAL_DISPOSITION[durable_kind].late == "reroute"
         ):
             # The drain sealed this dead run's store; the producer re-resolves to
@@ -302,10 +309,11 @@ def _existing_notification(
         task_id = data.get("task_id")
         if type(task_id) is str:
             return store.task_exit_notification(task_id)
+    if kind == "child_question":
+        return store._delivery_fold.question_cards.get((data["child_instance_id"], dedupe_key))
     key_field = {
         "task_exit": "task_id",
         "inbox": "project_id",
-        "child_question": "question_id",
     }.get(kind)
     if key_field is None:
         return None
@@ -383,11 +391,7 @@ def _child_question_mutation_rows(
                         "child_instance_id": child_id,
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
-                        **(
-                            {"agent_description": entry.data["agent_description"]}
-                            if "agent_description" in entry.data
-                            else {}
-                        ),
+                        **{key: entry.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in entry.data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "
@@ -430,56 +434,16 @@ def _select_prompt_delivery(
     )
 
 
-def _attach_notification_context(
-    notification_message: Message | None,
-    notification_persisted: bool,
-    notification_context: Message | None,
-) -> tuple[Message | None, bool]:
-    if (
-        notification_context is None
-        or notification_message is None
-        or notification_message.metadata.get("turn_context") is True
-    ):
-        return notification_message, notification_persisted
-    metadata = {
-        **notification_message.metadata,
-        **notification_context.metadata,
-    }
-    persisted = notification_persisted
-    if persisted:
-        persisted = False
-    return (
-        Message(
-            MessageRole.SYSTEM,
-            [
-                TextContent(
-                    "\n".join(
-                        block.text
-                        for block in (
-                            *notification_context.content,
-                            *notification_message.content,
-                        )
-                        if isinstance(block, TextContent)
-                    )
-                )
-            ],
-            metadata=metadata,
-        ),
-        persisted,
-    )
-
-
 def _persist_staged_messages(
     store: ConversationStore,
     selections: Sequence[tuple[Message | None, bool]],
-) -> None:
+) -> list[ConversationEntry]:
     rows = [
         ("message", {"message": message.to_dict()})
         for message, persisted in selections
         if message is not None and not persisted
     ]
-    if rows:
-        store._append_many_unlocked(rows)
+    return store._append_many_unlocked(rows) if rows else []
 
 
 def _stage_delivery_request(
@@ -487,14 +451,21 @@ def _stage_delivery_request(
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
     notification_selector: NotificationSelector,
-    notification_context: Message | None = None,
     ignore_prompts: bool = False,
+    prefer_question_answer: bool = False,
+    include_update_digest: bool = False,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
-        pending_notifications = [
-            entry
-            for entry in store._delivery_fold.active_notifications.values()
+        if prefer_question_answer and pending_prompts:
+            questions = store._delivery_fold.child_questions
+            for index, entry in enumerate(pending_prompts):
+                question = questions.get(answer_question_id(entry.data["text"]))
+                if question is not None and question.data["state"] == "answered":
+                    pending_prompts.insert(0, pending_prompts.pop(index))
+                    break
+        priority = [
+            entry for entry in store._delivery_fold.active_notifications.values()
             if entry.data.get("display_only") is not True
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
@@ -502,33 +473,42 @@ def _stage_delivery_request(
         )
         notification_entries, notification_message, notification_persisted = (
             notification_selector(
-                store, pending_notifications, notification_budget, token_counter
+                store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
-        notification_message, notification_persisted = _attach_notification_context(
-            notification_message,
-            notification_persisted,
-            notification_context,
-        )
-        _persist_staged_messages(
+        committed = _persist_staged_messages(
             store,
             (
                 (notification_message, notification_persisted),
                 (prompt_message, prompt_persisted),
             ),
         )
+        source = None
+        if notification_message is not None:
+            if not notification_persisted:
+                source = (committed[0].id, committed[0].seq)
+            else:
+                source = next((
+                    batch.source for batch in store._delivery_fold.staged_notification_batches.newest_first
+                    if batch.message is notification_message
+                ), None)
         represented_ids = tuple(entry.id for entry in notification_entries)
+        published = tuple(
+            store._snapshot_entry(entry) for entry in notification_entries
+            if entry.data.get("display_only") is not True
+        )
         return StagedDelivery(
             notification_message,
             represented_ids,
             prompt_message,
             prompt_entry.id if prompt_entry is not None else None,
             len(pending_prompts) > 1,
-            len(pending_notifications) > len(notification_entries),
+            len(priority) > len(published),
             DeliveryPublications(
-                tuple(store._snapshot_entry(entry) for entry in notification_entries),
+                published,
                 store._snapshot_entry(prompt_entry) if prompt_entry is not None else None,
             ),
+            source,
         )
 
 
@@ -542,23 +522,22 @@ def _acknowledge_staged_delivery(
         prompt_entry = store._delivery_fold.active_prompts.get(prompt_id or "")
         if prompt_entry is not None:
             rows.append(("pending_prompt_ack", {"prompt_id": prompt_id}))
-        live_ids = {
+        live_ids = [
             entry_id
-            for entry_id in notification_ids
+            for entry_id in dict.fromkeys(notification_ids)
             if entry_id in store._delivery_fold.active_notifications
-        }
+        ]
         notifications = tuple(
             store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
-            for entry_id in notification_ids
-            if entry_id in live_ids
+            for entry_id in live_ids
+            if store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
         )
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
         )
         rows.extend(
             ("notification_ack", {"notification_id": entry_id})
-            for entry_id in notification_ids
-            if entry_id in live_ids
+            for entry_id in live_ids
         )
         if rows:
             store._append_many_unlocked(rows)
@@ -579,7 +558,7 @@ def _admit_terminal(
         if intent == "segment_end" and not pending:
             # A segment_end pass that finds nothing pending means the run ended
             # (run_consumer always breaks after it). Refuse any later prompt.
-            store.pending_prompt_queue._run_ended = True
+            store.pending_prompt_queue.seal.run_ended = True
         closed = False
         if (
             not pending
@@ -625,7 +604,7 @@ def _settle_terminal(
             rows.append(("notification_ack", {"notification_id": entry.id}))
         if not store.pending_prompt_queue._queue_closed_unlocked():
             rows.append(("pending_queue_closed", {}))
-        store.pending_prompt_queue._run_ended = True
+        store.pending_prompt_queue.seal.run_ended = True
         if rows:
             store._append_many_unlocked(rows)
         return TerminalSettlement(False, tuple(folded))
@@ -634,7 +613,7 @@ def _settle_terminal(
 def _drain_terminal(store: ConversationStore) -> tuple[ConversationEntry, ...]:
     """Seal a terminal run's store and return notifications that must reroute.
 
-    Sets ``_drained`` under the append lock, so any later notification producer
+    Sets ``seal.drained`` under the append lock, so any later notification producer
     is refused (``TerminalTargetSealedError``) and re-resolves to the live
     ancestor. Pending notifications are routed by ``TERMINAL_DISPOSITION[...]``.
     ``late``: "ack_moot" kinds are acked here; "reroute" kinds are returned for
@@ -642,7 +621,7 @@ def _drain_terminal(store: ConversationStore) -> tuple[ConversationEntry, ...]:
     """
 
     with store.pending_prompt_queue._lock():
-        store.pending_prompt_queue._drained = True
+        store.pending_prompt_queue.seal.drained = True
         rerouted: list[ConversationEntry] = []
         ack_rows: list[tuple[str, dict[str, Any]]] = []
         for entry in store._delivery_fold.active_notifications.values():
@@ -676,6 +655,7 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         "inbox",
         "child_idle",
         "child_hold",
+        "child_stall",
         "child_question",
         "child_question_close",
         "child_question_reroute",
@@ -724,16 +704,18 @@ class StepDeliveryStoreMixin:
         notification_budget: int | None,
         token_counter: Callable[[Sequence[Message]], int] | None,
         notification_selector: NotificationSelector,
-        notification_context: Message | None = None,
         ignore_prompts: bool = False,
+        prefer_question_answer: bool = False,
+        include_update_digest: bool = False,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
             notification_budget,
             token_counter,
             notification_selector,
-            notification_context,
             ignore_prompts,
+            prefer_question_answer,
+            include_update_digest,
         )
 
     def _acknowledge_staged_delivery(

@@ -3,9 +3,7 @@
 import asyncio
 import json
 import os
-import re
 from contextlib import contextmanager
-from pathlib import Path
 from time import time
 
 import pytest
@@ -38,6 +36,8 @@ def _seed_secrets(home):
         f'model = "gpt-5.6-luna"\nprovider = "codex"\nyolo = false\n'
         f'api_key = "{settings}"\nollama_base_url = "http://{settings}.invalid"\n'
         '[agents]\nmax_depth = 2\n[retention]\ndays = 42\n'
+        f'[subscription_proxy.codex]\nexecutable = "/fake/{settings}"\n'
+        f'sha256 = "{"a" * 64}"\nversion = "0.172.0"\n'
     )
     home_config_path(home).write_text(json.dumps({"servers": {
         "alpha": {"transport": "stdio", "command": "not-run", "args": [arg], "env": {"TOKEN": env}},
@@ -108,6 +108,11 @@ async def test_state_home_websocket_secrets(tmp_path, monkeypatch, caplog):
                         results[method, params.get("collection")] = reply["result"]
                 assert results["state_settings", "mcp"] == {
                     "model": "gpt-5.6-luna", "provider": "codex", "approval_mode": "ask", "max_depth": 2,
+                    "codex_proxy": {
+                        "configured": True, "executable_policy": "absolute_path", "integrity_policy": "sha256",
+                        "version_policy": "exact:0.172.0", "account_policy": "explicit_per_command",
+                        "restart_required": True,
+                    },
                     "otel": {"enabled": False, "endpoint": None}, "collection": "mcp", "next_cursor": None,
                     "items": [{"name": "alpha", "transport": "stdio", "configured": True},
                               {"name": "beta", "transport": "streamable-http", "configured": True}],
@@ -213,9 +218,7 @@ async def test_state_port_gate(tmp_path, monkeypatch):
     try:
         async with _connect(server, negotiated=False) as client:
             assert (await client.request("missing", "state_storage"))["error"]["code"] == -32601
-        document = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-        section = document.split("## method table", 1)[1].split("## common JSON-RPC shapes", 1)[0]
-        docs_rows = re.findall(r"^\| `([^`]+)` \| `[^`]+` \| `([^`]+)` \| `[^`]+` \|$", section, re.MULTILINE)
+        method_rows = [(item.wire, item.feature) for item in protocol.MethodDescriptor]
 
         async def negotiate():
             ws = server._websocket
@@ -230,10 +233,10 @@ async def test_state_port_gate(tmp_path, monkeypatch):
         assert "state_read_v1" in caps["features"]
         expected = {"state_catalog", *PROJECT_METHODS, *SESSION_METHODS, *HOME_METHODS}
         assert {method.wire for method in HANDLERS if method.feature == "state_read_v1"} == expected
-        assert {wire for wire, feature in docs_rows if feature == "state_read_v1"} == expected
+        assert {wire for wire, feature in method_rows if feature == "state_read_v1"} == expected
         assert expected <= requests
         for feature in caps["features"]:
-            for wire, name in docs_rows:
+            for wire, name in method_rows:
                 if name == feature:
                     assert protocol.MethodDescriptor.for_wire(wire) in HANDLERS
                     assert wire in requests
@@ -244,3 +247,99 @@ async def test_state_port_gate(tmp_path, monkeypatch):
         assert not expected.intersection(partial["requests"])
     finally:
         await await_or_fail(server.close(), what="serve close")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer", [False, True])
+async def test_process_status_is_live_and_session_independent(tmp_path, monkeypatch, observer):
+    from types import SimpleNamespace
+
+    from zeta.subscription_proxy import status
+
+    tick = 100 * status.NS
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic_ns=lambda: tick))
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(seed, home)
+    server = _server(home, monkeypatch, cwd=tmp_path)
+    owner = status.CodexProcessStatusOwner(home)
+    ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    publish = owner._publish
+
+    def observe(*args):
+        publish(*args)
+        loop.call_soon_threadsafe(ready.set)
+
+    # test-contract: seam synchronize with the status-only daemon after publication.
+    monkeypatch.setattr(owner, "_publish", observe)
+    try:
+        await await_or_fail(server.start(), what="serve start")
+        ws = server._websocket
+        token = ws.observer_token if observer else ws.controller_token
+        async with connect(f"ws://127.0.0.1:{ws.port}/", subprotocols=["zeta.v1", f"zeta.bearer.{token}"]) as wire:
+            client = ServeClient(websocket=wire)
+            hello = await client.request("hello", "hello", {
+                "protocol_version": "1.2", "features": ["process_status_v1", "serve_observers"],
+                "role": "observer" if observer else "controller",
+            })
+            assert "process_status" in hello["result"]["capabilities"]["requests"]
+            start = tick + status.NS
+            owner.prepare_saving(visible_after_ns=start, deadline_ns=start + 37 * status.NS)
+            await await_or_fail(ready.wait(), what="process status publication")
+            tick = start
+            reply = (await client.request("status", "process_status", {}))["result"]
+            assert reply["scope"] == "subscription_proxy_process"
+            assert reply["label"] == "subscription proxy"
+            assert reply["items"] == [{
+                "kind": "codex_token_save", "text": "saving Codex token, up to 37s", "remaining_seconds": 37,
+                "owner_pid": os.getpid(), "owner_start_nonce": reply["items"][0]["owner_start_nonce"],
+            }]
+            owner.deactivate()
+            assert (await client.request("clear", "process_status", {}))["result"]["items"] == []
+    finally:
+        owner.deactivate()
+        await await_or_fail(server.close(), what="serve close")
+
+
+@pytest.mark.asyncio
+async def test_status_deactivation_fences_late_rename(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from zeta.subscription_proxy import status
+
+    tmp_path.chmod(0o700)
+    entered, release, complete = threading.Event(), threading.Event(), threading.Event()
+    write = status._write
+    publish = status.CodexProcessStatusOwner._publish
+
+    def blocked_write(*args):
+        write(*args)
+        entered.set()
+        assert release.wait(10)
+
+    def publish_and_signal(self, *args):
+        try:
+            publish(self, *args)
+        finally:
+            complete.set()
+
+    # test-contract: seam pause the status daemon after fsync and before canonical rename.
+    monkeypatch.setattr(status, "_write", blocked_write)
+    # test-contract: seam synchronize only after the daemon records its outcome.
+    monkeypatch.setattr(status.CodexProcessStatusOwner, "_publish", publish_and_signal)
+    owner = status.CodexProcessStatusOwner(tmp_path)
+    start = time.monotonic_ns() + status.NS
+    receipt = owner.prepare_saving(visible_after_ns=start, deadline_ns=start + status.NS * 30)
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert owner.snapshot_receipt(receipt) == "pending"
+        owner.deactivate()
+        assert status.read_process_status(tmp_path) is None
+    finally:
+        release.set()
+        assert await asyncio.to_thread(complete.wait, 10)
+        owner.deactivate()
+    assert owner.snapshot_receipt(receipt) == "failed"
+    assert status.read_process_status(tmp_path) is None

@@ -11,18 +11,24 @@ import importlib
 import inspect
 import os
 import pkgutil
+import time
 import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
-from ..config.tool_policy import ToolPolicy, parse_tool_selector
+from ..config.tool_policy import (
+    MCP_TOOL_SEPARATOR,
+    ToolPolicy,
+    parse_tool_selector,
+)
 from ..core.abort import AbortGenerationRegistry
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.approval import (
@@ -30,18 +36,17 @@ from ..core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
+    ApprovedExecution,
     ApprovedPathExecution,
+    BashApprovalBatch,
     parse_approval_rule,
 )
 from ..core.approval import canceled_result as _canceled_result
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
-from ..protocol.types import (
-    StructuredToolResult,
-    ToolCall,
-    ToolResult,
-    ToolSchema,
-)
+from ..protocol.types import StructuredToolResult, ToolCall, ToolResult, ToolSchema
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.execution import (
     NestedToolExecutor,
     ToolExecutionContext,
@@ -74,6 +79,7 @@ from ._action_metadata import (
 )
 from ._call_preparation import _CallPreparationMixin
 from ._live_config import _LiveConfigRegistryMixin
+from ._registry_policy import _RegistryPolicyMixin
 from ._results import (
     _apply_error_governance,
     _BoundedText,  # noqa: F401 - preserve the registry import
@@ -103,6 +109,8 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+from .code import inner_text_limit
+from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
     from ..runtime.project_registry_state import ProjectRegistryState
@@ -181,6 +189,7 @@ class ToolDefinition:
     approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
+    code_only: bool = False  # callable only inside `code`; never in the top-level tool list
     def schema(self) -> ToolSchema:
         return {
             "name": self.name,
@@ -216,7 +225,7 @@ def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
     return cwd_fd, (cwd_stat.st_dev, cwd_stat.st_ino)
 
 
-class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
+class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegistryMixin):
     """One provider-neutral registry for built-in and custom tools."""
     def __init__(
         self,
@@ -256,6 +265,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self.image_policy = image_policy
         self.account_context = account_context
         self.mcp_limits = mcp_limits
+        self._delivery_policy: DeliveryPolicyBinding | None = None
         self.tool_policy = ToolPolicy.create(
             tool_allow, tool_deny, allow_layers=tool_allow_layers
         )
@@ -266,8 +276,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             else tuple(dict.fromkeys(required_tool_names))
         )
         self.enforce_approvals = enforce_approvals
-        # Deliberately shared by session clones so child denials reach the run record.
-        self.denied_tools: list[str] = []
         self.cwd = Path(os.path.abspath(os.fspath(Path(cwd).expanduser())))
         self.project_id = project_id
         # Concrete capability captured at composition time; tools must never
@@ -297,6 +305,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self.approval_policy = approval_policy
         self._owns_approval_policy = True
         self._approval_origins: dict[str, str] = {}
+        self._tool_starts: dict[str, tuple[datetime, int]] = {}  # call id -> (wall UTC, monotonic ns)
         self._approval_gate = ApprovalGate(self.approval_policy, self.pre_execute_hook)
         if self.approval_policy is not None and approval_store is not None:
             self.approval_policy.bind_store(approval_store)
@@ -305,17 +314,21 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._todo_store = session_store
         self.sent_message_tracker: Any = None
         self._agent_runner: Callable[..., Awaitable[ToolHandlerResult]] | None = None
+        self.delivery_flow: Callable[[], Awaitable[Any]] | None = None  # set by AgentLoop: its StepDeliveryFlow
         self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
-        self._spill_byte_budget = SpillByteBudget()
+        session_dir = session_store.session_dir if session_store is not None else None
+        directory_fd = (
+            session_store.directory_fd if session_store is not None else None
+        )
+        self._owns_spill_budget = True
+        self._spill_byte_budget = SpillByteBudget(
+            session_dir=session_dir, directory_fd=directory_fd
+        )
         self.spills = SpillStore(
-            session_dir=session_store.session_dir
-            if session_store is not None
-            else None,
-            directory_fd=session_store.directory_fd
-            if session_store is not None
-            else None,
+            session_dir=session_dir,
+            directory_fd=directory_fd,
             byte_budget=self._spill_byte_budget,
         )
         if mcp_limits is not None:
@@ -346,10 +359,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._mcp_owned: dict[str, tuple[object, int]] = {}
         self._mcp_hidden: set[str] = set()
         self._closed = False
+        self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
-        self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
-        self._live_config_refresher: Callable[[bool], Awaitable[None]] | None = None
         if agent_catalog is None:
             from ..skills.agent_catalog import discover_packaged_agents
             agent_catalog = discover_packaged_agents()
@@ -363,19 +375,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     @property
     def tool_deny(self) -> tuple[str, ...]:
         return self.tool_policy.deny
-    def tool_is_allowed_by_policy(self, name: str) -> bool:
-        definition = self._tools.get(name)
-        actions = (
-            tuple(definition.actions) if definition and definition.actions else None
-        )
-        return self.tool_policy.allows_tool(name, actions)
-    def tool_is_allowed(self, name: str) -> bool:
-        if (
-            self._profile_tool_allow is not None
-            and name not in self._profile_tool_allow
-        ):
-            return False
-        return self.tool_is_allowed_by_policy(name)
     @property
     def missing_required_tools(self) -> tuple[str, ...]:
         registered = self.registered_names
@@ -403,44 +402,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             ):
                 missing.append(selector_text)
         return tuple(missing)
-    @property
-    def schemas(self) -> list[ToolSchema]:
-        schemas: list[ToolSchema] = []
-        for name, definition in self._tools.items():
-            if name in self._mcp_hidden or not self.tool_is_allowed(name):
-                continue
-            schema = definition.schema()
-            if definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is None:
-                    continue
-                schema = filtered
-            schemas.append(schema)
-        if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
-
-            describe_code(self, schemas)
-        return schemas
-    @property
-    def tool_schemas(self) -> list[ToolSchema]:
-        return self.schemas
-    def allowed_schemas(
-        self, schemas: Sequence[ToolSchema]
-    ) -> list[ToolSchema]:
-        """Filter an external schema snapshot through this registry's policy."""
-        allowed: list[ToolSchema] = []
-        for schema in schemas:
-            name = schema.get("name")
-            if not isinstance(name, str) or not self.tool_is_allowed(name):
-                continue
-            definition = self._tools.get(name)
-            if definition is not None and definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is not None:
-                    allowed.append(filtered)
-            else:
-                allowed.append(copy.deepcopy(schema))
-        return allowed
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(
@@ -511,9 +472,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         approval_subject: str | None = None,
         approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
+        code_only: bool = False,
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
+        if MCP_TOOL_SEPARATOR in name and name in self._tools:
+            raise ValueError(f"tool {name!r} is already registered")
         if binding not in {"loop", "shared"}:
             raise ValueError("tool binding must be 'loop' or 'shared'")
         if not callable(handler):
@@ -525,10 +489,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         ]
         if len(supplied_schemas) > 1:
             raise ValueError("pass only one tool parameter schema")
-        normalized = _normalize_schema(
+        normalized = wire_parameters(_normalize_schema(
             supplied_schemas[0] if supplied_schemas else None,
             validate_definition=validate_arguments,
-        )
+        ))
         properties = normalized.get("properties")
         normalized_actions = normalize_actions(name, normalized, actions)
         if normalized_actions is not None and approval_subject is not None:
@@ -586,6 +550,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             approval_subject_resolver=approval_subject_resolver,
             call_preparer=call_preparer,
             actions=normalized_actions,
+            code_only=code_only,
         )
         self._tools[name] = definition
         self._mcp_owned.pop(name, None)
@@ -608,7 +573,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if definition is None:
             raise KeyError(name)
         capability = resolve_capability(definition, arguments)
-        if capability.binding is ApprovalBinding.PATH:
+        if capability.binding is not ApprovalBinding.NONE:
             capability = replace(capability, path_cwd=self.bash_cwd)
         return capability
 
@@ -733,10 +698,14 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         cwd: str | Path | None = None,
         image_policy: ImagePolicy | None = None,
     ) -> ToolRegistry:
-        if self._cwd_fd is None:
+        if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
+        clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
+        clone._tool_starts = {}
+        # Descendant sessions charge the root session's spill budget.
+        clone._owns_spill_budget = False
         clone._profile_tool_allow = (
             frozenset(profile_tool_allow)
             if profile_tool_allow is not None
@@ -754,7 +723,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         else:
             clone._cwd_fd = os.dup(self._cwd_fd)
             clone._cwd_finalizer = weakref.finalize(clone, os.close, clone._cwd_fd)
-        clone._cleanup_callbacks = []
         # a child's cwd notice belongs in the child's transcript, not the parent's
         clone._cwd_recovery_notices = []
         clone.web_clients = SessionWebClients()
@@ -810,6 +778,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             clone.pre_execute_hook,
         )
         clone._agent_runner = None
+        clone.delivery_flow = None
         clone.agent_catalog = self.agent_catalog
         clone.project_id = self.project_id
         clone.inbox_target_ids = self.inbox_target_ids
@@ -855,6 +824,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._todo_store is None:
             self._todo_store = store
         self.spills.close()
+        if self._owns_spill_budget:
+            self._spill_byte_budget = SpillByteBudget(
+                session_dir=store.session_dir, directory_fd=store.directory_fd
+            )
         self.spills = SpillStore(
             session_dir=store.session_dir,
             directory_fd=store.directory_fd,
@@ -883,63 +856,75 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             raise ValueError("todo tool requires a bound session store")
         return self._todo_store
 
-    async def close(
-        self, *, background_task_cause: str = "tool registry closed"
-    ) -> tuple[str, ...]:
+    async def close(self, *, background_task_cause: str = "tool registry closed") -> tuple[str, ...]:
         """Stop session-owned resources and background processes.
 
         Returns the ids of background tasks killed by this close so callers can
         surface them (for example in a child agent's completion receipt).
         """
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close(background_task_cause))
+        cancellation = DeferredCancellation()
+        close_task = self._close_task
+        try:
+            killed = await cancellation.finish(close_task)
+        except BaseException:
+            if self._close_task is close_task:
+                self._close_task = None
+            raise
+        if cancellation.cancelled:
+            raise asyncio.CancelledError
+        return killed
 
-        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+    async def _close(self, background_task_cause: str) -> tuple[str, ...]:
         if self._owns_approval_policy and self.approval_policy is not None:
             self.approval_policy.close_authorizations()
         try:
             await self.web_clients.close()
-            for callback in callbacks:
-                await callback()
         finally:
-            try:
-                self.background_tasks.begin_shutdown(background_task_cause)
-                killed = await self.background_tasks.close()
-            finally:
-                self.spills.close()
-                cwd_fd = self._cwd_fd
-                self._cwd_fd = None
-                if cwd_fd is not None:
-                    self._cwd_finalizer.detach()
-                    os.close(cwd_fd)
-                self._closed = True
-                # Closing is a lifecycle boundary: detach from every MCP owner so a
-                # later reconnect cannot republish stale definitions into this
-                # closed registry, and drop the actor-owned definitions it holds.
-                owners = {owner for owner, _generation in self._mcp_owned.values()}
-                for owner in owners:
-                    unregister = getattr(owner, "unregister_registry", None)
-                    if callable(unregister):
-                        unregister(self)
-                for name in self._mcp_owned:
-                    self._tools.pop(name, None)
-                self._mcp_owned.clear()
-                self._mcp_hidden.clear()
+            killed = await self._close_background_resources(background_task_cause)
         return killed
 
-    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:
-        self._cleanup_callbacks.append(callback)
+    async def _close_background_resources(self, cause: str) -> tuple[str, ...]:
+        try:
+            self.background_tasks.begin_shutdown(cause)
+            killed = await self.background_tasks.close()
+        finally:
+            self.spills.close()
+            cwd_fd, self._cwd_fd = self._cwd_fd, None
+            if cwd_fd is not None:
+                self._cwd_finalizer.detach()
+                os.close(cwd_fd)
+            # Closing is a lifecycle boundary: detach from every MCP owner and drop its definitions,
+            # so a later reconnect cannot republish stale definitions into this closed registry.
+            for owner in {owner for owner, _generation in self._mcp_owned.values()}:
+                unregister = getattr(owner, "unregister_registry", None)
+                if callable(unregister):
+                    unregister(self)
+            for name in self._mcp_owned:
+                self._tools.pop(name, None)
+            self._mcp_owned.clear()
+            self._mcp_hidden.clear()
+        return killed
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
         self.pre_execute_hook = hook
         self._approval_gate.hook = hook
 
-    def update_bash_cwd(self, cwd: str) -> None:
-        if self._session_store is not None:
-            self._session_store.set_bash_cwd(cwd)
-        self.bash_cwd = cwd
+    async def update_bash_cwd(self, cwd: str) -> None:
+        try:
+            if (store := self._session_store) is not None:
+                await store.set_bash_cwd_async(cwd)
+        finally:  # a cancel can land after the commit: mirror what the store holds
+            self.bash_cwd = cwd if self._session_store is None else self._session_store.bash_cwd
 
-    def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
-        self.update_bash_cwd(fallback)
-        self._cwd_recovery_notices.append((removed_cwd, fallback))
+    async def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
+        try:
+            await self.update_bash_cwd(fallback)
+        finally:  # keep the notice when a cancel lands after the commit
+            if self.bash_cwd == fallback:
+                self._cwd_recovery_notices.append((removed_cwd, fallback))
 
     def take_cwd_recovery_notices(self) -> tuple[tuple[str, str], ...]:
         notices = tuple(self._cwd_recovery_notices)
@@ -977,8 +962,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (KeyError, UnknownToolAction, InvalidActionArguments, TypeError, ValueError):
             await self.abort_approval(tool_call)
             return None
-        if (not capability.requires_approval and not self.enforce_approvals
-                or self.is_code_mode_call(tool_call.name)):
+        if not self._allows_call(capability):
+            await self.abort_approval(tool_call)
+            return None
+        # Bound approvals publish from dispatch, where the revision is checked
+        # after the durable request write and before notifying any approver.
+        if self.delivery_policy is not None:
             return None
         if definition.validate_arguments:
             try:
@@ -986,6 +975,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             except (AttributeError, KeyError, TypeError, ValueError):
                 await self.abort_approval(tool_call)
                 return None
+        if not self.enforce_approvals and (
+            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
+        ):
+            if await self.approval_policy.explicit_deny(capability) is not None:
+                self.discard_prepared_approval(tool_call.id)
+            return None
         return await self.approval_policy.prepare(
             tool_call,
             capability=capability,
@@ -1005,7 +1000,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             return _error_result(str(exc), kind="invalid_arguments")
         except (KeyError, TypeError, ValueError) as exc:
             return _error_result(str(exc), kind="invalid_arguments")
-        if not self.tool_policy.allows_call(capability):
+        if not self._allows_call(capability):
             capability_name = (
                 tool_call.name
                 if capability.action is None
@@ -1024,6 +1019,124 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
+
+    def _delivery_execution(self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability):
+        binding = self.delivery_policy
+        if binding is None:
+            return "allow", None
+        revision = binding.current
+
+        def check() -> bool:
+            if self.delivery_policy is not binding or (
+                capability.requires_approval and binding.current is not revision
+            ) or not self.tool_is_allowed(call.name):
+                return False
+            current = self._current_execution(call)
+            return not isinstance(current, dict) and current[0] is definition
+
+        return revision.overlay.approval_mode if capability.requires_approval else "allow", check
+
+    async def prepare_inline_shell_batch(
+        self,
+        commands: tuple[str, ...],
+        *,
+        timeout: float,
+        output_limit: int,
+        abort_signal: ToolAbortSignal,
+        lifecycle: Callable[[str, ToolCall], None],
+        host_environment: Mapping[str, str],
+    ) -> StructuredToolResult | Callable[[float], Awaitable[StructuredToolResult]]:
+        """Approve one batch, then hand out its exact spans in order."""
+        batch = ToolCall(f"inline-{uuid.uuid4().hex}", "bash", {"command": "\n".join(commands)})
+        if abort_signal.is_set():
+            return _legacy_result(_canceled_result(batch.id))
+        if self._execution_guard is not None:
+            rejection = self._execution_guard(batch.name)
+            if rejection is not None:
+                return _error_result(rejection, kind="terminal_transition")
+        if not self.tool_is_allowed(batch.name):
+            return _error_result("tool not allowed by session tool policy: bash", kind="tool_not_allowed")
+        if not commands:
+            raise ValueError("inline shell batch is empty")
+        spans: list[tuple[ToolCall, ResolvedCapability]] = []
+        for command in commands:
+            call = ToolCall(f"inline-{uuid.uuid4().hex}", "bash", {
+                "command": command, "timeout": timeout, "max_output": output_limit,
+            })
+            current = self._current_execution(call)
+            if isinstance(current, dict):
+                return current
+            definition, capability, _ = current
+            spans.append((call, capability))
+        capability = replace(
+            capability, subject_value=BashApprovalBatch(tuple(
+                resolved.subject_value if isinstance(resolved.subject_value, str) else None
+                for _, resolved in spans
+            )), arguments=batch.arguments,
+        )
+        floor, check = self._delivery_execution(batch, definition, capability)
+        policy = self.approval_policy
+        token = uuid.uuid4().hex
+        try:
+            outcome = await self._approval_gate.authorize(
+                batch, abort_signal, lambda _: abort_signal,
+                lambda kind: lifecycle(kind, batch),
+                skip_approval=not self.enforce_approvals and not capability.requires_approval,
+                persist_request=False, execution_token=token, capability=capability, floor=floor, check=check,
+            )
+            if outcome.result is not None:
+                return _legacy_result(outcome.result)
+            binding = policy.consume_execution_binding(token) if policy is not None else None
+        finally:
+            if policy is not None:
+                policy.cleanup_execution_binding(token)
+                policy.forget_ephemeral(batch.id)
+
+        remaining = iter(spans)
+
+        async def execute_next(span_timeout: float) -> StructuredToolResult:
+            span = next(remaining, None)
+            if span is None:
+                raise ValueError("inline shell batch is exhausted")
+            call, approved = span
+            call = replace(call, arguments={**call.arguments, "timeout": min(timeout, span_timeout)})
+            if self._execution_guard is not None:
+                rejection = self._execution_guard(call.name)
+                if rejection is not None:
+                    return _error_result(rejection, kind="terminal_transition")
+            if abort_signal.is_set():
+                return _legacy_result(_canceled_result(call.id))
+            current = self._current_execution(call)
+            if isinstance(current, dict):
+                return current
+            current_definition, resolved, arguments = current
+
+            def still_authorized() -> bool:
+                return (
+                    (check is None or check())
+                    and self._tools.get(call.name) is current_definition is definition
+                    and self.approval_policy is policy
+                    and resolved.subject_value == approved.subject_value
+                    and self.tool_is_allowed(call.name)
+                    and self._allows_call(resolved)
+                )
+
+            if not still_authorized():
+                return _error_result("tool execution denied: bash authorization changed", kind="denied")
+            hook_error = await self._approval_gate.run_hook(call, dict(arguments), abort_signal)
+            if hook_error is not None:
+                return _legacy_result(hook_error)
+            if not still_authorized():
+                return _error_result("tool execution denied: bash authorization changed", kind="denied")
+            lifecycle("execution_start", call)
+            result = await self._run_tool_handler(
+                call, definition, arguments, abort_signal, binding,
+                _host_environment=host_environment, _capture_output=True,
+                start_check=still_authorized if check is not None else None,
+            )
+            return await self._finalize_result(call, result)
+
+        return execute_next
 
     async def execute(
         self,
@@ -1044,6 +1157,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _host_environment: Mapping[str, str] | None = None,
         _expected_definition: ToolDefinition | None = None,
         _nested_tool_executor: NestedToolExecutor | None = None,
+        _code_frame: bool = False,
         _pending_execution_claimed: bool = False,
         _pending_execution_owner: asyncio.Task[object] | None = None,
         _span: SpanHandle | None = None,
@@ -1058,30 +1172,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         check_expected()
 
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
-            structured = result.get("structuredContent")
-            terminal_agent = (
-                tool_call.name.casefold() == "agent"
-                and not (
-                    isinstance(structured, Mapping)
-                    and structured.get("status") == "running"
-                )
+            return await self._finalize_result(
+                tool_call, result, nested=_nested_tool_executor is not None, code_frame=_code_frame,
             )
-            output_limit = (
-                max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
-                if terminal_agent
-                else max(self.max_output_chars, 65536) if _nested_tool_executor is not None
-                else self.max_output_chars
-            )
-            normalized = await _normalize_result_async(
-                result,
-                output_limit,
-                spill=lambda texts: self.spills.awrite_text_group(
-                    tool_call.name,
-                    tool_call.id,
-                    texts,
-                ),
-            )
-            return _apply_error_governance(normalized, tool_call.name)
 
         if self._execution_guard is not None:
             rejection = self._execution_guard(tool_call.name)
@@ -1127,9 +1220,13 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
+        floor, check = self._delivery_execution(tool_call, definition, capability)
         store = self._session_store
         identity = self.approval_definition_identity(tool_call.name)
-        remember_definition = store is not None and _persist_approval and not nested_code
+        remember_definition = (
+            store is not None and _persist_approval
+            and (self.enforce_approvals or not nested_code)
+        )
         if remember_definition and store.approval_state_now(tool_call.id) is not None:
             store.remember_pending_approval_execution(tool_call.id, identity)
 
@@ -1152,16 +1249,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 lambda current: self._next_abort_generation(current, _scope_signal),
                 approval_lifecycle,
                 execution_token=execution_token,
-                skip_approval=(
-                    nested_code
-                    or not self.enforce_approvals and (
-                        _skip_approval
-                        or not capability.requires_approval
-                    )
+                skip_approval=not self.enforce_approvals and (
+                    nested_code or _skip_approval or not capability.requires_approval
                 ),
                 persist_request=_persist_approval,
                 capability=capability,
-                span=_span,
+                span=_span, floor=floor, check=check,
             )
             gate_result = gate_outcome.result
             execution_signal = gate_outcome.signal
@@ -1172,15 +1265,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                     execution_token
                 )
             if gate_result is not None:
-                if (
-                    self.enforce_approvals
-                    and gate_result.content.startswith("tool execution denied")
-                ):
-                    self.denied_tools.append(tool_call.name)
                 return await finalize(_legacy_result(gate_result))
         finally:
             if cleanup_binding is not None:
                 cleanup_binding(execution_token)
+        if check is not None and not check():
+            return await finalize(self._delivery_execution_denied())
         check_expected()
         claim_error = self.approval_execution_error(
             tool_call,
@@ -1206,11 +1296,60 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if _retain_approval_origin:
             self._approval_origins[tool_call.id] = approval_origin
         if _lifecycle_payload_sink is not None:
-            _lifecycle_payload_sink(
-                "execution_start", {"approval_origin": approval_origin}
-            )
+            payload: dict[str, Any] = {"approval_origin": approval_origin}
+            if self._session_store is not None and self._session_store.tool_timing_enabled:
+                started = datetime.now(UTC)
+                self._tool_starts[tool_call.id] = (started, time.monotonic_ns())
+                payload["started_at"] = started.isoformat(timespec="microseconds")
+            _lifecycle_payload_sink("execution_start", payload)
         elif _lifecycle_sink is not None:
             _lifecycle_sink("execution_start")
+        result = await self._run_tool_handler(
+            tool_call, definition, arguments, execution_signal, approved_execution,
+            _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
+            _log_path, _background, _capture_output, _code_frame, start_check=check,
+        )
+        return await finalize(result)
+
+    async def _finalize_result(
+        self, tool_call: ToolCall, result: StructuredToolResult, *, nested: bool = False,
+        code_frame: bool = False,
+    ) -> StructuredToolResult:
+        structured = result.get("structuredContent")
+        running = isinstance(structured, Mapping) and structured.get("status") == "running"
+        terminal_agent = tool_call.name.casefold() == "agent" and not running
+        output_limit = (
+            max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
+            if terminal_agent
+            else max(self.max_output_chars, 65536) if nested
+            else inner_text_limit(result["content"]) if code_frame
+            else self.max_output_chars
+        )
+        normalized = await _normalize_result_async(result, output_limit, spill=lambda texts: (
+            self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
+        return _apply_error_governance(normalized, tool_call.name)
+
+    @staticmethod
+    def _delivery_execution_denied() -> StructuredToolResult:
+        return _error_result("tool execution denied: delivery tool policy changed", kind="denied")
+
+    async def _run_tool_handler(
+        self,
+        tool_call: ToolCall,
+        definition: ToolDefinition,
+        arguments: dict[str, Any],
+        execution_signal: ToolAbortSignal,
+        approved_execution: ApprovedExecution | None,
+        _stream_sink: ToolStreamSink | None = None,
+        _lifecycle_sink: ToolLifecycleSink | None = None,
+        _host_environment: Mapping[str, str] | None = None,
+        _nested_tool_executor: NestedToolExecutor | None = None,
+        _log_path: str | Path | None = None,
+        _background: bool = False,
+        _capture_output: bool = False,
+        _code_frame: bool = False,
+        start_check: Callable[[], bool] | None = None,
+    ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
             if _stream_sink is not None
@@ -1222,7 +1361,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             _lifecycle_sink,
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
-            nested_tool_executor=_nested_tool_executor,
+            nested_tool_executor=_nested_tool_executor, code_frame=_code_frame,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(
@@ -1237,6 +1376,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             execution_signal,
             stream_publisher,
             tool_call.id,
+            before_start=(lambda: None if start_check() else self._delivery_execution_denied())
+            if start_check is not None else None,
         )
         if (
             isinstance(approved_execution, ApprovedPathExecution)
@@ -1271,13 +1412,28 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 "invalid tool handler result: expected str or structured tool result",
                 kind="invalid_result",
             )
-        return await finalize(normalized_result)
+        return normalized_result
 
     def peek_approval_origin(self, tool_call_id: str) -> str | None:
         return self._approval_origins.get(tool_call_id)
 
     def take_approval_origin(self, tool_call_id: str) -> str | None:
         return self._approval_origins.pop(tool_call_id, None)
+
+    def stamp_timing(self, tool_call_id: str, result: ToolResult) -> ToolResult:
+        """Add dispatch and result times to a new result; the start stays until drop_timing."""
+        start = self._tool_starts.get(tool_call_id)
+        if start is None or result.started_at is not None:
+            return result
+        started, start_ns = start
+        ended = started + timedelta(microseconds=(time.monotonic_ns() - start_ns) // 1000)
+        return replace(
+            result, started_at=started.isoformat(timespec="microseconds"),
+            ended_at=ended.isoformat(timespec="microseconds"),
+        )
+
+    def drop_timing(self, tool_call_id: str) -> None:
+        self._tool_starts.pop(tool_call_id, None)
 
     async def abort_approval(
         self, tool_call: ToolCall

@@ -27,6 +27,7 @@ from ..protocol.types import (
     ToolSchema,
     ToolUseContent,
 )
+from ..protocol.usage import normalize_usage
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
@@ -46,7 +47,6 @@ from .transport import (
     close_transport_resources,
     sse_lines,
 )
-from .usage import normalize_usage
 
 
 def _object(value: object) -> dict[str, Any]:

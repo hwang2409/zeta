@@ -38,7 +38,7 @@ def _seed_children(root: ConversationStore) -> None:
             )
             child.mark_agent_parent(call.id)
             child.start_agent_lifecycle(
-                handle=handle,
+                model="offline", handle=handle,
                 started_at="2026-11-08T00:00:00+00:00",
                 depth=1,
                 agent_type="general",
@@ -77,9 +77,9 @@ async def test_child_scan_holds_bounded_descriptors(
         opened = 0
         original = subtree._open_snapshot
 
-        def measured_open(path: Path) -> ConversationStore:
+        def measured_open(path: Path, **kwargs) -> ConversationStore:
             nonlocal peak, opened
-            snapshot = original(path)
+            snapshot = original(path, **kwargs)
             opened += 1
             peak = max(peak, _open_fds())
             return snapshot

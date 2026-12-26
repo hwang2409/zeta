@@ -23,8 +23,7 @@ class DescriptorError(ValueError):
 
 
 def create_observer_socket(path: Path) -> tuple[socket.socket, tuple[int, int]]:
-    # Canonicalize the /tmp alias on macOS without following a socket-directory symlink.
-    prepare_socket_directory(path.parent.parent.resolve() / path.parent.name)
+    prepare_socket_directory(path.parent)
     try:
         path_stat = path.lstat()
     except FileNotFoundError:
@@ -82,6 +81,12 @@ def socket_path(home: Path, session_id: str) -> Path:
     return path
 
 
+def _clip_display(value: str) -> str:
+    """Cut to MAX_DISPLAY_BYTES of UTF-8 on a character boundary, the bound ``decode`` checks.
+    Lone surrogates (undecodable path bytes) drop out, since ``decode`` cannot encode them."""
+    return value.encode("utf-8", "surrogatepass")[:MAX_DISPLAY_BYTES].decode("utf-8", "ignore")
+
+
 @dataclass(frozen=True, slots=True)
 class Descriptor:
     socket: str
@@ -91,16 +96,19 @@ class Descriptor:
     cwd: str = ""
     provider: str = ""
     model: str = ""
+    # the hosting server's start identity; empty when written by a zeta without one
+    instance_id: str = ""
 
     def payload(self) -> dict[str, object]:
         return {
             "socket": self.socket,
             "session_id": self.session_id,
             "pid": self.pid,
-            "name": self.name[:MAX_DISPLAY_BYTES],
-            "cwd": self.cwd[:MAX_DISPLAY_BYTES],
-            "provider": self.provider[:MAX_DISPLAY_BYTES],
-            "model": self.model[:MAX_DISPLAY_BYTES],
+            "name": _clip_display(self.name),
+            "cwd": _clip_display(self.cwd),
+            "provider": _clip_display(self.provider),
+            "model": _clip_display(self.model),
+            "instance_id": self.instance_id,
         }
 
     def encode(self) -> bytes:
@@ -119,12 +127,12 @@ class Descriptor:
             raise DescriptorError("invalid observer descriptor") from exc
         if not isinstance(value, dict):
             raise DescriptorError("invalid observer descriptor")
-        allowed = ("socket", "session_id", "pid", "name", "cwd", "provider", "model")
+        allowed = ("socket", "session_id", "pid", "name", "cwd", "provider", "model", "instance_id")
         if any(key not in allowed for key in value):
             raise DescriptorError("unknown observer descriptor field")
         if not all(isinstance(value.get(key), str) for key in ("socket", "session_id")):
             raise DescriptorError("invalid observer descriptor")
-        if any(key in value and (not isinstance(value[key], str) or len(value[key].encode()) > MAX_DISPLAY_BYTES) for key in ("name", "cwd", "provider", "model")):
+        if any(key in value and (not isinstance(value[key], str) or len(value[key].encode()) > MAX_DISPLAY_BYTES) for key in ("name", "cwd", "provider", "model", "instance_id")):
             raise DescriptorError("invalid observer descriptor")
         if not isinstance(value.get("pid"), int) or isinstance(value["pid"], bool):
             raise DescriptorError("invalid observer descriptor")
@@ -132,6 +140,7 @@ class Descriptor:
             socket=value["socket"], session_id=value["session_id"], pid=value["pid"],
             name=value.get("name", ""), cwd=value.get("cwd", ""),
             provider=value.get("provider", ""), model=value.get("model", ""),
+            instance_id=value.get("instance_id", ""),
         )
 
 

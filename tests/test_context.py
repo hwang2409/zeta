@@ -1,13 +1,16 @@
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 
-from tests.support.owned import await_or_fail
-from zeta.providers.completion import owned_completion
+from tests.support.owned import await_or_fail, hang_guard
+from zeta.providers.completion import CompletionCleanupError, owned_completion
+from zeta.runtime.loop._completion import ObservedCompletion
 from pathlib import Path
 import asyncio
 import base64
 import hashlib
+from itertools import pairwise
 import json
+import re
 import threading
 from tempfile import TemporaryDirectory
 from collections.abc import Callable
@@ -25,6 +28,7 @@ from zeta.core.context import (
     SummaryCompletionError,
 )
 from zeta.context_eviction import EVICTION_KIND
+from zeta.core.context_parts.admission import RequestBudgetExceeded
 from zeta.context_accounting import compact_json_length
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationEntry, ConversationStore
@@ -64,7 +68,8 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
 @pytest.fixture(scope="module")
 def context_root() -> Path:
     with TemporaryDirectory(prefix="zeta-context-") as directory:
-        yield Path(directory)
+        # resolve: macOS temp dirs sit under the /var symlink, which private homes refuse
+        yield Path(directory).resolve() / "home" / "sessions"
 
 
 @pytest.fixture
@@ -124,31 +129,6 @@ async def _append_during_preparation(
 
     assert preparation_calls == 2
     return assembled
-
-
-def test_needs_compaction_uses_resident_branch_without_replay(
-    tmp_path: Path,
-) -> None:
-    results: list[bool] = []
-    for name, offset in (("below", -1), ("at", 0), ("above", 1)):
-        store = ConversationStore(tmp_path / name)
-        tokens = [0]
-        assembler = ContextAssembler(
-            store,
-            token_budget=100,
-            token_counter=lambda _message, tokens=tokens: tokens[0],
-        )
-        tokens[0] = assembler.trigger_token_budget + offset
-        store.append_message(text(MessageRole.USER, name))
-        results.append(assembler.needs_compaction())
-
-    store = ConversationStore(tmp_path / "after-marker")
-    store.append_message(text(MessageRole.USER, "old"))
-    store.append_compaction_marker("summary", 1, 1)
-    assembler = ContextAssembler(store, token_budget=100, token_counter=lambda _: 1)
-    results.append(assembler.needs_compaction())
-
-    assert results == [False, False, True, False]
 
 
 @pytest.mark.asyncio
@@ -549,6 +529,44 @@ async def test_tool_call_and_result_force_tail_extension(context_root: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_retained_tail_keeps_call_before_interleaved_delivery(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    call = ToolCall("call-a", "read", {"path": "a"})
+    try:
+        store.append_message(text(MessageRole.USER, "old " * 100))
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_client_delivery(
+            "delivery-1", "send", "delivered",
+            {"accepted": True, "session_id": store.session_id},
+            message=text(MessageRole.USER, "interleaved"),
+        )
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call.id, "result"))
+        )
+        store.append_message(text(MessageRole.USER, "tail"))
+        backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+        context = await ContextAssembler(
+            store, token_budget=2000, retained_tail=3, token_counter=count, backend=backend
+        ).assemble_context(force=True)
+
+        assert context.compacted
+        preceding_calls: set[str] = set()
+        results: set[str] = set()
+        for message in context.messages:
+            if message.tool_result is not None:
+                call_id = message.tool_result.tool_call_id
+                assert call_id in preceding_calls, f"orphan tool result: {call_id}"
+                results.add(call_id)
+            preceding_calls.update(
+                block.tool_call.id for block in message.content
+                if isinstance(block, ToolUseContent)
+            )
+        assert call.id in results
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_parallel_mixed_tool_results_keep_flags_and_pairing_when_truncated(
     tmp_path: Path,
 ) -> None:
@@ -658,7 +676,7 @@ async def test_minimal_tool_tail_is_truncated_without_mutating_store(
     assert assembled_result.tool_call_id == call.id
     assert assembled_result.content.startswith("head")
     assert "tail\n[output truncated for context:" in assembled_result.content
-    assert "full output is in the session log at seq 3" in assembled_result.content
+    assert "full output: recall_history seq_start=3, seq_end=3" in assembled_result.content
     assert branch_messages(store)[2].tool_result == original_result
 
     anthropic = build_messages_payload(
@@ -674,6 +692,123 @@ async def test_minimal_tool_tail_is_truncated_without_mutating_store(
     )
     assert any(item.get("call_id") == call.id for item in codex["input"])
     assert any(message.get("role") == "tool" for message in ollama)
+
+
+@pytest.mark.asyncio
+async def test_truncated_assembly_is_admitted_under_calibrated_budget(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    store.append_message(
+        Message(
+            MessageRole.ASSISTANT,
+            [TextContent("earlier reply")],
+            metadata={"context_calibration_ratio": 1.2},
+        )
+    )
+    store.append_message(with_message_origin(text(MessageRole.USER, "old request"), MessageOrigin.USER))
+    call = ToolCall("call-edge", "bash", {"command": "noisy"})
+    store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    store.append_message(
+        Message(
+            MessageRole.TOOL_RESULT,
+            tool_result=ToolResult(call.id, "head" + "x" * 4_000 + "tail"),
+        )
+    )
+    backend = FakeBackend([ScriptedTurn([TextContent("summary")]) for _ in range(20)])
+    assembler = ContextAssembler(
+        store, token_budget=240, retained_tail=8, backend=backend
+    )
+    assert assembler.estimator_token_budget < assembler.token_budget
+
+    try:
+        assembled = await assembler.assemble_context()
+        # the first assembly fits the budget admission enforces: no second, emergency pass
+        admitted = await assembler.admit_request(assembled.messages, ())
+    finally:
+        store.close()
+    assert admitted.estimated_tokens <= assembler.estimator_token_budget
+
+
+@pytest.mark.asyncio
+async def test_after_tools_request_at_budget_edge_assembles_once(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    call = ToolCall("call-edge", "echo", {"text": "noisy"})
+    backend = FakeBackend(
+        [ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("done")])]
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=2,
+        token_budget=2_000,
+        retained_tail=8,
+        tools={"echo": lambda _: "head" + "x" * 40_000 + "tail"},
+        skill_catalog=SkillCatalog.empty(),
+    )
+    assembler = loop.context_assembler
+    assemblies = 0
+    real_assemble = assembler.assemble_context
+
+    async def counted_assemble(**kwargs):
+        nonlocal assemblies
+        assemblies += 1
+        return await real_assemble(**kwargs)
+
+    assembler.assemble_context = counted_assemble
+    try:
+        events = [
+            event
+            async for event in loop.run_turn("go", origin=MessageOrigin.USER)
+        ]
+    finally:
+        await loop.close()
+        store.close()
+
+    # the truncated tool result fills the budget left after the tool schemas:
+    # each provider request takes exactly one assembly and is sent
+    assert [e.error for e in events if e.type is StreamEventType.ERROR] == []
+    assert len(backend.calls) == 2
+    assert assemblies == 2
+
+
+@pytest.mark.asyncio
+async def test_delivery_retry_reserves_tool_schemas(tmp_path: Path) -> None:
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+
+    store = ConversationStore(tmp_path)
+    for index in range(7):
+        store.append_message(with_message_origin(text(MessageRole.USER, f"ask {index} " * 50), MessageOrigin.USER))
+        call = ToolCall(f"read-{index}", "read", {"path": f"f{index}"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=ToolResult(call.id, f"output {index}\n" * 60),
+            )
+        )
+        store.append_message(text(MessageRole.ASSISTANT, f"answer {index} " * 50))
+    # the tool schemas take more than the emergency target leaves free
+    tools = [{"name": "probe", "description": "d " * 4_800, "input_schema": {}}]
+    assembler = ContextAssembler(
+        store,
+        token_budget=4_000,
+        retained_tail=1,
+        backend=FakeBackend([ScriptedTurn([TextContent("summary")]) for _ in range(20)]),
+    )
+    flow = StepDeliveryFlow(store, context_assembler=assembler)
+    try:
+        # assembled without the reserve, so the request must take the delivery retry
+        assembled = await assembler.assemble()
+        assert assembler.estimate_request(assembled, tools) > assembler.estimator_token_budget
+        prepared = await flow.prepare_request("after_tools", assembled, tools)
+    finally:
+        store.close()
+
+    assert prepared.overflow_message is None
+    assert prepared.admitted_request is not None
 
 
 @pytest.mark.asyncio
@@ -772,12 +907,12 @@ async def test_ollama_model_window_error_names_binding_limit(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_fitting_compaction_output_is_byte_identical(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 100), MessageOrigin.USER))
+    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 300), MessageOrigin.USER))
     tail = text(MessageRole.USER, "current")
     store.append_message(tail)
     assembler = ContextAssembler(
         store,
-        token_budget=100,
+        token_budget=200,
         retained_tail=1,
         backend=FakeBackend(
             [ScriptedTurn([TextContent("summary")]) for _ in range(10)]
@@ -934,7 +1069,7 @@ async def test_compaction_summary_replaces_image_base64_with_placeholder(
 
     await assembler.assemble()
 
-    summary_prompt = backend.calls[0][0][0].content[0].text
+    summary_prompt = backend.calls[0][0][-1].content[0].text
     assert image_data not in summary_prompt
     assert (
         "[image block] media_type=image/jpeg bytes=4 caption=a test image"
@@ -976,7 +1111,7 @@ async def test_compaction_summary_replaces_message_image_with_placeholder(
 
     await assembler.assemble()
 
-    summary_prompt = backend.calls[0][0][0].content[0].text
+    summary_prompt = backend.calls[0][0][-1].content[0].text
     assert image_data not in summary_prompt
     assert (
         "[image attachment] filename=reference.png media_type=image/jpeg bytes=14"
@@ -1017,7 +1152,10 @@ async def test_marker_replays_as_digest_not_source_range(context_root: Path) -> 
         store,
         token_budget=70,
         retained_tail=1,
-        token_counter=compact_count,
+        # a range receipt does not fit either, so the summary path runs
+        token_counter=lambda message: (
+            100 if message.metadata.get("eviction_range") else compact_count(message)
+        ),
         backend=backend,
     )
 
@@ -1273,6 +1411,69 @@ async def test_emergency_eviction_targets_half_provider_limit(
     assert compacted.token_count * assembler.calibration_ratio < 90
 
 
+def _lone_tool_result_assembler(
+    root: Path, result_floor: int, *after: Message
+) -> ContextAssembler:
+    store = ConversationStore(root)
+    store.bind_owner_thread()
+    store.append_message(
+        Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("c1", "line\n" * 4_000))
+    )
+    for message in after:
+        store.append_message(message)
+
+    def count(message: Message) -> int:
+        result = message.tool_result
+        return 10 if result is None else result_floor + len(result.content) // 10
+
+    return ContextAssembler(store, token_budget=400, retained_tail=1, token_counter=count)
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_truncates_lone_tool_result(context_root: Path) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 10)
+    try:
+        assembled = await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+    (message,) = assembled.messages
+    assert message.tool_result is not None
+    assert "recall_history seq_start=" in message.tool_result.content
+    assert assembled.token_count == 10 + len(message.tool_result.content) // 10
+    assert assembled.token_count <= assembler.estimator_token_budget == 400
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_truncation_cannot_fit(
+    context_root: Path,
+) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 500)
+    try:
+        with pytest.raises(
+            BudgetExceeded, match=r"retained tail \(2500 tokens\) exceed the token budget \(400\)"
+        ):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_older_result_cannot_fit(
+    context_root: Path,
+) -> None:
+    latest = with_message_origin(text(MessageRole.USER, "next"), MessageOrigin.USER)
+    assembler = _lone_tool_result_assembler(context_root, 500, latest)
+    try:
+        with pytest.raises(
+            BudgetExceeded,
+            match=r"context \(2510 tokens\) exceeds the token budget \(400\) after tool-result truncation",
+        ):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+
 def test_summary_usage_does_not_change_context_calibration(
     context_root: Path,
 ) -> None:
@@ -1290,7 +1491,7 @@ async def test_cached_provider_usage_triggers_compaction(context_root: Path) -> 
     store = ConversationStore(context_root)
     store.append_message(with_message_origin(text(MessageRole.USER, "old"), MessageOrigin.USER))
     store.append_message(with_message_origin(text(MessageRole.USER, "tail"), MessageOrigin.USER))
-    backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+    backend = FakeBackend([ScriptedTurn([TextContent("summary")]) for _ in range(20)])
     assembler = ContextAssembler(
         store,
         token_budget=30,
@@ -1516,7 +1717,7 @@ async def test_same_state_recompaction_survives_cold_reload(context_root: Path) 
 
     assembler = ContextAssembler(
         store,
-        token_budget=160,
+        token_budget=210,
         retained_tail=1,
         token_counter=same_state_count,
         backend=backend,
@@ -1532,7 +1733,7 @@ async def test_same_state_recompaction_survives_cold_reload(context_root: Path) 
     reopened = ConversationStore(context_root, session_id=store.session_id)
     fresh = ContextAssembler(
         reopened,
-        token_budget=160,
+        token_budget=210,
         retained_tail=1,
         token_counter=same_state_count,
     )
@@ -1581,7 +1782,9 @@ def test_marker_replay_chain_uses_bounded_id_comparisons(
         ConversationStore(context_root), token_budget=10_000, retained_tail=1
     )
 
-    items = assembler._visible_items(entries)
+    items = assembler._visible_items(
+        entries, active_source_seqs={entry.seq for entry in entries}
+    )
 
     assert [item.message.role for item in items] == [
         MessageRole.COMPACTION,
@@ -1634,12 +1837,11 @@ async def test_stale_branch_discards_summary(context_root: Path) -> None:
     ("overflow", "replace_backend"),
     [
         ("provider", False),
-        ("local", False),
         ("fixed", False),
         ("fixed", True),
         ("no-progress", False),
     ],
-    ids=["provider", "local", "fixed", "fixed-replacement-backend", "no-progress"],
+    ids=["provider", "fixed", "fixed-replacement-backend", "no-progress"],
 )
 async def test_compaction_adapts_to_summary_request_overflow(
     owned_context_store: ConversationStore, overflow: str, replace_backend: bool
@@ -1682,7 +1884,7 @@ async def test_compaction_adapts_to_summary_request_overflow(
         store,
         token_budget=8_192,
         retained_tail=1,
-        system_prompt="s" * 16_000 if overflow == "local" else "system",
+        system_prompt="system",
         backend=backend,
         compaction_policy=(
             CompactionPolicy(backend, summary_prompt="s" * prompt_size)
@@ -1869,8 +2071,11 @@ async def test_summary_aclose_error_propagates_after_success() -> None:
         def complete(self, messages, tool_schemas):
             return ClosingStream()
 
-    with pytest.raises(RuntimeError, match="close failed"):
+    with pytest.raises(CompletionCleanupError, match="close failed") as failure:
         await CompactionPolicy(Backend()).summarize_chunked([text(MessageRole.USER, "source")])
+    # summary runs before the turn's own provider stream; the turn must still see a provider failure
+    info = ObservedCompletion().error_info(failure.value)
+    assert (info.code, info.provider_error) == ("backend_error", True)
 
 
 @pytest.mark.asyncio
@@ -2182,6 +2387,140 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_summary_request_carries_no_session_system_prompt(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "old " * 100))
+    store.append_message(text(MessageRole.USER, "current request"))
+    backend = FakeBackend([ScriptedTurn([TextContent("summary")])] * 10)
+    assembler = ContextAssembler(
+        store,
+        token_budget=200,
+        retained_tail=1,
+        system_prompt="SESSION-RULES " * 20,
+        backend=backend,
+    )
+
+    await assembler.assemble_context()
+
+    assert backend.calls
+    sent = [
+        block.text
+        for messages, _tools in backend.calls
+        for message in messages
+        for block in message.content
+    ]
+    assert not any("SESSION-RULES" in part for part in sent), sent
+    from zeta.compaction import SUMMARY_ROLE
+
+    assert all(
+        messages[0].content[0].text == SUMMARY_ROLE for messages, _ in backend.calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_compaction_splits_source_rejected_by_session_admission(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(
+        text(MessageRole.USER, "fact-1 " + "word " * 14_400 + " fact-2")
+    )
+    store.append_message(text(MessageRole.USER, "current request"))
+    estimates: list[int] = []
+
+    class OrderedBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            estimates.append(assembler.estimate_request(messages, tool_schemas))
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            summary = " ".join(re.findall(r"fact-[12]", source)) or "no facts"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, summary),
+            )
+
+    def dense_count(message: Message) -> int:
+        # denser than the 4 characters per token that sizes summary chunks
+        return sum(len(block.text) for block in message.content) // 2 + 1
+
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        token_counter=dense_count,
+        backend=OrderedBackend(),
+    )
+
+    try:
+        assembled = await assembler.assemble_context()
+    except RequestBudgetExceeded as exc:
+        pytest.fail(f"compaction should split and admit the source: {exc}")
+
+    assert assembled.compacted
+    assert len(estimates) >= 3  # At least two maps and a reduce.
+    assert max(estimates) <= 32_000
+    with ConversationStore(store.root_dir, session_id=store.session_id) as reopened:
+        markers = [
+            entry for entry in branch_entries(reopened) if entry.type == "compaction"
+        ]
+    assert len(markers) == 1
+    assert markers[0].data["summary"] == "fact-1 fact-2"
+
+
+@pytest.mark.asyncio
+async def test_compaction_skips_summary_when_fixed_prompt_cannot_fit(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "old context"))
+    store.append_message(text(MessageRole.USER, "current request"))
+    before = store.path.read_bytes()
+    backend = FakeBackend([])
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        system_prompt=text(MessageRole.SYSTEM, "word " * 26_000),
+        backend=backend,
+    )
+
+    with pytest.raises(BudgetExceeded, match="system prompt and retained tail"):
+        await assembler.assemble_context()
+
+    assert not backend.calls
+    assert store.path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_provider_context_error_never_retries_the_same_source_unchanged() -> None:
+    sources: list[str] = []
+
+    class SmallWindowBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            sources.append(messages[-1].content[0].text.split("\n\n", 1)[1])
+            if len(sources[-1]) > 2_000:
+                yield StreamEvent(
+                    StreamEventType.ERROR,
+                    error=ErrorInfo("context_length_exceeded", "stream error"),
+                )
+                return
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, "s"),
+            )
+
+    result = await CompactionPolicy(SmallWindowBackend()).summarize_chunked(
+        [text(MessageRole.USER, "x" * 40_000)]
+    )
+
+    assert result == "s"
+    assert all(len(b) < len(a) for a, b in pairwise(sources) if len(a) > 2_000)
+
+
+@pytest.mark.asyncio
 async def test_context_error_with_empty_split_summaries_uses_bounded_fallback() -> None:
     calls = 0
     telemetry: list[dict[str, object]] = []
@@ -2211,7 +2550,9 @@ async def test_context_error_with_empty_split_summaries_uses_bounded_fallback() 
     assert result.startswith("[automatic fallback summary:")
     assert len(result) <= 120
     assert calls == 7
-    assert telemetry[-1]["fallback_count"] == 3
+    # Both parts fall back to the same whole-source fallback, which is kept once
+    # and returned; no third fallback of the source is needed.
+    assert telemetry[-1]["fallback_count"] == 2
 
 
 @pytest.mark.asyncio
@@ -2258,6 +2599,67 @@ async def test_oversized_message_fallback_uses_original_structured_message() -> 
 
 
 @pytest.mark.asyncio
+async def test_oversized_message_fallback_appears_once_across_its_fragments() -> None:
+    reduce_sources: list[str] = []
+
+    class EmptyMapBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            output = ""
+            if source.startswith('["'):
+                reduce_sources.append(source)
+                output = "reduced"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, output),
+            )
+
+    result = await CompactionPolicy(EmptyMapBackend()).summarize_chunked(
+        [text(MessageRole.USER, "UNIQUE-CONTENT-" + "x" * 6_000)],
+        max_source_tokens=500,
+    )
+
+    assert result == "reduced"
+    assert len(reduce_sources) == 1
+    summaries = json.loads(reduce_sources[0])
+    assert sum("UNIQUE-CONTENT" in summary for summary in summaries) == 1, summaries
+    assert all(summary.strip() for summary in summaries), summaries
+
+
+@pytest.mark.asyncio
+async def test_oversized_message_keeps_its_tail_when_only_the_head_is_summarized() -> None:
+    reduce_sources: list[str] = []
+
+    class HeadOnlyBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            output = ""
+            if source.startswith('["'):
+                reduce_sources.append(source)
+                output = "reduced"
+            elif source.startswith('{"'):
+                output = "MODEL-SUMMARY-OF-HEAD"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, output),
+            )
+
+    result = await CompactionPolicy(HeadOnlyBackend()).summarize_chunked(
+        [text(MessageRole.ASSISTANT, "HEAD\n" + "x" * 6_000 + "\nTAIL-LINE-UNIQUE")],
+        max_source_tokens=500,
+    )
+
+    assert result == "reduced"
+    assert len(reduce_sources) == 1
+    summaries = json.loads(reduce_sources[0])
+    assert summaries[0] == "MODEL-SUMMARY-OF-HEAD", summaries
+    assert sum("TAIL-LINE-UNIQUE" in summary for summary in summaries) == 1, summaries
+    assert len(summaries) == 2, summaries
+
+
+@pytest.mark.asyncio
 async def test_bounded_fallback_uses_space_left_after_retained_messages(
     context_root: Path,
 ) -> None:
@@ -2267,7 +2669,7 @@ async def test_bounded_fallback_uses_space_left_after_retained_messages(
     backend = FakeBackend([ScriptedTurn([TextContent("")])] * 20)
 
     def count_with_large_tail(message: Message) -> int:
-        if message.role is MessageRole.COMPACTION:
+        if message.role in {MessageRole.COMPACTION, MessageRole.SYSTEM}:
             return 1
         if message.metadata.get("compaction_summary"):
             return (len(message.content[0].text) + 9) // 10
@@ -2298,7 +2700,7 @@ async def test_bounded_fallback_keeps_small_compacted_context_in_budget(
     backend = FakeBackend([ScriptedTurn([TextContent("")])] * 20)
 
     def small_budget_count(message: Message) -> int:
-        if message.role is MessageRole.COMPACTION:
+        if message.role in {MessageRole.COMPACTION, MessageRole.SYSTEM}:
             return 1
         if message.metadata.get("compaction_summary"):
             return (len(message.content[0].text) + 3) // 4
@@ -2365,8 +2767,8 @@ async def test_ephemeral_host_instruction_counts_toward_context_budget_without_p
     )
     instruction = "host instruction " * 8
 
-    assert not assembler.needs_compaction()
-    assert assembler.needs_compaction(system_append=instruction)
+    assert not await assembler.prepare_context()
+    assert await assembler.prepare_context(system_append=instruction)
     assembled = await assembler.assemble_context(
         force=True,
         system_append=instruction,
@@ -2377,11 +2779,33 @@ async def test_ephemeral_host_instruction_counts_toward_context_budget_without_p
     assert all(instruction not in json.dumps(entry.data) for entry in branch_entries(store))
 
 
+@pytest.mark.asyncio
+async def test_ephemeral_system_append_with_empty_base_is_used(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "request"))
+        assembler = ContextAssembler(store, system_prompt="")
+        instruction = "request-local host instruction"
+
+        without_append = await assembler.assemble_context()
+        assembled = await assembler.assemble_context(system_append=instruction)
+        system_messages = [msg for msg in assembled.messages if msg.role is MessageRole.SYSTEM]
+
+        assert system_messages == [text(MessageRole.SYSTEM, instruction)], (
+            "the system append must be the system message when the base is empty"
+        )
+        assert assembled.messages[0] == system_messages[0]
+        assert assembled.token_count > without_append.token_count
+        assert all(instruction not in json.dumps(entry.data) for entry in branch_entries(store))
+    finally:
+        store.close()
+
+
 TOOL_SCHEMAS = ({"name": "probe", "description": "d", "input_schema": {}},)
 
 
 async def _turn(assembler: ContextAssembler) -> tuple[bool, AssembledContext, int]:
-    needs = assembler.needs_compaction()
+    needs = await assembler.prepare_context()
     context = await assembler.assemble_context()
     return needs, context, assembler.estimate_request(context.messages, TOOL_SCHEMAS)
 
@@ -2551,3 +2975,68 @@ async def test_system_prompt_change_during_preparation_is_retried(tmp_path: Path
             await asyncio.wait_for(preparation, 10)
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_words", [1, 7000])
+async def test_measure_compaction_pressure_matches_production_floor(owned_context_store, prompt_words):
+    from dataclasses import asdict
+
+    from zeta.context_accounting import message_token_count
+
+    store = owned_context_store
+    user = with_message_origin(text(MessageRole.USER, "latest user"), MessageOrigin.USER)
+    call = ToolCall("call-1", "read", {"path": "synthetic"})
+    assistant = Message(MessageRole.ASSISTANT, [ToolUseContent(call)])
+    result = Message(MessageRole.TOOL_RESULT, [TextContent("result")], tool_result=ToolResult(call.id, "result"))
+    prompt = text(MessageRole.SYSTEM, "synthetic floor " * prompt_words)
+    store.append_message(with_message_origin(text(MessageRole.USER, "covered"), MessageOrigin.USER))
+    store.append_compaction_marker("fixed summary", 1, 1)
+    store.append_message(text(MessageRole.ASSISTANT, "compactible history"))
+    assembler = ContextAssembler(store, token_budget=80_000, retained_tail=1, system_prompt=prompt)
+    before = store.path.read_bytes()
+    head = store.active_branch_head_id()
+    projected = [user, assistant, result]
+    measured = await assembler.measure_compaction_pressure(projected)
+    assert store.path.read_bytes() == before and store.active_branch_head_id() == head
+    assert assembler.token_budget == 80_000 and assembler.last_context is None
+    assert all(type(value) is int for value in asdict(measured).values())
+    assert (measured.fixed_floor_tokens > 8192) == (prompt_words == 7000)
+
+    for message in projected:
+        store.append_message(message)
+    full = await assembler.assemble_context()
+    floor = sum(message_token_count(m) for m in full.messages if m != text(MessageRole.ASSISTANT, "compactible history"))
+    assert asdict(measured) == {"fixed_floor_tokens": floor, "pressured_context_tokens": full.token_count}
+    assert floor < full.token_count
+    with pytest.raises(ValueError, match="pressure messages"):
+        await assembler.measure_compaction_pressure([])
+
+
+@pytest.mark.asyncio
+async def test_pressure_measurement_retries_changed_branch_and_prompt(owned_context_store):
+    store = owned_context_store
+    entered, release = threading.Event(), threading.Event()
+    old_prompt = text(MessageRole.SYSTEM, "old prompt")
+    new_prompt = text(MessageRole.SYSTEM, "new prompt")
+    pressure = [text(MessageRole.ASSISTANT, "pressure"), text(MessageRole.ASSISTANT, "tail")]
+
+    def count_message(message):
+        content = message.content[0].text
+        if content == "old prompt":
+            entered.set()
+            assert release.wait(hang_guard(10)), "test did not release measurement"
+        return {"old prompt": 123, "new prompt": 20, "new branch": 9}.get(content, 1)
+
+    assembler = ContextAssembler(store, token_budget=30, retained_tail=1, system_prompt=old_prompt, token_counter=count_message)
+    task = asyncio.create_task(assembler.measure_compaction_pressure(pressure))
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard(10)), "measurement did not reach old snapshot"
+        store.append_message(text(MessageRole.ASSISTANT, "new branch"))
+        _update_prompt(assembler, new_prompt)
+        release.set()
+        measured = await await_or_fail(task, what="pressure measurement")
+        assert (measured.fixed_floor_tokens, measured.pressured_context_tokens) == (21, 31)
+    finally:
+        release.set()
+        await await_or_fail(task, what="pressure measurement")

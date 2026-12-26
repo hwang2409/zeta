@@ -17,7 +17,8 @@ import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_ready
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
     AccountCredentials,
@@ -115,6 +116,71 @@ def test_anthropic_fixture_normalizes_five_hour_and_seven_day() -> None:
     )
 
 
+def _per_model_usage() -> dict[str, object]:
+    """The recorded usage reply with the per-model weekly windows filled in.
+
+    The recorded fixture has `seven_day_opus` and `seven_day_sonnet` null; a
+    filled window has the same shape as `seven_day` in the same reply.
+    """
+
+    payload = _fixture("anthropic_oauth_usage.json")
+    assert isinstance(payload, dict)
+    seven_day = payload["seven_day"]
+    payload["seven_day_opus"] = {**seven_day, "utilization": 100.0}
+    payload["seven_day_sonnet"] = {**seven_day, "utilization": 7.0}
+    return payload
+
+
+def test_per_model_weekly_windows_reach_status_serve_and_tui(tmp_path: Path) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    usage = AccountUsage(
+        store,
+        clock=lambda: NOW,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_per_model_usage())
+        ),
+    )
+    asyncio.run(usage.refresh_stale())
+    state = read_usage(store, account, now=NOW)
+
+    snapshot = usage_json(state)["snapshot"]
+    assert isinstance(snapshot, dict)
+    reset = "2026-10-28T14:59:59.770826Z"
+    assert snapshot.get("model_windows") == [
+        {"kind": "seven_day_opus", "used_percent": 100.0, "window_minutes": 10_080, "resets_at": reset},
+        {"kind": "seven_day_sonnet", "used_percent": 7.0, "window_minutes": 10_080, "resets_at": reset},
+    ], "per-model weekly windows from the usage endpoint reach the snapshot"
+    assert [window["kind"] for window in snapshot["windows"]] == ["five_hour", "seven_day"]
+    lines = format_usage_lines(state)
+    assert any(line.startswith("7d opus 100% · resets ") for line in lines), lines
+    # one spent model window does not make the whole account exhausted
+    assert not state.known_exhausted(NOW)
+
+    # releases before ZETA-531 reject unknown kinds in `windows` but skip unknown
+    # top-level keys, so the stored `windows` keep only the kinds they accept
+    record = _usage_record(store, account)
+    assert {window["kind"] for window in record["windows"]} == {"five_hour", "seven_day"}
+    # an older release's refresh rewrites `windows` and `captured_at` and keeps the
+    # per-model key as it was: the stale per-model windows are then dropped
+    later = NOW + timedelta(minutes=20)
+    record["captured_at"] = later.isoformat()
+    store._write_usage_bytes(account, json.dumps(record).encode())
+    stale = read_usage(store, account, now=later)
+    assert stale.snapshot is not None
+    assert stale.snapshot.model_windows == ()
+    assert [window.kind for window in stale.snapshot.windows] == ["five_hour", "seven_day"]
+
+
+def test_malformed_per_model_window_is_unknown_not_a_failed_refresh() -> None:
+    payload = _per_model_usage()
+    payload["seven_day_opus"] = {"utilization": "full", "resets_at": None}
+    snapshot = normalize_usage("anthropic", payload, NOW)
+    assert [window.kind for window in snapshot.model_windows] == ["seven_day_sonnet"]
+    assert [window.kind for window in snapshot.windows] == ["five_hour", "seven_day"]
+
+
 def test_codex_fixture_normalizes_primary() -> None:
     snapshot = normalize_usage("codex", _fixture("codex_wham_usage.json"), NOW)
 
@@ -145,6 +211,24 @@ def test_rejects_out_of_range_nonfinite_and_unknown_values() -> None:
             normalize_usage("anthropic", value, NOW)
     with pytest.raises(ValueError):
         normalize_usage("other", base, NOW)
+
+
+def test_usage_write_after_logout_does_not_recreate_account_directory(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("codex", "work")
+    _seed(store, account)
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "in_flight")
+
+    store.logout(account, sessions_root=tmp_path / "sessions")
+    # a usage refresh that started before the logout finishes after it
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "succeeded", finished=NOW)
+
+    assert not (tmp_path / "accounts" / account.provider / account.name).exists()
+    assert store.list() == []
 
 
 @pytest.mark.parametrize(
@@ -313,10 +397,11 @@ async def test_usage_request_does_not_hold_lifecycle_lock(
     try:
         await await_or_fail(request_started.wait(), what="usage request to start")
         saver.start()
-        assert await await_or_fail(
-            asyncio.to_thread(saver_ready.wait, 10),
+        await await_or_fail(
+            asyncio.to_thread(wait_ready, saver_ready, what="token saver process"),
+            timeout=SPAWN_DEADLINE_SECONDS + 5,
             what="token saver process to start",
-        ), "token saver process did not start"
+        )
         published = await await_or_fail(
             asyncio.to_thread(result.get, True, 10),
             what="token publish during usage request",
@@ -675,3 +760,88 @@ def test_token_refresh_failure_says_log_in_again_only_when_the_login_is_rejected
 
     assert _record_failure(store, account, reply) == expected
     assert read_usage(store, account, now=NOW).error == expected
+
+
+def _refresh_at(
+    store: AccountStore, now: datetime, reply: httpx.Response, *, background: bool
+) -> dict[AccountId, object]:
+    usage = AccountUsage(
+        store, clock=lambda: now, transport=httpx.MockTransport(lambda request: reply)
+    )
+    return asyncio.run(usage.refresh_stale(background=background))
+
+
+def test_background_refresh_skips_rejected_login_and_explicit_refresh_retries(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    later = NOW + timedelta(hours=1)
+    good = httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+
+    assert _refresh_at(store, NOW, httpx.Response(401), background=True)[account].error == (
+        "authentication failed; log in again"
+    )
+    assert _refresh_at(store, later, good, background=True) == {}
+    assert read_usage(store, account, now=later).error == "authentication failed; log in again"
+    assert _refresh_at(store, later, good, background=False)[account].error is None
+
+
+def test_background_refresh_backs_off_fifteen_minutes_after_rate_limit(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    good = httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+    assert _refresh_at(store, NOW, httpx.Response(429), background=True)[account].error == (
+        "rate limited; retry later"
+    )
+
+    assert _refresh_at(store, NOW + timedelta(minutes=14), good, background=True) == {}
+    assert _refresh_at(store, NOW + timedelta(minutes=15), good, background=True)[account].error is None
+    # an explicit refresh keeps the 60 s cooldown after a 429
+    assert _refresh_at(store, NOW + timedelta(minutes=40), httpx.Response(429), background=False)
+    assert _refresh_at(store, NOW + timedelta(minutes=41), good, background=False)[account].error is None
+
+
+@pytest.mark.asyncio
+async def test_root_starts_one_background_refresh_and_close_cancels_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.accounts.home import AccountHomes
+
+    account = AccountId("anthropic", "work")
+    _seed(AccountStore(tmp_path), account)
+    requests: list[str] = []
+    request_started = threading.Event()
+
+    async def blocked(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        del self
+        requests.append(str(request.url))
+        request_started.set()
+        # only the root's stop ends this request
+        await await_or_fail(asyncio.Event().wait(), timeout=60, what="root stop to cancel the request")
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", blocked)
+    monkeypatch.setattr(usage_module, "BACKGROUND_REFRESH_SECONDS", 0)
+    homes = AccountHomes()
+    home = await asyncio.to_thread(homes.open, tmp_path)
+    closed = False
+    try:
+        home.start_usage_refresh()
+        home.start_usage_refresh()
+        assert await await_or_fail(
+            asyncio.to_thread(request_started.wait, hang_guard()), what="background usage request"
+        )
+        home.start_usage_refresh()
+        await await_or_fail(homes.close(), what="account homes close")
+        closed = True
+        assert requests == ["https://api.anthropic.com/api/oauth/usage"]
+        assert read_usage(home.store, account).error == "refresh canceled; retry"
+        assert not [task for task in asyncio.all_tasks() if task.get_name() == "usage refresher"]
+    finally:
+        if not closed:
+            await await_or_fail(homes.close(), what="account homes cleanup")

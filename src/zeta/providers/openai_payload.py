@@ -12,6 +12,7 @@ from ..media.images import (
     image_signature_matches,
 )
 from ..models.catalog import OpenAIModelMetadata
+from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
     ImageContent,
@@ -22,12 +23,7 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from .openai_errors import OpenAICompatError
-from .payload_common import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
-    images_before_prompt,
-    is_harness_notification,
-    provider_messages,
-)
+from .payload_common import images_before_prompt, provider_messages
 
 _REASONING_METADATA = "openai_reasoning"
 _REASONING_MAX_BYTES = 64 * 1024
@@ -73,18 +69,17 @@ def _image(block: dict, metadata: OpenAIModelMetadata) -> dict:
 
 
 def _message_row(
-    message: Message, capabilities: OpenAIModelMetadata, scope: str,
+    message: Message, capabilities: OpenAIModelMetadata, scope: str, *, harness: bool,
 ) -> dict[str, Any] | None:
     parts, calls = [], []
     assistant = message.role is MessageRole.ASSISTANT
     fields, call_fields = _replay(message, scope) if assistant else ({}, {})
     role = message.role.value if message.role in (MessageRole.SYSTEM, MessageRole.ASSISTANT) else "user"
-    if is_harness_notification(message):
+    if harness:
         role = "user"
-        parts.append({"type": "text", "text": f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"})
     for block in images_before_prompt(message):
         if isinstance(block, TextContent):
-            parts.append({"type": "text", "text": block.text})
+            parts.append({"type": "text", "text": marked(block.text) if harness else block.text})
         elif isinstance(block, ImageContent):
             if role != "user":
                 raise OpenAICompatError("OpenAI-compatible images require a user message", code="invalid_request")
@@ -113,7 +108,11 @@ def chat_payload(
 ) -> dict[str, Any]:
     rows: list[dict] = []
     tool_images: list[dict] = []
+    system_at_head = True
     for message in provider_messages(complete_tool_batches(messages)):
+        # Only the leading system block is the system prompt; later system rows are marked data.
+        harness = message.role is MessageRole.SYSTEM and not in_system_prompt(message, at_head=system_at_head)
+        system_at_head = system_at_head and message.role is MessageRole.SYSTEM and not harness
         if message.role is MessageRole.TOOL_RESULT:
             if message.tool_result is None:
                 raise OpenAICompatError("OpenAI-compatible tool message has no result", code="invalid_request")
@@ -127,7 +126,7 @@ def chat_payload(
         if tool_images:
             rows.append({"role": "user", "content": tool_images})
             tool_images = []
-        row = _message_row(message, capabilities, scope)
+        row = _message_row(message, capabilities, scope, harness=harness)
         if row is not None:
             rows.append(row)
     if tool_images:

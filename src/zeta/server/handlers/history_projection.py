@@ -12,20 +12,36 @@ from typing import TYPE_CHECKING, Any
 from ...agent.turn_limit import project_notification_data, project_tool_result_data
 from ...core.context_parts.code_audit import nested_approval_anchors, nested_call_data
 from ...core.store._client_delivery import CLIENT_DELIVERY_METADATA
-from ...core.store._row_history import starts_next_group, wake_turn_start_data
+from ...core.store._row_history import (
+    NOTIFICATION_MARKERS,
+    settling_marker_ids,
+    starts_next_group,
+    wake_turn_start_data,
+)
+from ...core.store.notification_context import (
+    CLAIMED_EVENT,
+    STAGED_CONTEXT,
+    claimed_event,
+)
+from ...core.store.notification_context.history import (
+    history_row as association_history_row,
+)
+from ...protocol.host_context import HOST_CONTEXT_METADATA
+from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
+    ErrorInfo,
     Message,
 )
 from .. import event_contract
+from ..event_contract import notification_payload
+from ..model_selection import entitlement_error
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
-
-ENTITLEMENT_ERROR_CODES = {"auth_error", "model_not_found", "permission_denied"}
 
 
 def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | None:
@@ -41,10 +57,8 @@ def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | N
         return {"code": "backend_error", "message": "turn failed"}
     provider_error = error.get("provider_error") is True
     status_code = error.get("status_code")
-    entitlement_failure = (
-        code != "auth_error"
-        and provider_error
-        and (code in ENTITLEMENT_ERROR_CODES or status_code in {400, 401, 403, 404})
+    entitlement_failure = code != "auth_error" and entitlement_error(
+        ErrorInfo(code, text, status_code if type(status_code) is int else None, provider_error)
     )
     return {
         "code": "model_access_error" if entitlement_failure else bounded(code, 100),
@@ -69,6 +83,7 @@ class HistoryProjection:
     frontier_row_id: str | None = None
     approval_origins: Mapping[str, object] = MappingProxyType({})
     nested_anchors: frozenset[str] = frozenset()
+    association_owners: Mapping[str, dict] = MappingProxyType({})
 
 
 @dataclass
@@ -87,6 +102,9 @@ _HISTORY_ROW_FEATURES = (
     "served_turn_end",
     "child_runs",
     "approval_origin",
+    "delivery_policy",
+    "window_budget",
+    "notification_context",
 )
 
 
@@ -98,6 +116,9 @@ def _history_feature_key(
     served_turn_end: bool,
     child_runs: bool,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
 ) -> tuple[bool, ...]:
     values = locals()
     return tuple(values[name] for name in _HISTORY_ROW_FEATURES)
@@ -128,6 +149,9 @@ def _cache(
     served_turn_end: bool,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
 ) -> _CachedProjection | None:
     cache = getattr(store, "_serve_history_projections", {})
     return cache.get(
@@ -138,6 +162,9 @@ def _cache(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
         )
     )
 
@@ -152,6 +179,9 @@ def _publish_cache(
     cached: _CachedProjection,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
 ) -> None:
     cache = getattr(store, "_serve_history_projections", None)
     if cache is None:
@@ -165,6 +195,9 @@ def _publish_cache(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
         )
     ] = cached
 
@@ -179,11 +212,14 @@ def _bounded_history_value(value: object) -> object:
     return value
 
 
-def _history_frame_size(
+def _cursor_size_delta(cursor: int | None) -> int:
+    return 0 if cursor is None else len(str(cursor)) - len("null")
+
+
+def _empty_history_page_size(
     codec: FrameCodec,
     request_id: str,
     *,
-    messages_body_size: int,
     next_offset: int | None = None,
     next_before: int | None = None,
     history_validator: dict[str, object] | None = None,
@@ -195,7 +231,25 @@ def _history_frame_size(
             "next_before": next_before,
             "history_validator": history_validator,
         }
-    empty_page_size = codec.response_size(request_id, reply)
+    return codec.response_size(request_id, reply)
+
+
+def _history_frame_size(
+    codec: FrameCodec,
+    request_id: str,
+    *,
+    messages_body_size: int,
+    next_offset: int | None = None,
+    next_before: int | None = None,
+    history_validator: dict[str, object] | None = None,
+) -> int:
+    empty_page_size = _empty_history_page_size(
+        codec,
+        request_id,
+        next_offset=next_offset,
+        next_before=next_before,
+        history_validator=history_validator,
+    )
     return empty_page_size + messages_body_size
 
 
@@ -208,22 +262,26 @@ def _history_group_body_size(
 def _project_history_group(
     rows: list[dict[str, object]],
     envelope: dict[str, object],
+    *,
+    codec: FrameCodec | None = None,
+    request_id: str | None = None,
+    raw_group: tuple[dict[str, object], ...] | None = None,
+    raw_body_size: int | None = None,
+    empty_page_size: int | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int]:
     """Return the group raw, bounded, or as a marker, whichever fits alone in a
     page with this cursor envelope and the largest legal request id."""
-    codec = FrameCodec()
-    request_id = "\x00" * MAX_REQUEST_ID_BYTES
-    raw_group = tuple(rows)
-    raw_body_size = _history_group_body_size(codec, raw_group)
-    if (
-        _history_frame_size(
-            codec,
-            request_id,
-            messages_body_size=raw_body_size,
-            **envelope,
-        )
-        <= MAX_FRAME_BYTES
-    ):
+    if codec is None:
+        codec = FrameCodec()
+    if request_id is None:
+        request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    if empty_page_size is None:
+        empty_page_size = _empty_history_page_size(codec, request_id, **envelope)
+    if raw_group is None:
+        raw_group = tuple(rows)
+    if raw_body_size is None:
+        raw_body_size = _history_group_body_size(codec, raw_group)
+    if empty_page_size + raw_body_size <= MAX_FRAME_BYTES:
         return raw_group, raw_body_size
 
     group = tuple(
@@ -234,15 +292,7 @@ def _project_history_group(
         for row in rows
     )
     body_size = _history_group_body_size(codec, group)
-    if (
-        _history_frame_size(
-            codec,
-            request_id,
-            messages_body_size=body_size,
-            **envelope,
-        )
-        <= MAX_FRAME_BYTES
-    ):
+    if empty_page_size + body_size <= MAX_FRAME_BYTES:
         return group, body_size
     row_id = rows[0].get("id", "history") if rows else "history"
     group = (
@@ -275,6 +325,7 @@ def history_projection_from_groups(
     *,
     served_turn_end: bool,
     nested_anchors: frozenset[str],
+    association_owners: Mapping[str, dict] = MappingProxyType({}),
 ) -> HistoryProjection:
     groups = tuple(
         tuple(
@@ -292,6 +343,7 @@ def history_projection_from_groups(
         MappingProxyType(entry_index),
         approval_origins=MappingProxyType(_approval_origins(entry_index.values())),
         nested_anchors=nested_anchors,
+        association_owners=association_owners,
     )
 
 
@@ -304,6 +356,9 @@ def history_projection(
     served_turn_end: bool = False,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
 ) -> HistoryProjection:
     """Return one immutable wire projection for the store's generation."""
     cached = _cache(
@@ -314,6 +369,9 @@ def history_projection(
         served_turn_end=served_turn_end,
         child_runs=child_runs,
         approval_origin=approval_origin,
+        delivery_policy=delivery_policy,
+        window_budget=window_budget,
+        notification_context=notification_context,
     )
     generation = _generation(store)
     closed = _closed(store)
@@ -330,10 +388,24 @@ def history_projection(
     approval_origins = _approval_origins(branch)
     accepted_messages: dict[str, dict[str, object]] = {}
     entries: list[list[Any]] = [[]]
-    runs: dict[str, str] = {}
+    runs: set[str] = set()
     started_entries: list[Any] = []
     ended_run_ids: set[str] = set()
+    # A settled card shows at its settling marker, where the TUI shows it.
+    settling = settling_marker_ids(
+        (entry.type, entry.data["notification_id"], entry.id)
+        for entry in branch
+        if entry.type in NOTIFICATION_MARKERS
+    )
+    shown_at = {marker_id: notification_id for notification_id, marker_id in settling.items()}
+    notifications: dict[str, object] = {}
     for entry in branch:
+        if entry.type == "notification":
+            notifications[entry.id] = entry.data
+            if entry.id in settling:
+                entry = replace(entry, data={**entry.data, "_settled": True})
+        elif (notification := notifications.get(shown_at.get(entry.id))) is not None:
+            entry = replace(entry, data={**entry.data, "_notification": notification})
         if entry.type == "child_run_started":
             if child_runs:
                 started = child_run_lifecycle.started_entry(store, entry, runs)
@@ -374,6 +446,8 @@ def history_projection(
             "client_delivery",
             "approval_resolution",
             "approval_history",
+            "session_tree_budget_window_event",
+            *NOTIFICATION_MARKERS,
         } or (entry.type == "turn_end" and served_turn_end):
             entries[-1].append(entry)
 
@@ -386,7 +460,7 @@ def history_projection(
             store, started_entries, ended_run_ids, branch[-1].seq if branch else 0
         )
         entries[-1].extend(orphan_ended)
-        skip_cache = has_unended
+        skip_cache = skip_cache or has_unended
 
     entry_index = {
         entry.id: entry for group in entries for entry in group if hasattr(entry, "id")
@@ -412,6 +486,9 @@ def history_projection(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
         )
         if cached is None or cached.generation != generation or cached.closed != closed:
             _publish_cache(
@@ -422,6 +499,9 @@ def history_projection(
                 served_turn_end=served_turn_end,
                 child_runs=child_runs,
                 approval_origin=approval_origin,
+                delivery_policy=delivery_policy,
+                window_budget=window_budget,
+                notification_context=notification_context,
                 cached=_CachedProjection(generation, built, closed),
             )
             return built
@@ -488,6 +568,28 @@ def _transcript_recovery_history_row(entry: object) -> dict[str, object]:
     }
 
 
+def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[str, object]:
+    data = project_notification_data(stored)
+    kind = data.get("kind", "agent_completion")
+    if kind == "task_exited":
+        text = (
+            f"background task {data.get('task_id', '?')} exited "
+            f"({data.get('exit_code')}); {data.get('headline', '')}"
+        )
+        note = data.get("note")
+        if isinstance(note, str) and note:
+            text += f"; {note}"
+    else:
+        text = data.get("text", "background agent notification")
+    return {
+        "id": notification_id,
+        "role": "system",
+        "content": [{"type": "text", "text": bounded(text, 8000)}],
+        "tool_result": None,
+        "notification": notification_payload(data),
+    }
+
+
 def _history_entry_rows(
     entry: object,
     approval_calls: Mapping[str, object],
@@ -497,6 +599,9 @@ def _history_entry_rows(
     fidelity: bool = False,
     content_read: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
 
@@ -504,6 +609,8 @@ def _history_entry_rows(
     if entry_type in {"child_run_started", "child_ended"}:
         return child_run_lifecycle.history_rows(entry)
     if entry_type == "client_delivery":
+        if delivery_policy and (row := event_contract.delivery_policy_history_row(entry)) is not None:
+            return [row]
         if not fidelity:
             return []
         data = entry.data
@@ -515,6 +622,8 @@ def _history_entry_rows(
         accepted = data.get("_accepted_message")
         message = Message.from_dict(accepted) if isinstance(accepted, dict) else None
         return [event_contract.delivery_status_row(entry, message)]
+    if entry_type == "session_tree_budget_window_event":
+        return [event_contract.budget_window_history_row(entry)] if window_budget else []
     if entry_type == "turn_end":
         return [event_contract.served_turn_end_row(entry)]
     if entry_type == "approval_history":
@@ -538,27 +647,13 @@ def _history_entry_rows(
             return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
     if entry_type == "notification":
-        data = project_notification_data(entry.data)
-        kind = data.get("kind", "agent_completion")
-        if kind == "task_exited":
-            text = (
-                f"background task {data.get('task_id', '?')} exited "
-                f"({data.get('exit_code')}); {data.get('headline', '')}"
-            )
-            note = data.get("note")
-            if isinstance(note, str) and note:
-                text += f"; {note}"
-        else:
-            text = data.get("text", "background agent notification")
-        return [
-            {
-                "id": entry.id,
-                "role": "system",
-                "content": [{"type": "text", "text": bounded(text, 8000)}],
-                "tool_result": None,
-                "notification": dict(data),
-            }
-        ]
+        return [] if entry.data.get("_settled") else [_notification_row(entry.id, entry.data)]
+    if entry_type in NOTIFICATION_MARKERS:
+        stored = entry.data.get("_notification")
+        return [] if stored is None else [_notification_row(entry.data["notification_id"], stored)]
+
+    if entry_type == "notification_context_registered":
+        return []  # Only the derived public owner fact appears in history.
 
     message = entry.data["message"]
     content = []
@@ -603,6 +698,9 @@ def _history_entry_rows(
     result = message.get("tool_result")
     if result:
         result = project_tool_result_data(result)
+        result = event_contract.project_tool_result_metadata_for_serve(
+            result, include_memory_exclusion=fidelity
+        )
         blocks = []
         if fidelity:
             for index, block in enumerate(result.get("content_blocks") or []):
@@ -651,7 +749,18 @@ def _history_entry_rows(
         and isinstance(metadata.get(CLIENT_DELIVERY_METADATA), str)
     ):
         row["delivery_id"] = metadata[CLIENT_DELIVERY_METADATA]
+    if (
+        message["role"] == "user"
+        and isinstance(metadata, dict)
+        and isinstance(context := metadata.get(HOST_CONTEXT_METADATA), dict)
+    ):
+        row["host_context"] = host_context_wire(context)
     rows = [row]
+    if (
+        notification_context and isinstance(metadata, dict) and STAGED_CONTEXT in metadata
+        and (claim := claimed_event(Message.from_dict(message))) is not None
+    ):
+        rows.append({"id": f"{entry.id}:{CLAIMED_EVENT}", "role": "system", "event": CLAIMED_EVENT, "data": claim})
     for approval in entry.data.get("approval_requests", []):
         payload = {
             "request_id": approval["request_id"],
@@ -714,12 +823,19 @@ def _history_group(
     content_read: bool,
     approval_origin: bool,
     backward: bool,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
     validator: dict[str, object] | None,
+    codec: FrameCodec | None = None,
+    request_id: str | None = None,
+    forward_empty_size: int | None = None,
+    backward_empty_size: int | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int, tuple[dict[str, object], ...], int]:
     raw = [
         _annotate_nested_history(row, projection)
         for entry in projection.entry_groups[index]
-        for row in _history_entry_rows(
+        for row in (*_history_entry_rows(
             entry,
             projection.approval_calls,
             projection.approval_origins,
@@ -727,14 +843,37 @@ def _history_group(
             fidelity=fidelity,
             content_read=content_read,
             approval_origin=approval_origin,
-        )
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
+        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
+              if entry.id in projection.association_owners else []))
     ]
-    forward, forward_size = _project_history_group(raw, {"next_offset": end})
+    if codec is None:
+        codec = FrameCodec()
+    if request_id is None:
+        request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    raw_group = tuple(raw)
+    raw_body_size = _history_group_body_size(codec, raw_group)
+    forward, forward_size = _project_history_group(
+        raw,
+        {"next_offset": end},
+        codec=codec,
+        request_id=request_id,
+        raw_group=raw_group,
+        raw_body_size=raw_body_size,
+        empty_page_size=forward_empty_size,
+    )
     if not backward:
         return forward, forward_size, forward, forward_size
     response, response_size = _project_history_group(
         raw,
         {"next_before": end, "history_validator": validator},
+        codec=codec,
+        request_id=request_id,
+        raw_group=raw_group,
+        raw_body_size=raw_body_size,
+        empty_page_size=backward_empty_size,
     )
     return response, response_size, forward, forward_size
 
@@ -756,6 +895,10 @@ def _history_group_fits(
     fidelity: bool = False,
     content_read: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
+    window_budget: bool = False,
+    notification_context: bool = False,
+    empty_page_size: int | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
     kwargs = (
@@ -763,10 +906,9 @@ def _history_group_fits(
         if backward
         else {"next_offset": forward_next_offset(projection, cursor)}
     )
-    if (
-        _history_frame_size(codec, request_id, messages_body_size=candidate, **kwargs)
-        <= MAX_FRAME_BYTES
-    ):
+    if empty_page_size is None:
+        empty_page_size = _empty_history_page_size(codec, request_id, **kwargs)
+    if empty_page_size + candidate <= MAX_FRAME_BYTES:
         return True, group, size
     if rows:
         return False, group, size
@@ -782,13 +924,21 @@ def _history_group_fits(
             fidelity=fidelity,
             content_read=content_read,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
         )
     ]
-    group, size = _project_history_group(raw, kwargs)
+    group, size = _project_history_group(
+        raw,
+        kwargs,
+        codec=codec,
+        request_id=request_id,
+        empty_page_size=empty_page_size,
+    )
     candidate = body_size + int(bool(rows and group)) + size
     return (
-        _history_frame_size(codec, request_id, messages_body_size=candidate, **kwargs)
-        <= MAX_FRAME_BYTES,
+        empty_page_size + candidate <= MAX_FRAME_BYTES,
         group,
         size,
     )

@@ -120,18 +120,26 @@ def inspect_value(
     *,
     inactive_limit: int = 100,
     byte_cap: int | None = None,
+    kind: str | None = None,
+    offset: int = 0,
 ) -> dict[str, object]:
-    """Return current entry data, optionally fitted to a strict JSON byte cap."""
-    active = active_entries(state)
+    """Return current entry data from ``offset``, optionally of one ``kind`` and
+    fitted to a strict JSON byte cap."""
+    if kind is not None and kind not in {item.key for item in state.schema.kinds}:
+        keys = ", ".join(item.key for item in state.schema.kinds)
+        raise ValueError(f"unknown memory kind {kind!r}; kinds: {keys}")
+    active = active_entries(state, kind=kind)[offset:]
     inactive = sorted(
         (
             entry
             for entry in state.entries.values()
-            if isinstance(entry, MemoryEntry) and entry.status != "active"
+            if isinstance(entry, MemoryEntry)
+            and entry.status != "active"
+            and (kind is None or entry.kind == kind)
         ),
         key=lambda item: (item.updated_at, item.id),
         reverse=True,
-    )[:inactive_limit]
+    )[:inactive_limit] if offset == 0 else []  # later pages do not repeat the inactive list
     schema = dataclasses.asdict(state.schema)
     schema["kinds"] = [dataclasses.asdict(kind) for kind in state.schema.kinds]
     result: dict[str, object] = {

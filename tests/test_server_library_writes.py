@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -17,10 +18,12 @@ from rich.text import Text
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
-from tests.support.serve_contract import ServeContract
+from tests.support.serve_contract import ServeContract, validate_frame, validate_reply
 from tests.support.server_client import send
 from tests.support.sockets import short_socket_path
 from tests.test_server import _connect, _read, _request
+from zeta.memory import safety as memory_safety
+from zeta.memory.safety import REDACTED_SECRET
 from zeta.protocol.types import StreamEvent, StreamEventType
 from zeta.server import ZetaServer
 from zeta.skills import resource_store
@@ -286,28 +289,34 @@ async def test_interrupted_publish_leaves_old_or_new_file(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
-async def test_written_skill_refreshes_live_catalog_once(tmp_path: Path) -> None:
+async def test_written_skill_applies_to_a_running_session_only_on_refresh(tmp_path: Path) -> None:
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer)
-        await _request(reader, writer, "start", "new_session", {"provider": "codex"})
+        started = (await _request(reader, writer, "start", "new_session", {"provider": "codex"}))[-1]
+        session_id = started["result"]["session"]["session_id"]
         loop = server.controllers.attached().runtime.loop
         assert loop is not None
         created = (await _request(reader, writer, "create", "skill_write", {
             "name": "fresh", "scope": "home", "mutation": {"document": _document("fresh")},
         }))[-1]
         assert "result" in created
+        listed = (await _request(reader, writer, "list", "slash_list", {"session_id": session_id}))[-1]
+        assert "fresh" not in {command["name"] for command in listed["result"]["commands"]}
+        assert "fresh" not in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
 
-        await await_or_fail(loop.refresh_live_config(), what="turn-boundary refresh")
-        await await_or_fail(loop.refresh_live_config(), what="second refresh")
-        assert "fresh" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
+        await send(reader, writer, "refresh", "slash_run", {"session_id": session_id, "text": "/refresh"})
         # the serve sink delivers every published event before the probe's reply
         await send(reader, writer, "probe", "skill_catalog")
-        changes = []
+        changes, replies = [], []
         while (frame := await _read(reader)).get("id") != "probe":
+            if frame.get("id") == "refresh":
+                replies.append(frame["result"]["text"])
             if frame.get("params", {}).get("event") == "config_changed":
                 changes.append(frame["params"]["data"])
+        assert replies == ["skills changed: added fresh"]
+        assert "fresh" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
         assert len(changes) == 1, "one write must produce one config_changed"
         assert changes[0]["message"] == "skills changed: added fresh"
         rendered = render_event(StreamEvent(StreamEventType.CONFIG_CHANGED, data=changes[0]))
@@ -351,7 +360,9 @@ async def test_project_scope_uses_the_root_sessions_load_from_a_worktree(tmp_pat
         assert [item["name"] for item in catalog["result"]["data"]["items"]] == ["alpha"]
         loop = server.controllers.attached().runtime.loop
         assert loop is not None
-        await await_or_fail(loop.refresh_live_config(), what="live refresh")
+        assert await await_or_fail(loop.refresh_live_config(), what="refresh") == (
+            "skills changed: added alpha"
+        )
         assert "alpha" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
     finally:
         await close_serve(server, writer)
@@ -360,7 +371,8 @@ async def test_project_scope_uses_the_root_sessions_load_from_a_worktree(tmp_pat
 @pytest.mark.asyncio
 async def test_saving_a_masked_read_back_is_refused(tmp_path: Path) -> None:
     skills = tmp_path / "home" / "skills"
-    skills.mkdir(parents=True)
+    skills.parent.mkdir(mode=0o700)
+    skills.mkdir()
     raw = _document("alpha", "uses sk_library_mask_secret_12345").encode()
     (skills / "alpha.md").write_bytes(raw)
     contract = await ServeContract.start(tmp_path, "websocket")
@@ -378,3 +390,253 @@ async def test_saving_a_masked_read_back_is_refused(tmp_path: Path) -> None:
         assert (skills / "alpha.md").read_bytes() == raw
     finally:
         await contract.close()
+
+
+_SECRET_DETECTED_ERROR = {
+    "code": -32602,
+    "message": "document looks like it contains a secret",
+    "data": {"code": "secret_detected"},
+}
+_INVALID_PARAMS_ERROR = {
+    "code": -32602,
+    "message": "invalid params",
+    "data": {"code": "invalid_params"},
+}
+
+
+@pytest.mark.asyncio
+async def test_refuse_secrets_blocks_library_writes_without_owner_entry_or_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        hello = (await _request(reader, writer, "hello", "hello", {
+            "protocol_version": "1.2",
+            "features": ["library_read_v1", "library_write_v1", "refuse_secrets_v1"],
+        }))[-1]
+        assert "refuse_secrets_v1" in hello["result"]["capabilities"]["features"]
+
+        token = "sk_library_refuse_secret_12345"
+        marker = "never-echo-library-body"
+
+        def fail_owner(*args, **kwargs):
+            raise AssertionError("resource_store.write must not be entered on secret refusal")
+
+        monkeypatch.setattr(resource_store, "write", fail_owner)
+
+        # Absent target/root: neither catalog directory, lock, temp, nor target is created
+        for method, folder in (("skill_write", "skills"), ("agent_profile_write", "agents")):
+            assert not (tmp_path / folder).exists()
+            secret_doc = _document("alpha", f"{marker} {token}")
+            reply = (await _request(reader, writer, f"absent-{method}", method, {
+                "name": "alpha",
+                "scope": "home",
+                "refuse_secrets": True,
+                "mutation": {"document": secret_doc},
+            }))[-1]
+            validate_frame(reply)
+            assert reply["error"] == _SECRET_DETECTED_ERROR
+            serialized = json.dumps(reply)
+            assert token not in serialized
+            assert marker not in serialized
+            assert secret_doc not in serialized
+            assert not (tmp_path / folder).exists()
+
+        # Existing target CAS update (both matching and stale revision): bytes/revision/mode unchanged, no lock/temp
+        for method, folder in (("skill_write", "skills"), ("agent_profile_write", "agents")):
+            root = tmp_path / folder
+            root.mkdir()
+            target = root / "alpha.md"
+            existing = _document("alpha", "existing safe body")
+            target.write_text(existing, encoding="utf-8")
+            os.chmod(target, 0o644)
+            expected_mode = stat.S_IMODE(target.stat().st_mode)
+            secret_doc = _document("alpha", f"{marker} {token}")
+
+            for label, revision in (("match", _sha(existing)), ("stale", "0" * 64)):
+                reply = (await _request(reader, writer, f"cas-{method}-{label}", method, {
+                    "name": "alpha",
+                    "scope": "home",
+                    "revision": revision,
+                    "refuse_secrets": True,
+                    "mutation": {"document": secret_doc},
+                }))[-1]
+                validate_frame(reply)
+                assert reply["error"] == _SECRET_DETECTED_ERROR
+                serialized = json.dumps(reply)
+                assert token not in serialized
+                assert marker not in serialized
+                assert secret_doc not in serialized
+                assert target.read_text(encoding="utf-8") == existing
+                assert _sha(target.read_text(encoding="utf-8")) == _sha(existing)
+                assert stat.S_IMODE(target.stat().st_mode) == expected_mode
+                assert sorted(path.name for path in root.iterdir()) == ["alpha.md"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["skill_write", "agent_profile_write"])
+@pytest.mark.parametrize(
+    ("negotiated", "value"),
+    [
+        (True, False),
+        (True, 1),
+        (True, "true"),
+        (True, None),
+        (False, True),
+    ],
+)
+async def test_refuse_secrets_malformed_and_unnegotiated_library_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    negotiated: bool,
+    value: object,
+) -> None:
+    def fail_detector(_text: str) -> bool:
+        raise AssertionError("contains_secret must not run for malformed or unnegotiated refuse_secrets")
+
+    def fail_owner(*args, **kwargs):
+        raise AssertionError("resource_store.write must not run for malformed or unnegotiated refuse_secrets")
+
+    monkeypatch.setattr(memory_safety, "contains_secret", fail_detector)
+    monkeypatch.setattr(resource_store, "write", fail_owner)
+
+    features = ["library_read_v1", "library_write_v1"]
+    if negotiated:
+        features.append("refuse_secrets_v1")
+
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, "hello", "hello", {
+            "protocol_version": "1.2",
+            "features": features,
+        })
+        secret_doc = _document("alpha", "uses sk_library_malformed_secret_12345")
+        reply = (await _request(reader, writer, "bad", method, {
+            "name": "alpha",
+            "scope": "home",
+            "refuse_secrets": value,
+            "mutation": {"document": secret_doc},
+        }))[-1]
+        validate_frame(reply)
+        assert reply["error"] == _INVALID_PARAMS_ERROR
+        assert not (tmp_path / "skills").exists()
+        assert not (tmp_path / "agents").exists()
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_refuse_secrets_library_omission_safe_enabled_and_validation_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, "hello", "hello", {
+            "protocol_version": "1.2",
+            "features": ["library_read_v1", "library_write_v1", "refuse_secrets_v1"],
+        })
+        token = "sk_library_legacy_secret_12345"
+
+        # 1. Omitted field retains exact legacy path (stores secret fixture, returns redacted: True, no refusal detector)
+        def fail_detector(_text: str) -> bool:
+            raise AssertionError("contains_secret must not run when refuse_secrets is omitted or request is invalid")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_safety, "contains_secret", fail_detector)
+            for method, folder in (("skill_write", "skills"), ("agent_profile_write", "agents")):
+                secret_doc = _document("legacy", f"uses {token}")
+                params = {"name": "legacy", "scope": "home", "mutation": {"document": secret_doc}}
+                reply = (await _request(reader, writer, f"omit-{method}", method, params))[-1]
+                validate_reply(method, params, reply)
+                assert reply["result"] == {
+                    "revision": _sha(secret_doc),
+                    "data": {"name": "legacy", "scope": "home", "redacted": True},
+                }
+                assert token not in json.dumps(reply)
+                assert (tmp_path / folder / "legacy.md").read_text(encoding="utf-8") == secret_doc
+
+        # 2. Safe enabled writes produce identical success bytes as omission
+        for method, folder in (("skill_write", "skills"), ("agent_profile_write", "agents")):
+            safe_doc = _document("safe", "plain safe body")
+            omitted_params = {"name": "safe", "scope": "home", "mutation": {"document": safe_doc}}
+            omitted_reply = (await _request(reader, writer, f"safe-omit-{method}", method, omitted_params))[-1]
+            validate_reply(method, omitted_params, omitted_reply)
+            enabled_params = {
+                "name": "safe",
+                "scope": "home",
+                "revision": omitted_reply["result"]["revision"],
+                "refuse_secrets": True,
+                "mutation": {"document": safe_doc},
+            }
+            enabled_reply = (await _request(reader, writer, f"safe-on-{method}", method, enabled_params))[-1]
+            validate_reply(method, enabled_params, enabled_reply)
+            assert json.dumps(enabled_reply["result"], sort_keys=True) == json.dumps(
+                omitted_reply["result"], sort_keys=True,
+            )
+            assert (tmp_path / folder / "safe.md").read_text(encoding="utf-8") == safe_doc
+
+        # 3. Structurally invalid enabled requests fail existing pure validation before detection or owner entry
+        def fail_owner(*args, **kwargs):
+            raise AssertionError("resource_store.write must not run on invalid params")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_safety, "contains_secret", fail_detector)
+            mp.setattr(resource_store, "write", fail_owner)
+            secret_doc = _document("alpha", f"uses {token}")
+            for method in ("skill_write", "agent_profile_write"):
+                masked = (await _request(reader, writer, f"mask-{method}", method, {
+                    "name": "alpha",
+                    "scope": "home",
+                    "refuse_secrets": True,
+                    "mutation": {"document": f"{secret_doc}\n{REDACTED_SECRET}\n"},
+                }))[-1]
+                assert _reason(masked) == "contains_redaction_marker"
+
+                bad_rev = (await _request(reader, writer, f"rev-{method}", method, {
+                    "name": "alpha",
+                    "scope": "home",
+                    "revision": "not-a-sha",
+                    "refuse_secrets": True,
+                    "mutation": {"document": secret_doc},
+                }))[-1]
+                assert bad_rev["error"] == _INVALID_PARAMS_ERROR
+
+                bad_name = (await _request(reader, writer, f"name-{method}", method, {
+                    "name": "../alpha",
+                    "scope": "home",
+                    "refuse_secrets": True,
+                    "mutation": {"document": secret_doc},
+                }))[-1]
+                assert bad_name["error"] == _INVALID_PARAMS_ERROR
+
+                packaged = (await _request(reader, writer, f"pkg-{method}", method, {
+                    "name": "alpha",
+                    "scope": "effective",
+                    "refuse_secrets": True,
+                    "mutation": {"document": secret_doc},
+                }))[-1]
+                assert _reason(packaged) == "packaged_read_only"
+
+                bad_scope = (await _request(reader, writer, f"scope-{method}", method, {
+                    "name": "alpha",
+                    "scope": "other",
+                    "refuse_secrets": True,
+                    "mutation": {"document": secret_doc},
+                }))[-1]
+                assert bad_scope["error"] == _INVALID_PARAMS_ERROR
+
+                bad_mut = (await _request(reader, writer, f"mut-{method}", method, {
+                    "name": "alpha",
+                    "scope": "home",
+                    "refuse_secrets": True,
+                    "mutation": {"document": 123},
+                }))[-1]
+                assert bad_mut["error"] == _INVALID_PARAMS_ERROR
+    finally:
+        await close_serve(server, writer)

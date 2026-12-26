@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import sys
 import time
 from io import StringIO
 
@@ -457,6 +458,8 @@ async def test_status_card_render_is_centered_and_bounded(tmp_path) -> None:
     session = app._make_session()
     app._active_session = session
     app._install_full_screen_layout(session)
+    for _ in range(40):
+        app._transcript.append(Text("#" * 96))
     app._status_card.set_lines(_lines(["status", "──────", "x" * 200]))
     app._status_card_open = True
 
@@ -464,6 +467,16 @@ async def test_status_card_render_is_centered_and_bounded(tmp_path) -> None:
     left, right, top, bottom = _card_bounds(screen, 100, 30)
     assert right - left + 1 == 72
     assert bottom - top + 1 < 30
+    beside = {
+        screen.data_buffer[y][x].char
+        for y in range(top - 1, bottom + 2)
+        for x in (left - 1, right + 1)
+    } | {
+        screen.data_buffer[y][x].char
+        for y in (top - 1, bottom + 1)
+        for x in range(left - 1, right + 2)
+    }
+    assert beside == {" "}, "transcript text touches the card border"
 
 
 @pytest.mark.asyncio
@@ -517,7 +530,8 @@ class _FixedReceiver:
 
 
 @pytest.mark.asyncio
-async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
+@pytest.mark.parametrize(("lost", "suffix"), [(None, ""), (0, ""), (3, " · up to 3 captures lost at receiver restart")])
+async def test_status_card_renders_the_receiver_line(tmp_path, lost, suffix) -> None:
     exported = TelemetryStatus(True, "healthy", None, time.time_ns() - 5 * 10**9)
     store = ConversationStore(tmp_path / "sessions")
     app = TUIApp(
@@ -525,7 +539,9 @@ async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
         provider="codex",
         model="offline",
         console=Console(file=StringIO(), force_terminal=True),
-        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(ReceiverState("ready"))),
+        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(
+            ReceiverState("ready", capture={"receiver_down_unrecorded_attempts": lost}),
+        )),
         otel_endpoint="http://127.0.0.1:4323/v1/traces",
     )
     try:
@@ -534,13 +550,76 @@ async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
         app._install_full_screen_layout(session)
         app.open_status_card(app.slash_status())
 
-        screen = await _render_status(session, 120, 30)
+        screen = await _render_status(session, 160, 30)
         rows = [
-            "".join(screen.data_buffer[y][x].char for x in range(120)) for y in range(30)
+            "".join(screen.data_buffer[y][x].char for x in range(160)) for y in range(30)
         ]
-        receiver_rows = [row for row in rows if "otel receiver:" in row]
+        receiver_rows = [index for index, row in enumerate(rows) if "otel receiver:" in row]
         assert len(receiver_rows) == 1, rows
-        assert "otel receiver: http://127.0.0.1:4323/v1/traces ready, last export ok" in receiver_rows[0]
+        assert "otel receiver: http://127.0.0.1:4323/v1/traces ready, last export ok" in rows[receiver_rows[0]]
+        # The card wraps a long value onto the rows below it.
+        card = " ".join(row.strip(" │") for row in rows[receiver_rows[0]:])
+        assert ("captures lost" in card) == bool(suffix), rows
+        assert " ".join(suffix.split()) in " ".join(card.split()), rows
+    finally:
+        await app.close()
+
+
+def _version(state: str, action: str | None, *, relaunched: bool = False, stale: int = 0) -> dict:
+    return {
+        "state": state, "producer_protocol": 1, "receiver_protocol": 0 if action == "stop_receiver" else 2,
+        "action": action, "relaunched": relaunched,
+        "stale_producers": [
+            {"pid": 4000 + index, "kind": "subscription_proxy", "producer_protocol": 0, "first_seen_ns": index,
+             "unsent": 3}
+            for index in range(stale)
+        ],
+        "stale_producers_omitted": 0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("receiver", "expected"), [
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "stop_receiver")),
+     ("error (receiver_version_mismatch: receiver protocol 0, this build 1), last export ok",
+      "· captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build")),
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "wait_idle")),
+     ("· captures are not recorded; replaces it when older sessions are idle",)),
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "restart_session")),
+     ("· captures from this session are not recorded; restart this session",)),
+    (ReceiverState("error", "receiver_version_mismatch",
+                   version=_version("receiver_version_mismatch", "restart_session", relaunched=True)),
+     (f"· the receiver this process launched ({sys.executable}) still speaks protocol 2; restart this session",)),
+    (ReceiverState("starting", version=_version("replacing", None)), ("starting (replacing receiver protocol 2), last export",)),
+    (ReceiverState("ready", version=_version("compatible", None, stale=1)),
+     ("ready, last export ok", "· at least 3 captures not recorded by subscription_proxy pid 4000 (protocol 0); restart it")),
+])
+async def test_status_card_renders_the_receiver_version(tmp_path, receiver, expected) -> None:
+    exported = TelemetryStatus(True, "healthy", None, time.time_ns() - 5 * 10**9)
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=True),
+        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(receiver)),
+        otel_endpoint="http://127.0.0.1:4323/v1/traces",
+    )
+    try:
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        app.open_status_card(app.slash_status())
+
+        screen = await _render_status(session, 160, 40)
+        rows = [
+            "".join(screen.data_buffer[y][x].char for x in range(160)) for y in range(40)
+        ]
+        start = next(index for index, row in enumerate(rows) if "otel receiver:" in row)
+        # The card wraps a long value (and the interpreter path) anywhere: compare without whitespace.
+        card = "".join("".join(row.strip(" │") for row in rows[start:]).split())
+        for fragment in expected:
+            assert "".join(fragment.split()) in card, rows
     finally:
         await app.close()
 
@@ -553,6 +632,9 @@ class _StatusOnlyTelemetry:
 
     def status(self) -> TelemetryStatus:
         return self._status
+
+    def exporter_health(self) -> None:
+        return None
 
     def shutdown(self) -> None:
         return None
@@ -617,9 +699,9 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
         app._active_session = session
         app._install_full_screen_layout(session)
         try:
-            app._submit_input("/relay-authority on")
+            app._submit_input("/relay-authority set remote/Project/b remote/Project/A")
             await await_submission_pipeline(app)
-            assert "relay authority: trusted_assignment" in "\n".join(app._transcript.lines(100))
+            assert "relay assignment senders: remote/Project/A, remote/Project/b" in "\n".join(app._transcript.lines(100))
             for viewed in (opened.store.session_dir, opened.store.session_dir / "children" / ("a" * 32)):
                 # test-contract: seam select a child while retaining the live parent loop.
                 monkeypatch.setattr(app, "_viewed_session_path", lambda path=viewed: path)
@@ -630,13 +712,92 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
                 rendered = "\n".join(
                     "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
                 )
-                authority = "trusted_assignment" if viewed == opened.store.session_dir else "information"
-                assert f"relay authority: {authority}" in rendered
+                senders = "remote/Project/A, remote/Project/b" if viewed == opened.store.session_dir else "none"
+                assert f"relay_assignment_senders: {senders}" in rendered
                 app.close_status_card()
-            app._submit_input("/relay-authority off")
-            await await_submission_pipeline(app)
-            assert opened.metadata.relay_authority == "trusted_assignment"
+            assert await app.slash_relay_authority("") == "relay assignment senders: none"
+            assert "top-level project session" in await app.slash_relay_authority("clear")
+            assert opened.metadata.relay_assignment_senders == ("remote/Project/A", "remote/Project/b")
+            # test-contract: seam return to the root view before clearing its policy.
+            monkeypatch.setattr(app, "_viewed_session_path", lambda: opened.store.session_dir)
+            for arg in ("on", "off"):
+                assert await app.slash_relay_authority(arg) == "usage: /relay-authority [set <address>...|clear]"
+            assert await app.slash_relay_authority("clear") == "relay assignment senders: none"
+            assert opened.metadata.relay_assignment_senders == ()
         finally:
             await app.close()
     finally:
         registry._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tmp_path, monkeypatch):
+    from zeta.core.session_tree_budget import BudgetWindowSnapshot
+    from zeta.storage_format import advance
+    from zeta.tui.layout import viewed_session_status
+    from zeta.tui.render import format_status
+
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0, target_epoch=22)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(
+        manager.create, provider="codex", model="offline", cwd=tmp_path,
+    )
+    loop = AgentLoop(
+        FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty(), budget_home=home,
+    )
+    app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), force_terminal=True))
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    try:
+        assert await app.slash_resident_budget("") == "resident budget: not enabled"
+        assert await app.slash_resident_budget("enable 200") == "usage: /resident-budget [enable]"
+        app._submit_input("/resident-budget enable")
+        await await_submission_pipeline(app)
+        transcript_text = "\n".join(app._transcript.lines(100))
+        assert "resident budget: enabled" in transcript_text
+        assert "assignments: 0/200 (remaining 200)" in transcript_text
+        assert isinstance(loop.session_tree_budget_snapshot, BudgetWindowSnapshot)
+        assert loop.session_tree_budget_snapshot.assignments is not None
+        assert "assignments 0/200" in format_status(**viewed_session_status(app)).plain
+
+        # Admit one assignment and verify /resident-budget and /status render the same viewed object.
+        owner = await loop.prepare_session_tree_budget()
+        assert owner is not None
+        await owner.admit_assignments(["1" * 32])
+        assert "assignments: 1/200 (remaining 199)" in await app.slash_resident_budget("")
+        assert "reconciling: 1" in await app.slash_resident_budget("")
+        assert "assignments 1/200" in format_status(**viewed_session_status(app)).plain
+
+        child_dir = opened.store.session_dir / "children" / ("a" * 32)
+        for viewed in (opened.store.session_dir, child_dir):
+            # test-contract: seam select a child view while retaining the live parent loop.
+            monkeypatch.setattr(app, "_viewed_session_path", lambda path=viewed: path)
+            app._submit_input("/status")
+            await await_or_fail(app._overlay_load, what="resident budget status card")
+            card = app._status_card.create_content(width=120, height=app._status_card.line_count + 2)
+            rendered = "\n".join(
+                "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
+            )
+            if viewed == opened.store.session_dir:
+                assert "assignments: 1/200 (remaining 199)" in rendered
+                assert "reconciling: 1" in rendered
+            else:
+                assert "assignments: 1/200" not in rendered
+                assert "reconciling: 1" not in rendered
+            app.close_status_card()
+
+        # test-contract: seam select the child view for /resident-budget without changing the live root loop.
+        monkeypatch.setattr(app, "_viewed_session_path", lambda: child_dir)
+        monkeypatch.setattr(
+            app._agent_navigation, "child_metadata",
+            lambda: {"handle": f"{opened.metadata.session_id}:{'a' * 32}", "state": "waiting", "model": "offline"},
+        )
+        assert await app.slash_resident_budget("") == "resident budget: not enabled"
+        assert "idle top-level root session" in await app.slash_resident_budget("enable")
+        child_bar = format_status(**viewed_session_status(app)).plain
+        assert "root budget today" in child_bar
+        assert "assignments" not in child_bar
+    finally:
+        await app.close()

@@ -6,7 +6,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -21,6 +21,7 @@ from zeta.context_eviction import (
     eviction_view,
     recall_history,
 )
+from zeta.context_eviction.tool_exchange_fold import fold_consumed_tool_exchanges
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.context_parts.tool_results import truncate_tool_results
 from zeta.core.store import ConversationEntry, ConversationStore
@@ -49,6 +50,16 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import _messages as build_ollama_messages
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    OperationOutcome,
+    Result,
+)
+from zeta.telemetry.operation import OperationHandle
+from zeta.telemetry.recorder import ObservationRecorder
 from zeta.tools import ToolRegistry
 
 
@@ -95,7 +106,7 @@ def test_eviction_view_with_orphan_tool_result_is_invalid() -> None:
     assert all(item.message.metadata["eviction_view_invalid"] for item in items)
 
 
-def test_legacy_pinned_message_uses_original_source_order() -> None:
+def test_legacy_pinned_message_uses_original_source_order(tmp_path: Path) -> None:
     request = text(MessageRole.USER, "request")
     entries = [
         ConversationEntry(
@@ -130,8 +141,13 @@ def test_legacy_pinned_message_uses_original_source_order() -> None:
         },
     )
 
-    assembler = object.__new__(ContextAssembler)
-    projected = assembler._visible_items([*entries, marker])
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        projected = ContextAssembler(store)._visible_items(
+            [*entries, marker], active_source_seqs={*(e.seq for e in entries), marker.seq}
+        )
+    finally:
+        store.close()
 
     assert [item.message.content[0].text for item in projected] == [
         "before",
@@ -189,6 +205,84 @@ async def test_reopened_legacy_marker_matches_delivered_user_source(tmp_path: Pa
         reopened.close()
 
 
+@pytest.mark.asyncio
+async def test_reopened_eviction_repairs_marker_seq_pin(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        before = store.append_message(text(MessageRole.ASSISTANT, "before"))
+        request = text(MessageRole.USER, "request")
+        original = store.append_message(request)
+        after = store.append_message(text(MessageRole.ASSISTANT, "after"))
+        view = [{"seq": row.seq, "message": row.data["message"]} for row in (before, after)]
+        pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": original.seq})
+        first = store.append_compaction_marker(
+            "summary", before.seq, after.seq, kind="evict", view=view, pinned_message=pin,
+        )
+        later = store.append_message(text(MessageRole.ASSISTANT, "later"))
+        wrong_pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": first.seq})
+        store.append_compaction_marker(
+            "summary", before.seq, later.seq, kind="evict", replaces=[first.id],
+            pinned_message=wrong_pin,
+            view=[*view, {"seq": later.seq, "message": later.data["message"]}],
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path, session_id=store.session_id, _must_exist=True)
+    try:
+        context = await ContextAssembler(reopened, token_budget=100_000).assemble_context()
+        assert [message.content[0].text for message in context.messages] == [
+            "before", "request", "after", "later",
+        ]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        for message in tool_pair("read", "old-read", "old output\n" * 3000):
+            store.append_message(message)
+        original = store.append_message(text(MessageRole.USER, "latest request"))
+        assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+        for cycle in range(2):
+            for message in tool_pair("read", f"read-{cycle}", "output\n" * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, "done"))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+        markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
+        assert len(markers) == 2
+        assert all(marker.data["kind"] == "evict" for marker in markers)
+        assert markers[0].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+        assert markers[1].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        output = "head" + "x" * 4000 + "tail"
+        for message in tool_pair("bash", "call-large", output):
+            store.append_message(message)
+        context = await ContextAssembler(
+            store, token_budget=240, retained_tail=8
+        ).assemble_context()
+        note = context.messages[-1].tool_result.content
+        match = re.search(r"full output: recall_history seq_start=(\d+), seq_end=\1\]$", note)
+        assert match, note
+        seq = int(match.group(1))
+        recalled = recall_history(store, seq_start=seq, seq_end=seq, max_chars=10_000)
+        assert "head" + "x" * 4000 + "tail" in recalled, recalled
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
@@ -227,6 +321,58 @@ def tool_pair(
         tool_result=ToolResult(call_id, output, is_error=error),
     )
     return call, result
+
+
+@pytest.mark.parametrize("second_range_tokens", [40, 5])
+def test_fold_consumed_tool_exchanges_keeps_best_candidate(
+    second_range_tokens: int,
+) -> None:
+    records = list(enumerate([
+        message
+        for i in range(3)
+        for message in tool_pair("read", f"read-{i}", "consumed output")
+    ], start=1))
+    range_costs: list[int] = []
+
+    def count(message: Message) -> int:
+        if message.metadata.get("eviction_range"):
+            end = message.metadata["range_seq_end"]
+            cost = second_range_tokens if end == 4 else 70
+            range_costs.append(cost)
+            return cost
+        if message.metadata.get("context_evicted"):
+            return 5 if message.metadata["source_seq"] <= 2 else 20
+        if message.tool_result is not None:
+            call_id = message.tool_result.tool_call_id
+        else:
+            block = message.content[0]
+            assert isinstance(block, ToolUseContent)
+            call_id = block.tool_call.id
+        return {"read-0": 25, "read-1": 5, "read-2": 20}[call_id]
+
+    first, first_seqs = fold_consumed_tool_exchanges(
+        records, allows=lambda _: True, token_counter=count, target_tokens=60,
+    )
+    assert first_seqs == {1, 2}
+    assert first[2:] == records[2:]
+    assert range_costs == []
+
+    folded, converted_source_seqs = fold_consumed_tool_exchanges(
+        records, allows=lambda _: True, token_counter=count, target_tokens=50,
+    )
+    tokens_after = sum(count(message) for _, message in folded)
+    if second_range_tokens == 40:
+        # Total candidates: 100 original, then 60, 80, 70.
+        assert tokens_after == 60
+        assert folded == first
+        assert converted_source_seqs == first_seqs
+        assert set(range_costs) == {40, 70}
+    else:
+        assert tokens_after == 45
+        assert folded[1:] == records[4:]
+        assert folded[0][1].metadata["range_seq_end"] == 4
+        assert converted_source_seqs == {1, 2, 3, 4}
+        assert set(range_costs) == {5}
 
 
 def persisted_tool_result(
@@ -311,6 +457,7 @@ def test_eviction_rejects_tool_pair_when_combined_regeneration_is_not_smaller() 
     regenerated, changed = eviction_module._evict_persisted_records(
         records,
         dict(source_records),
+        eviction_module._tool_calls(dict(source_records).values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -354,13 +501,13 @@ def test_two_pass_eviction_keeps_current_call_and_raw_result_paired() -> None:
     persisted, changed = eviction_module._evict_persisted_records(
         mixed_records,
         source,
+        eviction_module._tool_calls(source.values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
-    assert persisted != mixed_records
-    assert changed == {2}
-    assert persisted[0] == mixed_records[0]
-    assert persisted[1][1].metadata.get("eviction_receipt") == "tool_result"
+    # The raw row is left for the ordinary ladder, which stops at the target.
+    assert persisted == mixed_records
+    assert changed == set()
 
     second = evict_messages(
         mixed_records,
@@ -514,13 +661,13 @@ def test_two_pass_eviction_keeps_raw_call_and_current_result_paired() -> None:
     persisted, changed = eviction_module._evict_persisted_records(
         mixed_records,
         source,
+        eviction_module._tool_calls(source.values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
-    assert persisted != mixed_records
-    assert changed == {1}
-    assert persisted[0][1].metadata.get("eviction_receipt") == "tool_call"
-    assert persisted[1] == mixed_records[1]
+    # The raw row is left for the ordinary ladder, which stops at the target.
+    assert persisted == mixed_records
+    assert changed == set()
 
     second = evict_messages(
         mixed_records,
@@ -771,6 +918,38 @@ def test_provider_payload_unchanged_by_accounting_fix() -> None:
     )["messages"] == anthropic_before
     assert build_responses_payload(messages, [], model="gpt-test")["input"] == codex_before
     assert build_ollama_messages(messages) == ollama_before
+
+
+def test_message_estimate_matches_its_wire_size() -> None:
+    summary, encrypted, note = "s" * 2000, "e" * 4000, "n" * 3000
+    call = ToolCall("call-1", "bash", {"command": "ls", "note": note})
+    content = [ThinkingContent(summary, encrypted), ToolUseContent(call)]
+    codex_items = build_responses_payload(
+        [Message(MessageRole.ASSISTANT, content)], [], model="gpt-test"
+    )["input"]
+    message = Message(
+        MessageRole.ASSISTANT,
+        content,
+        metadata={
+            "codex_output_items": codex_items,
+            "provider_usage": {"input_tokens": 1, "note": note},
+            "notifications": [{"text": note}],
+        },
+    )
+    codex_wire = build_responses_payload([message], [], model="gpt-test")["input"]
+    anthropic_wire = build_messages_payload(
+        [Message(MessageRole.USER, [TextContent("go")]), message],
+        [],
+        model="claude-test",
+        max_tokens=2048,
+        thinking_budget=1024,
+    )["messages"][1]
+    for wire in (codex_wire, anthropic_wire):
+        wire_tokens = len(json.dumps(wire, separators=(",", ":"))) / 4
+        assert abs(message_token_count(message) / wire_tokens - 1) < 0.05, (
+            message_token_count(message),
+            wire_tokens,
+        )
 
 
 def rendered_text(messages: list[Message]) -> str:
@@ -1615,17 +1794,6 @@ def _full_recount_eviction_reference(
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
-        if not eligibility.allows(seq) or not eviction_module._is_notification_message(
-            message
-        ):
-            continue
-        messages[index] = eviction_module._notification_receipt(message, seq)
-        changed.add(index)
-        if total() <= target_tokens:
-            return complete(True)
-
-    for index, (seq, _) in enumerate(records):
-        message = messages[index]
         result = message.tool_result
         call = calls.get(result.tool_call_id) if result is not None else None
         if (
@@ -1702,7 +1870,7 @@ def _full_recount_truncation_reference(
         tool_result = message.tool_result
         seq = result_seqs.get(id(message))
         if tool_result is not None and seq is not None:
-            candidates.append((-len(tool_result.content), seq, index, tool_result.content))
+            candidates.append((-token_counter(message), seq, index, tool_result.content))
     for _, seq, index, content in sorted(candidates):
         if sum(token_counter(message) for message in result) <= target:
             break
@@ -1718,7 +1886,7 @@ def _full_recount_truncation_reference(
                 excerpt += "\n…\n" + content[len(content) - tail_size :]
             marker = (
                 f"[output truncated for context: showed {shown} of {len(content)} "
-                f"chars; full output is in the session log at seq {seq}]"
+                f"chars; full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             excerpt = f"{excerpt}\n{marker}" if excerpt else marker
             original = result[index].tool_result
@@ -1744,7 +1912,7 @@ def _full_recount_truncation_reference(
         if best is None:
             marker = (
                 f"[output truncated for context: showed 0 of {len(content)} chars; "
-                f"full output is in the session log at seq {seq}]"
+                f"full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             original = result[index].tool_result
             assert original is not None
@@ -1759,12 +1927,34 @@ def _full_recount_truncation_reference(
                 ),
                 metadata=dict(result[index].metadata),
             )
+            if token_counter(best) >= token_counter(result[index]):
+                continue
         result[index] = best
     return (
         result
         if sum(token_counter(message) for message in result) <= target
         else None
     )
+
+
+def test_truncation_never_grows_a_short_result_and_cuts_most_tokens_first() -> None:
+    image = {"type": "image", "data": "iVBORw0KGgo" + "A" * 3_000, "mimeType": "image/png"}
+    short = Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("short", "s" * 60))
+    picture = Message(
+        MessageRole.TOOL_RESULT, tool_result=ToolResult("image", "", content_blocks=[image])
+    )
+    # the image has far more tokens but less flattened text than the short result
+    assert estimated_tokens(short) < estimated_tokens(picture)
+    target = estimated_tokens(short) + 55
+
+    fitted = truncate_tool_results(
+        [short, picture], target, {id(short): 1, id(picture): 2}, estimated_tokens
+    )
+
+    assert fitted is not None, "the image alone can be truncated to fit"
+    assert fitted[0] is short
+    assert fitted[1].tool_result is not None
+    assert "recall_history seq_start=2, seq_end=2" in fitted[1].tool_result.content
 
 
 def _randomized_eviction_corpus() -> list[tuple[int, Message]]:
@@ -1905,7 +2095,6 @@ def test_eviction_matches_independent_full_recount_reference(tmp_path: Path) -> 
         "assistant_text": 0,
         "successful_results": 0,
         "failed_results": 0,
-        "notifications": 0,
         "call_receipts": 0,
         "agent_output": 0,
         "orchestration_receipts": 0,
@@ -1925,8 +2114,6 @@ def test_eviction_matches_independent_full_recount_reference(tmp_path: Path) -> 
                 counters["failed_results"] += 1
             else:
                 counters["successful_results"] += 1
-        if "notification receipt" in rendered:
-            counters["notifications"] += 1
         if replacement.metadata.get("eviction_receipt") == "tool_call":
             counters["call_receipts"] += 1
         if "orchestration result receipt" in rendered:
@@ -2121,6 +2308,7 @@ async def test_branch_change_during_reuse_or_fallback_plan_replans(
         store,
         token_budget=700,
         retained_tail=1,
+        system_prompt="base host rule",
         compaction_policy=policy,
     )
     if outcome == "reuse":
@@ -2150,15 +2338,22 @@ async def test_branch_change_during_reuse_or_fallback_plan_replans(
         store.append_message(with_message_origin(text(MessageRole.USER, "durable while planning"), MessageOrigin.USER))
         branch_changed.set()
 
+    sentinel = "request-local host rule"
     changer = threading.Thread(target=change_branch)
     changer.start()
-    with patch.object(assembler, planner_name, side_effect=paused_plan):
-        context = await assembler.assemble_context(force=True)
-    changer.join(timeout=2)
-
+    try:
+        with patch.object(assembler, planner_name, side_effect=paused_plan):
+            context = await assembler.assemble_context(force=True, system_append=sentinel)
+        assert calls >= 2
+        assert "durable while planning" in rendered_text(context.messages)
+        system_messages = [m for m in context.messages if m.role is MessageRole.SYSTEM]
+        assert rendered_text(system_messages).count(sentinel) == 1
+    finally:
+        planning_started.set()
+        branch_changed.set()
+        changer.join(timeout=2)
+        store.close()
     assert not changer.is_alive()
-    assert calls >= 2
-    assert "durable while planning" in rendered_text(context.messages)
 
 
 @pytest.mark.asyncio
@@ -2271,7 +2466,11 @@ async def test_stale_reuse_and_fallback_outcomes_always_revalidated(
         nonlocal calls
         planner_threads.append(threading.get_ident())
         plan = real_plan(**kwargs)
-        assert plan.outcome == outcome
+        if plan.outcome == "fresh-notifications" and calls >= len(writes):
+            return plan
+        assert plan.outcome == outcome or (
+            outcome == "none-fallback" and plan.outcome == "fresh-notifications"
+        )
         if calls < len(writes):
             store.append_message(with_message_origin(text(MessageRole.USER, writes[calls]), MessageOrigin.USER))
         calls += 1
@@ -2694,117 +2893,6 @@ async def test_old_turn_content_still_evicted(tmp_path: Path) -> None:
     assert "OLD_PROMPT_NEEDLE" not in str(calls["old-agent"].arguments)
 
 
-def test_notification_receipt_preserves_finish_head_sha_and_verdict() -> None:
-    import zeta.context_eviction as eviction_module
-
-    head_sha = "abcdef0123456789"
-    message = Message(
-        MessageRole.SYSTEM,
-        [TextContent("durable notifications:\n" + "large finish report " * 2_000)],
-        metadata={
-            "zeta_event": "agent_notifications",
-            "notifications": [
-                {
-                    "notification_id": "finish-1",
-                    "kind": "agent_completion",
-                    "child_instance_id": "root:1",
-                    "status": "completed",
-                    "report_status": "done",
-                    "head_sha": head_sha,
-                    "verdict": "pass",
-                    "summary": "large finish report " * 2_000,
-                }
-            ],
-        },
-    )
-
-    receipt = eviction_module._notification_receipt(message, 42)
-    fields = receipt.metadata["eviction_receipt_fields"]["payload"]
-    preserved = fields["notifications"][0]
-    assert preserved["head_sha"] == head_sha
-    assert preserved["verdict"] == "pass"
-    assert preserved["report_status"] == "done"
-    assert preserved["summary_sha256"]
-    assert "summary" not in preserved
-    assert "sha256" in receipt.content[0].text
-    assert "recall_history seq_start=42, seq_end=42" in receipt.content[0].text
-
-
-@pytest.mark.asyncio
-async def test_evict_digests_old_completion_notifications_and_recall_restores(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path)
-    notification = Message(
-        MessageRole.SYSTEM,
-        [TextContent("durable notifications:\n" + "completion payload " * 2000)],
-        metadata={
-            "zeta_event": "agent_notifications",
-            "notifications": [
-                {
-                    "notification_id": "notification-1",
-                    "kind": "agent_completion",
-                    "child_instance_id": "child-1",
-                    "status": "completed",
-                    "description": "review worker",
-                    "text": "exact completion needle " * 1000,
-                },
-                {
-                    "notification_id": "notification-2",
-                    "kind": "task_exited",
-                    "task_id": "task-1",
-                    "exit_code": 7,
-                    "description": "test command",
-                    "output_tail": "exact task needle " * 1000,
-                },
-            ],
-        },
-    )
-    source = store.append_message(notification)
-    store.append_message(text(MessageRole.ASSISTANT, "Old notification consumed."))
-    for index in range(3):
-        store.append_message(
-            Message(
-                MessageRole.SYSTEM,
-                [TextContent(f"recent notification {index}")],
-                metadata={
-                    "zeta_event": "agent_notifications",
-                    "notifications": [{"kind": "status", "status": str(index)}],
-                },
-            )
-        )
-    store.append_message(with_message_origin(text(MessageRole.USER, "latest request"), MessageOrigin.USER))
-
-    context = await ContextAssembler(
-        store, token_budget=800, retained_tail=1
-    ).assemble_context()
-
-    receipt = rendered_text(context.messages)
-    assert "notification receipt" in receipt
-    assert "agent_completion" in receipt
-    assert "child-1" in receipt
-    assert "completed" in receipt
-    assert "review worker" in receipt
-    assert "task_exited" in receipt
-    assert "task-1" in receipt
-    assert '"exit_code":7' in receipt
-    assert f"seq_start={source.seq}, seq_end={source.seq}" in receipt
-    assert "exact completion needle" not in receipt
-    assert "notifications" not in next(
-        message.metadata
-        for message in context.messages
-        if "notification receipt" in rendered_text([message])
-    )
-
-    by_range = recalled_range(store, source.seq, source.seq)
-    by_search = recall_history(store, query="exact completion needle")
-    expected = json.dumps(
-        notification.to_dict(), sort_keys=True, separators=(",", ":")
-    )
-    assert by_range == f"seq {source.seq}: {expected}"
-    assert f"seq {source.seq}:" in by_search
-
-
 def test_evict_digests_old_agent_prompts_valid_tool_calls_all_providers(
     tmp_path: Path,
 ) -> None:
@@ -3007,15 +3095,7 @@ def test_receipt_json_escapes_hostile_field_values() -> None:
     assert result_payload["status"] == hostile
     assert result_payload["description"] == hostile
     assert result_payload["handle"] == hostile
-    notification_text = rendered_text([evicted.messages[2]])
-    notification_payload = receipt_payload(notification_text, "notification receipt")
-    summaries = notification_payload["notifications"]
-    assert isinstance(summaries, list)
-    assert summaries[0] == {
-        "description": hostile,
-        "kind": hostile,
-        "status": hostile,
-    }
+    assert evicted.messages[2] == notifications[0]
 
 
 def test_evict_replaces_edit_write_arguments_with_call_receipts(tmp_path: Path) -> None:
@@ -3057,13 +3137,12 @@ def test_evict_replaces_edit_write_arguments_with_call_receipts(tmp_path: Path) 
     evicted = evict_messages(records, fixed_tokens=0, target_tokens=1)
 
     calls = {call.id: call for call in _tool_calls_for_test(evicted.messages)}
-    for call_id in ("write-1", "edit-1"):
+    for call_id in ("write-1", "edit-1", "write-failed"):
         assert calls[call_id].arguments["eviction_receipt"]["source_seq"] in {
             1,
             3,
             5,
         }
-    assert calls["write-failed"].arguments["content"] == "failed payload stays"
     results = {
         result.tool_call_id: result.content
         for message in evicted.messages
@@ -3136,7 +3215,8 @@ async def _pinned_request_eviction(
     old_call, old_result = tool_pair("read", "read-old", "old output\n" * 3000)
     store.append_message(old_call)
     store.append_message(old_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
     store.append_message(
         with_message_origin(
             text(MessageRole.USER, "latest request verbatim"), MessageOrigin.USER
@@ -3145,7 +3225,8 @@ async def _pinned_request_eviction(
     new_call, new_result = tool_pair("read", "read-new", "new output\n" * 100)
     store.append_message(new_call)
     store.append_message(new_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
 
     context = await assembler.assemble_context()
 
@@ -3225,24 +3306,9 @@ async def test_latest_user_message_never_evicted(tmp_path: Path) -> None:
 async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> None:
     sessions = tmp_path / "new-rules"
     store = ConversationStore(sessions, session_id="evict")
-    store.append_message(
-        Message(
-            MessageRole.SYSTEM,
-            [TextContent("durable notifications " + "notification body " * 2000)],
-            metadata={
-                "zeta_event": "agent_notifications",
-                "notifications": [
-                    {
-                        "kind": "agent_completion",
-                        "child_instance_id": "child-1",
-                        "status": "completed",
-                        "description": "implementation worker",
-                        "text": "notification result " * 2000,
-                    }
-                ],
-            },
-        )
-    )
+    from tests.test_notification_lanes import deliver
+
+    await deliver(store, "agent_completion", "child-1", text="notification result " * 400)
     for index in range(3):
         store.append_message(
             Message(
@@ -3292,11 +3358,10 @@ async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> N
 
     first = await assembler.assemble_context()
     repeated = await assembler.assemble_context()
-    reopened = await ContextAssembler(
-        ConversationStore(sessions, session_id="evict"),
-        token_budget=5_000,
-        retained_tail=1,
-    ).assemble_context()
+    with ConversationStore(sessions, session_id="evict") as reopened_store:
+        reopened = await ContextAssembler(
+            reopened_store, token_budget=5_000, retained_tail=1,
+        ).assemble_context()
 
     assert [message.to_dict() for message in first.messages] == [
         message.to_dict() for message in repeated.messages
@@ -3305,7 +3370,7 @@ async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> N
         message.to_dict() for message in reopened.messages
     ]
     output = rendered_text(first.messages)
-    assert "notification receipt" in output
+    assert "[notification lane child-1]" in output
     assert "orchestration result receipt" in output
     calls = _tool_calls_for_test(first.messages)
     call_receipts = [
@@ -3403,8 +3468,8 @@ class RecordingSummaryPolicy(CompactionPolicy):
 @pytest.mark.asyncio
 async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
-    store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
+    first = store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
+    last = store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
     store.append_message(text(MessageRole.SYSTEM, "later background update"))
     policy = RecordingSummaryPolicy()
     assembler = ContextAssembler(
@@ -3413,6 +3478,19 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
         retained_tail=1,
         compaction_policy=policy,
     )
+
+    operations = {}
+
+    def begin(spec):
+        operation = Mock(spec=OperationHandle)
+        operation.offset_ns.return_value = 1
+        operation.operation_id = spec.kind.value
+        operations[spec.kind] = operation
+        return operation
+
+    recorder = Mock(spec=ObservationRecorder)
+    recorder.begin_operation.side_effect = begin
+    assembler.capture_recorder = recorder
 
     async def no_eviction(**kwargs):  # type: ignore[no-untyped-def]
         return None
@@ -3429,6 +3507,25 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
     assert rendered.count("answered request") == 1
     assert "completed answer" in rendered
     assert "later background update" in rendered
+    await assembler.assemble_context()
+    # test-contract: seam a covered source row yields an exclusion count at assembly
+    assert any(call.args[0].trigger is Decision.EXCLUDED_SUPERSEDED
+               and call.args[0].after == 2
+               for call in operations[Kind.CONTEXT].decision.call_args_list)
+    marker = next(entry for entry in branch_entries(store) if entry.type == 'compaction')
+    compaction = operations[Kind.COMPACTION]
+    # test-contract: seam the recorder receives exact typed source and target refs
+    assert [call.args[0] for call in compaction.link.call_args_list] == [
+        LinkFact('source', f'seq-{first.seq}-{last.seq}'),
+        LinkFact('target', marker.id),
+    ]
+    cache_break = compaction.decision.call_args.args[0]
+    assert cache_break == DecisionFact(Decision.CACHE_BREAK, cache_break.before, context.token_count)
+    phase = compaction.phase.call_args.args[0]
+    # test-contract: seam the compaction lifecycle times the actual execution
+    assert phase.name == 'execute'
+    # test-contract: seam the lifecycle terminal is a compaction outcome, not an effect
+    compaction.finish.assert_called_once_with(OperationOutcome(Kind.COMPACTION, Result.SUCCESS, context.token_count))
 
 
 @pytest.mark.asyncio
@@ -3461,6 +3558,43 @@ async def test_forced_retry_reuses_existing_eviction_inside_hysteresis(
     assert [message.to_dict() for message in retried.messages] == [
         message.to_dict() for message in first.messages
     ]
+
+
+@pytest.mark.asyncio
+async def test_reserved_assembly_below_trigger_evicts_without_summary(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    store.append_message(with_message_origin(text(MessageRole.USER, "request"), MessageOrigin.USER))
+    for index in range(4):
+        call, result = tool_pair("read", f"read-{index}", f"output {index}\n" * 150)
+        store.append_message(call)
+        store.append_message(result)
+        store.append_message(text(MessageRole.ASSISTANT, f"Read result {index} consumed."))
+    store.append_message(with_message_origin(text(MessageRole.USER, "next request"), MessageOrigin.USER))
+    policy = EmptyEvictionPolicy()
+    assembler = ContextAssembler(
+        store,
+        token_budget=2_000,
+        retained_tail=1,
+        compaction_policy=policy,
+    )
+    try:
+        first = await assembler.assemble_context()
+        markers = store.compaction_marker_count()
+        # the reserve (tool schemas) leaves less room than the evicted view needs
+        reserve = assembler.estimator_token_budget - first.token_count + 400
+
+        reserved = await assembler.assemble_context(reserved_estimator_tokens=reserve)
+    finally:
+        store.close()
+
+    # below the trigger, but over what admission leaves after the reserve
+    assert reserved.token_count <= assembler.estimator_token_budget - reserve
+    # the old view no longer fits: a new eviction, not a summary
+    assert policy.calls == 0
+    assert store.compaction_marker_count() == markers + 1
+    assert "next request" in rendered_text(reserved.messages)
 
 
 @pytest.mark.asyncio
@@ -3553,6 +3687,29 @@ async def test_eviction_can_replace_a_prior_summary(tmp_path: Path) -> None:
     markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
     assert markers[-1].data["kind"] == "evict"
     assert markers[-1].data["replaces"] == [markers[0].id]
+
+
+@pytest.mark.asyncio
+async def test_evicted_summary_is_recallable_at_its_marker_seq(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        source = store.append_message(with_message_origin(text(MessageRole.USER, "old request"), MessageOrigin.USER))
+        summary = store.append_compaction_marker("large summary " * 2000, source.seq, source.seq)
+        call, result = tool_pair("read", "read-1", "large output\n" * 1500)
+        store.append_message(call)
+        store.append_message(result)
+
+        context = await ContextAssembler(
+            store, token_budget=1000, retained_tail=1, compaction_policy=EmptyEvictionPolicy(),
+        ).assemble_context()
+
+        assert f"seq {summary.seq}]" in json.dumps([message.to_dict() for message in context.messages])
+        recalled = recall_history(store, seq_start=summary.seq, seq_end=summary.seq, max_chars=100_000)
+        assert "large summary large summary" in recalled, recalled
+        assert f"[compaction marker: entries {source.seq}" in recalled
+        assert f"seq {summary.seq}:" in recall_history(store, query="large summary")
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -3671,7 +3828,7 @@ async def test_eviction_validates_replay_view_before_persisting(tmp_path: Path) 
     store = ConversationStore(sessions, session_id="metadata-budget")
     for index in range(12):
         store.append_message(with_message_origin(text(MessageRole.USER, f"u{index}"), MessageOrigin.USER))
-    call, result = tool_pair("read", "read-1", "x" * 700)
+    call, result = tool_pair("read", "read-1", "x" * 1400)
     store.append_message(call)
     store.append_message(result)
     store.append_message(text(MessageRole.ASSISTANT, "Read result consumed."))
@@ -3941,7 +4098,9 @@ async def test_view_with_nested_compaction_rows_is_valid(tmp_path: Path) -> None
         else 100,
     )
 
-    visible = assembler._visible_items(branch_entries(store))
+    visible = assembler._visible_items(
+        branch_entries(store), active_source_seqs=store.context_source_seqs()
+    )
     context = await assembler.assemble_context(
         force=True, bypass_eviction_hysteresis=True
     )
@@ -4043,3 +4202,77 @@ def test_persisted_reasoning_receipts_do_not_raise_the_eviction_floor() -> None:
         assert result.reached_target is True
         assert result.tokens_after <= 1
         records = list(zip(result.source_seqs, result.messages, strict=True))
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_context_eviction_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            await assembler.assemble_context()
+            for message in tool_pair('read', 'old-read', 'old output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.USER, 'latest request'))
+            for message in tool_pair('read', 'read-latest', 'output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, 'done'))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+            marker, = [entry for entry in branch_entries(store) if entry.type == 'compaction']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            assembly = [row for row in rows if row['operation_kind'] == 'context']
+            assert {'compaction_skipped', 'compaction_required', 'included'} <= {
+                entry['subtype'] for row in assembly for entry in row['records']
+            }
+            compact, = [row for row in rows if row['operation_kind'] == 'compaction']
+            assert compact['terminal_kind'] == 'success'
+            facts = compact['records']
+            assert {'eviction_marker', 'cache_break'} <= {fact['subtype'] for fact in facts}
+            links = {fact['scalar']['kind']: fact['scalar']['identity'] for fact in facts if fact['record_kind'] == 'link'}
+            start, end = (marker.data[key] for key in ('source_seq_start', 'source_seq_end'))
+            assert links == {'source': f'seq-{start}-{end}', 'target': marker.id}
+        finally:
+            store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tool_fit_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            for message in tool_pair('bash', 'oversize-result', 'x' * 4000):
+                store.append_message(message)
+            assembler = ContextAssembler(store, token_budget=240, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            context = await assembler.assemble_context(emergency=True)
+            assert context.token_count <= 240
+            assert len(context.messages[-1].tool_result.content) < 4000
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            decisions = {r['subtype']: r['scalar'] for row in rows for r in row['records']
+                         if r['record_kind'] == 'decision'}
+            required = decisions['compaction_required']
+            fit = decisions['tool_result_truncated']
+            assert fit['before'] == required['before'] > required['after'] == 240
+            assert fit['after'] == context.token_count
+        finally:
+            store.close()

@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -394,3 +396,108 @@ async def test_read_cross_root_absolute_path_regression_pin(
     assert result["isError"] is False
     assert result["content"][0]["text"] == "outside content"
     await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_restricted_read_rejects_leaf_symlink_out_of_cwd(
+    tmp_path: Path,
+) -> None:
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    (sandbox / "leak").symlink_to(outside)
+    (sandbox / "AGENTS.md").write_text("inside", encoding="utf-8")
+    (sandbox / "CLAUDE.md").symlink_to("AGENTS.md")
+    registry = ToolRegistry(
+        sandbox, skill_catalog=SkillCatalog.empty(), tool_allow=("read", "write")
+    )
+    try:
+        leak = await registry.execute(ToolCall("leak", "read", {"path": "leak"}))
+        inside = await registry.execute(
+            ToolCall("inside", "read", {"path": "CLAUDE.md"})
+        )
+    finally:
+        await registry.close()
+
+    assert leak["isError"] is True
+    assert "escaped session cwd" in leak["content"][0]["text"]
+    assert inside["isError"] is False
+    assert inside["content"][0]["text"] == "inside"
+
+
+@pytest.mark.asyncio
+async def test_restricted_read_allows_differently_cased_cwd(
+    tmp_path: Path,
+) -> None:
+    sandbox = tmp_path / "Proj"
+    sandbox.mkdir()
+    (sandbox / "f.txt").write_text("inside", encoding="utf-8")
+    spelled = tmp_path / "PROJ"
+    if not spelled.exists():
+        pytest.skip("temp filesystem is case-sensitive")
+    registry = ToolRegistry(
+        spelled, skill_catalog=SkillCatalog.empty(), tool_allow=("read", "write")
+    )
+    try:
+        result = await registry.execute(ToolCall("f", "read", {"path": "f.txt"}))
+    finally:
+        await registry.close()
+
+    assert result["isError"] is False, result["content"][0]["text"]
+    assert result["content"][0]["text"] == "inside"
+
+
+_FIFO_PROBE = """
+import asyncio, os, sys
+from pathlib import Path
+from zeta.protocol.types import ToolCall
+from zeta.skills import SkillCatalog
+from zeta.tools import ToolRegistry
+
+async def main():
+    sandbox = Path(sys.argv[1])
+    registry = ToolRegistry(sandbox, skill_catalog=SkillCatalog.empty())
+    try:
+        calls = [
+            ("read", {"path": "pipe"}),
+            ("write", {"path": "pipe", "content": "x"}),
+            ("read", {"path": sys.argv[2]}),
+        ]
+        for name, args in calls:
+            result = await registry.execute(ToolCall(name, name, args))
+            print(name, result["isError"], result["content"][0]["text"])
+    finally:
+        await registry.close()
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_fifo_read_and_write_fail_fast(tmp_path: Path) -> None:
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    os.mkfifo(sandbox / "pipe")
+    outside = tmp_path / "outside-pipe"
+    os.mkfifo(outside)
+
+    # A subprocess with a timeout: a regression blocks open(2) forever.
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-u", "-c", _FIFO_PROBE, str(sandbox), str(outside)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        done = (exc.stdout or "").splitlines()
+        hung = ["read in cwd", "write in cwd", "read outside"][len(done)]
+        pytest.fail(f"FIFO tool call blocked: {hung}; finished: {done!r}")
+
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.splitlines()
+    assert len(lines) == 3, completed.stdout
+    for line in lines:
+        assert " True not a file: " in line, line

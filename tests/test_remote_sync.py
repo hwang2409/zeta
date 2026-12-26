@@ -27,6 +27,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.storage_homes import initialize_storage_home
+from tests.support.telemetry_deletion import STATES, deletion_environment
 from zeta import remote_sync as remote_sync_module
 from zeta import storage_format
 from zeta.cli.main import main as cli_main
@@ -72,10 +73,12 @@ from zeta.remote_sync.project_publish import (
     publish_local_project as publish_destination_project,
 )
 from zeta.remote_sync.ssh import SshTransport
+from zeta.session_incarnation import SIDECAR, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import (
     GATED_HOME_PATHS,
     StorageFormatError,
+    advance,
     open_writer,
     writer_epoch,
 )
@@ -126,6 +129,7 @@ def _install_ssh_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _session(home: Path, repo: Path):
+    home.mkdir(mode=0o700, exist_ok=True)
     projects = ProjectRegistry(home / "projects")
     project = projects.create_project("test", "test", str(repo))
     projects.update_memory(project.project_id, {"brief.md": "shared\n"})
@@ -212,7 +216,7 @@ async def test_session_push_agent_tool_marks_registry_busy_as_retryable(
         session_store=opened.store,
     )
     register_session_push(registry)
-    monkeypatch.setattr(session_push_tool, "resolve_transport", lambda *_: object())
+    monkeypatch.setattr(session_push_tool, "resolve_transport", lambda *_, **__: object())
 
     def busy(*args: object, **kwargs: object) -> None:
         raise RemoteSyncError("project registry busy on peer; retry")
@@ -659,6 +663,56 @@ def test_pull_rejects_manifest_metadata_that_can_inject_resume_instructions(
         pull_session(destination, transport, session_id=session_id)
 
 
+def test_remote_sync_emits_no_publication_fact_when_telemetry_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.telemetry.facts import Kind
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    published: list[Path] = []
+
+    class _Operation:
+        def link(self, _fact: object) -> None: ...
+        def decision(self, _fact: object) -> None: ...
+        def finish(self, _outcome: object) -> None: ...
+
+    def begin_home_operation(home: Path, spec: object) -> _Operation:
+        if getattr(spec, "kind", None) is Kind.PUBLICATION:
+            published.append(home)
+        return _Operation()
+
+    monkeypatch.setattr(ObservationRecorder, "begin_home_operation", staticmethod(begin_home_operation))
+    local = tmp_path / "local"
+    remote = initialize_storage_home(tmp_path / "remote home")
+    repo = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "ssh"
+    shim.write_text(
+        '#!/bin/sh\n[ "$1" = -- ] && shift\nshift\nexec /bin/sh -c "$1"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    local.mkdir(mode=0o700)
+    (local / "settings.toml").write_text(
+        f'[remotes]\ncloud = "ssh://fake{remote}"\n', encoding="utf-8"
+    )
+    _git_repo(repo)
+    _, opened = _session(local, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+
+    push_session(local, LocalTransport(tmp_path / "peer"), session_id=session_id)
+    push_session(local, resolve_transport(local, "cloud"), session_id=session_id)
+    assert published == [], "a process without telemetry recorded publication facts"
+
+    # The same pushes record when the caller captures telemetry.
+    push_session(local, LocalTransport(tmp_path / "peer", capture_home=local), session_id=session_id)
+    push_session(local, resolve_transport(local, "cloud", capture_home=local), session_id=session_id)
+    assert published == [(tmp_path / "peer").resolve(), local]
+
+
 def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -674,7 +728,7 @@ def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(
     )
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    local.mkdir()
+    local.mkdir(mode=0o700)
     (local / "settings.toml").write_text(
         f'[remotes]\ncloud = "ssh://fake{remote}"\n', encoding="utf-8"
     )
@@ -706,6 +760,108 @@ def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(
     assert not (pulled_home / "sessions" / session_id / "runtime.lease").exists()
     imported = SessionManager(pulled_home).open(session_id)
     imported.store.close()
+
+
+@contextmanager
+def _ssh_deadline(monkeypatch: pytest.MonkeyPatch, seconds: float = 20):
+    # a hung fetch is killed with its whole process group, so the test fails
+    # instead of blocking the suite
+    popen = ssh_module.subprocess.Popen
+    timers: list[threading.Timer] = []
+
+    def kill(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            os.killpg(process.pid, 9)
+
+    def bounded(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        process = popen(*args, start_new_session=True, **kwargs)
+        timer = threading.Timer(seconds, kill, (process,))
+        timer.daemon = True
+        timer.start()
+        timers.append(timer)
+        return process
+
+    monkeypatch.setattr(ssh_module.subprocess, "Popen", bounded)
+    try:
+        yield
+    finally:
+        for timer in timers:
+            timer.cancel()
+
+
+def test_ssh_pull_of_a_locked_session_does_not_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    remote = tmp_path / "remote"
+    repo = tmp_path / "repo"
+    _install_ssh_shim(tmp_path, monkeypatch)
+    _git_repo(repo)
+    _, opened = _session(source, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+    transport = SshTransport("fake", str(remote), name="cloud")
+    push_session(source, transport, session_id=session_id)
+    # every session that ran on the remote has its append lock
+    (remote / "sessions" / session_id / ".lock").touch()
+
+    pulled = tmp_path / "pulled"
+    with _ssh_deadline(monkeypatch):
+        pull_session(pulled, transport, session_id=session_id)
+
+    SessionManager(pulled).open(session_id).store.close()
+
+
+def test_ssh_fetch_survives_stderr_larger_than_a_pipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_ssh_shim(tmp_path, monkeypatch)
+    script = "import sys; sys.stderr.write('x' * 1_000_000); sys.exit(46)"
+    # test-contract: seam no shipped script fails with this much stderr
+    monkeypatch.setattr(ssh_module, "_SESSION_FETCH_SCRIPT", script)
+    transport = SshTransport("fake", str(tmp_path / "remote"), name="cloud")
+
+    with _ssh_deadline(monkeypatch), pytest.raises(RemoteSyncError) as raised:
+        pull_session(tmp_path / "pulled", transport, session_id="s_missing")
+
+    assert "(exit 46)" in str(raised.value)
+
+
+def test_pull_session_stages_on_the_destination_filesystem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    remote = tmp_path / "remote"
+    destination = tmp_path / "destination"
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    _, opened = _session(source, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+    transport = LocalTransport(remote)
+    push_session(source, transport, session_id=session_id)
+    # the system temp dir is another filesystem: renames out of it fail
+    other_filesystem = tmp_path / "tmpfs"
+    other_filesystem.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(other_filesystem))
+    rename = os.rename
+
+    def cross_device_rename(src: object, dst: object, **kwargs: object) -> None:
+        if Path(src).is_relative_to(other_filesystem) and not Path(
+            dst
+        ).is_relative_to(other_filesystem):
+            raise OSError(18, "Invalid cross-device link")
+        rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", cross_device_rename)
+
+    pull_session(destination, transport, session_id=session_id)
+
+    SessionManager(destination).open(session_id).store.close()
+    assert not list((destination / "sessions").glob(f".{session_id}.pull-staging-*"))
 
 
 def test_ssh_pull_rejects_member_bomb_and_cleans_local_staging(
@@ -840,7 +996,7 @@ def _ssh_session(home: Path, *, parent: str | None = None) -> str:
 
 
 def _set_remote_epoch(remote: Path, epoch: int) -> None:
-    remote.mkdir(parents=True, exist_ok=True)
+    remote.mkdir(mode=0o700, exist_ok=True)
     (remote / "storage-format.json").write_text(
         f'{{"writer_epoch":{epoch}}}\n', encoding="utf-8"
     )
@@ -874,20 +1030,22 @@ def test_ssh_install_refuses_reserved_reference_and_leaves_destination(
     assert not (remote / "sessions" / session_id).exists()
 
 
+@pytest.mark.parametrize("epoch", (8, 19))
 @pytest.mark.parametrize("kind", ("ssh", "local-publish", "local-pull"))
 def test_install_replace_preserves_retention_pin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, epoch: int
 ) -> None:
     # Replacing a session keeps its retention pin sidecar on every installer.
     # A snapshot may carry its own pin, so replacement must preserve the
-    # destination pin whether or not the source has one.
+    # destination pin whether or not the source has one. Only a home at the
+    # incarnation epoch gives each install a fresh incarnation.
     local = tmp_path / "local"
-    _set_remote_epoch(local, 8)
+    _set_remote_epoch(local, epoch)
     session_id = _ssh_session(local)
     if kind == "ssh":
         _install_ssh_shim(tmp_path, monkeypatch)
         remote = tmp_path / "remote"
-        _set_remote_epoch(remote, 8)
+        _set_remote_epoch(remote, epoch)
         transport = SshTransport("fake", str(remote), name="cloud")
         push_session(local, transport, session_id=session_id)
         destination = remote / "sessions" / session_id
@@ -896,7 +1054,7 @@ def test_install_replace_preserves_retention_pin(
             push_session(local, transport, session_id=session_id, force=True)
     elif kind == "local-publish":
         remote = tmp_path / "remote"
-        _set_remote_epoch(remote, 8)
+        _set_remote_epoch(remote, epoch)
         push_session(local, LocalTransport(remote), session_id=session_id)
         destination = remote / "sessions" / session_id
 
@@ -907,8 +1065,8 @@ def test_install_replace_preserves_retention_pin(
     else:  # local-pull
         source_remote = tmp_path / "source-remote"
         puller = tmp_path / "puller"
-        _set_remote_epoch(source_remote, 8)
-        _set_remote_epoch(puller, 8)
+        _set_remote_epoch(source_remote, epoch)
+        _set_remote_epoch(puller, epoch)
         push_session(local, LocalTransport(source_remote), session_id=session_id)
         pull_session(puller, LocalTransport(source_remote), session_id=session_id)
         destination = puller / "sessions" / session_id
@@ -921,12 +1079,25 @@ def test_install_replace_preserves_retention_pin(
                 force=True,
             )
 
+    source_owner = current_owner(local, session_id)
+    before = current_owner(destination.parent.parent, session_id)
+    if epoch < 19:
+        assert source_owner is None and before is None
+        assert not any(destination.rglob(SIDECAR))
+    else:
+        assert source_owner is not None and before is not None and before != source_owner
+        assert all(path == destination / SIDECAR for path in destination.rglob(SIDECAR))
     pin = destination / ".retention-pin.json"
     pin.write_text('{"pinned":true,"schema_version":1}\n', encoding="utf-8")
     pin.chmod(0o600)
 
     reinstall()
 
+    after = current_owner(destination.parent.parent, session_id)
+    if epoch < 19:
+        assert after is None
+    else:
+        assert after is not None and after not in {source_owner, before}
     assert pin.read_text() == '{"pinned":true,"schema_version":1}\n'
 
 
@@ -990,9 +1161,10 @@ def _record_copyfile(source, target):
 shutil.copyfile = _record_copyfile
 _real_open = os.open
 _dir_fds = set()
+_sessions_path = pathlib.Path(sys.argv[1]).expanduser().resolve() / "sessions"
 def _record_open(path, flags, *args, **kwargs):
     fd = _real_open(path, flags, *args, **kwargs)
-    if isinstance(path, (str, bytes, pathlib.Path)) and pathlib.Path(path) == parent:
+    if isinstance(path, (str, bytes, pathlib.Path)) and pathlib.Path(path) == _sessions_path:
         _dir_fds.add(fd)
     return fd
 os.open = _record_open
@@ -1055,8 +1227,8 @@ pathlib.Path.rename = _record_rename'''
             elif target_path == destination:
                 events.append("install-rename")
 
-        def record_replace(source: str | Path, target: str | Path) -> None:
-            original_replace(source, target)
+        def record_replace(source: str | Path, target: str | Path, **kwargs) -> None:
+            original_replace(source, target, **kwargs)
 
         monkeypatch.setattr(remote_sync_module.shutil, "copyfile", record_copyfile)
         monkeypatch.setattr(remote_sync_module.os, "fsync", record_fsync)
@@ -1194,15 +1366,18 @@ def test_ssh_install_waits_for_the_exclusive_reference_authority(
     session_id = _ssh_session(local)
     transport = SshTransport("fake", str(remote), name="cloud")
 
+    # test-contract: seam isolate the install; the source read has its own one-shot busy behavior.
+    monkeypatch.setattr(SshTransport, "_existing_session_state", lambda *_: "missing")
+
     ready_pipe = tmp_path / "reference-gate-ready"
     os.mkfifo(ready_pipe)
     ready_fd = os.open(ready_pipe, os.O_RDWR | os.O_NONBLOCK)
-    anchor = "                fcntl.flock(fd, fcntl.LOCK_SH)"
+    anchor = "                    fcntl.flock(fd, fcntl.LOCK_SH | (fcntl.LOCK_NB if nonblocking else 0))"
     assert anchor in ssh_module._SESSION_INSTALL_SCRIPT
     instrumented_script = ssh_module._SESSION_INSTALL_SCRIPT.replace(
         anchor,
-        f'''                with open({str(ready_pipe)!r}, "w", encoding="ascii") as stream:
-                    stream.write("about-to-wait\\n")
+        f'''                    with open({str(ready_pipe)!r}, "w", encoding="ascii") as stream:
+                        stream.write("about-to-wait\\n")
 {anchor}''',
         1,
     )
@@ -1890,6 +2065,40 @@ def test_memory_conflict_retry_stays_unresolved_and_preserves_destination(
     }
 
 
+def test_memory_pull_conflict_keeps_remote_readable_mirror(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    remote = tmp_path / "remote"
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    project, opened = _session(local, repo)
+    opened.store.close()
+    transport = LocalTransport(remote)
+    push_session(local, transport, session_id=opened.metadata.session_id)
+    push_project_memory(local, transport, project_id=project.project_id)
+    ProjectRegistry(local / "projects").update_memory(
+        project.project_id, {"brief.md": "local edit\n"}
+    )
+    ProjectRegistry(remote / "projects").update_memory(
+        project.project_id, {"brief.md": "remote edit\n"}
+    )
+
+    mirrors = remote / "projects" / project.project_id / "memory"
+
+    assert pull_project_memory(
+        local, transport, project_id=project.project_id
+    ).conflicts == ("brief.md",)
+    assert (mirrors / "brief.md").read_text().endswith("\nremote edit\n")
+
+    # a local edit not yet pushed must not reach the remote mirror either
+    ProjectRegistry(local / "projects").update_memory(
+        project.project_id, {"state.md": "local only\n"}
+    )
+    resolve_project_memory(
+        local, transport, project_id=project.project_id, accept="remote"
+    )
+    assert "local only" not in (mirrors / "state.md").read_text()
+
+
 def test_memory_conflict_requires_explicit_resolution(tmp_path: Path) -> None:
     local = tmp_path / "local"
     remote = tmp_path / "remote"
@@ -2052,7 +2261,7 @@ def test_p06_3_generated_project_programs_refuse_manifestless_state_like_local(
     tmp_path: Path, pattern: str
 ) -> None:
     def seed(home: Path) -> None:
-        home.mkdir()
+        home.mkdir(mode=0o700)
         if pattern.endswith("/*"):
             (home / pattern[:-2]).mkdir()
             (home / pattern[:-2] / "existing").write_text("state\n")
@@ -2134,7 +2343,7 @@ def test_concurrent_remote_first_opens_all_wait_for_one_bootstrap(
 
 def test_remote_first_open_waits_for_a_held_bootstrap(tmp_path: Path) -> None:
     home = tmp_path / "remote-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     holder = os.open(home / ".storage-format.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX)
@@ -2214,7 +2423,9 @@ def test_remote_first_open_ships_the_local_bootstrap_owner() -> None:
         assert rest.count(repr(storage_format._LOCK)) == 1, f"{name} opens the lock twice"
         for line in rest.splitlines():
             if "_MANIFEST" in line or storage_format._MANIFEST in line:
-                assert line.startswith("_MANIFEST = ") or "read_text()" in line, (
+                assert line.startswith("_MANIFEST = ") or line.strip() == (
+                    "with os.fdopen(os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=home_fd)) as stream:"
+                ), (
                     f"{name} touches the manifest outside the owner: {line.strip()}"
                 )
     rest = ssh_module._REMOTE_WRITER_EPOCH
@@ -3132,7 +3343,7 @@ def test_ssh_machine_id_script_concurrent_agree(
 ) -> None:
     _install_ssh_shim(tmp_path, monkeypatch)
     remote = tmp_path / "remote"
-    remote.mkdir()
+    remote.mkdir(mode=0o700)
     (remote / ".machine-id").write_text("corrupt\n", encoding="ascii")
     identity_script = ssh_module._IDENTITY_SCRIPT
     invalid_check = next(
@@ -3163,7 +3374,7 @@ def test_machine_id_temp_file_cleaned_after_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     created: list[Path] = []
     original_mkstemp = memory_module.tempfile.mkstemp
 
@@ -3193,7 +3404,7 @@ def test_machine_id_existing_file_permissions_repaired(
 ) -> None:
     _install_ssh_shim(tmp_path, monkeypatch)
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     path = home / ".machine-id"
     path.write_text("0123456789abcdef0123456789abcdef\n", encoding="ascii")
     path.chmod(0o644)
@@ -3201,7 +3412,7 @@ def test_machine_id_existing_file_permissions_repaired(
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     remote = tmp_path / "remote"
-    remote.mkdir()
+    remote.mkdir(mode=0o700)
     remote_id = remote / ".machine-id"
     remote_id.write_text(path.read_text(encoding="ascii"), encoding="ascii")
     remote_id.chmod(0o644)
@@ -3326,8 +3537,8 @@ def test_remote_sync_import_creates_versioned_entry(tmp_path: Path) -> None:
 def test_sync_refuses_equal_local_and_remote_machine_id(tmp_path: Path) -> None:
     local = tmp_path / "local"
     remote = tmp_path / "remote"
-    local.mkdir()
-    remote.mkdir()
+    local.mkdir(mode=0o700)
+    remote.mkdir(mode=0o700)
     machine_id = "0123456789abcdef0123456789abcdef\n"
     (local / ".machine-id").write_text(machine_id, encoding="ascii")
     (remote / ".machine-id").write_text(machine_id, encoding="ascii")
@@ -3341,7 +3552,7 @@ def test_sync_refuses_equal_local_and_remote_machine_id(tmp_path: Path) -> None:
 
 def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     path = home / ".machine-id"
     path.write_text("not-an-id\n", encoding="ascii")
     count = 16
@@ -3357,3 +3568,512 @@ def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> N
     assert values[0] == path.read_text(encoding="ascii").strip()
     assert len(values[0]) == 32
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["local-push", "local-pull", "ssh-push", "ssh-pull"])
+@pytest.mark.parametrize(
+    ("operation", "telemetry_state"),
+    [pytest.param("delete-stopped", state, id=f"delete-republish-{state}") for state in STATES]
+    + [pytest.param("same-history", None, id="same-history"),
+       pytest.param("force-during-purge", None, id="force-during-purge")],
+)
+async def test_republication_never_reveals_displaced_content(tmp_path, monkeypatch, route, operation, telemetry_state):
+    from tests.support.owned import await_or_fail, hang_guard
+    from zeta.telemetry.receiver import content, reader, store
+    from zeta.telemetry.receiver.paths import database_path
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    source, remote, target = (tmp_path / name for name in ("source", "remote", "target"))
+    for home in (source, remote, target):
+        _set_remote_epoch(home, writer_epoch())
+
+    async def off_loop(fn, *args, **kwargs):
+        return await await_or_fail(asyncio.to_thread(fn, *args, **kwargs), what="run session storage operation")
+
+    def create_source():
+        sid = _ssh_session(source)
+        opened = SessionManager(source).open(sid)
+        try:
+            opened.store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("identical history")]), MessageOrigin.USER,
+            ))
+        finally:
+            opened.store.close()
+        return sid
+
+    sid = await off_loop(create_source)
+    if route.startswith("ssh"):
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(remote), name="cloud")
+    else:
+        transport = LocalTransport(remote)
+    if route.endswith("pull"):
+        await off_loop(push_session, source, transport, session_id=sid)
+
+        def publish(*, force=False):
+            pull_session(target, transport, session_id=sid, force=force)
+    else:
+        target = remote
+
+        def publish(*, force=False):
+            push_session(source, transport, session_id=sid, force=force)
+
+    def remove_and_republish():
+        with deletion_environment(target, telemetry_state, monkeypatch):
+            SessionManager(target).delete(sid)
+            assert original.liveness(target) == "source_absent"
+            publish()
+
+    await off_loop(publish)
+    original = current_owner(target, sid)
+    assert original is not None
+    recorder = await off_loop(ObservationRecorder.capture, target, sid)
+    assert recorder is not None
+    path = database_path(target)
+    path.parent.mkdir()
+    writer = store.Writer(path)
+    await await_or_fail(asyncio.to_thread(writer.start), what="start test receiver")
+    entered, release = threading.Event(), threading.Event()
+    try:
+        observation = content.Observation(original, "call", "acp", 0, "old content")
+        await await_or_fail(writer.submit_content(observation), what="commit old incarnation content")
+
+        def read(owner):
+            return reader.observation_content(target, owner, "call", "acp", 0)
+
+        assert read(original) == ("available", "old content")
+        if operation == "force-during-purge":
+            # Start a real purge on a separate owner; park it between committed
+            # transactions so the forced install races the running pass.
+            deleted_sid = await off_loop(_ssh_session, target)
+            deleted = current_owner(target, deleted_sid)
+            assert deleted is not None
+            await await_or_fail(writer.submit_content(content.Observation(deleted, "call", "acp", 0, "stale")),
+                                what="commit the sweep's first victim")
+            await off_loop(lambda: SessionManager(target).delete(deleted_sid))
+            step = content.Sweep.step
+
+            def park(sweep, connection):
+                complete = step(sweep, connection)
+                if sweep.pending and not entered.is_set():
+                    entered.set()
+                    assert release.wait(hang_guard(10))
+                return complete
+
+            # test-contract: seam hold the real sweep between committed transactions
+            monkeypatch.setattr(content.Sweep, "step", park)
+            await await_or_fail(writer.submit([]), what="schedule a running sweep")
+            assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="reach a committed purge chunk")
+        else:
+            await await_or_fail(asyncio.to_thread(writer.close), what="stop receiver before publication")
+
+        if operation == "same-history":
+            def resume():
+                resumed = SessionManager(target).open(sid)
+                try:
+                    assert any("identical history" in str(entry) for entry in branch_entries(resumed.store))
+                finally:
+                    resumed.store.close()
+
+            await off_loop(resume)
+            assert read(original) == ("available", "old content")
+        # Resume and transfer may rewrite cwd and hints without changing the
+        # history. Force the reinstall when the destination still exists.
+        if operation == "delete-stopped":
+            await off_loop(remove_and_republish)
+        else:
+            await off_loop(publish, force=True)
+        current = current_owner(target, sid)
+        assert current is not None and current != original
+        assert read(original) == ("deleted", None)
+        assert read(current) == ("unavailable", None)
+        sent = []
+        assert await off_loop(recorder.submit_on_worker, sent.append) == "source_replaced"
+        assert sent == []
+    finally:
+        release.set()
+        await await_or_fail(asyncio.to_thread(writer.close), what="shut down test receiver")
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('transport_kind', ['local', 'ssh'])
+def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind):
+    from hashlib import sha256
+
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.session_incarnation import current_owner
+    from zeta.storage_format import advance
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.owner import HomeOwner
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        repo = tmp_path / 'repo'
+        _git_repo(repo)
+        if transport_kind == 'local':
+            source = initialize_storage_home(tmp_path / 'source')
+            destination = initialize_storage_home(env.home)
+            transport = LocalTransport(destination, capture_home=destination)
+        else:
+            source = initialize_storage_home(env.home)
+            destination = initialize_storage_home(tmp_path / 'destination')
+            _install_ssh_shim(tmp_path, monkeypatch)
+            (source / 'settings.toml').write_text(f'[remotes]\ncloud = "ssh://fixture{destination}"\n')
+            transport = resolve_transport(source, 'cloud', capture_home=source)
+        opened = SessionManager(source).create(provider="codex", model="fake", cwd=repo)
+        session_id = opened.metadata.session_id
+        opened.store.close()
+        observed = []
+        for force in (False, True):
+            result = push_session(source, transport, session_id=session_id, force=force)
+            assert result.session_id == session_id
+            observed.append(current_owner(destination, session_id))
+            _WRITER.submit(lambda: None).result(hang_guard())
+        first, last = observed
+        assert first is not None and last is not None and first != last
+        # The actual local/remote installer must leave the active owner untouched.
+        active = SessionManager(destination).open(session_id)
+        try:
+            with pytest.raises(RemoteSyncError, match='remote session is active'):
+                push_session(source, transport, session_id=session_id, force=True)
+        finally:
+            active.store.close()
+        _WRITER.submit(lambda: None).result(hang_guard())
+        assert current_owner(destination, session_id) == last
+        rows = [row for row in iter_operations(env.home, HomeOwner('a' * 32))
+                if row['operation_kind'] == 'publication']
+        assert [row['terminal_kind'] for row in rows] == ['success', 'success', 'refused' if transport_kind == 'local' else 'failed']
+        decisions = [[record['subtype'] for record in row['records'] if record['record_kind'] == 'decision']
+                     for row in rows]
+        if transport_kind == 'local':
+            assert decisions == [['publish'], ['force', 'replacement'], ['force', 'publish']]
+            assert first.source_incarnation_id in str(rows)
+            assert last.source_incarnation_id in str(rows)
+        else:
+            assert decisions == [['not_observable', 'publish'], ['not_observable', 'force', 'publish'],
+                                 ['not_observable', 'force', 'publish']]
+            assert 'fixture' not in str(rows)
+            digest = sha256(f"{transport.host}\0{transport.remote_home}".encode()).hexdigest()[:32]
+            assert [[record['scalar'] for record in row['records'] if record['record_kind'] == 'link']
+                    for row in rows] == [[{'kind': 'target', 'identity': digest}]] * 3
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+def test_source_transfer_refuses_busy_stripe_and_excludes_coordination(tmp_path, monkeypatch, kind):
+    from zeta.core.session_publication import owned_publication_attempt
+
+    source = tmp_path / "source"
+    ident = _ssh_session(source)
+    manager = SessionManager(source)
+    payload = manager.sessions_dir / ident
+    fake_internal = payload / ".session-publication"
+    fake_internal.mkdir(mode=0o700)
+    (fake_internal / "stripe-000.lock").touch(mode=0o600)
+    if kind == "ssh":
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(source))
+    else:
+        transport = LocalTransport(source)
+    destination = tmp_path / "staged"
+    with owned_publication_attempt(source, manager._storage_lease, ident):
+        with pytest.raises(RemoteSyncError, match="session is changing; retry"):
+            transport.fetch_session(ident, destination)
+        assert not destination.exists()
+    transport.fetch_session(ident, destination)
+    assert (destination / "meta.json").read_bytes() == (payload / "meta.json").read_bytes()
+    assert not (destination / ".session-publication").exists()
+    assert [item.session_id for item in manager.list_sessions()] == [ident]
+    assert [item.session_id for item in manager.list_session_previews()] == [ident]
+    assert remote_sync_module._directory_digest(destination) == remote_sync_module._directory_digest(payload)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("version", [1, 2])
+def test_ssh_operation_round_trip_validates_versioned_settings(tmp_path, monkeypatch, version):
+    from dataclasses import asdict
+
+    from zeta.core.session_operation import (
+        OPERATION_FILE,
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+    from zeta.core.session_tree_budget import BudgetLimits, BudgetWindowPolicy
+
+    _install_ssh_shim(tmp_path, monkeypatch)
+    source, target = tmp_path / "source", tmp_path / "target"
+    limits = BudgetLimits(10, 100, 10)
+    policy = BudgetWindowPolicy((70, 90)) if version == 2 else None
+    wire = {"session_tree_budget_window": policy.to_wire(), "session_tree_budget": asdict(limits)} if policy else {}
+    identity = OperationIdentity.from_wire("ssh-versioned", wire)
+    sid = identity.session_id
+    manager = SessionManager(source)
+    opened = manager.create(provider="codex", model="offline", cwd=tmp_path, _session_id=sid)
+    opened.store.close()
+    marker = manager.sessions_dir / sid / OPERATION_FILE
+    artifact = OperationArtifact(
+        identity, InitialSessionSettings("codex", "offline", str(tmp_path), "ask", limits, policy), "complete",
+    ).encode()
+    marker.write_bytes(artifact)
+    marker.chmod(0o600)
+    snapshot = tmp_path / sid
+    SshTransport("fake", str(source)).fetch_session(sid, snapshot)
+    assert (snapshot / OPERATION_FILE).read_bytes() == artifact
+    remote_sync_module._write_json(
+        snapshot / "transfer.json", remote_sync_module._make_manifest(snapshot, str(tmp_path)),
+    )
+    transport = SshTransport("fake", str(target))
+    _set_remote_epoch(target, 16)
+    with pytest.raises(RemoteSyncError, match="incompatible session operation record"):
+        transport.publish_session(snapshot, force=False)
+    assert not (target / "sessions" / sid).exists()
+    advance(target, expected_epoch=16, target_epoch=17)
+    transport.publish_session(snapshot, force=False)
+    assert (target / "sessions" / sid / OPERATION_FILE).read_bytes() == artifact
+
+    row = json.loads(artifact)
+    if version == 2:
+        row["initial_settings"]["session_tree_budget_window"]["warning_percents"] = [90, 70]
+    else:
+        row["initial_settings"]["session_tree_budget_window"] = {"kind": "utc_day", "warning_percents": [70]}
+    marker.write_text(json.dumps(row, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(RemoteSyncError, match="invalid or unsafe session operation record"):
+        SshTransport("fake", str(source)).fetch_session(sid, tmp_path / "invalid")
+
+
+@pytest.mark.platform
+def test_ssh_pending_operation_is_typed_and_does_not_mutate_source(tmp_path, monkeypatch):
+    from zeta.remote_sync.errors import RemoteSessionPendingError
+
+    _install_ssh_shim(tmp_path, monkeypatch)
+    source = tmp_path / "source"
+    from zeta.core.session_operation import (
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+
+    identity = OperationIdentity.from_wire("test-pending", {})
+    ident = identity.session_id
+    manager = SessionManager(source)
+    opened = manager.create(provider="claude", model="haiku", cwd=tmp_path, _session_id=ident)
+    opened.store.close()
+    payload = source / "sessions" / ident
+    artifact = payload / "new-session-operation.json"
+    artifact.write_bytes(OperationArtifact(
+        identity, InitialSessionSettings("claude", "haiku", str(tmp_path), "ask"), "pending",
+    ).encode())
+    artifact.chmod(0o600)
+    before = {path.name: path.read_bytes() for path in payload.iterdir() if path.is_file()}
+    destination = tmp_path / "staged"
+    with pytest.raises(RemoteSessionPendingError) as caught:
+        SshTransport("fake", str(source)).fetch_session(ident, destination)
+    assert caught.value.retryable and caught.value.code == "remote_session_operation_pending"
+    assert not destination.exists()
+    assert before == {path.name: path.read_bytes() for path in payload.iterdir() if path.is_file()}
+
+    recovered = manager.open(ident)
+    recovered.store.close()
+    SshTransport("fake", str(source)).fetch_session(ident, destination)
+    exported = (destination / artifact.name).read_bytes()
+    assert json.loads(exported)["initial_settings_state"] == "complete"
+    assert exported == artifact.read_bytes()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind):
+    from tests.support.owned import hang_guard
+    from zeta.core.session_publication import SessionPublicationInProgressError
+
+    source = tmp_path / "source"
+    ident = _ssh_session(source)
+    manager = SessionManager(source)
+    replacement = tmp_path / "replacement"
+    other = SessionManager(replacement).create(
+        provider="codex", model="replacement", cwd=tmp_path, _session_id=ident,
+    )
+    other.store.close()
+    original = manager.sessions_dir / ident
+    before = (original / "meta.json").read_bytes()
+    destination = tmp_path / "staged"
+    reached = threading.Event()
+    release = threading.Event()
+    if kind == "local":
+        transport = LocalTransport(source)
+        copy = remote_sync_module._copy_tree
+
+        def pause_copy(*args):
+            if args[0] == original:
+                reached.set()
+                assert release.wait(hang_guard(10))
+            return copy(*args)
+
+        # test-contract: seam stop local export while its generation is pinned.
+        monkeypatch.setattr(remote_sync_module, "_copy_tree", pause_copy)
+    else:
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(source))
+        # test-contract: seam stop the generated process inside the tar stream.
+        anchor = "                archive.add(path, arcname="
+        original_script = ssh_module._SESSION_FETCH_SCRIPT
+        assert anchor in original_script
+        fifo = tmp_path / "continue-fetch"
+        os.mkfifo(fifo, mode=0o600)
+        ready = tmp_path / "fetch-entered"
+        os.mkfifo(ready, mode=0o600)
+        script = original_script.replace(anchor, f'''                if path == root:
+                    with open({str(ready)!r}, "wb") as stream: stream.write(b"1")
+                    with open({str(fifo)!r}, "rb") as stream: stream.read(1)
+{anchor}''', 1)
+        # test-contract: seam drive the generated stream barrier through SSH.
+        monkeypatch.setattr(ssh_module, "_SESSION_FETCH_SCRIPT", script)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+        if kind == "ssh":
+            ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+            resume_fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        copy_result = worker.submit(transport.fetch_session, ident, destination)
+        try:
+            if kind == "ssh":
+                assert select.select([ready_fd], [], [], hang_guard(10))[0]
+                assert os.read(ready_fd, 1) == b"1"
+            else:
+                assert reached.wait(hang_guard(10))
+            with pytest.raises(SessionPublicationInProgressError):
+                manager.delete(ident)
+            with pytest.raises(RemoteSyncError, match="changing; retry"):
+                push_session(replacement, transport, session_id=ident, force=True)
+            assert (original / "meta.json").read_bytes() == before
+        finally:
+            release.set()
+            if kind == "ssh":
+                os.write(resume_fd, b"1")
+                # Keep the writer alive until the remote side consumes it.
+                try:
+                    copy_result.result(timeout=hang_guard(10))
+                finally:
+                    os.close(resume_fd)
+                    os.close(ready_fd)
+        assert copy_result.result(timeout=hang_guard(10)) == destination
+    if kind == "ssh":
+        # test-contract: seam remove the export barrier before the replacement retry.
+        monkeypatch.setattr(ssh_module, "_SESSION_FETCH_SCRIPT", original_script)
+    push_session(replacement, transport, session_id=ident, force=True)
+    assert json.loads((original / "meta.json").read_bytes())["model"] == "replacement"
+    manager.delete(ident)
+    assert (destination / "meta.json").read_bytes() == before
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+def test_operation_remote_replacement_never_reuses_old_generation(tmp_path, monkeypatch, kind):
+    import asyncio
+
+    from zeta.core.session_operation import (
+        InitialSessionSettings,
+        SessionOperationCollisionError,
+    )
+
+    source, remote = tmp_path / "source", tmp_path / "remote"
+    manager = SessionManager(source)
+    target = SessionManager(remote)
+    if kind == "ssh":
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(remote))
+    else:
+        transport = LocalTransport(remote)
+
+    def prepare():
+        from zeta.core.session_operation.transaction import PreparedInitialSession
+
+        return PreparedInitialSession(InitialSessionSettings("claude", "haiku", str(tmp_path), "ask"))
+
+    def fail():
+        pytest.fail("retry consulted preparation")
+
+    created = asyncio.run(manager.create_or_recover_operation("remote-aba", {}, prepare=prepare))
+    ident = created.generation.session_id
+    try:
+        push_session(source, transport, session_id=ident)
+    finally:
+        created.close()
+    opened = asyncio.run(target.create_or_recover_operation("remote-aba", {}, prepare=fail))
+    try:
+        old_token = opened.generation
+        assert opened.duplicate
+        exported = tmp_path / "exported"
+        transport.fetch_session(ident, exported)
+        assert (exported / "new-session-operation.json").is_file()
+        with pytest.raises(RemoteSyncError, match="active|in use"):
+            push_session(source, transport, session_id=ident, force=True)
+    finally:
+        opened.close()
+    push_session(source, transport, session_id=ident, force=True)
+    reopened = asyncio.run(target.create_or_recover_operation(
+        "remote-aba", {}, prepare=fail, resident=opened.opened,
+    ))
+    try:
+        assert reopened.generation.directory != old_token.directory
+        assert reopened.generation.artifact[:2] != old_token.artifact[:2]
+    finally:
+        reopened.close()
+    manager.delete(ident)
+    ordinary = manager.create(provider="claude", model="haiku", cwd=tmp_path, _session_id=ident)
+    ordinary.store.close()
+    push_session(source, transport, session_id=ident, force=True)
+    with pytest.raises(SessionOperationCollisionError):
+        asyncio.run(target.create_or_recover_operation("remote-aba", {}, prepare=fail))
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+@pytest.mark.parametrize("problem", ["pending", "malformed", "old-home"])
+def test_install_rejects_unusable_operation_before_replacing_session(tmp_path, monkeypatch, kind, problem):
+    from zeta.core.session_operation import (
+        OPERATION_FILE,
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+
+    target = tmp_path / "target"
+    _set_remote_epoch(target, 16 if problem == "old-home" else writer_epoch())
+    identity = OperationIdentity.from_wire("install-validate", {})
+    sid = identity.session_id
+    manager = SessionManager(target)
+    existing = manager.create(provider="codex", model="original", cwd=tmp_path, _session_id=sid)
+    existing.store.close()
+    destination = manager.sessions_dir / sid
+    before = (destination.stat().st_ino, remote_sync_module._directory_digest(destination))
+
+    snapshot = tmp_path / sid
+    LocalTransport(target).fetch_session(sid, snapshot)
+    artifact = OperationArtifact(
+        identity, InitialSessionSettings("codex", "original", str(tmp_path), "ask"),
+        "pending" if problem == "pending" else "complete",
+    )
+    marker = snapshot / OPERATION_FILE
+    marker.write_bytes(b"not json" if problem == "malformed" else artifact.encode())
+    marker.chmod(0o600)
+    remote_sync_module._write_json(
+        snapshot / "transfer.json", remote_sync_module._make_manifest(snapshot, str(tmp_path)),
+    )
+
+    if kind == "ssh":
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(target))
+        # Submit the prepared archive directly: source export would repair or
+        # refuse these inputs before the generated destination validator ran.
+        with pytest.raises(RemoteSyncError, match="session operation"):
+            transport._install_session(sid, snapshot, before[1])
+    else:
+        with pytest.raises(RemoteSyncError, match="session operation"):
+            LocalTransport(target).publish_session(snapshot, force=True)
+    assert (destination.stat().st_ino, remote_sync_module._directory_digest(destination)) == before
+    assert list(manager.sessions_dir.iterdir()) == [destination]

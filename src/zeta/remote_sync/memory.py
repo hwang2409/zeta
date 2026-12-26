@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+from .._unix_permissions import private_temp_parent
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,
@@ -103,7 +104,7 @@ def sync_project_memory(
     _reject_same_machine(local_id, peer)
     state_key = _state_key(local_id, peer)
     local_project = home / "projects" / project_id
-    with tempfile.TemporaryDirectory(prefix="zeta-memory-sync-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="zeta-memory-sync-", dir=private_temp_parent()) as temporary:
         root = Path(temporary)
         local_root = root / "local"
         remote_root = root / "remote"
@@ -214,7 +215,9 @@ def sync_project_memory(
                 changed_entry_ids=local_changed,
                 provenance={"source": "remote_sync", "peer": peer},
             )
-        _materialize_readable_mirrors(remote, merged)
+        _materialize_readable_mirrors(
+            remote, merged if destination == remote else remote_export
+        )
         transport.publish_project(
             project_id, remote, expected_digest=remote_expected
         )
@@ -250,7 +253,7 @@ def resolve_project_memory(
     _reject_same_machine(local_id, peer)
     state_key = _state_key(local_id, peer)
     local_project = home / "projects" / project_id
-    with tempfile.TemporaryDirectory(prefix="zeta-memory-resolve-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="zeta-memory-resolve-", dir=private_temp_parent()) as temporary:
         root = Path(temporary)
         local_root = root / "local"
         remote_root = root / "remote"
@@ -371,7 +374,9 @@ def resolve_project_memory(
             merged,
             provenance={"source": "remote_sync", "peer": peer},
         )
-        _materialize_readable_mirrors(remote, merged)
+        _materialize_readable_mirrors(
+            remote, merged if other == remote else remote_export
+        )
         transport.publish_project(
             project_id, remote, expected_digest=remote_expected
         )

@@ -29,15 +29,24 @@ from ..core.session_execution import RUNTIME_LEASE_NAME
 from ..core.session_files import (
     SessionError,
     SessionInUseError,
-    reference_publication,
+    SessionReferenceUnavailable,
     session_directory,
 )
 from ..core.session_metadata import SessionMetadata
+from ..core.session_operation import read_operation
+from ..core.session_publication import (
+    SESSION_PUBLICATION_ROOT,
+    SessionPublicationInProgressError,
+    owned_publication_attempt,
+)
 from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock
+from ..session_incarnation import LOCAL_NAMES, create_incarnation, current_owner
 from ..session_retention.pin import RETENTION_PIN_FILENAME
-from ..storage_format import WriterLease, open_writer
+from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
+from ..telemetry.fact_versions import publication
+from ..telemetry.facts import Kind, Operation, Result
 from .errors import RemoteSyncError
 from .memory import (
     MemoryTransferResult,
@@ -50,7 +59,7 @@ from .memory import (
 
 _SCHEMA = "zeta.session-transfer.v1"
 _MAX_CONVERSATION_HEADER_BYTES = 1024 * 1024
-_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", RUNTIME_LEASE_NAME})
+_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", RUNTIME_LEASE_NAME}) | LOCAL_NAMES
 _CREDENTIAL_NAMES = frozenset(
     {"oauth.json", "credentials.json", "tokens.json", "auth.json"}
 )
@@ -90,10 +99,12 @@ class LocalTransport:
 
     _home: Path
     name: str = "local"
+    capture_home: Path | None = None  # the caller's telemetry capture home; None records no publication facts
 
-    def __init__(self, home: str | Path, name: str = "local") -> None:
+    def __init__(self, home: str | Path, name: str = "local", *, capture_home: Path | None = None) -> None:
         self._home = Path(home).expanduser().resolve()
         self.name = name
+        self.capture_home = capture_home
 
     @property
     def home(self) -> Path:
@@ -109,15 +120,22 @@ class LocalTransport:
             installed_ids, referenced_ids = _snapshot_reference_ids(
                 snapshot, str(manifest["session_id"])
             )
-            with reference_publication(
-                self.home,
-                lease,
-                installed_ids=installed_ids,
-                referenced_ids=referenced_ids,
-            ):
-                return self._publish_session(snapshot, force=force)
+            try:
+                _validate_operation_snapshot(snapshot, installed_ids[0], lease.observed_epoch)
+                with owned_publication_attempt(
+                    self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
+                ) as attempt:
+                    return self._publish_session(
+                        snapshot, force=force, attempt=attempt, epoch=lease.observed_epoch,
+                    )
+            except SessionPublicationInProgressError as exc:
+                raise RemoteSyncError("remote session is changing; retry") from exc
+            except SessionReferenceUnavailable:
+                raise
+            except SessionError as exc:
+                raise RemoteSyncError(str(exc)) from exc
 
-    def _publish_session(self, snapshot: Path, *, force: bool) -> Path:
+    def _publish_session(self, snapshot: Path, *, force: bool, attempt, epoch: int) -> Path:
         manifest = _read_manifest(snapshot)
         session_id = manifest["session_id"]
         sessions = self.home / "sessions"
@@ -125,11 +143,13 @@ class LocalTransport:
         destination = sessions / session_id
         lease = (
             session_directory(sessions, session_id, exclusive=True)
-            if destination.exists()
+            if os.path.lexists(destination)
             else nullcontext()
         )
+        previous = None
         try:
             with lease:
+                previous = current_owner(self.home, session_id)
                 if destination.exists():
                     source_state = _tree_state(snapshot)
                     destination_state = _tree_state(destination)
@@ -144,23 +164,41 @@ class LocalTransport:
                 staging = sessions / f".{session_id}.incoming-{os.getpid()}"
                 if staging.exists():
                     shutil.rmtree(staging)
-                shutil.copytree(snapshot, staging)
+                shutil.copytree(snapshot, staging, ignore=shutil.ignore_patterns(*LOCAL_NAMES))
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
-                _atomic_replace_directory(staging, destination)
+                if feature_enabled(epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staging)
+                try:
+                    attempt.reference(self.home, session_id).mark_installed((session_id,))
+                    _atomic_replace_directory(staging, destination)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging)
+                installed = current_owner(self.home, session_id)
+                if installed is not None and installed != previous:
+                    self._publication(Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed),
+                                force=force)
         except SessionInUseError as exc:
+            self._publication(Operation(Kind.PUBLICATION), force=force, result=Result.REFUSED)
             raise RemoteSyncError(
                 "remote session is active; stop it before replacement"
             ) from exc
         except SessionError as exc:
+            self._publication(Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
             raise RemoteSyncError(str(exc)) from exc
+        except (OSError, RemoteSyncError):
+            self._publication(Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
+            raise
         return destination
 
+    def _publication(self, spec: Operation, *, force: bool, result: Result = Result.SUCCESS) -> None:
+        # Only a capturing process records; the facts stay with the home whose owners they name.
+        if self.capture_home is not None:
+            publication(self.home, spec, force=force, result=result)
+
     def fetch_session(self, session_id: str, destination: Path) -> Path:
-        source = self.home / "sessions" / _safe_component(session_id, "session id")
-        if not source.is_dir():
-            raise RemoteSyncError(f"remote session {session_id} was not found")
-        with _snapshot_locks(source):
-            _copy_tree(source, destination)
+        manager = SessionManager(self.home)
+        _stage_source(manager, _safe_component(session_id, "session id"), destination)
         return destination
 
     def fetch_project(self, project_id: str, destination: Path) -> str:
@@ -182,9 +220,13 @@ class LocalTransport:
 
 
 def resolve_transport(
-    home: str | Path, target: str, *, remote_home: str | None = None
+    home: str | Path, target: str, *, remote_home: str | None = None,
+    capture_home: Path | None = None,
 ) -> Transport:
-    """Resolve a configured alias or an explicitly supplied SSH host."""
+    """Resolve a configured alias or an explicitly supplied SSH host.
+
+    ``capture_home`` is the caller's telemetry capture home; None records no publication facts.
+    """
 
     if not isinstance(target, str) or not target.strip():
         raise RemoteSyncError("remote host must be nonempty")
@@ -205,7 +247,7 @@ def resolve_transport(
     if configured is not None:
         if not isinstance(configured, str):
             raise RemoteSyncError(f"remote {target!r} must be an ssh:// URL")
-        transport = SshTransport.from_url(target, configured)
+        transport = SshTransport.from_url(target, configured, capture_home=capture_home)
         if remote_home is not None:
             transport.remote_home = remote_home
         return transport
@@ -213,7 +255,7 @@ def resolve_transport(
         raise RemoteSyncError(
             "unknown remote URL; configure an alias or pass an SSH host explicitly"
         )
-    return SshTransport(target, remote_home or "~/.zeta", name=target)
+    return SshTransport(target, remote_home or "~/.zeta", name=target, capture_home=capture_home)
 
 
 def push_session(
@@ -228,17 +270,15 @@ def push_session(
     local_home = Path(home).expanduser().resolve()
     manager = SessionManager(local_home)
     if session_id is None:
-        metadata = manager.find_most_recent()
+        session_id = manager.find_most_recent().session_id
     else:
-        metadata = manager.read_metadata(manager.resolve_id(session_id))
-    session_id = metadata.session_id
-    source = manager.sessions_dir / session_id
+        session_id = manager.resolve_id(session_id)
     with tempfile.TemporaryDirectory(
-        dir=source.parent, prefix=f".{session_id}.push-staging-"
+        dir=manager.sessions_dir, prefix=f".{session_id}.push-staging-"
     ) as staging_temporary:
         staging = Path(staging_temporary) / session_id
-        with _snapshot_locks(source):
-            _copy_tree(source, staging)
+        _stage_source(manager, session_id, staging)
+        metadata = SessionMetadata.from_dict(_read_json(staging / "meta.json"), path=staging / "meta.json")
         with tempfile.TemporaryDirectory(prefix="zeta-session-push-") as temporary:
             snapshot = Path(temporary) / session_id
             _copy_tree(staging, snapshot)
@@ -292,7 +332,10 @@ def _pull_session(
     safe_id = _safe_component(session_id, "session id")
     sessions = local_home / "sessions"
     sessions.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(prefix="zeta-session-pull-") as temporary:
+    # stage beside the destination: the final rename cannot cross filesystems
+    with tempfile.TemporaryDirectory(
+        dir=sessions, prefix=f".{safe_id}.pull-staging-"
+    ) as temporary:
         snapshot = Path(temporary) / safe_id
         transport.fetch_session(safe_id, snapshot)
         _validate_snapshot(snapshot, safe_id, storage_lease)
@@ -309,18 +352,13 @@ def _pull_session(
             )
         destination = sessions / safe_id
         installed_ids, referenced_ids = _snapshot_reference_ids(snapshot, safe_id)
-        lease = (
-            session_directory(sessions, safe_id, exclusive=True)
-            if destination.exists()
-            else nullcontext()
-        )
         try:
-            with reference_publication(
-                local_home,
-                storage_lease,
-                installed_ids=installed_ids,
-                referenced_ids=referenced_ids,
-            ), lease:
+            with ExitStack() as install:
+                attempt = install.enter_context(owned_publication_attempt(
+                    local_home, storage_lease, safe_id, referenced_ids=referenced_ids,
+                ))
+                if os.path.lexists(destination):
+                    install.enter_context(session_directory(sessions, safe_id, exclusive=True))
                 if destination.exists():
                     source_state = _tree_state(snapshot)
                     destination_state = _tree_state(destination)
@@ -343,7 +381,12 @@ def _pull_session(
                 _append_resume_hint(snapshot)
                 manifest = _make_manifest(snapshot, str(mapped), previous=previous)
                 _write_json(snapshot / "transfer.json", manifest)
+                if feature_enabled(storage_lease.observed_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(snapshot)
+                attempt.reference(local_home, safe_id).mark_installed(installed_ids)
                 _atomic_replace_directory(snapshot, destination)
+        except SessionPublicationInProgressError as exc:
+            raise RemoteSyncError("local session is changing; retry") from exc
         except SessionInUseError as exc:
             raise RemoteSyncError(
                 "local session is active; stop it before replacement"
@@ -385,6 +428,21 @@ def pull_project_memory(
     )
 
 
+def _stage_source(manager: SessionManager, session_id: str, destination: Path) -> None:
+    try:
+        with manager._publication_export(session_id) as source, _snapshot_locks(source):
+            _copy_tree(source, destination)
+    except (OSError, SessionError) as exc:
+        raise RemoteSyncError(str(exc)) from exc
+
+
+def _transfer_paths(root: Path):
+    return (
+        path for path in sorted(root.rglob("*"))
+        if SESSION_PUBLICATION_ROOT not in path.relative_to(root).parts
+    )
+
+
 @contextmanager
 def _snapshot_locks(root: Path) -> Iterator[None]:
     """Hold every append lock while copying, with the root acquired first."""
@@ -398,6 +456,7 @@ def _snapshot_locks(root: Path) -> Iterator[None]:
             path
             for path in sorted(root.rglob(".lock"))
             if path != root_lock and path.is_file() and not path.is_symlink()
+            and SESSION_PUBLICATION_ROOT not in path.relative_to(root).parts
         )
         for lock_path in candidates:
             stack.enter_context(shape_lock())
@@ -410,7 +469,7 @@ def _copy_tree(source: Path, destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
     destination.mkdir(parents=True, mode=0o700)
-    for path in sorted(source.rglob("*")):
+    for path in _transfer_paths(source):
         relative = path.relative_to(source)
         if any(part in {"..", ""} for part in relative.parts):
             raise RemoteSyncError("unsafe path in session snapshot")
@@ -493,7 +552,7 @@ def _directory_digest(root: Path) -> str:
     digest = hashlib.sha256()
     if not root.exists():
         return "missing"
-    for path in sorted(root.rglob("*")):
+    for path in _transfer_paths(root):
         if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
             continue
         digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
@@ -504,7 +563,7 @@ def _directory_digest(root: Path) -> str:
 def _tree_state(root: Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     last_seq = 0
-    for path in sorted(root.rglob("*")):
+    for path in _transfer_paths(root):
         if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
             continue
         relative = path.relative_to(root).as_posix()
@@ -601,9 +660,23 @@ def _map_missing_cwd(snapshot: Path, placeholder: Path) -> None:
         _write_json(snapshot / "transfer.json", updated)
 
 
+def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) -> None:
+    fd = os.open(snapshot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _, artifact = read_operation(session_id, fd)
+    finally:
+        os.close(fd)
+    if artifact is not None and (
+        not feature_enabled(epoch, StorageFeature.IDEMPOTENT_NEW_SESSION)
+        or artifact.identity.session_id != session_id or artifact.state != "complete"
+    ):
+        raise RemoteSyncError("incompatible or pending session operation record")
+
+
 def _validate_snapshot(
     snapshot: Path, session_id: str, storage_lease: WriterLease
 ) -> None:
+    _validate_operation_snapshot(snapshot, session_id, storage_lease.observed_epoch)
     manifest = _read_manifest(snapshot)
     if manifest.get("session_id") != session_id:
         raise RemoteSyncError(
@@ -612,7 +685,7 @@ def _validate_snapshot(
     for path in snapshot.rglob("*"):
         if path.is_symlink():
             raise RemoteSyncError("remote session contains a symlink")
-        if path.name in _EXCLUDED_NAMES:
+        if path.name in _EXCLUDED_NAMES or SESSION_PUBLICATION_ROOT in path.relative_to(snapshot).parts:
             raise RemoteSyncError("remote session contains a runtime-only file")
     target_label = session_id
     try:
@@ -740,16 +813,20 @@ def _atomic_replace_directory(staging: Path, destination: Path) -> None:
     backup = destination.parent / f".{destination.name}.replaced-{os.getpid()}"
     if backup.exists():
         shutil.rmtree(backup)
+    installed = False
     try:
         if destination.exists():
             destination.rename(backup)
             _fsync_directory(destination.parent)
         staging.rename(destination)
+        installed = True
         _fsync_directory(destination.parent)
     except BaseException:
-        if backup.exists() and not destination.exists():
+        if installed:
+            destination.rename(staging)
+        if backup.exists():
             backup.rename(destination)
-            _fsync_directory(destination.parent)
+        _fsync_directory(destination.parent)
         raise
     if backup.exists():
         shutil.rmtree(backup)

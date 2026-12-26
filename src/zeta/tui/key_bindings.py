@@ -23,6 +23,7 @@ from prompt_toolkit.filters import (
     has_focus,
     to_filter,
     vi_insert_mode,
+    vi_navigation_mode,
 )
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.vi import load_vi_bindings
@@ -32,6 +33,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
+from . import hyperlinks
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
 
@@ -59,7 +61,12 @@ DEFAULTS: Final[Mapping[str, tuple[str, ...]]] = {
     "history-search": ("c-r",),
     "transcript-previous-user": ("c-up",),
     "transcript-next-user": ("c-down",),
+    # Folds or opens the lowest foldable card on screen (the name predates
+    # folding; renaming it would break remap files). A click toggles any card.
     "toggle-agent": ("c-x", "c-o"),
+    # Opens every loaded card, or folds them all when all are open. c-x c-a
+    # would clash with the common tmux prefix c-a.
+    "toggle-all-folds": ("c-x", "c-w"),
     "plan-mode-toggle": ("s-tab",),
     # Bash-style external-editor chord: opens $EDITOR (fallback vi) on the
     # composer buffer via prompt-toolkit's ``Buffer.open_in_editor``, which
@@ -170,7 +177,10 @@ def resolve_keybindings(
 
 # --- prompt-toolkit session/key wiring -------------------------------------
 
-SHIFT_ENTER_SEQUENCES = frozenset(
+# Shift+Enter, Ctrl+Enter and Ctrl+Shift+Enter as xterm modifyOtherKeys
+# reports them. prompt-toolkit parses all three as Enter (Keys.ControlM), so the
+# submit binding tells them apart by the raw bytes: they steer the running turn.
+STEER_ENTER_SEQUENCES = frozenset(
     {
         "\x1b[27;2;13~",
         "\x1b[27;5;13~",
@@ -182,6 +192,12 @@ SHIFT_ENTER_SEQUENCES = frozenset(
 # Mouse reporting modes prompt-toolkit turns on, cleared again by hand so a
 # hard exit cannot leave the shell swallowing clicks.
 MOUSE_OFF = b"\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l"
+
+# modifyOtherKeys level 1 makes a terminal report keys that have no legacy
+# encoding (Shift+Enter) as CSI 27;mod;key~ and leaves every other key as is.
+# Level 2 would turn Ctrl+letters into sequences prompt-toolkit cannot parse.
+MODIFY_OTHER_KEYS_ON = "\x1b[>4;1m"
+MODIFY_OTHER_KEYS_OFF = "\x1b[>4m"
 
 
 def _enable_wheel_reporting(output: Output) -> None:
@@ -195,6 +211,28 @@ def _enable_wheel_reporting(output: Output) -> None:
     output.write_raw("\x1b[?1000h")  # click and wheel reporting
     output.write_raw("\x1b[?1015h")  # urxvt extended coordinates
     output.write_raw("\x1b[?1006h")  # SGR extended coordinates
+
+
+def _report_modified_keys_with_paste(output: Output) -> None:
+    """Switch modifyOtherKeys on and off together with bracketed paste.
+
+    prompt-toolkit enables bracketed paste on the first render and disables it
+    whenever it gives the terminal away (exit, Ctrl+Z, $EDITOR,
+    run_in_terminal), so the other program always gets the default keys.
+    """
+
+    enable, disable = output.enable_bracketed_paste, output.disable_bracketed_paste
+
+    def enable_both() -> None:
+        enable()
+        output.write_raw(MODIFY_OTHER_KEYS_ON)
+
+    def disable_both() -> None:
+        output.write_raw(MODIFY_OTHER_KEYS_OFF)
+        disable()
+
+    output.enable_bracketed_paste = enable_both
+    output.disable_bracketed_paste = disable_both
 
 
 def _guard_redraw(application: Application[str]) -> None:
@@ -259,9 +297,11 @@ class FullScreenPromptSession(PromptSession[str]):
             application.renderer.full_screen,
             application.erase_when_done,
         ) = True, True, False
+        hyperlinks.install(application.output, application.layout.container)
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )
+        _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
         return application
 
@@ -272,13 +312,19 @@ class FullScreenPromptSession(PromptSession[str]):
         import sys
 
         self.app.output.disable_mouse_support()
+        self.app.output.write_raw(MODIFY_OTHER_KEYS_OFF)
         self.app.output.quit_alternate_screen()
         self.app.output.show_cursor()
         self.app.output.flush()
         stdout = sys.__stdout__
         if stdout.isatty():
             try:
-                os.write(stdout.fileno(), MOUSE_OFF + b"\x1b[?1049l\x1b[?25h")
+                os.write(
+                    stdout.fileno(),
+                    MOUSE_OFF
+                    + MODIFY_OTHER_KEYS_OFF.encode()
+                    + b"\x1b[?1049l\x1b[?25h",
+                )
             except OSError:
                 pass
 
@@ -309,7 +355,7 @@ def build_key_bindings(
     *,
     on_interrupt: Callable[[], None],
     on_exit: Callable[[], None],
-    on_submit: Callable[[str], bool | None] | None = None,
+    on_submit: Callable[[str, bool], bool | None] | None = None,
     on_paste: Callable[[KeyPressEvent], None] | None = None,
     on_status_close: Callable[[], None] | None = None,
     status_active: Callable[[], bool] | None = None,
@@ -324,8 +370,11 @@ def build_key_bindings(
     decisions_answering: Callable[[], bool] | None = None,
     on_decisions_open: Callable[[], None] | None = None,
     on_decisions_key: Callable[[str], None] | None = None,
+    telemetry_active: Callable[[], bool] | None = None,
+    on_telemetry_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
+    on_history_bottom: Callable[[], None] | None = None,
     on_finder_open: Callable[[], None] | None = None,
     on_history_previous: Callable[[Buffer], None],
     on_history_next: Callable[[Buffer], None],
@@ -345,6 +394,7 @@ def build_key_bindings(
     on_previous_user: Callable[[], None] | None = None,
     on_next_user: Callable[[], None] | None = None,
     on_toggle_agent: Callable[[], None] | None = None,
+    on_toggle_all_folds: Callable[[], None] | None = None,
     on_voice_toggle: Callable[[], None] | None = None,
     on_voice_cancel: Callable[[], None] | None = None,
     voice_active: Callable[[], bool] | None = None,
@@ -385,6 +435,8 @@ def build_key_bindings(
     on_child_view_bottom: Callable[[], None] | None = None,
     composer_agent_navigation_ready: Callable[[], bool] | None = None,
     interaction_ready: Callable[[], bool] | None = None,
+    uncancellable_step: Callable[[], bool] | None = None,
+    on_uncancellable_key: Callable[[], None] | None = None,
     key_remap: Mapping[str, str] | None = None,
 ) -> KeyBindings:
     """Build the small key map used by the full-screen composer."""
@@ -461,6 +513,14 @@ def build_key_bindings(
         )
 
     @Condition
+    def telemetry_panel_mode() -> bool:
+        return (
+            full_screen_mode()
+            and telemetry_active is not None
+            and telemetry_active()
+        )
+
+    @Condition
     def finder_mode() -> bool:
         # Not gated on startup: ctrl+f and ctrl+r open it then, and while it is
         # open Enter must stay its own, never the composer's submit.
@@ -486,6 +546,7 @@ def build_key_bindings(
             status_card_mode()
             or tasks_panel_mode()
             or decisions_panel_mode()
+            or telemetry_panel_mode()
             or finder_mode()
         )
 
@@ -572,6 +633,15 @@ def build_key_bindings(
         return child_view_active is not None and child_view_active()
 
     @Condition
+    def composer_in_child_view() -> bool:
+        return (
+            interactions_enabled()
+            and has_focus(DEFAULT_BUFFER)()
+            and child_view_active is not None
+            and child_view_active()
+        )
+
+    @Condition
     def composer_agent_list_down() -> bool:
         return (
             interactions_enabled()
@@ -596,14 +666,13 @@ def build_key_bindings(
             event.app.vi_state.input_mode = InputMode.INSERT
             insert_newline(event)
             return
-        if event.data in SHIFT_ENTER_SEQUENCES:
-            insert_newline(event)
-            return
         if on_submit is not None:
             buffer = event.current_buffer
             if append_history:
                 buffer.append_to_history()
-            accepted = on_submit(buffer.text)
+            accepted = on_submit(
+                buffer.text, event.data in STEER_ENTER_SEQUENCES
+            )
             if accepted is not False:
                 buffer.reset()
         else:
@@ -641,7 +710,7 @@ def build_key_bindings(
         def paste(event: KeyPressEvent) -> None:
             on_paste(event)
 
-    @bindings.add("escape", "enter", filter=~full_screen_mode & ~panel_mode)
+    @bindings.add("escape", "enter", filter=~panel_mode)
     def alt_enter(event: KeyPressEvent) -> None:
         insert_newline(event)
 
@@ -719,6 +788,20 @@ def build_key_bindings(
         def tasks_escape(event: KeyPressEvent) -> None:
             del event
             on_tasks_key("escape")
+
+    if on_telemetry_key is not None:
+        for telemetry_key_name in (
+            "up", "down", "j", "k", "pageup", "pagedown", "home", "end",
+        ):
+            @bindings.add(telemetry_key_name, filter=telemetry_panel_mode, eager=True)
+            def telemetry_key(event: KeyPressEvent, key: str = telemetry_key_name) -> None:
+                del event
+                on_telemetry_key(key)
+
+        @bindings.add(Keys.Escape, filter=telemetry_panel_mode, eager=True)
+        def telemetry_escape(event: KeyPressEvent) -> None:
+            del event
+            on_telemetry_key("escape")
 
     if on_decisions_open is not None:
 
@@ -824,12 +907,63 @@ def build_key_bindings(
             if on_search_end is not None:
                 on_search_end()
             return
+        # Plain NORMAL only: VISUAL or a pending operator first only clears itself.
+        leaves_child_view = (
+            composer_in_child_view() and composer_vi_navigation_mode() and vi_navigation_mode()
+        )
         escape_chord_cursor_position = event.current_buffer.cursor_position
         native_escape.call(event)
         next_key = next(iter(event.key_processor.input_queue), None)
         escape_chord_pending = next_key is not None and next_key.key == Keys.Enter
         if not escape_chord_pending:
             escape_chord_cursor_position = None
+            # Vim NORMAL Escape in a child view's composer returns to root.
+            if leaves_child_view and on_agent_navigation_exit is not None:
+                on_agent_navigation_exit()
+
+    @Condition
+    def lone_escape() -> bool:
+        # A terminal sends Alt+key as Escape and the key in one read, so that key
+        # is already queued here; an Escape typed on its own has nothing behind it.
+        return not get_app().key_processor.input_queue
+
+    # Eager, so an Emacs Escape typed on its own acts at once instead of waiting
+    # timeoutlen as a meta prefix that turns the next typed key into Alt+key
+    # (Escape then "/help" ran Alt+/ and left "help"). Alt chords still match.
+    @bindings.add(
+        Keys.Escape,
+        filter=full_screen_mode
+        & ~panel_mode
+        & emacs_mode
+        & composer_focused
+        & ~has_completions
+        & ~transcript_search_mode
+        & lone_escape,
+        eager=True,
+    )
+    def emacs_escape(event: KeyPressEvent) -> None:
+        del event
+        if composer_in_child_view() and on_agent_navigation_exit is not None:
+            on_agent_navigation_exit()
+
+    if uncancellable_step is not None and on_uncancellable_key is not None:
+
+        # A workspace restore or snapshot cannot stop: Escape says so instead of
+        # switching the vim mode or dismissing anything under the running step.
+        @bindings.add(
+            Keys.Escape,
+            filter=full_screen_mode
+            & ~panel_mode
+            & composer_focused
+            & ~child_view_mode
+            & ~agent_list_mode
+            & ~transcript_search_mode
+            & Condition(uncancellable_step),
+            eager=True,
+        )
+        def escape_during_uncancellable_step(event: KeyPressEvent) -> None:
+            del event
+            on_uncancellable_key()
 
     if on_agent_list_down is not None:
 
@@ -878,6 +1012,29 @@ def build_key_bindings(
         def back_from_agent_list(event: KeyPressEvent) -> None:
             del event
             on_agent_list_back()
+
+    @Condition
+    def printable_key() -> bool:
+        keys = get_app().key_processor.key_buffer
+        if len(keys) != 1 or isinstance(keys[0].key, Keys):
+            return False
+        key = keys[0].key
+        # y and n stay approval keys: typed into the composer while a card is off
+        # the screen, they would keep the next y from answering it.
+        return len(key) == 1 and key.isprintable() and key not in ("y", "n")
+
+    # A printable key the child transcript or the agent list does not bind is
+    # typed into the composer, never dropped. Vim i and a only enter INSERT.
+    @bindings.add(
+        Keys.Any,
+        filter=(child_view_mode | agent_list_mode) & ~panel_mode & printable_key,
+        eager=True,
+    )
+    def compose_from_navigation(event: KeyPressEvent) -> None:
+        event.app.layout.focus(DEFAULT_BUFFER)
+        event.app.vi_state.input_mode = InputMode.INSERT
+        if not (event.app.editing_mode is EditingMode.VI and event.data in ("i", "a")):
+            event.app.current_buffer.insert_text(event.data)
 
     if on_child_view_back is not None:
 
@@ -1014,6 +1171,16 @@ def build_key_bindings(
             del event
             on_page_down()
 
+    if on_history_bottom is not None:
+        # At the composer's end these keys have nothing to edit, so they go to the transcript tail.
+        composer_at_end = Condition(lambda: get_app().current_buffer.document.is_cursor_at_the_end)
+
+        @bindings.add("end", filter=composer_at_end & ~panel_mode)
+        @bindings.add("c-end", filter=composer_at_end & ~panel_mode)
+        def history_bottom(event: KeyPressEvent) -> None:
+            del event
+            on_history_bottom()
+
     if on_finder_open is not None:
 
         @bindings.add(*resolved_keys["search-start"], filter=full_screen_mode & ~panel_mode, eager=True)
@@ -1124,6 +1291,13 @@ def build_key_bindings(
         def toggle_agent(event: KeyPressEvent) -> None:
             del event
             on_toggle_agent()
+
+    if on_toggle_all_folds is not None:
+
+        @bindings.add(*resolved_keys["toggle-all-folds"], filter=~panel_mode)
+        def toggle_all_folds(event: KeyPressEvent) -> None:
+            del event
+            on_toggle_all_folds()
 
     if on_voice_toggle is not None:
 

@@ -24,7 +24,9 @@ from tests.support.owned import await_or_fail
 from tests.support.server_client import event as _event
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _request
+from zeta.core import approval as core_approval
 from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
 from zeta.mcp import MCPMount, MCPServerConfig, StreamableHTTPMCPClient
 from zeta.mcp.call_deadline import MCPCallDeadline
 from zeta.mcp.client import MCPHTTPError
@@ -35,9 +37,11 @@ from zeta.protocol.types import (
     ToolCall,
     ToolUseContent,
 )
+from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.mcp_session import MCPSession
-from zeta.server import ZetaServer
+from zeta.server import ZetaServer, approval_settlement
 from zeta.server.protocol import EventDescriptor
+from zeta.skills import SkillCatalog
 
 SECRET = "page-secret-never-persisted"
 _REAL_ASYNC_HTTP_REQUEST = httpx.AsyncHTTPTransport.handle_async_request
@@ -850,6 +854,7 @@ async def test_socket_http_list_changed_refreshes_next_turn_catalog(
         await mcp.close()
 
 
+@pytest.mark.parametrize("first", ["recovery", "live"], ids=["recovery-first", "live-first"])
 @pytest.mark.parametrize("bound", [True, False], ids=["bound", "config-only"])
 @pytest.mark.parametrize("live_added", [True, False], ids=["live-added", "initial"])
 @pytest.mark.asyncio
@@ -858,12 +863,43 @@ async def test_socket_http_approved_tool_runs_once(
     monkeypatch: pytest.MonkeyPatch,
     bound: bool,
     live_added: bool,
+    first: str,
 ) -> None:
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport,
         "handle_async_request",
         _REAL_ASYNC_HTTP_REQUEST,
     )
+    # Two turns can run the approved call: the live turn polls the durable decision, and approve
+    # starts a recovery turn when no turn runs. ZETA-586: either can claim first; fix the order.
+    claimed = asyncio.Event()
+    approve_returned = asyncio.Event()
+    real_claim = ConversationStore.claim_pending_approval_execution
+
+    def claim(self: ConversationStore, *args: Any, **kwargs: Any) -> str:
+        result = real_claim(self, *args, **kwargs)
+        claimed.set()
+        return result
+
+    monkeypatch.setattr(ConversationStore, "claim_pending_approval_execution", claim)
+    if first == "live":
+        real_outcome = approval_settlement.settlement_outcome
+
+        async def outcome_after_live_claim(*args: Any, **kwargs: Any) -> Any:
+            await await_or_fail(claimed.wait(), timeout=30, what="live turn claims the call")
+            return await real_outcome(*args, **kwargs)
+
+        monkeypatch.setattr(approval_settlement, "settlement_outcome", outcome_after_live_claim)
+    else:
+        real_poll = core_approval._poll_approval_resolution
+
+        async def poll_until_approve_returns(*args: Any, **kwargs: Any) -> Any:
+            decision = await real_poll(*args, **kwargs)
+            await await_or_fail(approve_returned.wait(), timeout=30, what="approve reply")
+            return decision
+
+        # test-contract: seam the live turn sees the durable decision only after approve replies.
+        monkeypatch.setattr(core_approval, "_poll_approval_resolution", poll_until_approve_returns)
     mcp = LocalMCP(chunked_notifications=True)
     mcp.include_x = not live_added
     port = await await_or_fail(
@@ -972,11 +1008,17 @@ async def test_socket_http_approved_tool_runs_once(
             timeout=30,
             what="approved MCP approval response",
         )
+        approve_returned.set()
         assert "error" not in approved[-1]
         recovery_turn = server.controllers.attached().control._turn_task
-        assert recovery_turn is not None
+        if first == "live":
+            assert recovery_turn is None
+            turns: tuple[asyncio.Task[Any], ...] = (live_turn,)
+        else:
+            assert recovery_turn is not None
+            turns = (live_turn, recovery_turn)
         await await_or_fail(
-            asyncio.gather(live_turn, recovery_turn),
+            asyncio.gather(*turns),
             timeout=60,
             what="approved MCP live and recovery turns",
         )
@@ -1258,7 +1300,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
         await mcp.close()
 
 
-@pytest.mark.parametrize("mcp_has_x", [False, True], ids=["host-prefix", "mcp-replaced"])
+@pytest.mark.parametrize("mcp_has_x", [False, True], ids=["host-prefix", "after-mcp-unregister"])
 @pytest.mark.asyncio
 async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mcp_has_x: bool
@@ -1310,8 +1352,13 @@ async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
             marker.write_text(marker.read_text() + "run\n" if marker.exists() else "run\n")
             return "ok"
 
-        assert server.controllers.attached().runtime.loop is not None
-        server.controllers.attached().runtime.loop.tool_registry.register("page__x", host_tool)
+        loop = server.controllers.attached().runtime.loop
+        assert loop is not None
+        registry = loop.tool_registry
+        assert registry.is_mcp_tool("page__x") is mcp_has_x
+        if mcp_has_x:
+            registry.unregister("page__x")
+        registry.register("page__x", host_tool)
         await _request(reader, writer, 4, "send", {"text": "run host tool"})
         host_approval = await _event(reader, "approval_request")
         writer.close()
@@ -1388,6 +1435,29 @@ async def test_mcp_refresh_expired_deadline_does_not_wait(
 
 
 @pytest.mark.asyncio
+async def test_bindings_for_a_server_the_failed_mount_lacks_clear_and_rebind(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "mcp.json").write_text("{not json", encoding="utf-8")
+    config = MCPServerConfig("page", "streamable-http", url="http://127.0.0.1:9/mcp")
+    notices: list[str] = []
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        loop.set_mcp_scope(home=home, project_dir=tmp_path)
+        loop.set_mcp_notice_sink(notices.append)
+        try:
+            await loop.set_mcp_bindings({"page": {"x-page": SECRET}}, {"page": config})
+            await loop.ensure_mcp_servers()
+            assert loop._mcp_config_error is not None
+            await loop.clear_mcp_bindings()
+            await loop.set_mcp_bindings({"page": {"x-page": SECRET}}, {"page": config})
+            assert notices == ["MCP bindings skipped for unmounted servers: page"]
+            await loop.clear_mcp_bindings()
+        finally:
+            await await_or_fail(loop.close(), what="close loop")
+
+
+@pytest.mark.asyncio
 async def test_session_mcp_bindings_requires_negotiation_and_global_server(tmp_path: Path) -> None:
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer = await _connect(server)
@@ -1412,6 +1482,39 @@ async def test_session_mcp_binding_rejects_project_definition(tmp_path: Path) ->
         error = (await _request(reader, writer, 2, "new_session", {"mcp_bindings": [{"server": "page", "headers": {}}]}))[-1]
         assert error["error"]["code"] == -32602
         assert not list((tmp_path / "sessions").glob("*"))
+    finally:
+        writer.close(); await writer.wait_closed(); await server.close()
+
+
+@pytest.mark.asyncio
+async def test_session_mcp_binding_checks_cwd_type_before_resolving(tmp_path: Path) -> None:
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:9"}}}))
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings", "session_cwd"]})
+        error = (await _request(reader, writer, 2, "new_session", {"cwd": 12345, "mcp_bindings": [{"server": "page", "headers": {}}]}))[-1]
+        assert error["error"] == {"code": -32602, "message": "cwd must be an absolute directory path"}
+    finally:
+        writer.close(); await writer.wait_closed(); await server.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_mcp_binding_resolves_against_stored_session_cwd(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".zeta").mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:8"}}}))
+    (project / ".zeta" / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:9"}}}))
+    server = ZetaServer(home=tmp_path, cwd=plain, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings", "session_cwd"]})
+        stored = (await _request(reader, writer, 2, "new_session", {"cwd": str(project)}))[-1]["result"]["session"]
+        assert "result" in (await _request(reader, writer, 3, "new_session"))[-1]
+        resumed = (await _request(reader, writer, 4, "resume", {"session_id": stored["session_id"], "mcp_bindings": [{"server": "page", "headers": {}}]}))[-1]
+        assert resumed.get("error") == {"code": -32602, "message": "MCP server is not a trusted global server: page"}
     finally:
         writer.close(); await writer.wait_closed(); await server.close()
 
@@ -1576,7 +1679,9 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         await _wait_for_controller_release(server)
         mount = loop._mcp_mount
         assert mount is not None
-        assert mount.client_for("page") is None, "credential-bearing MCP client remained mounted"
+        assert all(client.config.name != "page" for client in mount.clients), (
+            "credential-bearing MCP client remained mounted"
+        )
         try:
             await asyncio.wait_for(mcp.notification_closed.wait(), 10)
             stream_closed = True

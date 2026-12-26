@@ -16,8 +16,9 @@ from ..protocol.types import (
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+    from ..tools._shared.process import BackgroundTaskRegistry
 
-FinishGateOutcome = Literal["completed", "handed_off", "task_safety_expired"]
+FinishGateOutcome = Literal["completed", "handed_off"]
 POST_CAP_CAUSAL_TURNS = 3
 _FINISH_GATE_DETAIL_CAP = 20
 _FINISH_GATE_DETAIL_BYTES = 64
@@ -25,6 +26,44 @@ _FINISH_GATE_MESSAGE_BYTES = 5_000
 ConsumeEvents = Callable[
     [AsyncIterator[StreamEvent], "FinishGateControl | None"], Awaitable[None]
 ]
+
+
+def next_task_bound(registry: BackgroundTaskRegistry, bound: float) -> float:
+    """Return when the oldest running task reaches its own safety bound.
+
+    Task start times use ``time.monotonic``, the clock of asyncio's event loop.
+    """
+
+    starts = [
+        task.started_at
+        for task in registry.snapshot()
+        if task.running and task.started_at is not None
+    ]
+    return min(starts) + bound if starts else float("inf")
+
+
+async def kill_tasks_past_bound(
+    registry: BackgroundTaskRegistry, bound: float, now: float
+) -> tuple[str, ...]:
+    """Kill each running task older than its own bound; younger tasks keep running."""
+
+    killed = []
+    for task in registry.snapshot():
+        if not task.running or task.started_at is None:
+            continue
+        age = now - task.started_at
+        if age >= bound:
+            result = await registry.kill(
+                task.task_id,
+                cause=(
+                    f"task {task.task_id} ({task.headline}) killed by the "
+                    f"task safety bound: running {age:.0f} seconds, bound "
+                    f"{bound:g} seconds"
+                ),
+            )
+            if result["killed_by_this_call"]:
+                killed.append(task.task_id)
+    return tuple(killed)
 
 
 def finish_gate_message(
@@ -226,7 +265,6 @@ class FinishGateControl:
 @dataclass(frozen=True, slots=True)
 class FinishGateResult:
     outcome: FinishGateOutcome
-    reason: str | None = None
     handoff: tuple[str, str] | None = None
 
 
@@ -235,7 +273,8 @@ class FinishGateState:
     """Own finish-gate deadlines and turn control for one complete child run."""
 
     child_deadline: float | None = None
-    task_deadline: float | None = None
+    task_bound: float | None = None
+    tasks: BackgroundTaskRegistry | None = None
     control: FinishGateControl | None = None
     task_outlived_child_bound: bool = False
     turns_exhausted_with_task: bool = False
@@ -248,7 +287,8 @@ class FinishGateState:
         owner = child_loop._background_owner
         started = asyncio.get_running_loop().time()
         self.child_deadline = started + owner.finish_gate_timeout
-        self.task_deadline = started + owner.finish_gate_task_timeout
+        self.task_bound = owner.finish_gate_task_timeout
+        self.tasks = child_loop.tool_registry.background_tasks
         self.control = FinishGateControl(owner.finish_gate_max_turns)
 
     def owned_children(self, child_loop: AgentLoop) -> tuple[tuple[str, str], ...]:
@@ -270,7 +310,9 @@ class FinishGateState:
 
         instance_id = child_loop.agent_instance_id
         flow = getattr(child_loop, "step_delivery", None)
-        owned_children = bool(self.owned_children(child_loop))
+        owned_child_can_wake = instance_id is not None and (
+            child_loop._background_owner.owns_wake_source(instance_id)
+        )
         owned_tasks = bool(self.owned_tasks(child_loop))
         pending_question = instance_id is not None and (
             child_loop._background_owner.conversation_channel.has_pending_question(
@@ -278,7 +320,7 @@ class FinishGateState:
             )
         )
         pending_delivery = flow is not None and flow.has_model_visible_delivery
-        return any((owned_children, owned_tasks, pending_question, pending_delivery))
+        return any((owned_child_can_wake, owned_tasks, pending_question, pending_delivery))
 
     async def run_model_turn(
         self,
@@ -293,10 +335,13 @@ class FinishGateState:
         task_running_at_entry = bool(self.owned_tasks(child_loop))
         task_start_generation = task_registry.task_start_generation
         deadline = loop.time() + owner.finish_gate_timeout
-        if self.task_outlived_child_bound:
-            deadline = self._task_deadline()
-        elif task_running_at_entry:
-            deadline = min(deadline, self._task_deadline())
+        if task_running_at_entry:
+            task_deadline = self._task_deadline()
+            deadline = (
+                task_deadline
+                if self.task_outlived_child_bound
+                else min(deadline, task_deadline)
+            )
         registry = owner.causal_episodes
         token = registry.enter(episode)
         try:
@@ -316,7 +361,8 @@ class FinishGateState:
                             await close_task
         except TimeoutError:
             if task_running_at_entry and loop.time() >= self._task_deadline():
-                return _task_safety_expired()
+                await self._kill_tasks_past_bound()
+                return None
             flow = getattr(child_loop, "step_delivery", None)
             if (
                 flow is not None
@@ -327,7 +373,7 @@ class FinishGateState:
                 task_running_at_entry
                 or task_registry.task_start_generation != task_start_generation
             )
-            return self._model_timeout_result(
+            return await self._model_timeout_result(
                 task_existed=task_existed,
                 task_running=task_registry.running_count > 0,
             )
@@ -339,11 +385,12 @@ class FinishGateState:
         )
         return self._model_turn_result(task_existed=task_existed)
 
-    def _model_timeout_result(
+    async def _model_timeout_result(
         self, *, task_existed: bool, task_running: bool
     ) -> FinishGateResult | None:
         if task_running and asyncio.get_running_loop().time() >= self._task_deadline():
-            return _task_safety_expired()
+            await self._kill_tasks_past_bound()
+            return None
         if task_existed:
             return None
         self.automatic_turns_exhausted = True
@@ -364,17 +411,22 @@ class FinishGateState:
         self, child_loop: AgentLoop, *, tasks_running: bool
     ) -> FinishGateResult | None:
         loop = asyncio.get_running_loop()
+        # the last task can exit after the caller sampled it; never wait unbounded
+        tasks_running = tasks_running and bool(self.owned_tasks(child_loop))
         deadline = self._task_deadline() if tasks_running else self._child_deadline()
         if loop.time() >= deadline:
             if tasks_running and loop.time() >= self._task_deadline():
-                return _task_safety_expired()
+                await self._kill_tasks_past_bound()
+                return None
             flow = getattr(child_loop, "step_delivery", None)
             if (
                 flow is not None
                 and (await flow.admit_terminal("finish_gate_timeout")).pending
             ):
                 return None
-            return self._wait_timeout_result(child_loop, tasks_running=tasks_running)
+            return await self._wait_timeout_result(
+                child_loop, tasks_running=tasks_running
+            )
         try:
             async with asyncio.timeout_at(deadline):
                 # test-contract: seam timeout_at owns the transition deadline
@@ -383,23 +435,27 @@ class FinishGateState:
                 )
         except TimeoutError:
             if tasks_running and loop.time() >= self._task_deadline():
-                return _task_safety_expired()
+                await self._kill_tasks_past_bound()
+                return None
             flow = getattr(child_loop, "step_delivery", None)
             if (
                 flow is not None
                 and (await flow.admit_terminal("finish_gate_timeout")).pending
             ):
                 return None
-            return self._wait_timeout_result(child_loop, tasks_running=tasks_running)
+            return await self._wait_timeout_result(
+                child_loop, tasks_running=tasks_running
+            )
         if tasks_running and loop.time() >= self._child_deadline():
             self.task_outlived_child_bound = True
         return None
 
-    def _wait_timeout_result(
+    async def _wait_timeout_result(
         self, child_loop: AgentLoop, *, tasks_running: bool
-    ) -> FinishGateResult:
+    ) -> FinishGateResult | None:
         if tasks_running and self.owned_tasks(child_loop):
-            return _task_safety_expired()
+            await self._kill_tasks_past_bound()
+            return None
         return FinishGateResult("completed")
 
     def should_wait_without_model(self, tasks_running: bool) -> bool:
@@ -431,33 +487,48 @@ class FinishGateState:
         return self._task_deadline() if self.owned_tasks(child_loop) else None
 
     def _task_deadline(self) -> float:
-        assert self.task_deadline is not None
-        return self.task_deadline
+        assert self.task_bound is not None and self.tasks is not None
+        return next_task_bound(self.tasks, self.task_bound)
+
+    async def _kill_tasks_past_bound(self) -> tuple[str, ...]:
+        """Kill only overdue tasks; the gate keeps waiting for the rest."""
+
+        assert self.task_bound is not None and self.tasks is not None
+        return await kill_tasks_past_bound(
+            self.tasks, self.task_bound, asyncio.get_running_loop().time()
+        )
 
 
 async def await_owned_work(
     child_loop: AgentLoop, state: FinishGateState | None = None
-) -> None:
-    """Admit one already-decided terminal outcome after owned work drains."""
+) -> tuple[str, ...]:
+    """Admit one already-decided terminal outcome after owned work drains.
+
+    Return the tasks killed because they outlived their own safety bound.
+    """
 
     gate = state or FinishGateState()
     gate.start(child_loop)
+    killed: tuple[str, ...] = ()
     while True:
         children = gate.owned_children(child_loop)
         tasks = gate.owned_tasks(child_loop)
         if not children and not tasks:
-            return
+            return killed
         deadline = gate._task_deadline() if tasks else gate._child_deadline()
-        if asyncio.get_running_loop().time() >= deadline:
-            return
-        try:
-            async with asyncio.timeout_at(deadline):
-                # test-contract: seam timeout_at owns the transition deadline
-                await child_loop._background_owner.conversation_channel.wait(
-                    child_loop.agent_instance_id or ""
-                )
-        except TimeoutError:
-            return
+        if asyncio.get_running_loop().time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    # test-contract: seam timeout_at owns the transition deadline
+                    await child_loop._background_owner.conversation_channel.wait(
+                        child_loop.agent_instance_id or ""
+                    )
+                continue
+            except TimeoutError:
+                pass
+        if not tasks:
+            return killed
+        killed += await gate._kill_tasks_past_bound()
 
 
 async def run_finish_gate(
@@ -558,6 +629,22 @@ async def _wait_for_finish(
     return FinishGateResult("completed")
 
 
+async def hold_back_pending(
+    child_loop: AgentLoop, flow: Any, ids: tuple[str, ...], text: str
+) -> None:
+    """Stop input a used-up budget cannot take from waking the child again.
+
+    The input stays durable; its wake is cleared, and the parent sees one
+    display-only notice that it was not delivered.
+    """
+
+    channel = child_loop._background_owner.conversation_channel
+    flow.suppress_pending(ids)
+    channel.clear_wake(child_loop.agent_instance_id or "")
+    if ids:
+        await channel.publish_not_delivered(child_loop, text)
+
+
 async def _handle_pending_notification(
     state: FinishGateState,
     child_loop: AgentLoop,
@@ -576,18 +663,16 @@ async def _handle_pending_notification(
         if episode is None:
             from ..runtime.loop.empty_turn import not_delivered_text
 
-            channel = child_loop._background_owner.conversation_channel
-            flow.suppress_pending(exhausted_ids)
-            channel.clear_wake(child_loop.agent_instance_id or "")
-            if exhausted_ids:
-                await channel.publish_not_delivered(
-                    child_loop,
-                    not_delivered_text(
-                        f"the budget of {POST_CAP_CAUSAL_TURNS} automatic turns "
-                        "after the finish gate is used up",
-                        waits_for_input=child_loop.explicit_finish,
-                    ),
-                )
+            await hold_back_pending(
+                child_loop,
+                flow,
+                exhausted_ids,
+                not_delivered_text(
+                    f"the budget of {POST_CAP_CAUSAL_TURNS} automatic turns "
+                    "after the finish gate is used up",
+                    waits_for_input=child_loop.explicit_finish,
+                ),
+            )
             return await state.wait_transition(child_loop, tasks_running=tasks_running)
     return await state.run_model_turn(
         child_loop,
@@ -633,10 +718,4 @@ def _register_handoff(
             "additionalProperties": False,
         },
         requires_approval=False,
-    )
-
-
-def _task_safety_expired() -> FinishGateResult:
-    return FinishGateResult(
-        "task_safety_expired", "finish-gate task safety bound expired"
     )

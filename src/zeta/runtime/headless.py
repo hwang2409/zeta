@@ -24,9 +24,11 @@ JSONL event schema (``--format json``), one JSON object per line:
 - ``{"type": "retry", "text": <str>, "retry": <int>, "delay": <float>,
      "kind"?: "provider_retry"|"provider_rate_limit_hold", "attempt"?: <int>,
      "reason"?: <str>, "retry_after"?: <float>, "until"?: <float>,
-     "provider"?: <str>,
+     "reset_known"?: <bool>, "provider"?: <str>,
      "is_stall"?: <bool>}`` — emitted for provider retries. Turn-level retries
   include ``kind``, ``attempt``, and ``reason``; stall retries use ``is_stall``.
+  A subscription-limit hold has ``reset_known``; when it is false the provider
+  gave no reset time and ``until`` is only the next check.
   In text mode the same text is written to stderr instead. Text mode streams
   assistant deltas to stdout. If a retry resets text already printed there, it
   writes ``[assistant response restarted]`` on its own line before the retried
@@ -49,11 +51,14 @@ import argparse
 import asyncio
 import json
 import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import IO, Any
 
-from ..core.approval import ApprovalDecision
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
+from ..first_run import SetupRequired
+from ..first_run.presentation import data, exit_status, message, text_lines
 from ..protocol.types import MessageOrigin
 from .driver import (
     DENIAL_MARKER,
@@ -68,7 +73,26 @@ def _emit_jsonl(stream: IO[str], event: dict[str, Any]) -> None:
     stream.flush()
 
 
-def run_headless(args: argparse.Namespace, prompt: str) -> int:
+def report_setup(error: SetupRequired, *, json_output: bool = False) -> int:
+    outcome = error.outcome
+    if json_output:
+        payload = data(outcome, serve=True)
+        _emit_jsonl(sys.stdout, {"type": "error", "code": payload["code"],
+                                "message": message(outcome), "data": payload})
+    else:
+        heading, *details = text_lines(outcome)
+        print(f"zeta: {heading}", file=sys.stderr)
+        for line in details:
+            print(f"  {line}", file=sys.stderr)
+    return exit_status(outcome)
+
+
+def run_headless(
+    args: argparse.Namespace,
+    prompt: str,
+    *,
+    before_writers: Callable[[Path], None] | None = None,
+) -> int:
     """Build the loop from CLI args, then drive one headless turn."""
 
     if not prompt.strip():
@@ -78,9 +102,14 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
     from ..tui.app import create_app
 
     try:
-        app = create_app(args)
+        app = create_app(args, before_writers=before_writers)
+    except SetupRequired as exc:
+        return report_setup(exc, json_output=args.format == "json")
     except (SessionError, TranscriptLoadError) as exc:
-        print(f"zeta: {exc}", file=sys.stderr)
+        if args.format == "json":
+            _emit_jsonl(sys.stdout, {"type": "error", "code": "startup_failed", "message": str(exc)})
+        else:
+            print(f"zeta: {exc}", file=sys.stderr)
         return 1
 
     async def _run() -> int:
@@ -93,10 +122,9 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
             if policy is not None:
                 for notice in policy.notices:
                     print(f"zeta: {notice}", file=sys.stderr)
-            if policy is not None and policy.default is not ApprovalDecision.ALLOW:
-                # Headless has no UI to answer ASK prompts.
-                policy.default = ApprovalDecision.DENY
-                policy.always_ask = frozenset()
+            if policy is not None:
+                # Headless has no UI to answer prompts: every ask settles as deny.
+                policy.asks_deny = True
 
             # Detach the TUI sinks the create_app path wired up; without a running
             # prompt_toolkit app they call into ``get_app()`` and raise.

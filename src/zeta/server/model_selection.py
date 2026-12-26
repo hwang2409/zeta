@@ -5,7 +5,10 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
+from collections.abc import Callable
+
 from ..accounts import AccountCredentialLockTimeoutError
+from ..accounts.session import ModelSwitchUnauthorized
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
 from ..models.catalog import known_model_names, provider_for_model
@@ -15,36 +18,51 @@ from .protocol import ErrorDescriptor, ProtocolError
 from .runtime import ServerRuntime
 
 
-def validate(model: str, mode: str) -> None:
-    if model not in known_model_names(include_openai=True) or mode not in {"ask", "allow", "deny"}:
+def validate(model: str | None, mode: str) -> None:
+    if (
+        (model is not None and model not in known_model_names(include_openai=True))
+        or mode not in {"ask", "allow", "deny"}
+    ):
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "invalid model or approval mode"
         )
 
 
 async def apply(
-    runtime: ServerRuntime, model: str, mode: str, *, reverting: bool = False
-) -> None:
+    runtime: ServerRuntime,
+    model: str | None,
+    mode: str,
+    *,
+    reverting: bool = False,
+    authorize_commit: Callable[[], bool] | None = None,
+) -> bool:
     loop = runtime.loop
     context = loop.account_context
+    previous: tuple[str, str, str | None]
     prepared_model = None
     openai_metadata = None
     previous_model = runtime.model
     previous_metadata = loop.openai_metadata
 
     def prepare(metadata: SessionMetadata) -> SessionMetadata:
-        nonlocal openai_metadata, prepared_model
+        nonlocal openai_metadata, prepared_model, previous
+        previous = (metadata.provider, metadata.model, metadata.approval_mode)
         fallback = metadata.model_fallback
         if reverting:
             provider, selected_model, budget = fallback
             selected_fallback = None
+        elif model is None:
+            provider, selected_model = metadata.provider, metadata.model
+            budget = metadata.compaction_budget
+            selected_fallback = fallback
         else:
             provider = provider_for_model(model)
             selected_model = model
             budget = metadata.compaction_budget
             selected_fallback = fallback
         prepared_model = selected_model
-        if not reverting or provider == "openai":
+        # A mode-only change keeps the current model, budget, and endpoint metadata.
+        if (not reverting and model is not None) or (reverting and provider == "openai"):
             endpoints = (
                 runtime._config(provider, selected_model).openai_endpoints
                 if provider == "openai" else {}
@@ -64,7 +82,8 @@ async def apply(
                 loop.context_assembler.token_budget,
             )
         if (
-            selected_fallback is not None
+            model is not None
+            and selected_fallback is not None
             and (
                 provider,
                 selected_model,
@@ -82,6 +101,8 @@ async def apply(
         )
 
     def build_backend(metadata: SessionMetadata):
+        if model is None and (metadata.provider, metadata.model) == previous[:2]:
+            return None
         backend = runtime.backend_for_model(
             metadata.provider,
             metadata.model,
@@ -97,13 +118,14 @@ async def apply(
         return backend
 
     authoritative = await context.switch_model(
-        loop, prepare=prepare, build_backend=build_backend
+        loop, prepare=prepare, build_backend=build_backend, authorize_commit=authorize_commit,
     )
-    expected_provider, expected_model = (
-        runtime.metadata.model_fallback[:2]
-        if reverting and runtime.metadata.model_fallback is not None
-        else (provider_for_model(model), model)
-    )
+    if reverting and runtime.metadata.model_fallback is not None:
+        expected_provider, expected_model = runtime.metadata.model_fallback[:2]
+    elif model is None:
+        expected_provider, expected_model = previous[:2]
+    else:
+        expected_provider, expected_model = provider_for_model(model), model
     if (
         authoritative.provider != expected_provider
         or authoritative.model != expected_model
@@ -112,11 +134,19 @@ async def apply(
         raise OSError("session settings were not persisted")
     approval_mode = authoritative.approval_mode or mode
     runtime.policy.default = ApprovalDecision(approval_mode)
+    return previous != (authoritative.provider, authoritative.model, approval_mode)
 
 
-async def apply_rpc(runtime: ServerRuntime, model: str, mode: str) -> None:
+async def apply_rpc(
+    runtime: ServerRuntime, model: str | None, mode: str, *,
+    authorize_commit: Callable[[], bool] | None = None,
+) -> bool:
     try:
-        await apply(runtime, model, mode)
+        return await apply(runtime, model, mode, authorize_commit=authorize_commit)
+    except ModelSwitchUnauthorized as exc:
+        raise ProtocolError(
+            ErrorDescriptor.NO_ACTIVE_SESSION, "session settings authority is no longer current"
+        ) from exc
     except AccountCredentialLockTimeoutError as exc:
         raise ProtocolError(
             ErrorDescriptor.ACCOUNT_LOCK_TIMEOUT,
@@ -141,10 +171,13 @@ async def confirm(runtime: ServerRuntime) -> None:
         )
 
 
+ENTITLEMENT_ERROR_CODES = frozenset({"auth_error", "model_not_found", "permission_denied"})
+
+
 def entitlement_error(error: ErrorInfo) -> bool:
-    return error.provider_error and (
-        error.status_code in {400, 401, 403, 404}
-        or error.code in {"auth_error", "model_not_found", "permission_denied"}
+    """A provider refused the model for this account; a held usage limit is not a refusal."""
+    return error.provider_error and error.code != "subscription_limit" and (
+        error.status_code in {400, 401, 403, 404} or error.code in ENTITLEMENT_ERROR_CODES
     )
 
 

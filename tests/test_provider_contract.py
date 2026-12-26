@@ -224,6 +224,38 @@ async def test_server_error_retries_without_refresh(provider, tmp_path, monkeypa
     await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_malformed_http_error_body_stays_a_provider_error(provider, tmp_path, monkeypatch):
+    body = (
+        b'{"error":{"type":"overloaded_error","code":"context_length_exceeded",'
+        b'"message":"bad\xff access-token-fixture ' + b'x' * 400 + b'"}}'
+    )
+    response = httpx.Response(400, stream=httpx.ByteStream(body))
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        return response
+
+    async def refresh_token(_client):
+        pytest.fail("a malformed HTTP 400 must not refresh credentials")
+
+    store, client, backend = _setup(provider, tmp_path, handler)
+    async with client:
+        monkeypatch.setattr(store, "refresh_token", refresh_token)
+        with pytest.raises(provider.http_error_type, match="400") as raised:
+            await _collect(backend)
+
+        assert raised.value.code == "http_error"
+        excerpt = str(raised.value).split(": ", 1)[1]
+        assert "bad\ufffd [redacted]" in excerpt
+        assert "access-token-fixture" not in excerpt
+        assert len(excerpt) == 300
+        assert len(requests) == 1
+        assert response.is_closed
+
+
 async def _assert_retry_after(provider, status, tmp_path, monkeypatch):
     requests, sleeps = [], []
 

@@ -54,7 +54,8 @@ def register(registry: ToolRegistry) -> None:
             "Set kind to decision only when the user must choose; include options and a recommendation when useful. "
             "Set kind to answer for a direct answer to an earlier user question, decided for an important decision you made for the user, or deferred for an important issue you left for the user. "
             "Write why as self-contained context, assuming the user has read nothing since their last message. "
-            "Do not use this for routine progress, and do not repeat an open item."
+            "Do not use this for routine progress, and do not repeat an open item. "
+            "The user answers with /decisions reply or a user inbox message whose in_reply_to is the item id; that closes it."
         ),
         parameters={
             "type": "object",

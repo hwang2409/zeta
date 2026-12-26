@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Sequence
+import gc
+import sys
+from collections.abc import AsyncIterator, Awaitable, Sequence
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from tests.support.owned import await_or_fail
-from zeta.accounts import AccountCredentialLockTimeoutError
+from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
+from zeta.accounts.exhaustion import SubscriptionLimit
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -15,16 +20,19 @@ from zeta.protocol.types import (
     StreamEventType,
     ToolSchema,
 )
+from zeta.providers.anthropic import AnthropicLoginRequiredError
 from zeta.providers.completion import (
     AttemptSignal,
     CompletionControl,
     CompletionRetryBudget,
     CompletionRun,
     DeadlineClock,
+    IteratorProviderAttempt,
     ProviderAttempt,
     ResetPolicy,
     TaskDeadlineExceeded,
     TransportActivity,
+    report_transport_activity,
 )
 from zeta.tui.render import render_event
 
@@ -878,3 +886,158 @@ async def test_outer_cancel_during_task_deadline_drain_waits_for_close() -> None
         if not closing.done():
             closing.cancel()
         await _within(asyncio.gather(closing, return_exceptions=True))
+
+
+class _TokenRecordingBackend(_AttemptBackend):
+    def __init__(self, attempts: Sequence[ProviderAttempt], token_store: Any) -> None:
+        super().__init__(attempts, _ManualClock(), wait=self._relogin)
+        self.token_store = token_store
+        self.tokens: list[str | None] = []
+
+    async def _relogin(self, _delay: float) -> None:
+        self.token_store.path.write_text("new login")
+
+    def create_attempt(
+        self,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[ToolSchema],
+        token: str | None = None,
+    ) -> ProviderAttempt:
+        self.tokens.append(token)
+        return super().create_attempt(messages, tool_schemas, token)
+
+
+class _UnauthorizedAttempt(_SequenceAttempt):
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(error)
+        self.refreshes = 0
+
+    async def refresh_auth(self) -> str:
+        self.refreshes += 1
+        return "refreshed-token"
+
+
+@pytest.mark.asyncio
+async def test_relogin_during_hold_drops_the_refreshed_token(tmp_path: Any) -> None:
+    unauthorized = RuntimeError("expired token")
+    unauthorized.status_code = 401  # type: ignore[attr-defined]
+    limited = RuntimeError("usage limit")
+    limited.subscription_limit = SubscriptionLimit(  # type: ignore[attr-defined]
+        AccountId("codex", "work"), datetime.now(UTC) + timedelta(hours=1), 300
+    )
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text("old")
+    end = AttemptSignal(
+        TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END)
+    )
+    backend = _TokenRecordingBackend(
+        [
+            _UnauthorizedAttempt(unauthorized),
+            _SequenceAttempt(limited),
+            _SequenceAttempt(end),
+        ],
+        SimpleNamespace(path=credentials),
+    )
+    completion = backend.complete([], [], control=_control())
+    try:
+        events = await _within(_collect(completion))
+    finally:
+        await _within(completion.aclose())
+    assert events[-1].type is StreamEventType.MESSAGE_END
+    # the hold woke on the re-login: the next attempt reads the new login itself
+    assert backend.tokens == [None, "refreshed-token", None]
+
+
+@pytest.mark.asyncio
+async def test_login_required_error_is_not_refreshed() -> None:
+    error = AnthropicLoginRequiredError("refresh failed", status_code=401)
+    attempt = _UnauthorizedAttempt(error)
+    backend = _AttemptBackend([attempt, _SequenceAttempt(error)], _ManualClock())
+    completion = backend.complete([], [], control=_control())
+    try:
+        with pytest.raises(AnthropicLoginRequiredError):
+            await _within(_collect(completion))
+    finally:
+        await _within(completion.aclose())
+    assert attempt.refreshes == 0
+    assert backend.created == 1
+
+
+class _BlockedAttempt(_SequenceAttempt):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __anext__(self) -> AttemptSignal:
+        self.started.set()
+        await await_or_fail(self.release.wait(), what="release blocked attempt")
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_outside_cancel_with_the_task_deadline_stays_a_cancel() -> None:
+    clock = _ManualClock()
+    attempt = _BlockedAttempt()
+    backend = _AttemptBackend([attempt], clock)
+    completion = backend.complete([], [], control=_deadline_control(30.0))
+    scope_ready = asyncio.Event()
+    scopes: list[asyncio.Timeout] = []
+
+    async def drive() -> None:
+        async with asyncio.timeout(None) as scope:
+            scopes.append(scope)
+            scope_ready.set()
+            await completion.__anext__()
+
+    task = asyncio.create_task(drive())
+    try:
+        await _within(scope_ready.wait())
+        await _within(attempt.started.wait())
+        clock.current = 30.0
+        # the finish gate's timeout and an outside cancel land in the same window
+        scopes[0].reschedule(asyncio.get_running_loop().time())
+        task.cancel()
+        outcome = await _within(asyncio.gather(task, return_exceptions=True))
+    finally:
+        attempt.release.set()
+        await _within(completion.aclose())
+    assert isinstance(outcome[0], asyncio.CancelledError)
+
+
+def test_an_abandoned_attempt_producer_is_collected_without_a_context_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a caller that drops an attempt unclosed (a nested fake decoder whose
+    # outer generator is cancelled) leaves its producer task pending; when the
+    # task is destroyed, closing the coroutine must not touch the reporter.
+    unraisable: list[str] = []
+    monkeypatch.setattr(
+        sys, "unraisablehook", lambda hook: unraisable.append(repr(hook.exc_value))
+    )
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        report_transport_activity(TransportActivity.TRANSPORT_ONLY)
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        # test-contract: seam the test abandons the attempt at this wait
+        await asyncio.Event().wait()
+
+    async def read_two() -> tuple[IteratorProviderAttempt, list[AttemptSignal]]:
+        attempt = IteratorProviderAttempt(source())
+        signals = [await _within(attempt.__anext__()) for _ in range(2)]
+        return attempt, signals
+
+    loop = asyncio.new_event_loop()
+    try:
+        attempt, signals = loop.run_until_complete(read_two())
+    finally:
+        loop.close()
+    # the decoder reports through the reporter its producer installed
+    assert (signals[0].activity, signals[0].event) == (
+        TransportActivity.TRANSPORT_ONLY,
+        None,
+    )
+    assert signals[1].event is not None
+    del attempt, signals
+    gc.collect()
+    assert unraisable == [], unraisable

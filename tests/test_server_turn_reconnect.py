@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.server_client import frames_until_event, open_serve_tcp
 from tests.test_server import _connect, _event, _request
@@ -438,7 +439,7 @@ async def test_turn_ending_inside_grace_ends_it_so_later_wake_survives_deadline(
 
         # a background completion wakes the session after the client's turn ended.
         store = server.controllers.attached().runtime.opened.store
-        store.append_agent_notification(
+        seed_completion(store,
             "child",
             child_session_path="/tmp/child",
             description="child",

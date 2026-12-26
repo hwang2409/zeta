@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +15,7 @@ from ...project_inbox import (
     InboxMessageSender,
     ProjectInboxScanner,
 )
+from ...project_inbox_replies.hook import AttentionReplyHook, ReplyNotice
 from ...project_inbox_sent import SentMessageTracker
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...project_registry import ProjectRegistryError
@@ -25,6 +28,11 @@ _MAX_SENT_STATUS_LINES = 10
 class _PollResult:
     messages: tuple[InboxMessageSender, ...]
     sent: tuple[dict[str, Any], ...]
+    reply_notices: tuple[ReplyNotice, ...] = ()
+
+    @classmethod
+    def of(cls, result: tuple) -> _PollResult:
+        return cls(tuple(result[0] or ()), tuple(result[1]), tuple(result[2]))
 
 
 class ProjectInboxNotificationMixin:
@@ -35,6 +43,8 @@ class ProjectInboxNotificationMixin:
     _project_inbox_poll_done: asyncio.Event | None = None
     _project_inbox_owner_loop: asyncio.AbstractEventLoop | None = None
     _project_inbox_health_state: str = "healthy"
+    _resident_inbox_detached: bool = False
+    _resident_inbox_wake: Callable[[], None] | None = None
     tool_registry: Any
     store: Any
     agent_depth: int
@@ -50,6 +60,8 @@ class ProjectInboxNotificationMixin:
         self._project_inbox_owner_loop = asyncio.get_running_loop()
         self._project_inbox_publication_event = asyncio.Event()
         self._project_inbox_poll_done = asyncio.Event()
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            return
         self._project_inbox_poll_task = asyncio.create_task(
             self._project_inbox_supervisor()
         )
@@ -86,12 +98,19 @@ class ProjectInboxNotificationMixin:
             )
             self.tool_registry.sent_message_tracker = tracker
         sent_outcome = tracker.reconcile(self.store.sent_message_receipts())
+        home = projects.root.parent
         scanner = ProjectInboxScanner(
             projects,
             project_id,
-            sessions_root=projects.root.parent / "sessions",
+            sessions_root=home / "sessions",
             session_id=self.store.session_id,
             tracker=tracker,
+            reply_hook=AttentionReplyHook(
+                home,
+                project_id,
+                self.store.session_id,
+                registry_state=self.tool_registry.project_registry_state,
+            ),
         )
         scanner._activation_sent_outcome = sent_outcome
         return scanner
@@ -99,12 +118,19 @@ class ProjectInboxNotificationMixin:
     def notify_project_inbox_publication(self) -> None:
         loop = self._project_inbox_owner_loop
         event = self._project_inbox_publication_event
-        if loop is None or event is None:
+        wake = self._resident_inbox_wake
+        if loop is None:
             return
-        try:
-            loop.call_soon_threadsafe(event.set)
-        except RuntimeError:
-            pass
+        if event is not None:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                return
+        if wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake)
+            except RuntimeError:
+                pass
 
     async def _project_inbox_supervisor(self) -> None:
         event = self._project_inbox_publication_event
@@ -148,7 +174,7 @@ class ProjectInboxNotificationMixin:
                 if not worker.cancelled():
                     worker.exception()
                 raise
-            poll = _PollResult(tuple(result[0] or ()), tuple(result[1]))
+            poll = _PollResult.of(result)
             self._pending_project_inbox_poll = poll
         await self._deliver_project_inbox_poll(scanner, poll)
         self._pending_project_inbox_poll = None
@@ -186,9 +212,16 @@ class ProjectInboxNotificationMixin:
         self, scanner: ProjectInboxScanner, poll: _PollResult
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
-        if not poll.messages:
+        completed = self.store.delivery_fold.completed_inbox_message_ids
+        await ProjectInboxNotificationMixin._append_reply_notices(self, poll, completed)
+        in_flight = self._inbox_delivery_in_flight or ()
+        messages = tuple(
+            message for message in poll.messages
+            if message["message_id"] not in completed and message["message_id"] not in in_flight
+        )
+        if not messages:
             return
-        message_ids = tuple(message["message_id"] for message in poll.messages)
+        message_ids = tuple(message["message_id"] for message in messages)
         flow = await self._ensure_step_delivery()
         await flow.produce(
             NotificationInput(
@@ -196,7 +229,7 @@ class ProjectInboxNotificationMixin:
                 {
                     "project_id": self.tool_registry.project_id,
                     "message_ids": list(message_ids),
-                    "message_senders": list(poll.messages),
+                    "message_senders": list(messages),
                     "description": "project inbox",
                     "status": "new",
                     "text": NEUTRAL_INBOX_TEXT,
@@ -207,6 +240,24 @@ class ProjectInboxNotificationMixin:
                 ),
             )
         )
+
+    async def _append_reply_notices(self, poll: _PollResult, completed: Any) -> None:
+        """Persist and show the close hook's notices; a redelivered poll appends none again."""
+        notices = poll.reply_notices
+        while notices:
+            notice, notices = notices[0], notices[1:]
+            # A reply already handled in an earlier run needs no new no-write notice.
+            if notice.wrote or notice.message_id not in completed:
+                message = harness_notice("attention", notice.text, event="attention_reply_close")
+                entry = await self._append_turn_message(message)
+                self._publish_background_event(StreamEvent(
+                    StreamEventType.AGENT_NOTIFICATION,
+                    data={"kind": "harness_notice", "notification_id": entry.id, "text": message.content[0].text},
+                    row_seq=entry.seq,
+                ))
+            if getattr(self, "_pending_project_inbox_poll", None) is poll:
+                poll = dataclasses.replace(poll, reply_notices=notices)
+                self._pending_project_inbox_poll = poll
 
     async def _record_sent_statuses(self, messages: tuple[dict[str, Any], ...]) -> None:
         pending: dict[tuple[str, str], dict[str, Any]] = getattr(
@@ -295,6 +346,9 @@ class ProjectInboxNotificationMixin:
             or self.agent_depth > 0
         ):
             return
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            self.notify_project_inbox_publication()
+            return
         event = getattr(self, "_project_inbox_publication_event", None)
         if event is not None:
             event.set()
@@ -306,9 +360,7 @@ class ProjectInboxNotificationMixin:
                 self._inbox_scanner = scanner
             result = await asyncio.to_thread(scanner.poll)
             await ProjectInboxNotificationMixin._deliver_project_inbox_poll(
-                self,
-                scanner,
-                _PollResult(tuple(result[0] or ()), tuple(result[1])),
+                self, scanner, _PollResult.of(result)
             )
         except (InboxError, OSError, ProjectRegistryError) as exc:
             self._set_project_inbox_health("degraded", str(exc))
@@ -321,6 +373,8 @@ class ProjectInboxNotificationMixin:
         into the turn: on timeout the turn goes on and the message arrives at
         the next step boundary.
         """
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            return
         done = getattr(self, "_project_inbox_poll_done", None)
         if done is None:
             await self._check_project_inbox()

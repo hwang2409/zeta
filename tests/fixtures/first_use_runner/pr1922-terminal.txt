@@ -1,0 +1,36 @@
+  first-use-native-start
+
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ first-use native child :1 · canceled · 1 turns · 0.2s · 1 tool calls                                             │
+  │ background child canceled                                                                                        │
+  │ user: first-use-native-child-task                                                                                │
+  │ assistant: first-use native child tail                                                                           │
+  │ tool: read path=first-use.txt                                                                                    │
+  │ read: done                                                                                                       │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  first-use parent turn complete
+
+
+  first-use-native-cancel
+
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ cancel → first-use native child :1 · canceled                                                                    │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  first-use parent turn complete
+  turn started by agent completion
+
+  first-use parent turn complete
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ complete ← first-use native child :1 · canceled · 0.2s · 1 turn                                                  │
+  │ reason: background child canceled                                                                                │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+ › type a message...
+
+ INSERT  ollama/qwen3:4b  allow  …/project  idle  1.1K (3%)                                          /status · REDACTED

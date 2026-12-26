@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
 from zeta.agent.pending_delivery import (
     PreparedRequest,
@@ -54,7 +55,7 @@ def _message_events(
     return events()
 
 
-class _ParentBackend(CompletionBackend):
+class _ParentBackend(OfflineBackend):
     def __init__(self, profile: str) -> None:
         self.profile = profile
         self.calls = 0
@@ -87,7 +88,7 @@ class _ParentBackend(CompletionBackend):
             yield event
 
 
-class _ChildBackend(CompletionBackend):
+class _ChildBackend(OfflineBackend):
     def __init__(self, ending: str) -> None:
         self.ending = ending
         self.calls = 0
@@ -179,7 +180,8 @@ class _GrandchildBackend(CompletionBackend):
         report = {"status": "done", "summary": "done"}
         if self.rich_report:
             report.update(
-                summary="x" * 256, verdict="pass", head_sha="a" * 40
+                # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+                summary="界" * 256, verdict="pass", head_sha="a" * 40
             )
         blocks = [
             ToolUseContent(
@@ -455,7 +457,6 @@ async def test_agent_cancel_racing_child_finish_reports_already_finished(
 ) -> None:
     # Forced order: the cancel request reaches the child's store only after its
     # accepted finish has unregistered the child and closed that store.
-    from zeta.agent import background_owner
     from zeta.agent.child_run_owner import ChildRunTransitionOwner
 
     child_backend = _GrandchildBackend(1, rich_report=False)
@@ -463,8 +464,6 @@ async def test_agent_cancel_racing_child_finish_reports_already_finished(
         "zeta.agent.runner.resolve_child_backend",
         lambda _loop, _model: (child_backend, None),
     )
-    # test-contract: seam a slow CI host must not turn the forced order into a timeout
-    monkeypatch.setattr(background_owner, "_AGENT_CANCEL_CONFIRM_TIMEOUT", 10.0)
     store = ConversationStore(tmp_path, cwd=tmp_path)
     loop = AgentLoop(
         _ParentBackend("explicit-test"),

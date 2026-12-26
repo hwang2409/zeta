@@ -415,6 +415,7 @@ class ApprovalLifecycle:
                 if request.child_instance_id is not None
                 else {}
             ),
+            **({"harness": request.harness} if request.harness else {}),
             **({"label": request.label} if request.label is not None else {}),
             **(fields or {}),
         }
@@ -632,15 +633,7 @@ class ApprovalLifecycle:
         child_instance_id: str,
     ) -> None:
         key: ApprovalKey = (child_instance_id, request.request_id)
-        exact = ApprovalRequest(
-            request.request_id,
-            request.tool_call,
-            label=request.label,
-            child_instance_id=child_instance_id,
-            effective_cwd=request.effective_cwd,
-            resolved_path=request.resolved_path,
-            action=request.action,
-        )
+        exact = replace(request, child_instance_id=child_instance_id)
         history_store = self._parent_store()
         target = _ApprovalTarget(key, store, request.request_id, exact, history_store)
         record = self._state.records.get(key)
@@ -720,6 +713,10 @@ class ApprovalLifecycle:
         policy = self._policy()
         if policy is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
+        if scope == "always_tool" and not policy.persistent_grants_allowed:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS, "persistent approval grants are disabled"
+            )
         self.reject_if_unhealthy()
         core_key = self.core_key(request_id)
         record = await self._record_for_decision(core_key, policy)
@@ -768,17 +765,20 @@ class ApprovalLifecycle:
                     ErrorDescriptor.INTERNAL_ERROR, f"approval persistence failed: {outcome.error}"
                 ) from outcome.error
             raise outcome.error
-        resolution = outcome.value
-        confirmed = resolution["decision"]
+        if outcome.value["decision"] != decision:
+            # a durable abort (a competing one, or the fail-closed abort after this
+            # write failed) ended the request; its approval_end reports the abort
+            raise ProtocolError(
+                ErrorDescriptor.APPROVAL_UNAVAILABLE,
+                f"approval request not found or already resolved: {request_id}",
+            )
         result: dict[str, object] = {
             "accepted": True,
             "request_id": request_id,
-            "decision": "approve" if confirmed == "allow" else confirmed,
+            "decision": method.value,
         }
-        if scope != "once" and confirmed == decision:
+        if scope != "once":
             result["scope"] = scope
-        if reason := resolution.get("reason"):
-            result["reason"] = reason
         return result, core_key
 
     def reject_if_unhealthy(self) -> None:
@@ -793,7 +793,9 @@ class ApprovalLifecycle:
         self, core_key: ApprovalKey, policy: ApprovalPolicy
     ) -> ApprovalRecord | None:
         record = self._state.records.get(core_key)
-        if record is not None or not isinstance(core_key, str):
+        if record is not None or not isinstance(core_key, str) or self._state.health is not None:
+            # an unhealthy session's pending durable rows are not live approvals: a
+            # write-failed end already ended its row live-only, so it is not rebuilt
             return record
         record = self._new_record(_ApprovalTarget(core_key, policy.store, core_key))
         with self._owned_start(record):
@@ -919,6 +921,26 @@ class ApprovalLifecycle:
             assert not isinstance(settlement, _Completed)
             gate = self._start_settlement(key, settlement)
         return _Deferred(lambda: self._abort_outcome(gate))
+
+    async def settle_rule_allow(self, request_id: str) -> dict[str, str] | None:
+        """Allow one open foreground row that the current rules now allow.
+
+        The core re-checks a row stored with its model reply after an /always
+        answer. A client may have seen it pending on reconnect, so it settles
+        here and publishes its approval_end. None leaves the row to the core's
+        ask: a record already settling, an unhealthy session, or a failed write.
+        """
+        policy = self._policy()
+        record = None if policy is None else await self._record_for_decision(request_id, policy)
+        # a record still starting belongs to its start owner; the core asks instead
+        record = None if record is None or record.phase != "pending" else self._reserve(record, "allow")
+        if record is None:
+            return None
+        settlement = self._start_settlement(record, self._settle_record(record, "allow"))
+        self._change(record, settlement=settlement)
+        if not await self._task_owner.join(settlement):
+            return None
+        return settlement.result()
 
     async def _abort_outcome(
         self, gate: asyncio.Future[dict[str, str] | None]

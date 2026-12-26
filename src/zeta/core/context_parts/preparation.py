@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
 from threading import Lock
 from time import perf_counter
+from types import MappingProxyType
 from typing import Protocol
 
 from ...context_accounting import cooperative_call
+from ...context_eviction.notification_lanes import RawNotificationSource
 from ...protocol.types import Message
+from ..checkpoints import ConversationIntegrityError
 from ..store import ConversationEntry, ConversationStore
+from ..store._rows import MessageFacts, NotificationEvidence, TranscriptRows
+from .markers import ProjectionCache
 from .types import _AssemblyPreparation
 
 PreparationKey = tuple[str | None, bool, int, str, int]
@@ -72,7 +77,8 @@ class PrepareAssembly(Protocol):
         self,
         branch: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int],
+        active_source_seqs: frozenset[int],
+        pinned_source_seqs: Mapping[str, int | None],
         force: bool,
         assembly_budget: int,
         system_append: str,
@@ -87,16 +93,23 @@ class ContextPreparation:
         self,
         store: ConversationStore,
         prepare: PrepareAssembly,
-        token_budget: int,
-        estimator_budget: int,
+        estimator_budget: Callable[[], int],
         prompt_state: Callable[[], tuple[int, Message]],
     ) -> None:
         self._store = store
         self._prepare = prepare
-        self._token_budget = token_budget
         self._estimator_budget = estimator_budget
         self._prompt_state = prompt_state
         self._prepared: tuple[PreparationKey, Prepared] | None = None
+        # Context rows decoded by the last load, by row-ref identity. Reusing them
+        # keeps entry objects stable across turns, so identity-keyed token counts
+        # hit for rows the store does not keep resident (old markers after resume).
+        self._loaded: dict[int, tuple[object, ConversationEntry]] = {}
+        # Provider messages projected from those stable entries, so a request
+        # decodes only rows the last projection did not see.
+        self.projections = ProjectionCache()
+        # A marker's pinned seq depends only on the marker and its ancestors.
+        self._pinned_seqs: dict[int, tuple[ConversationEntry, int | None]] = {}
 
     @staticmethod
     def key(
@@ -109,19 +122,11 @@ class ContextPreparation:
     ) -> PreparationKey:
         return branch_id, force, assembly_budget, system_append, prompt_generation
 
-    def update_budgets(self, token_budget: int, estimator_budget: int) -> None:
-        self._token_budget = token_budget
-        self._estimator_budget = estimator_budget
-        self.discard()
-
     def budget(self, reserved_estimator_tokens: int) -> int:
+        """Return the assembly budget: what admission allows, less the reserve."""
         if reserved_estimator_tokens < 0:
             raise ValueError("reserved estimator tokens must be non-negative")
-        return (
-            self._token_budget
-            if reserved_estimator_tokens == 0
-            else max(1, self._estimator_budget - reserved_estimator_tokens)
-        )
+        return max(1, self._estimator_budget() - reserved_estimator_tokens)
 
     async def prepare_and_take(
         self,
@@ -160,19 +165,29 @@ class ContextPreparation:
         try:
             while True:
                 assembly_budget = self.budget(reserved_estimator_tokens)
+                branch_id = self._store.active_branch_head_id()
+                prompt_generation, system_prompt = self._prompt_state()
                 refs = (
                     self._store.branch_refs()
                     if force
                     else self._store.context_refs()
                 )
-                branch = await _run_preparation_job(
+                branch, loaded = await _run_preparation_job(
                     self._store.session_id,
                     "load rows",
-                    lambda refs=refs: tuple(self._store.stream_rows(refs)),
+                    partial(self._load_rows, refs, self._loaded),
                 )
-                active_source_seqs = self._store.context_source_seqs()
-                branch_id = self._store.active_branch_head_id()
-                prompt_generation, system_prompt = self._prompt_state()
+                if self._store.active_branch_head_id() != branch_id:
+                    continue
+                source_seqs = self._store.context_source_seqs()
+                markers = tuple(row for row in branch if row.type == "compaction")
+                active_source_seqs = frozenset(
+                    seq for marker in markers for item in marker.data.get("view", ())
+                    if isinstance(item, Mapping) and type(seq := item.get("seq")) is int and seq in source_seqs
+                )
+                pinned_source_seqs = self._pinned_source_seqs(markers)
+                if not force:  # a forced load reads the whole branch; keep context rows only
+                    self._loaded = loaded
                 preparation = await _run_preparation_job(
                     self._store.session_id,
                     "account context",
@@ -181,6 +196,7 @@ class ContextPreparation:
                         self._prepare,
                         branch,
                         active_source_seqs=active_source_seqs,
+                        pinned_source_seqs=pinned_source_seqs,
                         force=force,
                         assembly_budget=assembly_budget,
                         system_append=system_append,
@@ -206,6 +222,99 @@ class ContextPreparation:
         except asyncio.CancelledError:
             self.discard()
             raise
+
+    async def notification_history(
+        self, snapshot: TranscriptRows,
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
+        return await _run_preparation_job(
+            self._store.session_id, "load notification sources",
+            partial(self._load_notification_history, snapshot),
+        )
+
+    @staticmethod
+    def _load_notification_history(
+        snapshot: TranscriptRows,
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
+        sources = []
+        notifications = {}
+        latest = {}
+        inbox_calls = set()
+        inbox_done = set()
+        for ref in snapshot.refs:
+            if ref.type == "notification":
+                notifications[ref.id] = ref
+                if (evidence := NotificationEvidence.from_ref(ref)) is not None:
+                    latest[evidence.child_instance_id] = evidence
+            elif isinstance(facts := ref.facts, MessageFacts):
+                inbox_calls.update(facts.inbox_done_calls)
+                if facts.inbox_done_result is not None:
+                    call, project, message_id = facts.inbox_done_result
+                    if call in inbox_calls:
+                        inbox_done.add((project, message_id))
+                if facts.agent_notification_ids:
+                    joined = tuple(notifications.get(item) for item in facts.agent_notification_ids)
+                    if any(item is None for item in joined):
+                        raise ConversationIntegrityError("notification receipt has no active raw item")
+                    sources.append((ref, joined))
+        selected = {item.id: item for source, items in sources for item in (source, *items)}
+        decoded = {
+            entry.id: entry for entry in TranscriptRows(
+                snapshot.path, tuple(selected.values()), snapshot.source_identity,
+            ).read()
+        }
+        raw_sources = tuple(
+            RawNotificationSource(ref.seq, Message.from_dict(decoded[ref.id].data["message"]),
+                                  tuple(decoded[item.id] for item in joined))
+            for ref, joined in sources
+        )
+        has_question_sources = any(
+            row.data.get("kind") == "child_question"
+            for source in raw_sources
+            for row in source.notifications
+        )
+        return raw_sources, tuple(latest.values()), frozenset(inbox_done), has_question_sources
+
+    def _load_rows(
+        self, refs: Sequence[object], loaded: dict[int, tuple[object, ConversationEntry]]
+    ) -> tuple[tuple[ConversationEntry, ...], dict[int, tuple[object, ConversationEntry]]]:
+        """Decode only refs the last load did not decode; refs are immutable rows."""
+        missing = [
+            ref for ref in refs
+            if (hit := loaded.get(id(ref))) is None or hit[0] is not ref
+        ]
+        # list() runs the stream to its end, where it checks the row generation.
+        decoded = dict(zip(map(id, missing), list(self._store.stream_rows(missing))))
+        branch = tuple(
+            decoded[id(ref)] if id(ref) in decoded else loaded[id(ref)][1]
+            for ref in refs
+        )
+        return branch, {id(ref): (ref, entry) for ref, entry in zip(refs, branch)}
+
+    def _pinned_source_seqs(
+        self, markers: Sequence[ConversationEntry]
+    ) -> Mapping[str, int | None]:
+        known = self._pinned_seqs
+        current: dict[int, tuple[ConversationEntry, int | None]] = {}
+        for marker in markers:
+            if marker.data.get("pinned_message") is None:
+                continue
+            hit = known.get(id(marker))
+            current[id(marker)] = (
+                hit if hit is not None and hit[0] is marker
+                else (marker, self._store.pinned_source_seq(marker))
+            )
+        self._pinned_seqs = current
+        return MappingProxyType({marker.id: seq for marker, seq in current.values()})
 
     def take(self, key: PreparationKey) -> Prepared | None:
         prepared = self._prepared

@@ -11,14 +11,12 @@ from ..runtime import ServerRuntime
 async def rename_session(
     runtime: ServerRuntime, session_id: str, name: str
 ) -> SessionMetadata:
-    """Rename a session without opening a second owner for the active runtime."""
-    is_active = runtime.opened is not None and session_id == runtime.session_id
-    metadata = await asyncio.to_thread(
-        runtime.manager.rename,
-        session_id,
-        name,
-        runtime.opened.store.execution_lease if is_active else None,
-    )
-    if is_active:
+    """Rename a session; the runtime that has it open sees the new name.
+
+    The write retains its own reference to the resident lease, so an owner
+    closing during the write cannot release the lock under it.
+    """
+    metadata = await asyncio.to_thread(runtime.manager.rename, session_id, name)
+    if runtime.opened is not None and session_id == runtime.session_id:
         runtime.manager._copy_metadata(runtime.metadata, metadata)
     return metadata

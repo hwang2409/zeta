@@ -7,12 +7,14 @@ import logging
 import threading
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..core.agent_state import BrokenAgentLifecycle, read_agent_lifecycle_state
 from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
-from ..protocol.types import ToolResult
+
+if TYPE_CHECKING:
+    from ..core.delivery_tool_policy import PolicyRevision
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,12 +25,6 @@ class AgentLoopForRecovery(Protocol):
     _children_recovered: bool
     manager: Any
 
-    def _canceled_agent_result(
-        self, tool_call_id: str, **kwargs: Any
-    ) -> ToolResult: ...
-
-    def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None: ...
-
 
 class _RecoveryOwner:
     def __init__(self, notification_store: ConversationStore) -> None:
@@ -36,21 +32,9 @@ class _RecoveryOwner:
 
 
 class _DetachedRecoveryLoop:
-    def __init__(
-        self,
-        source: AgentLoopForRecovery,
-        store: ConversationStore,
-        notification_store: ConversationStore,
-    ) -> None:
+    def __init__(self, store: ConversationStore, notification_store: ConversationStore) -> None:
         self.store = store
         self._background_owner = _RecoveryOwner(notification_store)
-        self._source = source
-
-    def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
-        return self.store.tool_result(tool_call_id)
-
-    def _canceled_agent_result(self, tool_call_id: str, **kwargs: Any) -> ToolResult:
-        return self._source._canceled_agent_result(tool_call_id, **kwargs)
 
 
 def open_child_store(store: ConversationStore, path: Path) -> ConversationStore | None:
@@ -156,16 +140,25 @@ def _has_recovery_work(loop: AgentLoopForRecovery) -> bool:
 async def activate_agent_children(loop: AgentLoopForRecovery) -> None:
     if not loop._children_recovered:
         if _has_recovery_work(loop):
-            await recover_agent_children_off_loop(loop)
+            bounds = await recover_agent_children_off_loop(loop)
             if loop.store.child_recovery_enabled:
                 from .resume_child import resume_agent_children
 
-                await resume_agent_children(loop)
+                owners = await loop._background_owner.deferred_policies.resolve(bounds)
+                await resume_agent_children(loop, {
+                    bound: owners[bound.causal_policy_id]
+                    for bound in bounds if bound.causal_policy_id in owners
+                })
         loop._children_recovered = True
 
 
-async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
+async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[PolicyRevision]:
     """Repair orphaned child trees without lease or close work on the loop."""
+
+    from .background_lifecycle import (
+        _complete_despite_cancellation,
+        _recover_agent_children,
+    )
 
     root = loop.store
     notification = loop._background_owner.notification_store
@@ -177,20 +170,21 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
     home_epoch = manager.observed_storage_epoch if manager is not None else 0
 
     stop_recovery = threading.Event()
+    # A structural copy taken on the owner thread; the worker reads only the log tail since it.
+    root_state = root._snapshot_log_state()
 
-    def recover() -> None:
-        from .background_lifecycle import _recover_agent_children
-
+    def recover() -> set[PolicyRevision]:
         with ConversationStore(
             root.root_dir,
             session_id=root.session_id,
             cwd=root.cwd,
+            _validated_log_state=root_state,
             _storage_lease=root._storage_lease,
             _execution_lease=root.execution_lease,
         ) as worker_root:
             if notification is root:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(loop, worker_root, worker_root),
+                    _DetachedRecoveryLoop(worker_root, worker_root),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
@@ -202,21 +196,22 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
                 _execution_lease=notification.execution_lease,
             ) as worker_notification:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(loop, worker_root, worker_notification),
+                    _DetachedRecoveryLoop(worker_root, worker_notification),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
 
-    async def complete_recovery() -> None:
-        await root._to_thread_store(recover)
+    async def complete_recovery() -> set[PolicyRevision]:
+        bounds = await root._to_thread_store(recover)
         await root._refresh_off_loop()
         if notification is not root:
             await notification._refresh_off_loop()
+        return bounds
 
     recovery = asyncio.create_task(complete_recovery())
     try:
-        await asyncio.shield(recovery)
+        return await asyncio.shield(recovery)
     except asyncio.CancelledError:
         stop_recovery.set()
-        await recovery
+        await _complete_despite_cancellation(recovery)
         raise

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from ..core.session_execution import execution_owner_state
 from ..core.session_files import SessionError, child_directory
@@ -44,6 +44,9 @@ class ResourceDescriptor:
     access: Access
     handler: Callable[..., Awaitable[Any]]
     extends_legacy: bool
+    # resource methods use the default version and feature errors and never run on the control lane
+    unavailable: ClassVar[None] = None
+    control_lane: ClassVar[bool] = False
 
 
 def _close_handler_errors(handler: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
@@ -66,8 +69,8 @@ def collect_families() -> tuple[ResourceDescriptor, ...]:
             raise RuntimeError("duplicate or empty serve resource family")
         flags.add(family.FEATURE)
         for method in family.METHODS:
-            if method.access not in {Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE}:
-                raise RuntimeError("serve resource methods must declare read, controller read, or controller write access")
+            if method.access not in {Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE, Access.SESSION_MUTATION}:
+                raise RuntimeError("serve resource methods must declare resource access")
             descriptors.append(ResourceDescriptor(
                 method.wire, method.since, family.FEATURE, method.access, _close_handler_errors(method.handler),
                 method.extends_legacy,
@@ -88,6 +91,29 @@ def require_revision(value: object, *, prefix: str = "") -> None:
 
     if not isinstance(value, str) or re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", value) is None:
         raise invalid_resource_params()
+
+
+def require_secret_refusal(client: Any, params: Mapping[str, Any], document: str) -> None:
+    """Enforce optional negotiated pre-write secret refusal before any owner entry."""
+    if "refuse_secrets" not in params:
+        return
+    from ..memory.safety import contains_secret
+    from .protocol import (
+        ErrorDescriptor,
+        FeatureDescriptor,
+        closed_error,
+        invalid_resource_params,
+    )
+
+    value = params["refuse_secrets"]
+    if (
+        FeatureDescriptor.REFUSE_SECRETS_V1 not in client.features
+        or type(value) is not bool
+        or value is not True
+    ):
+        raise invalid_resource_params()
+    if contains_secret(document):
+        raise closed_error(ErrorDescriptor.SECRET_DETECTED)
 
 
 def require_access(role: str, method: str, access: Access | None, *, resource: bool) -> None:

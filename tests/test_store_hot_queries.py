@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from tests.support.branch_reads import branch_entries
+from tests.support.notification_fixtures import seed_completion
+from tests.support.processes import wait_ready
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -150,7 +152,7 @@ def test_pending_approvals_does_not_wait_for_held_lock_when_unchanged(
     )
     process.start()
     try:
-        assert ready.wait(timeout=2)
+        wait_ready(ready, what="forked append lock holder")
         reader._append_lock = _unexpected_history_scan  # type: ignore[method-assign]
         assert asyncio.run(reader.pending_approval_page()).items == ()
     finally:
@@ -175,7 +177,7 @@ def test_pending_approvals_does_not_block_on_writer_mid_append(
     )
     process.start()
     try:
-        assert ready.wait(timeout=2)
+        wait_ready(ready, what="forked append lock holder")
         reader._load = _unexpected_history_scan  # type: ignore[method-assign]
         assert asyncio.run(reader.pending_approval_page()).items == ()
     finally:
@@ -209,7 +211,17 @@ def test_fast_path_detects_same_size_rewrite_with_restored_mtime(
         store.path,
         ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
     )
-    assert store.path.stat().st_ctime_ns != original_stat.st_ctime_ns
+    rewritten_stat = store.path.stat()
+    assert (
+        rewritten_stat.st_ino,
+        rewritten_stat.st_size,
+        rewritten_stat.st_mtime_ns,
+    ) == (original_stat.st_ino, original_stat.st_size, original_stat.st_mtime_ns)
+    # Linux stamps ctime from the coarse kernel clock, so a rewrite in the same
+    # tick keeps the observed ctime. Date the store's observation before the
+    # rewrite so only ctime tells them apart on every filesystem.
+    device, inode, ctime_ns = store._log_identity
+    store._log_identity = (device, inode, ctime_ns - 1)
 
     store._sync_log_without_waiting()
 
@@ -264,7 +276,7 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("history")]), MessageOrigin.USER))
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -272,7 +284,7 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
         text="done",
     )
     store.mark_agent_notification_presented_to_tui(notification.id)
-    store.acknowledge_agent_notification(notification.id)
+    store.append_many([("notification_ack", {"notification_id": notification.id})])
     assert [entry.id for entry in store.agent_notifications(pending_only=False)] == [
         notification.id
     ]
@@ -280,6 +292,23 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
 
     assert store.agent_notifications() == []
     assert store.is_agent_notification_presented_to_tui(notification.id)
+
+
+def _approval_states(branch: list) -> dict[str, tuple[ToolCall, str | None]]:
+    """Replay the active branch's approval rows: the reference for the indexes."""
+    states: dict[str, tuple[ToolCall, str | None]] = {}
+    for entry in branch:
+        if entry.type == "message":
+            for request in entry.data.get("approval_requests", []):
+                states[request["request_id"]] = (
+                    ToolCall.from_dict(request["tool_call"]),
+                    None,
+                )
+        elif entry.type == "approval_resolution":
+            request_id = entry.data["request_id"]
+            if request_id in states:
+                states[request_id] = (states[request_id][0], entry.data["decision"])
+    return states
 
 
 def test_index_parity_with_replay(tmp_path: Path) -> None:
@@ -293,7 +322,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
             for request_id, tool_call in indexed_page.items
         ]
         branch = branch_entries(store)
-        approval_states = store._approval_states_from_branch(branch)
+        approval_states = _approval_states(branch)
         expected_pending = [
             (request_id, call)
             for request_id, (call, decision) in approval_states.items()
@@ -419,7 +448,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
     )
     notification = apply(
         "notification append",
-        lambda: store.append_agent_notification(
+        lambda: seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -433,7 +462,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
     )
     apply(
         "notification acknowledgement",
-        lambda: store.acknowledge_agent_notification(notification.id),
+        lambda: store.append_many([("notification_ack", {"notification_id": notification.id})]),
     )
     apply(
         "compaction marker",

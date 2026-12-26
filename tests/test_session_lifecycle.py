@@ -24,8 +24,10 @@ from zeta.core.session import (
 )
 from zeta.core.slash import create_slash_registry
 from zeta.protocol.types import MessageOrigin, with_message_origin
+from zeta.session_display import _ANSI_SEQUENCE, preview_text
 from zeta.skills import SkillCatalog
 from zeta.tui.app import create_app, format_picker_row
+from zeta.tui.first_run import guide
 
 
 def _args(*values: str) -> argparse.Namespace:
@@ -40,6 +42,16 @@ def test_normalize_session_name_accepts_and_rejects() -> None:
         normalize_session_name("\x1b[31m\x1b[0m")
     with pytest.raises(SessionError):
         normalize_session_name("x" * (SESSION_NAME_MAX_LENGTH + 1))
+
+
+def test_preview_keeps_text_between_osc_sequences_in_linear_time() -> None:
+    assert preview_text("\x1b]0;a\x1b\\IMPORTANT\x1b]0;b\x1b\\") == "IMPORTANT"
+    assert preview_text("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\ text") == "link text"
+    assert preview_text("\x1b]" * 24_000 + "tail") == "tail"
+    # Linear bound: no match attempt scans past the next escape, so each opener costs one payload.
+    sample = "\x1b]0;a\x1b]0;b\x07\x1b]8;;x\x1b\\\x1b]" * 3
+    spans = [match.group().removesuffix("\x1b\\") for match in _ANSI_SEQUENCE.finditer(sample)]
+    assert spans and all("\x1b" not in span[1:] for span in spans), spans
 
 
 def test_format_relative_age_covers_ranges() -> None:
@@ -395,12 +407,13 @@ def test_resume_picker_shows_names(
     manager = SessionManager(home)
     manager.rename(first.loop.store.session_id, "planning")
     monkeypatch.setattr(
-        "zeta.tui.app.get_terminal_size",
+        "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=200, lines=24),
     )
-    monkeypatch.setattr("builtins.input", lambda prompt: "1")
+    monkeypatch.setattr("builtins.input", lambda prompt: "0")
 
-    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+    with pytest.raises(SessionError, match="invalid resume session selection"):
+        create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
     output = capsys.readouterr().out
 
     assert "[planning]" in output
@@ -426,7 +439,7 @@ def test_tui_never_opens_legacy_history_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     history = home / "history"
     history.write_text("persisted-line\n", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -592,7 +605,7 @@ def test_ephemeral_cleanup_when_create_app_raises(
 
     home = tmp_path / "zeta-home"
     fake_tmp = tmp_path / "tmp"
-    fake_tmp.mkdir()
+    fake_tmp.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("TMPDIR", str(fake_tmp))
     monkeypatch.chdir(tmp_path)
@@ -601,7 +614,8 @@ def test_ephemeral_cleanup_when_create_app_raises(
     def _boom(*args_, **kwargs_):
         raise RuntimeError("simulated create_app failure")
 
-    monkeypatch.setattr("zeta.tui.app.load_settings", _boom)
+    # test-contract: seam fail after the ephemeral root is allocated, before session composition.
+    monkeypatch.setattr("zeta.tui.bootstrap._create_app_with_root", _boom)
 
     with pytest.raises(RuntimeError, match="simulated create_app failure"):
         create_app(build_parser().parse_args(["--provider", "codex", "--no-session"]))

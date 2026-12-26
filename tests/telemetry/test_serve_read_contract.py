@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import shutil
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -21,12 +22,18 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.support.owned import await_or_fail
+from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
+from tests.telemetry.test_evidence import _DIGEST
 from tests.telemetry.test_rollups_retention import _old_database
 from zeta.server import ZetaServer
 from zeta.server import protocol as protocol_module
 from zeta.server.protocol import MethodDescriptor
+from zeta.session_incarnation import create_incarnation, current_owner
+from zeta.storage_format import open_writer
+from zeta.telemetry import facts
+from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import store
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
@@ -42,15 +49,27 @@ TRACE_A, TRACE_B, TRACE_C = "0a" * 16, "0b" * 16, "0c" * 16
 SECRET = "SECRET-CONTENT-MARKER"
 INVALID = {"code": -32602, "message": "invalid params", "data": {"code": "invalid_params"}}
 
-# telemetry_read_v1, verbatim from design-api.md's method table
+# telemetry_read_v1, verbatim from design-api.md's method table plus metadata-only session detail
 TELEMETRY_READ_V1 = (
     "telemetry_status", "telemetry_sessions", "telemetry_trace", "telemetry_overview", "telemetry_models",
     "telemetry_tools", "telemetry_errors", "telemetry_series", "telemetry_agent_tree",
+    "telemetry_session_detail",
 )
 
 # exact v1 shapes from design-api.md (errors gain G8's agent_name and mcp_* fields)
-STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_export_ns": 0, "raw_days": 0, "rollup_days": 0,
-          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0}
+STATUS = {"enabled": 0, "receiver": 0, "receiver_version": None, "endpoint": 0, "last_export": 0, "last_export_ns": 0, "raw_days": 0, "rollup_days": 0,
+          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0, "volume_7d": None, "health": {
+              "receiver": None, "exporter": None, "storage": {
+                  "db_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "journal_bytes": 0, "spool_bytes": 0,
+                  "used_bytes": 0, "peak_bytes": None, "max_bytes": 0, "low_water_bytes": 0, "normal_overshoot_bytes": 0,
+                  "logical_bytes": 0, "raw_cutoff_ns": None, "raw_retained_ns": 0,
+                  "last_commit_ns": None, "last_prune_ns": None, "last_reclaim_ns": None,
+                  "episode_started_ns": None, "warning_since_ns": None, "last_measurement_ns": None, "last_checkpoint_ns": None,
+                  "orphan_count": None, "cap_state": "within_cap", "capacity_state": None, "capacity_warning": None,
+                  "volume_7d": None,
+              },
+              "capture": None,
+          }}
 POINT = {"start_ns": 0, "end_ns": 0, "sessions": 0, "traces": 0, "spans": 0, "errors": 0, "model_calls": 0, "tool_calls": 0,
          "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "duration_ns": 0}
 SESSION = {"session_id": 0, "first_ns": 0, "last_ns": 0, "last_trace_id": 0, "profile": 0, "model": 0, "span_count": 0,
@@ -65,6 +84,14 @@ ERROR = {"trace_id": 0, "span_id": 0, "session_id": 0, "time_ns": 0, "operation"
          "model": 0, "tool_name": 0, "agent_name": 0, "mcp_server": 0, "mcp_method": 0, "mcp_tool": 0}
 AGENT = {"session_id": 0, "parent_session_id": 0, "agent_name": 0, "depth": 0, "background": 0, "first_ns": 0, "last_ns": 0,
          "status": 0}
+DETAIL_FACT = {"ordinal": 0, "kind": 0, "subtype": 0, "offset_ns": 0,
+               "value": {"kind": 0, "parent_id": 0, "turn_id": 0, "turn_number": 0, "attempt_ordinal": 0}}
+DETAIL_OP = {"operation_id": 0, "operation_sequence": 0, "operation_kind": 0, "parent_operation_id": 0, "turn_id": 0,
+             "turn_number": 0, "started_ns": 0, "terminal_kind": 0, "fact_completeness": 0, "order_state": 0,
+             "facts": [DETAIL_FACT]}
+DETAIL_PAGE = {"schema": 0, "session_id": 0, "owner_state": 0, "as_of_sequence": 0, "items": [DETAIL_OP], "next_cursor": 0}
+DETAIL_OPS = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+DETAIL_ACTIVITY = "a" * 32
 
 
 def _page(item: object) -> dict[str, Any]:
@@ -115,6 +142,11 @@ METHODS = {
                                                       "agent_session_id": ROOT + ":1"}, "items", (), 200, _tree(""),
                              ({"agent_session_id": B_ROOT + ":1"}, {"agent_session_id": "nothex"}, {"agent_session_id": None}),
                              {"agent_session_id": ROOT + ":2"}),
+    "session_detail": Method("telemetry_session_detail", {"session_id": ROOT}, "items",
+                             (("operation_sequence", False), ("operation_id", False)), 100, DETAIL_PAGE,
+                             ({"session_id": "A" * 32}, {"operation_id": "bad"}, {"operation_id": DETAIL_OPS[0], "limit": 1},
+                              {"turn_id": "t1", "parent_operation_id": "p1"}, {"turn_id": "bad:id"}, {"cursor": None}),
+                             {"turn_id": "turn-1"}),
 }
 for _method in METHODS.values():
     object.__setattr__(_method, "invalid", (*_method.invalid, {"limit": 0}, {"limit": _method.maximum + 1}, {"limit": True},
@@ -133,7 +165,17 @@ def _span(trace: str, span: int, start: int, *, session: str | None = ROOT, oper
 
 
 async def _write(home: Path, rows: list[dict], *, clock_ns: Callable[[], int] = time.time_ns) -> Path:
-    """Commit rows through the receiver's real writer and its retention step."""
+    """Commit rows through the receiver's real writer and its retention step.
+
+    Ingest refuses a span older than raw retention, so such rows are committed first at a clock
+    just after their start, as a live receiver saw them; the later clock then prunes them to rollups.
+    """
+    cutoff = clock_ns() - store.RAW_DAYS * DAY
+    if early := [row for row in rows if row["start_ns"] < cutoff]:
+        latest = max(row["start_ns"] for row in early)
+        await _write(home, early, clock_ns=lambda: latest + HOUR)
+        rows = [row for row in rows if row["start_ns"] >= cutoff]
+    home.mkdir(mode=0o700, exist_ok=True)
     path = home / "telemetry" / "telemetry.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     open_database(path)
@@ -278,10 +320,45 @@ def _per_method(kind: str, check: Callable[..., Awaitable[None]]) -> None:
         ROWS[f"{kind}-{key}"] = (True, lambda root, monkeypatch, method=method: check(root, method, monkeypatch))
 
 
+def _publish_owner(home: Path, session: str = ROOT):
+    with open_writer(home):
+        root = home / "sessions" / session
+        root.mkdir(parents=True, exist_ok=True)
+        create_incarnation(root)
+    return current_owner(home, session)
+
+
+def _seed_detail_facts(home: Path, owner, operation: str, *payloads: facts.Scalar) -> None:
+    telemetry_dir = home / "telemetry"
+    home_id = telemetry_dir / "home-id"
+    if not home_id.exists():
+        home_id.write_text("f" * 32 + "\n", encoding="utf-8")
+    path = telemetry_dir / "telemetry.sqlite3"
+    with closing(store._connect(path)) as db:
+        for index, payload in enumerate(payloads):
+            batch = facts.Batch(
+                owner, operation, facts.Anchor("c" * 32, 1, (), 100, 50), 0,
+                facts.Record(index, index, payload),
+            )
+            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) == (None, 1)
+
+
 @pytest.fixture(scope="module")
 def contract_home(tmp_path_factory: pytest.TempPathFactory) -> Path:
     home = tmp_path_factory.mktemp("contract") / "home"
     asyncio.run(_write(home, _contract_rows()))  # the real clock prunes the OLD spans: they live in rollups only
+    owner = _publish_owner(home, ROOT)
+    for idx, op_id in enumerate(DETAIL_OPS, 1):
+        _seed_detail_facts(
+            home, owner, op_id,
+            facts.Operation(facts.Kind.MODEL, parent_id="parent-1" if idx <= 2 else "parent-2",
+                            turn_id="turn-1" if idx <= 2 else "turn-2", turn_number=idx),
+            facts.DecisionFact(facts.Decision.RETRY),
+            facts.PhaseFact("dispatch", 0, 2),
+            facts.VersionFact(facts.Dimension.MEDIA_TYPE, "application/json"),
+            facts.LinkFact("call", f"call-{idx}"),
+            facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS),
+        )
     return home
 
 
@@ -534,8 +611,8 @@ async def _v4_backfill(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     await _write(root, [])
     await _write(root, [])  # Restarting again must not repeat the backfill.
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (5,)
-        assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (5,)
+        assert db.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
+        assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (10,)
     params = {"start_ns": retained, "end_ns": retained + HOUR}
     async with _serve(root) as client:
         models, _ = await _call(client, METHODS["models"], **params)
@@ -709,6 +786,105 @@ async def _redaction(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not [reply for reply in replies if SECRET in reply], "content reached a telemetry read"
 
 
+@row("session-detail-modes-and-errors")
+async def _session_detail_modes_and_errors(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = root / "detail"
+    await _write(home, [])
+    owner = await asyncio.to_thread(_publish_owner, home, ROOT)
+    _seed_detail_facts(
+        home, owner, DETAIL_OPS[0],
+        facts.Operation(facts.Kind.MODEL, parent_id="parent-a", turn_id="turn-a", turn_number=1),
+        facts.DecisionFact(facts.Decision.RETRY),
+        facts.PhaseFact("dispatch", 0, 2),
+        facts.VersionFact(facts.Dimension.MEDIA_TYPE, "application/json"),
+        facts.LinkFact("call", "call-1"),
+        facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS),
+    )
+    _seed_detail_facts(
+        home, owner, DETAIL_OPS[1],
+        facts.Operation(facts.Kind.TOOL, parent_id="parent-b", turn_id="turn-b", turn_number=2),
+        facts.LinkFact("tool", "call-2"),
+        facts.LinkFact("activity", DETAIL_ACTIVITY),
+    )
+
+    server = ZetaServer(home=home, socket_path=short_socket_path(home), ws_port=0, provider="codex")
+    await await_or_fail(server.start(), what="serve start")
+    controller = observer = None
+    try:
+        assert server._websocket is not None
+        url = f"ws://127.0.0.1:{server._websocket.port}/"
+        c_ws = await await_or_fail(connect(
+            url, subprotocols=["zeta.v1", f"zeta.bearer.{server._websocket.controller_token}"], max_size=None,
+        ), what="controller ws")
+        controller = ServeClient(websocket=c_ws)
+        c_hello = (await controller.request("ch", "hello", {"protocol_version": "1.2", "features": ["telemetry_read_v1"]}))["result"]
+        o_ws = await await_or_fail(connect(
+            url, subprotocols=["zeta.v1", f"zeta.bearer.{server._websocket.observer_token}"], max_size=None,
+        ), what="observer ws")
+        observer = ServeClient(websocket=o_ws)
+        o_hello = (await observer.request("oh", "hello", {
+            "protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "telemetry_read_v1"],
+        }))["result"]
+
+        assert "telemetry_session_detail" in c_hello["capabilities"]["requests"]
+        assert "telemetry_session_detail" in o_hello["capabilities"]["requests"]
+
+        direct = (await controller.request("d1", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]}))["result"]
+        obs_direct = (await observer.request("od1", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]}))["result"]
+        assert direct == obs_direct
+        assert [item["operation_id"] for item in direct["items"]] == [DETAIL_OPS[0]]
+
+        by_turn = (await controller.request("t1", "telemetry_session_detail", {"session_id": ROOT, "turn_id": "turn-a"}))["result"]
+        by_parent = (await controller.request("p1", "telemetry_session_detail", {"session_id": ROOT, "parent_operation_id": "parent-b"}))["result"]
+        assert [item["operation_id"] for item in by_turn["items"]] == [DETAIL_OPS[0]]
+        assert [item["operation_id"] for item in by_parent["items"]] == [DETAIL_OPS[1]]
+        # The native activity link passes through detail as an ordinary link fact.
+        assert [(fact["subtype"], fact["value"]) for fact in by_parent["items"][0]["facts"] if fact["kind"] == "link"] == [
+            ("tool", {"kind": "tool", "identity": "call-2"}),
+            ("activity", {"kind": "activity", "identity": DETAIL_ACTIVITY}),
+        ]
+
+        page1 = (await controller.request("pg1", "telemetry_session_detail", {"session_id": ROOT, "limit": 1}))["result"]
+        page2 = (await controller.request("pg2", "telemetry_session_detail", {"session_id": ROOT, "limit": 1, "cursor": page1["next_cursor"]}))["result"]
+        assert [item["operation_id"] for item in page1["items"] + page2["items"]] == [DETAIL_OPS[0], DETAIL_OPS[1]]
+        assert page2["next_cursor"] is None
+
+        missing_op = "9" * 32
+        not_found = await controller.request("nf", "telemetry_session_detail", {"session_id": ROOT, "operation_id": missing_op})
+        assert not_found["error"] == {
+            "code": -32602, "message": "resource not found",
+            "data": {"code": "telemetry_operation_not_found", "operation_id": missing_op},
+        }
+
+        raw_wire = json.dumps(direct)
+        for forbidden in ("td1", "telemetry_content", "content_id", "scalar_json", "current_owner", "subject_owner"):
+            assert forbidden not in raw_wire
+
+        monkeypatch.setattr(protocol_module, "MAX_FRAME_BYTES", 256)
+        too_large = await controller.request("tl", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]})
+        monkeypatch.undo()
+        assert too_large["error"] == {
+            "code": -32007, "message": "result exceeds frame limit", "data": {"code": "result_too_large"},
+        }
+
+        shutil.rmtree(home / "sessions" / ROOT)
+        deleted = (await controller.request("del", "telemetry_session_detail", {"session_id": ROOT, "cursor": page1["next_cursor"]}))["result"]
+        assert deleted == {
+            "schema": "telemetry_session_detail.v1", "session_id": ROOT, "owner_state": "deleted",
+            "as_of_sequence": None, "items": [], "next_cursor": None,
+        }
+
+        await asyncio.to_thread(_publish_owner, home, ROOT)
+        rebound = await controller.request("reb", "telemetry_session_detail", {"session_id": ROOT, "cursor": page1["next_cursor"]})
+        assert rebound["error"] == INVALID
+    finally:
+        if observer is not None:
+            await observer.close()
+        if controller is not None:
+            await controller.close()
+        await await_or_fail(server.close(), what="serve close")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", list(ROWS))
 async def test_telemetry_read_contract(name: str, contract_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -725,3 +901,225 @@ async def test_telemetry_port_gate_lists_every_v1_method(tmp_path: Path) -> None
         advertised = set(client.hello["capabilities"]["requests"])  # type: ignore[attr-defined]
     assert sorted(declared) == sorted(TELEMETRY_READ_V1)
     assert set(TELEMETRY_READ_V1) <= advertised
+
+
+EVIDENCE_FEATURES = ["telemetry_read_v1", "telemetry_content_v1", "session_cwd", "multi_controller", "resume_attach"]
+
+
+class _ScanningClient(ServeClient):
+    """T12 (errors): no error reply carries a content digest or a ``v2:`` address in its message or data."""
+
+    async def request(self, request_id: str, method: str, params: dict[str, object] | None = None) -> dict[str, Any]:
+        reply = await super().request(request_id, method, params)
+        assert not _DIGEST.search(json.dumps(reply.get("error"))), reply
+        return reply
+
+
+def _seed_tool_operation(home: Path, session: str, operation: str, activity: str = DETAIL_ACTIVITY) -> None:
+    """One open tool operation; until its native activity series is stored it is ``pending``, not loss."""
+    path = home / "telemetry" / "telemetry.sqlite3"
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        open_database(path)
+    owner = current_owner(home, session)
+    assert owner is not None
+    _seed_detail_facts(home, owner, operation, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", activity))
+
+
+CONTENT_ACTIVITY = "b" * 32
+
+
+def _seed_activity_series(home: Path, session: str, operation: str, value: object) -> bytes:
+    """A tool operation and its stored native activity series of one unit; returns the canonical bytes."""
+    import os
+
+    from zeta.telemetry.attempt_output import _birth
+    from zeta.telemetry.capture_client import SeriesJoin
+    from zeta.telemetry.receiver import content
+    from zeta.telemetry.redaction import canonicalize
+
+    _seed_tool_operation(home, session, operation, CONTENT_ACTIVITY)
+    owner = current_owner(home, session)
+    canonical = canonicalize(value)
+    batch = content.OutputBatch(owner, CONTENT_ACTIVITY, 0, "success", os.getpid(), _birth(os.getpid()), canonical,
+                                content._stream_compress_bytes(canonical.data), SeriesJoin("native_tool"))
+    with closing(store._connect(home / "telemetry" / "telemetry.sqlite3")) as db:
+        assert content.insert_output(db, home, batch, time.time_ns()).accepted
+    return canonical.data
+
+
+@pytest.mark.asyncio
+async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T15 (evidence): negotiation, shape, precedence, the read scope, and the resident exemption."""
+    from tests.test_server_session_park import _until
+    from tests.test_server_session_read import Harness, out_of_scope
+    from zeta.project_registry import ProjectRegistry
+    from zeta.server import session_visibility
+    from zeta.server.session_controllers import _MultiGrace
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    home = harness.server.home
+    same = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    q_root = tmp_path / "q"
+    q_root.mkdir()
+    await asyncio.to_thread(ProjectRegistry(home / "projects").create_project, "gamma", "repo", str(q_root.resolve()))
+    operations = {same: DETAIL_OPS[0], other: DETAIL_OPS[1]}  # operation ids are unique in the home
+    for session, operation in operations.items():
+        await asyncio.to_thread(_seed_tool_operation, home, session, operation)
+    expire = asyncio.Event()
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    async def connect_client(features: list[str], **role: str) -> tuple[ServeClient, dict[str, Any]]:
+        reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        client = _ScanningClient(reader_stream, writer)
+        hello = await client.request("hello", "hello", {"protocol_version": "1.2", "features": features, **role})
+        assert "result" in hello, hello
+        return client, hello["result"]
+
+    def evidence(session: str, op: str | None = None, **params: Any) -> dict[str, Any]:
+        return {"session_id": session, "operation_id": op or operations[session], **params}
+
+    content_ops: dict[str, str] = {}
+
+    def content_ref(session: str) -> dict[str, Any]:
+        operation = content_ops.get(session, "9" * 32)
+        return {"session_id": session, "operation_id": operation, "relation": "activity", "series_id": CONTENT_ACTIVITY}
+
+    async def seed_content(session: str, operation: str, value: str) -> bytes:
+        content_ops[session] = operation
+        return await asyncio.to_thread(_seed_activity_series, home, session, operation, {"value": value})
+
+    stored = await seed_content(same, "5" * 32, "same")
+    raced_session = await asyncio.to_thread(harness.session, harness.project)
+    await seed_content(raced_session, "7" * 32, "raced")
+
+    try:
+        await harness.server.start()
+        plain, plain_hello = await connect_client(["serve_observers", "telemetry_read_v1"], role="observer")
+        assert "telemetry_operation_evidence" not in plain_hello["capabilities"]["requests"]
+        assert (await plain.request("p", "telemetry_operation_evidence", evidence(same)))["error"]["code"] == -32601
+        assert (await plain.request("pc", "telemetry_content", content_ref(same)))["error"]["code"] == -32601
+        client, hello = await connect_client(EVIDENCE_FEATURES)
+        assert {"telemetry_read_v1", "telemetry_content_v1"} <= set(hello["capabilities"]["features"])
+        assert "telemetry_operation_evidence" in hello["capabilities"]["requests"]
+
+        page = (await client.request("e", "telemetry_operation_evidence", evidence(same)))["result"]
+        assert page == {
+            "schema": "telemetry_operation_evidence.v1", "session_id": same, "owner_state": "live",
+            "operation_id": DETAIL_OPS[0], "operation_kind": "tool", "join_coverage": "linked",
+            "reclaim_may_affect": False, "next_cursor": None, "items": [],
+            "primary": [{"relation": "activity", "series_id": DETAIL_ACTIVITY, "child_run_id": None, "state": "pending",
+                         "terminal": None, "reason": None, "units": 0, "opened_ns": None, "reclaim_may_affect": False}],
+        }
+        # Precedence: params, then visibility, then the read.
+        for bad in ({"limit": 0}, {"cursor": None}, {"unknown": 1}, {"operation_id": "X" * 32}):
+            reply = await client.request("bad", "telemetry_operation_evidence", evidence(other, **bad))
+            assert reply["error"] == INVALID, bad
+        reply = await client.request("o", "telemetry_operation_evidence", evidence(other))
+        assert reply["error"] == out_of_scope(other, harness.project)
+        assert (await client.request("c", "telemetry_content", content_ref(same)))["result"]["text"] == stored.decode()
+        reply = await client.request("co", "telemetry_content", content_ref(other))
+        assert reply["error"] == out_of_scope(other, harness.project)
+        reply = await client.request("cbad", "telemetry_content", {**content_ref(other), "limit": 1023})
+        assert reply["error"] == INVALID  # params before visibility
+        reply = await client.request("a", "telemetry_operation_evidence", evidence("0" * 32, "9" * 32))
+        assert reply["error"]["data"]["code"] == "session_not_found"
+        reply = await client.request("nf", "telemetry_operation_evidence", evidence(same, "9" * 32))
+        assert reply["error"]["data"] == {"code": "telemetry_operation_not_found", "operation_id": "9" * 32}
+
+        # A session resident in this serve is readable though another project owns it, and only while resident.
+        created = (await client.request("new", "new_session", {"cwd": str(q_root)}))["result"]["session"]["session_id"]
+        operations[created] = DETAIL_OPS[2]
+        await asyncio.to_thread(_seed_tool_operation, home, created, DETAIL_OPS[2])
+        resident = await seed_content(created, "6" * 32, "resident")
+        assert (await client.request("r", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        assert (await client.request("rc", "telemetry_content", content_ref(created)))["result"]["text"] == resident.decode()
+        record = harness.server.controllers.resident(created)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        await await_or_fail(client.close(), what="drop the controller")
+        await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "idle grace")
+        client, _ = await connect_client(EVIDENCE_FEATURES)
+        assert (await client.request("g", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        assert (await client.request("gc", "telemetry_content", content_ref(created)))["result"]["state"] == "available"
+        expire.set()
+        await _until(lambda: record.closing, "grace expiry starts retirement")
+        await await_or_fail(harness.server.controllers.wait_closed(created), what="grace expiry closes")
+        reply = await client.request("late", "telemetry_operation_evidence", evidence(created))
+        assert reply["error"] == out_of_scope(created, harness.project)
+        reply = await client.request("latec", "telemetry_content", content_ref(created))
+        assert reply["error"] == out_of_scope(created, harness.project)
+
+        # Deleted after the visibility step: a deleted page with no evidence. Deleted before: session_not_found.
+        require_session_visible = session_visibility.require_session_visible
+
+        async def delete_after_check(server, session_id):
+            await require_session_visible(server, session_id)
+            await asyncio.to_thread(shutil.rmtree, home / "sessions" / session_id)
+
+        # test-contract: seam delete the session's owner between the visibility step and the read.
+        monkeypatch.setattr(session_visibility, "require_session_visible", delete_after_check)
+        raced = (await client.request("race", "telemetry_operation_evidence", evidence(same)))["result"]
+        assert (raced["owner_state"], raced["operation_kind"], raced["primary"], raced["items"]) == ("deleted", None, [], [])
+        raced = (await client.request("racec", "telemetry_content", content_ref(raced_session)))["result"]
+        assert (raced["owner_state"], raced["state"], raced["text"], raced["units"]) == ("deleted", "deleted", None, None)
+        monkeypatch.undo()
+        for method, params in (("telemetry_operation_evidence", evidence(same)), ("telemetry_content", content_ref(same))):
+            reply = await client.request("gone", method, params)
+            assert reply["error"]["data"]["code"] == "session_not_found"
+    finally:
+        expire.set()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_content_slices_fit_the_frame_and_page_to_the_end(tmp_path: Path) -> None:
+    """T15 (content): the worst-case escaping slice fits one frame; slices page to the stored bytes; one refusal."""
+    from tests.test_server_session_read import Harness
+    from zeta.protocol import MAX_FRAME_BYTES
+    from zeta.protocol.framing import encode_json_line
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    session = await asyncio.to_thread(harness.session, harness.project)
+    operation = DETAIL_OPS[0]
+    # Every canonical backslash is escaped again in the frame: the slice doubles, the largest growth possible.
+    stored = await asyncio.to_thread(_seed_activity_series, harness.server.home, session, operation, "\\" * 300_000)
+    reference = {"session_id": session, "operation_id": operation, "relation": "activity", "series_id": CONTENT_ACTIVITY}
+    try:
+        await harness.server.start()
+        reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        client = _ScanningClient(reader_stream, writer)
+        assert "result" in await client.request("hello", "hello", {"protocol_version": "1.2", "features": EVIDENCE_FEATURES})
+
+        page = (await client.request("e", "telemetry_operation_evidence", {"session_id": session, "operation_id": operation}))
+        assert [(i["relation"], i["state"], i["units"]) for i in page["result"]["primary"]] == [("activity", "complete", 1)]
+        texts, offset = [], 0
+        while offset is not None:
+            reply = await client.request(f"c{offset}", "telemetry_content", {**reference, "offset": offset, "limit": 262_144})
+            frame = encode_json_line(reply)
+            assert len(frame) <= MAX_FRAME_BYTES, len(frame)
+            chunk = reply["result"]
+            assert (chunk["state"], chunk["representation"], chunk["units"], chunk["total_bytes"]) == (
+                "available", "canonical_v2", 1, len(stored))
+            texts.append(chunk["text"])
+            offset = chunk["next_offset"]
+        assert len(texts) == 3 and "".join(texts).encode() == stored
+        assert len(encode_json_line({"text": texts[0]})) > 2 * 262_144  # the worst case was reached
+
+        missing = {**reference, "series_id": "c" * 32}
+        reply = await client.request("nf", "telemetry_content", missing)
+        assert reply["error"] == {"code": -32602, "message": "resource not found", "data": {
+            "code": "telemetry_evidence_not_found", "operation_id": operation, "relation": "activity",
+            "series_id": "c" * 32}}
+        reply = await client.request("unit", "telemetry_content", {**reference, "unit": 1})
+        assert reply["error"]["data"]["code"] == "telemetry_evidence_not_found"
+        reply = await client.request("inside", "telemetry_content", {**reference, "offset": len(stored) + 1})
+        assert reply["error"] == INVALID
+    finally:
+        await close_serve(harness.server, *harness.writers)

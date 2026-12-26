@@ -13,12 +13,14 @@ import threading
 import tracemalloc
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
+from tests.support.owned import await_or_fail
 from zeta.core.store import ConversationStore
 from zeta.mcp.client import MCPResourceContent, translate_call_result
 from zeta.mcp.resources import fetch_resource
@@ -42,6 +44,19 @@ def _store(tmp_path: Path, name: str = "session") -> ConversationStore:
     return ConversationStore(
         tmp_path / "sessions", session_id=name, cwd=cwd, bash_cwd=cwd
     )
+
+
+def _retained_paths(spills: SpillStore) -> tuple[Path, ...]:
+    with spills._lock:
+        directory = spills._directory_identity
+        if directory is None:
+            return ()
+        with spills._byte_budget._lock:
+            return tuple(
+                spills.root / artifact.name
+                for artifact in spills._byte_budget._retained.values()
+                if artifact.directory == directory
+            )
 
 
 async def _next_loop_turn() -> None:
@@ -74,7 +89,7 @@ def _serve(body: bytes) -> Iterator[str]:
         def log_message(self, format: str, *args: object) -> None:
             del format, args
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -510,7 +525,9 @@ async def test_fetch_large_body_bounded_memory(
 async def test_fetch_large_html_bounded_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    body_size = 12 * 1024 * 1024
+    # Peak stays near 2-2.7 MB at any body size (the spill copy's 1 MiB chunk);
+    # 8 MiB keeps it well under the size/2 bound, and buffering the body breaks it.
+    body_size = 8 * 1024 * 1024
     body = (b"<p>readable words</p>" * ((body_size // 21) + 1))[:body_size]
     response = httpx.Response(
         200,
@@ -535,6 +552,7 @@ async def test_fetch_large_html_bounded_memory(
             tracemalloc.stop()
 
         assert result["isError"] is False
+        assert Path(result["content"][0]["spill_path"]).stat().st_size > body_size // 2
         assert peak < body_size // 2
         await registry.close()
 
@@ -844,6 +862,59 @@ async def test_bash_large_output_spills(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_bash_output_over_spill_budget_keeps_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(spill_module, "SPILL_SESSION_MAX_BYTES", 64 * 1024, raising=False)
+    with _store(tmp_path) as store:
+        registry = ToolRegistry(
+            store.cwd,
+            session_store=store,
+            max_output_chars=2_000,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        registry.spills.max_bytes = 16 * 1024
+        try:
+            # 4096 bytes is each stream's saved limit: stdout fits exactly, stderr is one byte over.
+            source = (
+                "import sys; sys.stdout.write('o' * 200003); "
+                "sys.stderr.write('e' * 4094 + 'END'); sys.exit(3)"
+            )
+            result = await registry.execute(
+                ToolCall("bash-huge", "bash", {"command": _python_command(source), "max_output": 1000})
+            )
+            assert result.get("structuredContent", {}).get("exit_code") == 3, result["content"]
+            block = result["content"][0]
+            saved_path = block["spill_path"]
+            assert (
+                f"[output truncated: 204117 bytes total; output saved to {saved_path} "
+                "(partial: first 4096 bytes of each stream). Read it with read using offset/limit.]"
+            ) in block["text"]
+            # The preview tail still shows the last stderr bytes, past the saved prefix.
+            assert block["text"].rstrip().endswith("eeeEND")
+            saved = Path(saved_path).read_text()
+            assert saved == (
+                "stdout:\n" + "o" * 4096 + "\n[195907 later bytes not saved]"
+                + "\nstderr:\n" + "e" * 4094 + "EN" + "\n[1 later bytes not saved]"
+            )
+
+            source = "import sys; sys.stdout.write('o' * 4096); sys.stderr.write('e' * 4096)"
+            result = await registry.execute(
+                ToolCall("bash-at-limit", "bash", {"command": _python_command(source), "max_output": 1000})
+            )
+            block = result["content"][0]
+            assert (
+                f"[output truncated: 8209 bytes total; full output saved to {block['spill_path']}. "
+                "Read it with read using offset/limit.]"
+            ) in block["text"]
+            assert Path(block["spill_path"]).read_text() == (
+                "stdout:\n" + "o" * 4096 + "\nstderr:\n" + "e" * 4096
+            )
+        finally:
+            await registry.close()
+
+
+@pytest.mark.asyncio
 async def test_closed_child_spills_are_reclaimed_for_a_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -956,7 +1027,7 @@ async def test_tiny_mcp_resources_have_a_bounded_shared_artifact_count(
 
             assert all(not path.exists() for path in paths[:-4])
             assert all(path.exists() for path in paths[-4:])
-            retained = first.spills.retained_paths() + second.spills.retained_paths()
+            retained = _retained_paths(first.spills) + _retained_paths(second.spills)
             assert len(retained) <= tree_cap // minimum
         finally:
             await second.close()
@@ -999,18 +1070,13 @@ async def test_cross_store_reclaim_removes_owner_metadata(
         try:
             old_path = first.spills.write_bytes("tool", "old", 0, b"x")
             sibling_path = second.spills.write_bytes("tool", "sibling", 0, b"y")
-            retained_paths = getattr(first.spills, "retained_paths", None)
-            if retained_paths is None:
-                retained_paths = lambda: tuple(
-                    first.spills.root / name for name in first.spills._retained
-                )
 
             assert not old_path.exists()
-            assert retained_paths() == ()
+            assert _retained_paths(first.spills) == ()
 
             newest_path = first.spills.write_bytes("tool", "new", 0, b"z")
             assert not sibling_path.exists()
-            assert retained_paths() == (newest_path,)
+            assert _retained_paths(first.spills) == (newest_path,)
         finally:
             await second.close()
             await first.close()
@@ -1095,7 +1161,7 @@ def test_cross_store_reclaim_cannot_deadlock_two_writers(tmp_path: Path) -> None
         try:
             assert finished
             assert failures == []
-            retained = first.retained_paths() + second.retained_paths()
+            retained = _retained_paths(first) + _retained_paths(second)
             expected = sum(
                 max(path.stat().st_size, minimum) for path in retained if path.exists()
             )
@@ -1167,7 +1233,7 @@ async def test_read_after_cross_store_reclaim_reports_artifact_gone_and_repairs_
             assert reclaim_unlinked.wait(timeout=10)
             assert not victim.exists()
             assert os.read(reader_fd, 6) == b"victim"
-            assert first.spills.retained_paths() == (victim,)
+            assert _retained_paths(first.spills) == (victim,)
 
             result = await first.execute(
                 ToolCall("read-gone", "read", {"path": str(victim)})
@@ -1175,7 +1241,7 @@ async def test_read_after_cross_store_reclaim_reports_artifact_gone_and_repairs_
 
             assert result["isError"] is True
             assert "spill artifact is gone" in result["content"][0]["text"]
-            assert first.spills.retained_paths() == ()
+            assert _retained_paths(first.spills) == ()
         finally:
             os.close(reader_fd)
             release_reclaim.set()
@@ -1541,7 +1607,7 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
         holder.start()
         assert locked.wait(timeout=10)
 
-        write = asyncio.create_task(spill.awrite_bytes("async", "call", 0, b"complete"))
+        write = asyncio.create_task(spill.awrite_parts("async", "call", 0, [b"complete"]))
         try:
             heartbeat = asyncio.Event()
             asyncio.get_running_loop().call_soon(heartbeat.set)
@@ -1551,12 +1617,13 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
             write.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await write
+                await await_or_fail(write, what="canceled spill write")
 
             # Cancellation stops the await, not the worker. It must still publish
             # and release the advisory lock before a later writer runs.
-            path = await asyncio.wait_for(
-                spill.awrite_bytes("after", "call", 0, b"after"), timeout=10
+            path = await await_or_fail(
+                spill.awrite_parts("after", "call", 0, [b"after"]),
+                what="spill after releasing the advisory lock",
             )
             assert path.read_bytes() == b"after"
         finally:
@@ -1564,7 +1631,7 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
             if not write.done():
                 write.cancel()
                 with pytest.raises(asyncio.CancelledError):
-                    await write
+                    await await_or_fail(write, what="canceled spill write")
             holder.join(timeout=10)
             spill.close()
 
@@ -1605,7 +1672,7 @@ async def test_async_spill_double_cancel_joins_worker_before_close() -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(write, timeout=10)
 
-        retained = spill.retained_paths()
+        retained = _retained_paths(spill)
         assert len(retained) == 1
         assert retained[0].read_bytes() == b"complete"
         assert budget._used_bytes == minimum
