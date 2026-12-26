@@ -77,12 +77,14 @@ class ProviderMissing(SettingsError):
 
 
 _PROVIDER_CHOICES = PROVIDERS
+_IDLE_COMPACTION_MIN_TOKENS = 1000
 _TOP_KEYS = frozenset(
     {
         "provider",
         "model",
         "yolo",
         "token_budget",
+        "idle_compaction_tokens",
         "compaction",
         "theme",
         "approval",
@@ -118,6 +120,7 @@ _PROJECT_SAFE_KEYS = frozenset(
         "provider",
         "model",
         "token_budget",
+        "idle_compaction_tokens",
         "compaction",
         "workspace_snapshot_cap",
         "tools",
@@ -175,6 +178,7 @@ class Settings:
     yolo: bool | None = None
     enforce_approvals: bool = False
     token_budget: int | None = None
+    idle_compaction_tokens: int | None = None
     theme: str | None = None
     approval_allow: tuple[str, ...] = ()
     approval_deny: tuple[str, ...] = ()
@@ -254,6 +258,8 @@ class ResolvedConfig:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
+    # idle-time compaction size for root sessions; 0 is off
+    idle_compaction_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +502,7 @@ def resolve(
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
+        idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
 
 
@@ -704,6 +711,7 @@ def _validate(
     if type(enforce_approvals) is not bool:
         raise SettingsError("enforce_approvals must be a boolean")
     token_budget = _validated_positive_int(data, "token_budget", notices)
+    idle_compaction_tokens = _validated_idle_compaction_tokens(data, notices)
     if "compaction" in data:
         notices.append("settings · 'compaction' was removed; using eviction")
     stream_stall_seconds = _validated_positive_int(
@@ -803,6 +811,7 @@ def _validate(
         model=model,
         yolo=yolo,
         token_budget=token_budget,
+        idle_compaction_tokens=idle_compaction_tokens,
         theme=theme,
         approval_allow=allow,
         approval_deny=deny,
@@ -989,6 +998,18 @@ def _validated_nonnegative_int(
     value = data[key]
     if type(value) is not int or value < 0:
         notices.append(f"settings · ignored key '{key}': expected nonnegative integer")
+        return None
+    return value
+
+
+def _validated_idle_compaction_tokens(data: Mapping[str, Any], notices: list[str]) -> int | None:
+    # a tiny T makes every idle turn end prepare and plan an eviction
+    value = _validated_nonnegative_int(data, "idle_compaction_tokens", notices)
+    if value is not None and 0 < value < _IDLE_COMPACTION_MIN_TOKENS:
+        notices.append(
+            f"settings · ignored key 'idle_compaction_tokens': expected 0 (off) "
+            f"or at least {_IDLE_COMPACTION_MIN_TOKENS}"
+        )
         return None
     return value
 

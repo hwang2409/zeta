@@ -387,6 +387,7 @@ NOTICES: dict[str, dict[str, object]] = {
     "child_question": _notice("child_question", {**_QUESTION, "status": {"const": "pending"}, "question": STRING}),
     "child_question_withdrawn": _notice("child_question_withdrawn", {**_QUESTION, "status": {"const": "withdrawn"}}),
 }
+_COMPACTION_CAUSE = _enum("idle", "request")
 _CHILD_STREAM = {"agent_instance_id": STRING}  # child-run stream events name the child
 _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 
@@ -394,8 +395,12 @@ _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "agent_start": (_DATA, {}),
     "turn_start": ({"data": _object(optional={"cause": _nullable({"type": "array"})})}, {}),
-    "compaction_start": ({"data": _object({"turn": INTEGER})}, {}),
-    "compaction_end": ({"data": _object({"turn": INTEGER, "token_count": INTEGER})}, {}),
+    # turn 0: an idle-time run between turns; cause and outcome need session_compact_v1
+    "compaction_start": ({"data": _object({"turn": INTEGER}, {"cause": _COMPACTION_CAUSE})}, {}),
+    "compaction_end": ({"data": _object({"turn": INTEGER, "token_count": INTEGER}, {
+        "cause": _COMPACTION_CAUSE,
+        "outcome": _enum("committed", "floor_above_target", "cancelled", "stale"),
+    })}, {}),
     "message_start": (_DATA, {}),
     "assistant_delta": ({"delta": STRING, "kind": STRING}, _CHILD_STREAM),
     # data only when the provider stream ended early

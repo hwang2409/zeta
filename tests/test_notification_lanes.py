@@ -163,7 +163,7 @@ async def test_long_handle_and_question_survive_packing_and_reopen(tmp_path):
 
 @pytest.mark.asyncio
 async def test_blocked_reuse_retries_after_token_snapshot(tmp_path, monkeypatch):
-    import zeta.core.context as context_module
+    import zeta.core.context_parts.runs as runs_module
 
     with ConversationStore(tmp_path) as store:
         store.bind_owner_thread()
@@ -174,7 +174,7 @@ async def test_blocked_reuse_retries_after_token_snapshot(tmp_path, monkeypatch)
         released = threading.Event()
         loop = asyncio.get_running_loop()
         owner_thread = threading.get_ident()
-        plan = context_module.plan_bounded_reuse
+        plan = runs_module.plan_bounded_reuse
         snapshots = []
 
         def blocked(bundle, tokens):
@@ -185,7 +185,7 @@ async def test_blocked_reuse_retries_after_token_snapshot(tmp_path, monkeypatch)
                 assert released.wait(hang_guard(15))
             return plan(bundle, tokens)
 
-        monkeypatch.setattr(context_module, "plan_bounded_reuse", blocked)
+        monkeypatch.setattr(runs_module, "plan_bounded_reuse", blocked)
         pending = asyncio.create_task(assembler.assemble_context())
         try:
             await asyncio.wait_for(entered.wait(), hang_guard(15))
