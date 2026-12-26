@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -261,6 +261,104 @@ class _QueueHealth:
         return self.health.view(len(self.batch._queue))
 
 
+# Span-rate bound (ZETA-469): token buckets as (burst, refill per second). Normal home-wide peaks
+# are 390 invoke_agent spans/h and 16,550 spans/h for all operations (about 4.6/s); each bucket sits
+# well above that, so only a runaway loop (one emitted ~1,400 invoke_agent spans/s for 10 h) drops.
+_RUN_BUCKETS = {"invoke_agent": (20, 0.1)}  # per (operation, run); other operations have no run bucket
+_TRACE_BUCKET = (2_000, 20.0)
+_PROCESS_BUCKET = (5_000, 50.0)
+_RATE_KEYS_MAX = 4_096  # per key map; least recently used keys go first
+_RATE_WARN_INTERVAL = 60.0
+_rate_logger = logging.getLogger(__name__)
+
+
+class _Bucket:
+    __slots__ = ("at", "tokens", "warned")
+
+    def __init__(self, burst: int, now: float) -> None:
+        self.tokens = float(burst)
+        self.at = now
+        self.warned = float("-inf")
+
+    def refill(self, burst: int, rate: float, now: float) -> bool:
+        self.tokens = min(float(burst), self.tokens + (now - self.at) * rate)
+        self.at = now
+        return self.tokens >= 1.0
+
+
+class _SpanRateLimit:
+    """Span processor in front of the exporting processor: drops ended spans past their token buckets.
+
+    A span passes only when its run bucket (if its operation has one), its trace bucket, and the
+    process bucket each hold a token; it then takes one from each. Dropped spans are counted as
+    ``span/dropped/rate_limited`` and warned once per bucket per minute. A dropped parent leaves its
+    kept children with a parent id the receiver does not have; the receiver stores such spans as is."""
+
+    def __init__(self, delegate: object, health: ProcessHealth, clock=time.monotonic) -> None:
+        self._delegate = delegate
+        self._counts = health.counts
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._runs: OrderedDict[tuple[str, str], _Bucket] = OrderedDict()
+        self._traces: OrderedDict[int, _Bucket] = OrderedDict()
+        self._process = _Bucket(_PROCESS_BUCKET[0], clock())
+
+    def on_start(self, span: object, parent_context: object = None) -> None:
+        self._delegate.on_start(span, parent_context=parent_context)
+
+    def _on_ending(self, span: object) -> None:
+        self._delegate._on_ending(span)
+
+    def on_end(self, span: object) -> None:
+        attributes = span.attributes or {}
+        operation = attributes.get("gen_ai.operation.name") or span.name
+        trace_id = span.context.trace_id
+        run_limit = _RUN_BUCKETS.get(operation)
+        run_key = None
+        if run_limit is not None:
+            run_key = (operation, str(attributes.get("zeta.agent.run_id") or attributes.get("gen_ai.conversation.id") or f"{trace_id:032x}"))
+        warn = None
+        with self._lock:
+            now = self._clock()
+            # narrowest first, so a drop warns about the bucket closest to its cause
+            checks = [] if run_key is None else [(self._bucket(self._runs, run_key, run_limit[0], now), run_limit, f"{run_key[0]} run {run_key[1]}")]
+            checks.append((self._bucket(self._traces, trace_id, _TRACE_BUCKET[0], now), _TRACE_BUCKET, f"trace {trace_id:032x}"))
+            checks.append((self._process, _PROCESS_BUCKET, "process"))
+            full = [bucket.refill(*limit, now) for bucket, limit, _ in checks]
+            kept = all(full)
+            if kept:
+                for bucket, _, _ in checks:
+                    bucket.tokens -= 1.0
+            else:
+                bucket, _, label = checks[full.index(False)]
+                if now - bucket.warned >= _RATE_WARN_INTERVAL:
+                    bucket.warned = now
+                    warn = label
+        if kept:
+            self._delegate.on_end(span)
+            return
+        self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.RATE_LIMITED)
+        if warn is not None:
+            _rate_logger.warning("telemetry span rate limit reached for %s; dropping spans", warn)
+
+    @staticmethod
+    def _bucket(buckets: OrderedDict, key: object, burst: int, now: float) -> _Bucket:
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = buckets[key] = _Bucket(burst, now)
+            if len(buckets) > _RATE_KEYS_MAX:
+                buckets.popitem(last=False)
+        else:
+            buckets.move_to_end(key)
+        return bucket
+
+    def shutdown(self) -> None:
+        self._delegate.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._delegate.force_flush(timeout_millis)
+
+
 class _Exporter:
     def __init__(self, delegate: object, cell: StatusCell, session: object, receiver: object | None, health: ProcessHealth) -> None:
         self._delegate = delegate
@@ -448,7 +546,7 @@ def configure(endpoint: str, receiver: object | None = None) -> _Runtime:
     )
     processor = sdk.BatchSpanProcessor(exporter, max_queue_size=2048, max_export_batch_size=256, schedule_delay_millis=5000)
     queue_health = _QueueHealth(processor, health)
-    provider.add_span_processor(processor)
+    provider.add_span_processor(_SpanRateLimit(processor, health))
     logger_state: list[tuple[logging.Logger, bool, bool, int, list[logging.Handler]]] = []
     # the trace-context loggers print received tracestate members, which are client input
     for name in ("opentelemetry.exporter", "opentelemetry.sdk._shared_internal", "opentelemetry.trace.span", "opentelemetry.trace.propagation.tracecontext"):

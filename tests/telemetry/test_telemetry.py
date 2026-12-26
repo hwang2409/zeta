@@ -236,7 +236,7 @@ def test_batch_queue_and_shared_logger_are_owned(monkeypatch: pytest.MonkeyPatch
     old = (logger.disabled, logger.propagate)
     instance = telemetry.Telemetry.configure("http://127.0.0.1:4318/v1/traces")
     try:
-        processor = instance._implementation._provider._active_span_processor._span_processors[0]
+        processor = instance._implementation._provider._active_span_processor._span_processors[0]._delegate
         assert processor._batch_processor._max_queue_size == 2048
         assert logger.disabled is True
         assert logger.propagate is False
@@ -363,13 +363,17 @@ def memory_telemetry():
         def shutdown(self):
             pass
 
+    from zeta.telemetry import runtime
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(trace_exporter, "OTLPSpanExporter", MemoryExporter)
         instance = telemetry.Telemetry.configure("http://127.0.0.1:4318/v1/traces")
-    try:
-        yield instance, exported
-    finally:
-        instance.shutdown()
+        # test-contract: seam this module emits hundreds of invoke_agent spans for one conversation; test_span_rate_limit owns the run bound
+        patch.setattr(runtime, "_RUN_BUCKETS", {})
+        try:
+            yield instance, exported
+        finally:
+            instance.shutdown()
 
 
 def _emit(memory_telemetry, route: str, field: str, value: object) -> list:
