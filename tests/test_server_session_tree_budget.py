@@ -658,7 +658,7 @@ async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
 
 
 async def test_config_changed_event_shows_no_assignment_ceiling_only_to_ceiling_clients(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=25)
     server = _server(tmp_path)
     owner_r, owner_w = await _connect(server)
     old_r = old_w = None

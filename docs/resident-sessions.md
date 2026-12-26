@@ -101,8 +101,8 @@ in a disposable `ZETA_HOME` before launching `resident run`:
 5. **Provision the version-3 resident budget while the root is idle:**
    - Either open the idle top-level session in the TUI and run
      `/resident-budget enable [no-assignment-ceiling] [no-token-ceiling]`
-     (the flags choose no ceiling for that metric; they need storage epoch 24,
-     `zeta storage-format advance --expected-epoch 23 --target-epoch 24`), or configure it over `zeta serve` with
+     (the flags choose no ceiling for that metric; they need storage epoch 25,
+     `zeta storage-format advance --expected-epoch 24 --target-epoch 25`), or configure it over `zeta serve` with
      `session_tree_budget_v1`, `session_tree_budget_windows_v1`, and
      `resident_health_v1` negotiated (`assignment_limit: 200`,
      `token_limit: 5000000`, `request_limit: 9223372036854775807`,

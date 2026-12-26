@@ -2900,7 +2900,11 @@ async def test_token_cache_on_and_off_give_identical_turns_across_eviction(
     markers = [
         [
             # Replaced marker ids are random per store; their count must match.
-            {**entry.data, "replaces": len(entry.data.get("replaces", []))}
+            {
+                **entry.data,
+                "replaces": len(entry.data.get("replaces", [])),
+                "view_base": "view_base" in entry.data,
+            }
             for entry in branch_entries(store)
             if entry.type == "compaction"
         ]

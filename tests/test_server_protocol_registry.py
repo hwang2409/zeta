@@ -1958,6 +1958,13 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "session_tree_budget_set_v1", "resident_budget_ceiling_v1",
     }
     upgrade_23 = storage_upgrade(23)
-    assert upgrade_23 is not None
+    assert upgrade_23 is not None and set(upgrade_23.features) == {
+        StorageFeature.EVICTION_VIEW_ZLIB, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+    }
+    # zlib eviction views change no serve method or field.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["resident_budget_ceiling_v1"]
-    assert storage_upgrade(24) is None
+    upgrade_24 = storage_upgrade(24)
+    assert upgrade_24 is not None
+    assert upgrade_24.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
+    assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert storage_upgrade(25) is None

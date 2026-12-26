@@ -1527,9 +1527,12 @@ stats. An external collector does not expose its own health through zeta.
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
   `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
-  `capacity_refused`, `rate_limited`. `rate_limited` is exporter-only: spans
-  the producer dropped past its per-run, per-trace, or process span-rate
-  bound before they reached the export queue.
+  `capacity_refused`, `rate_limited`. On the exporter, `rate_limited` counts
+  spans the producer dropped past its per-run, per-trace, or process span-rate
+  bound before they reached the export queue. On the receiver, it counts spans
+  dropped past the per-session span bound (spans with no session share one
+  bound); the request is still accepted, with the dropped spans in its
+  OTLP partial success, so the producer does not retry them.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
@@ -6120,7 +6123,7 @@ configuration, with `null` ceilings under `resident_budget_ceiling_v1`).
 
 #### Resident ceilings (`resident_budget_ceiling_v1`)
 
-Protocol 1.2 at storage epoch 24 or later negotiates `resident_budget_ceiling_v1`
+Protocol 1.2 at storage epoch 25 or later negotiates `resident_budget_ceiling_v1`
 with `resident_health_v1`, `session_tree_budget_windows_v1`, and
 `session_tree_budget_set_v1`. The owner may choose no assignment ceiling, no
 token ceiling, or both; the default stays `200` assignments and `5000000`
@@ -6148,9 +6151,9 @@ tokens per UTC day, and an absent field never means no ceiling.
   `-32005` (`data.code: "state_unavailable"`, `data.requires:
   "resident_budget_ceiling_v1"`).
 
-Rollout: deploy the epoch-24 binary, stop all zeta processes using the home,
-run `zeta storage-format advance --expected-epoch 23 --target-epoch 24`, and
-restart. Old binaries refuse an epoch-24 home; an old `zeta resident health`
+Rollout: deploy the epoch-25 binary, stop all zeta processes using the home,
+run `zeta storage-format advance --expected-epoch 24 --target-epoch 25`, and
+restart. Old binaries refuse an epoch-25 home; an old `zeta resident health`
 reports a snapshot without a ceiling as invalid.
 
 When both `session_tree_budget_windows_v1` and `resident_health_v1` are

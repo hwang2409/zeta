@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import hashlib
 import inspect
 import json
 import os
 import threading
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -19,6 +21,7 @@ import pytest
 from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
+from zeta.agent.receipt import encode_json
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
 from zeta.attention_records import AttentionRecord, ResolvedBy, UnverifiedReply
@@ -56,6 +59,7 @@ from zeta.core.store._validation import (
     validate_child_recovered,
     validate_terminal_transition_data,
 )
+from zeta.core.store.eviction_view import eviction_view_items
 from zeta.core.store.prompt_composition import parse_prompt_recipe
 from zeta.core.todo import parse_todo_items
 from zeta.core.transcript_recovery import (
@@ -72,6 +76,9 @@ from zeta.project_memory_history import ProjectMemoryHistoryMixin
 from zeta.project_registry import ProjectRegistry
 from zeta.project_schema import validate_project_record
 from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
     _validate_annotations,
     _validate_image_block,
     _validate_resource_block,
@@ -193,6 +200,14 @@ class ShapeCase:
     validator: Validator
     valid: dict[str, object]
     required: frozenset[str]
+
+
+def _resolves_as_full_view(item: dict[str, object]) -> bool:
+    blob = base64.b64encode(zlib.compress(encode_json([item]), 6)).decode("ascii")
+    marker = ConversationEntry(2, "m", None, "main", "compaction", {
+        "summary": "s", "kind": "evict", "source_seq_start": 1, "source_seq_end": 1, "replaces": [], "view_zlib": blob,
+    })
+    return eviction_view_items(marker, [marker]) is not None
 
 
 def _assert_invalid(
@@ -966,6 +981,12 @@ def test_strict_production_validators_are_bound_to_registry(
             _valid_persisted_reasoning_receipt_metadata,
             {"context_evicted": True, "source_seq": 1},
             frozenset({"context_evicted", "source_seq"}),
+        ),
+        ShapeCase(
+            "eviction_view_item",
+            _resolves_as_full_view,
+            {"seq": 1, "message": Message(MessageRole.ASSISTANT, [TextContent("kept")]).to_dict()},
+            frozenset({"seq", "message"}),
         ),
         ShapeCase(
             "response_action",
@@ -2138,7 +2159,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 24
+    assert current["writer_epoch"] == 25
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2186,7 +2207,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 24
+    assert current["writer_epoch"] == 25
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,
