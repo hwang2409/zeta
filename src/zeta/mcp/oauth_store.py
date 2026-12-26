@@ -17,6 +17,7 @@ from typing import Literal, TypedDict
 
 from ..core.fsio import write_all
 from ..core.session import env_home
+from ..locking import open_created
 from ..storage_format import WriterLease, mapping_mutations, open_writer
 from .client import MCPError
 from .filename import encode_mcp_filename
@@ -224,10 +225,18 @@ class MCPCredentialStore:
             ensure_directory_below_existing_root(
                 self._home_root(), token_store_dir(self._home)
             )
-            lock_path = token_store_path(name, self._home).with_suffix(".lock")
+            lock_name = token_store_path(name, self._home).with_suffix(".lock").name
             flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NONBLOCK
             flags |= getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(lock_path, flags, 0o600)
+            # A symlinked token directory is unsafe: never create the lock through it.
+            directory_fd = os.open(
+                token_store_dir(self._home),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                fd = open_created(lock_name, flags, 0o600, dir_fd=directory_fd)
+            finally:
+                os.close(directory_fd)
             try:
                 info = os.fstat(fd)
             except OSError:
@@ -244,7 +253,7 @@ class MCPCredentialStore:
         except OSError as exc:
             reason = (
                 CredentialStoreErrorReason.UNSAFE_FILE
-                if exc.errno in {errno.ELOOP, errno.ENXIO, errno.ENODEV}
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.ENXIO, errno.ENODEV}
                 else CredentialStoreErrorReason.IO
             )
             raise self._error(name, operation, reason) from exc

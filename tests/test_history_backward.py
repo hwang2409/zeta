@@ -157,6 +157,27 @@ async def test_real_store_history_uses_index_not_full_projection(
     ]
 
 
+def test_child_run_projection_over_size_cap_is_not_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # test-contract: seam a real 32 MiB transcript is too slow for a unit test
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 0)
+    store = ConversationStore(tmp_path, session_id="root")
+    try:
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hello")]))
+        store.append_child_run_started("root:1", None, "general", "task", "2026-12-07T00:00:00+00:00")
+        features = {
+            "include_delivery_id": False, "fidelity": False, "content_read": False,
+            "served_turn_end": False, "child_runs": True,
+        }
+        first = history_projection.history_projection(store, **features)
+        assert history_projection.history_projection(store, **features) is not first, (
+            "a child-run projection over the size cap was cached"
+        )
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("direction", ["forward", "backward"])
 @pytest.mark.asyncio
 async def test_real_store_history_preserves_out_of_range_cursor_response(
@@ -311,7 +332,7 @@ async def test_real_socket_validatorless_history_retries_concurrent_append(
                 _storage_lease=store._storage_lease,
             )
             child.start_agent_lifecycle(
-                handle=f"{session_id}:1",
+                model="offline", handle=f"{session_id}:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",

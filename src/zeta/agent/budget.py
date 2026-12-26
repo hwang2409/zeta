@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 DEFAULT_MAX_AGENT_DEPTH = 3
+# a running background child whose subtree made no progress this long tells its parent
+DEFAULT_STALL_NOTICE_MINUTES = 30
 HARD_MAX_AGENT_DEPTH = 5
 
 

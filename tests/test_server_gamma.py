@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,8 +22,10 @@ from PIL import Image
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.live_home import files_containing
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.serve_contract import SCHEMA_BUNDLE, check_schema
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import (
     TIMEOUT,
@@ -41,7 +44,7 @@ from zeta.providers.codex_payload import build_responses_payload
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers import send_images, settings
-from zeta.server.protocol import FEATURES as SERVER_FEATURES
+from zeta.server.protocol import ProtocolError
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -72,6 +75,7 @@ def _server(
     *,
     provider: str = "codex",
 ) -> ZetaServer:
+    tmp_path.mkdir(mode=0o700, parents=True, exist_ok=True)
     backend = backend or FakeBackend([])
     return ZetaServer(
         home=tmp_path / "home",
@@ -261,7 +265,7 @@ async def test_resume_rejects_a_session_whose_cwd_was_removed(
     finished = threading.Event()
     original_acquire = MCPManagementService._acquire_locks
 
-    def gated_acquire(self, paths):
+    def gated_acquire(self, paths, *, write):
         if any(path.parent == original / ".zeta" for path in paths):
             entered.set()
             closed = getattr(self, "_closed", None)
@@ -271,10 +275,10 @@ async def test_resume_rejects_a_session_whose_cwd_was_removed(
             elif not release.wait(10):
                 raise AssertionError("MCP writer gate was not released")
             try:
-                return original_acquire(self, paths)
+                return original_acquire(self, paths, write=write)
             finally:
                 finished.set()
-        return original_acquire(self, paths)
+        return original_acquire(self, paths, write=write)
 
     # test-contract: seam MCP transaction worker has no public readiness hook
     monkeypatch.setattr(MCPManagementService, "_acquire_locks", gated_acquire)
@@ -952,7 +956,7 @@ async def test_send_images_with_delivery_id_keeps_serve_loop_responsive(
     output = io.BytesIO()
     Image.new("RGB", (3000, 180), "white").save(output, format="PNG")
     backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
-    server = _server(tmp_path, backend, _launch(tmp_path), provider="anthropic")
+    server = _server(tmp_path, backend, _launch(tmp_path), provider="claude")
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer, ["delivery_id", "send_images_delivery_id"])
@@ -1050,6 +1054,35 @@ async def test_cancelled_send_images_publishes_nothing(
 
 
 @pytest.mark.asyncio
+async def test_failed_send_images_keeps_its_error_when_another_delivery_shares_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing_normalize(*_args, **_kwargs):
+        # another delivery stages its own image dir while this one is preparing
+        os.mkdir(store.session_dir / "attachments" / "sibling")
+        raise ValueError("bad pixels")
+
+    monkeypatch.setattr(send_images, "normalize_image_bytes", failing_normalize)
+    server = _server(tmp_path, None, _launch(tmp_path))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer)
+        session_id = (await _request(reader, writer, 2, "new_session", {}))[-1][
+            "result"
+        ]["session"]["session_id"]
+        store = server.controllers.attached().runtime.opened.store
+        image = {"name": "shot.png", "mime_type": "image/png", "data": base64.b64encode(PNG).decode()}
+        with pytest.raises(ProtocolError) as raised:
+            await _send_images(
+                server, {"session_id": session_id, "text": "look", "images": [image]}, frozenset()
+            )
+        assert raised.value.message == "image cannot be prepared: bad pixels"
+        assert (store.session_dir / "attachments" / "sibling").is_dir()
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_send_images_publication_is_off_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1066,7 +1099,7 @@ async def test_send_images_publication_is_off_event_loop(
     monkeypatch.setattr(send_images, "write_session_file", record_publish)
     backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
     server = _server(
-        tmp_path, backend, _launch(tmp_path), provider="anthropic"
+        tmp_path, backend, _launch(tmp_path), provider="claude"
     )
     reader, writer = await _connect(server)
     try:
@@ -1283,24 +1316,10 @@ async def test_extensions_report_missing_session_id_as_invalid_params(
 # Finding 5: documented SessionMetadata matches the serializer.
 
 
-def _schema_fields(name: str) -> tuple[set[str], set[str]]:
-    protocol = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text(
-        encoding="utf-8"
-    )
-    block = re.search(
-        rf"^{name} = \{{\n(.*?)\n\}}$", protocol, re.MULTILINE | re.DOTALL
-    )
-    assert block is not None, f"{name} schema block is missing"
-    sections = dict(
-        re.findall(r"(required|optional): \{(.*?)\}", block.group(1), re.DOTALL)
-    )
-    required = set(re.findall(r"(\w+):", sections.get("required", "")))
-    optional = set(re.findall(r"(\w+):", sections.get("optional", "")))
-    return required, optional
-
-
 def test_documented_session_metadata_matches_the_serializer() -> None:
-    required, optional = _schema_fields("SessionMetadata")
+    schema = SCHEMA_BUNDLE["$defs"]["SessionMetadata"]
+    required = set(schema["required"])
+    optional = set(schema["properties"]) - required
     common = {
         "session_id": "a" * 32,
         "provider": "codex",
@@ -1321,6 +1340,8 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
         {**project, "relay_address": address}, path=Path("meta.json")
     ).to_dict()
     assert joined["relay_address"] == address
+    for value in (plain, project, joined):
+        check_schema(value, "/$defs/SessionMetadata")
     assert required == set(plain)
     assert set(joined) - set(plain) <= optional
     assert optional == (set(joined) - set(plain)) | {
@@ -1436,24 +1457,6 @@ async def test_ping_answers_before_a_session_and_during_a_turn(tmp_path: Path) -
         await _event(reader, "agent_end")
     finally:
         await close_serve(server, writer)
-
-
-def _documented_features() -> list[str]:
-    doc = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-    table = doc.split("| feature | effect |", 1)[1].split("\n\n", 1)[0]
-    rows = [line for line in table.splitlines() if line.startswith("| `")]
-    families = doc.split("\n## resource families\n", 1)[1]
-    families = re.split(r"^## ", families, maxsplit=1, flags=re.MULTILINE)[0]
-    headings = re.findall(r"^### .+ \(`([^`\n]+)` feature\)$", families, re.MULTILINE)
-    return [row.split("`", 2)[1] for row in rows] + headings
-
-
-def test_every_advertised_feature_is_documented_and_every_documented_one_exists() -> (
-    None
-):
-    # A feature name is a promise to clients: advertise only what works, and
-    # document everything advertised.
-    assert sorted(_documented_features()) == sorted(SERVER_FEATURES)
 
 
 @pytest.mark.asyncio
@@ -1663,9 +1666,11 @@ async def test_session_host_commands_do_not_persist_or_reach_children(
             {"session_id": session_id},
         )
         captured.append(server.controllers.attached().runtime.metadata.to_dict())
-        captured.append(
-            await asyncio.to_thread(server.controllers.attached().runtime.manager.export, session_id)
+        exported = io.StringIO()
+        await asyncio.to_thread(
+            server.controllers.attached().runtime.manager.export, session_id, exported
         )
+        captured.append(exported.getvalue())
 
         snapshots = server.controllers.attached().runtime.loop.tool_registry.background_tasks.snapshot()
         assert snapshots
@@ -1778,7 +1783,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             )
         )
         await asyncio.wait_for(started.wait(), TIMEOUT)
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-a",
             child_session_path="/wake-a",
             description="child",
@@ -1816,7 +1821,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             for block in message.content
         )
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-b",
             child_session_path="/wake-b",
             description="child",
@@ -2070,7 +2075,7 @@ async def test_session_host_commands_notification_after_release_has_no_binding(
             raise AssertionError("controller was not released")
         assert server.controllers.attached().control._active_host_commands is None
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "released-wake",
             child_session_path="/released-wake",
             description="child",

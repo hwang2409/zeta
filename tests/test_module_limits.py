@@ -24,6 +24,7 @@ MAX_FILE_LINES = 1508
 # core/store delivery-fold seam (_delivery_fold.py owns the notification /
 # prompt / receipt relations as one immutable fold; p08b-2), and to 25 for the
 # server/session_visibility.py owner (one rule for session reads and resume).
+# The ZETA-111 schema generator lives in its own server/protocol_schema/ package.
 MAX_FILES_PER_DIRECTORY = 25
 
 

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import select
 import subprocess
 import sys
 from collections import Counter
@@ -16,6 +15,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_readable
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
 from zeta import attention_records, storage_format
@@ -56,7 +56,7 @@ async def seed(home, cwd, case):
                 ToolCall(f"call-{run_id}", "agent", {}), child_session_path=str(child.session_dir),
                 child_instance_id=run_id, description=MARKER, background=background,
             )
-            child.start_agent_lifecycle(handle=run_id, started_at=START, depth=2 if i else 1,
+            child.start_agent_lifecycle(model="offline", handle=run_id, started_at=START, depth=2 if i else 1,
                                         agent_type="general", description=MARKER)
             if i == 0 and case == "finished_background_agent":
                 child.finish_agent_lifecycle("completed", final_result=MARKER, finished_at=START)
@@ -253,7 +253,7 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
     def statuses():
         listed = read_session_page(home, protocol.MethodDescriptor.STATE_SESSIONS, {}, lambda _: True, {})
         detail = read_session_page(home, protocol.MethodDescriptor.STATE_SESSION, {"session_id": sid, "collection": "agents"},
-                                   lambda _: True, {}, detail=True, scope=ReadScope(None), registry=registry)
+                                   lambda _: True, {}, detail=True, read_scope=lambda: ReadScope(None), registry=registry)
         return [row["status"] for row in listed["items"]], detail["session"]["status"]
 
     holder = subprocess.Popen(
@@ -261,8 +261,8 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     try:
-        ready, _, _ = select.select([holder.stdout], [], [], 10)
-        assert ready and holder.stdout.readline() == "held\n", "lease holder did not start"
+        wait_readable(holder.stdout, what="lease holder start")
+        assert holder.stdout.readline() == "held\n", "lease holder did not start"
         assert statuses() == ([expected], expected), f"{surface} holder"
         holder.stdin.close()
         assert holder.wait(10) == 0

@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
+from ..core.child_lifecycle import resolve_recorded_child_model, valid_provider_switch
+from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -24,6 +26,7 @@ from ..storage_format import (
     StorageFeature,
     feature_enabled,
     mapping_mutations,
+    reject_unknown_keys,
 )
 from .agent_progress import (
     live_agent_lifecycle,
@@ -32,6 +35,7 @@ from .agent_progress import (
     remove_live_agent_lifecycle,
 )
 from .checkpoints import ConversationIntegrityError, _now, load_session_json
+from .delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from .session_files import (
     child_directory,
     read_session_file,
@@ -88,6 +92,52 @@ def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
             raise ValueError("invalid provider retry step")
 
 
+def _validate_provider_switch(lifecycle: dict[str, Any]) -> None:
+    if "provider_switch" not in lifecycle:
+        return
+    if not valid_provider_switch(lifecycle["provider_switch"]):
+        raise ValueError("invalid provider switch")
+
+
+def _validate_worktree_text(
+    value: object, field: str, max_bytes: int, *, require_trimmed: bool = False
+) -> None:
+    if type(value) is not str or not value or "\x00" in value:
+        raise ValueError(f"invalid child worktree {field}")
+    if require_trimmed and (not value.strip() or value != value.strip()):
+        raise ValueError(f"invalid child worktree {field}")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError(f"invalid child worktree {field}") from None
+    if size > max_bytes:
+        raise ValueError(f"invalid child worktree {field}")
+
+
+def _validate_worktree(lifecycle: dict[str, Any]) -> None:
+    if "worktree" not in lifecycle:
+        return
+    worktree = lifecycle["worktree"]
+    if type(worktree) is not dict:
+        raise ValueError("invalid child worktree")
+    reject_unknown_keys(worktree, "agent_lifecycle.worktree")
+    _validate_worktree_text(worktree.get("name"), "name", 255)
+    _validate_worktree_text(worktree.get("path"), "path", 4096)
+    _validate_worktree_text(worktree.get("branch"), "branch", 1024)
+    if "base" in worktree:
+        _validate_worktree_text(worktree["base"], "base", 1024, require_trimmed=True)
+    if "base_sha" in worktree:
+        sha = worktree["base_sha"]
+        if (
+            type(sha) is not str
+            or len(sha) not in (40, 64)
+            or any(ch not in "0123456789abcdef" for ch in sha)
+        ):
+            raise ValueError("invalid child worktree base_sha")
+    if "state" in worktree:
+        _validate_worktree_text(worktree["state"], "state", 512)
+
+
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
     if replacement_step is not None and lifecycle.get("suspension_reason") == "provider_unavailable":
         lifecycle["current_step"] = replacement_step
@@ -115,6 +165,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     if type(value) is not dict:
         raise ValueError("lifecycle data is not an object")
     lifecycle = value
+    resolve_recorded_child_model(lifecycle)
     state = lifecycle.get("state")
     finished_at = lifecycle.get("finished_at")
     if state not in _AGENT_STATES:
@@ -147,6 +198,8 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
             raise ValueError("invalid child suspension")
         datetime.fromisoformat(suspended_at)
     _validate_provider_retry(lifecycle)
+    _validate_provider_switch(lifecycle)
+    _validate_worktree(lifecycle)
     blocked = lifecycle.get("recovery_blocked")
     if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
         raise ValueError("invalid child recovery reason")
@@ -169,6 +222,10 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         raise ValueError("invalid child metadata elapsed")
     if "final_result" in lifecycle and type(lifecycle["final_result"]) is not str:
         raise ValueError("invalid child final_result")
+    if "terminal_error" in lifecycle and (
+        state != "failed" or read_terminal_error(lifecycle["terminal_error"]) is None
+    ):
+        raise ValueError("invalid child terminal_error")
     return lifecycle
 
 
@@ -498,7 +555,7 @@ class AgentStateMixin:
         """Reserve the next child-agent directory number; the next state write persists it."""
 
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             candidate = self._agent_counter + 1
             with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
                 # The directory is the reservation, so the counter need not be durable yet.
@@ -539,10 +596,14 @@ class AgentStateMixin:
         if resume is not None:
             if not self.child_recovery_enabled or not background:
                 raise ValueError("child recovery is unavailable for this marker")
+            if "delivery_tool_policy" in resume and not self.child_delivery_policy_enabled:
+                raise ValueError("child delivery tool policy requires a newer storage epoch")
+            if DELIVERY_POLICY_BOUNDS in resume and not self.deferred_delivery_policy_enabled:
+                raise ValueError("deferred delivery policy requires a newer storage epoch")
             validate_child_resume(resume)
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             marker = {
                 "tool_call": tool_call.to_dict(),
                 "child_session_path": child_session_path,
@@ -564,6 +625,14 @@ class AgentStateMixin:
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     @property
+    def deferred_delivery_policy_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED)
+
+    @property
+    def child_delivery_policy_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_CHILD)
+
+    @property
     def child_recovery_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_RECOVERY)
 
@@ -575,9 +644,34 @@ class AgentStateMixin:
     def provider_recovery_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.PROVIDER_RECOVERY)
 
+    @property
+    def external_child_process_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.EXTERNAL_CHILD_PROCESS)
+
+    @property
+    def tool_timing_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.TOOL_TIMING)
+
+    def checkpoint_external_child(self, run_id: str, checkpoint: dict[str, Any]) -> None:
+        with self._append_lock():
+            self._load_session_state_file()
+            marker = self._child_markers.get(run_id)
+            if marker is None or "harness" not in marker.get("resume", {}):
+                raise ValueError("external child is no longer registered")
+            saved = marker["resume"]
+            process = checkpoint.get("process")
+            if process is not None and (
+                saved["harness"] != process["harness"] or saved["process"] is not None or process["run_id"] != run_id
+            ):
+                raise ValueError("external process does not match the child descriptor")
+            candidate = {**saved, **checkpoint}
+            validate_child_resume(candidate)
+            self._child_markers.put(run_id, {**marker, "resume": candidate})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is None:
                 raise KeyError(marker_key)
@@ -587,6 +681,29 @@ class AgentStateMixin:
                     raise ValueError("child accounts are already pinned")
                 return
             candidate = {**descriptor, "account_pins": "selected", "selected_accounts": pins}
+            validate_child_resume(candidate)
+            self._child_markers.put(marker_key, {**marker, "resume": candidate})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
+    def switch_child_model(
+        self, marker_key: str, *, expected: tuple[str, str], provider: str, model: str, pins: dict[str, str],
+    ) -> None:
+        """Move a recoverable marker to its provider-switch target; the one post-spawn model change."""
+        with self._append_lock():
+            self._load_session_state_file()
+            marker = self._child_markers.get(marker_key)
+            if marker is None:
+                raise KeyError(marker_key)
+            descriptor = marker["resume"]
+            current = (descriptor["provider"], descriptor["model"])
+            if current == (provider, model) and descriptor["selected_accounts"] == pins:
+                return  # a replay of the committed switch
+            if current != expected:
+                raise ValueError("child model changed before the provider switch")
+            candidate = {
+                **descriptor, "provider": provider, "model": model,
+                "account_pins": "selected", "selected_accounts": pins,
+            }
             validate_child_resume(candidate)
             self._child_markers.put(marker_key, {**marker, "resume": candidate})
             self._write_session_state(self.bash_cwd, self._todo_items)
@@ -605,14 +722,14 @@ class AgentStateMixin:
 
     def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is not None and "resume" in marker and turns > marker["turns_used"]:
                 self._child_markers.put(marker_key, {**marker, "turns_used": turns})
                 self._write_session_state(self.bash_cwd, self._todo_items)
 
     def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
-        self._load_session_state()
+        self._load_session_state_file()
         if not self._child_markers.delete(marker_key):
             return False
         self._write_session_state(self.bash_cwd, self._todo_items)
@@ -637,7 +754,7 @@ class AgentStateMixin:
             raise ValueError("parent tool call id must be nonempty")
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             self._agent_parent = {"tool_call_id": parent_tool_call_id}
             self._agent_parent.update(_agent_type_metadata(agent_type))
             self._agent_canceled = None
@@ -648,7 +765,7 @@ class AgentStateMixin:
 
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             if self._agent_parent is None:
                 return
             if "agent_type" in self._agent_parent:
@@ -662,14 +779,9 @@ class AgentStateMixin:
 
         if not parent_tool_call_id:
             raise ValueError("parent tool call id must be nonempty")
-        live_lifecycle = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load()
-            self._load_session_state()
-            if self._agent_lifecycle is not None and live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
-                    if field in live_lifecycle:
-                        self._agent_lifecycle[field] = live_lifecycle[field]
+            self._load_session_state_with_live_lifecycle()
             agent_type = self.agent_type()
             self._agent_parent = None
             self._agent_canceled = {
@@ -730,8 +842,40 @@ class AgentStateMixin:
         description: str,
         cwd: str | None = None,
         selected_accounts: dict[str, str] | None = None,
+        harness: str | None = None,
+        model: str,
     ) -> None:
-        """Persist the metadata used by the agent status tool."""
+        """Persist initial status, then publish it as the first progress fact."""
+
+        self.record_agent_lifecycle_start(
+            handle=handle,
+            started_at=started_at,
+            depth=depth,
+            agent_type=agent_type,
+            description=description,
+            cwd=cwd,
+            selected_accounts=selected_accounts,
+            harness=harness,
+            model=model,
+        )
+        self.announce_agent_lifecycle_start()
+
+    def record_agent_lifecycle_start(
+        self,
+        *,
+        handle: str,
+        started_at: str,
+        depth: int,
+        agent_type: str,
+        description: str,
+        cwd: str | None = None,
+        selected_accounts: dict[str, str] | None = None,
+        harness: str | None = None,
+        model: str,
+        provider_switch: dict[str, str] | None = None,
+        worktree: dict[str, str] | None = None,
+    ) -> None:
+        """Persist initial status, with the child's identity, and publish nothing."""
 
         _validate_lifecycle_start(
             handle=handle,
@@ -741,6 +885,18 @@ class AgentStateMixin:
             description=description,
             selected_accounts=selected_accounts,
         )
+        identity = {"model": model, **({"harness": harness} if harness is not None else {})}
+        resolve_recorded_child_model(identity)
+        stored_worktree: dict[str, str] | None = None
+        if worktree is not None:
+            stored_worktree = dict(worktree)
+            if not feature_enabled(
+                self._storage_lease.observed_epoch,
+                StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
+            ):
+                stored_worktree.pop("base", None)
+                stored_worktree.pop("base_sha", None)
+            _validate_worktree({"worktree": stored_worktree})
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -748,6 +904,7 @@ class AgentStateMixin:
                 "handle": handle,
                 "state": "running",
                 "started_at": started_at,
+                "last_progress_at": started_at,
                 "finished_at": None,
                 "elapsed": 0.0,
                 "started_monotonic": time.monotonic(),
@@ -759,17 +916,64 @@ class AgentStateMixin:
                 "agent_type": agent_type,
                 "description": description,
                 "cwd": cwd if cwd else self.cwd,
+                **identity,
                 **(
                     {"selected_accounts": selected_accounts}
                     if selected_accounts
                     else {}
                 ),
+                **({"provider_switch": provider_switch} if provider_switch is not None else {}),
+                **({"worktree": stored_worktree} if stored_worktree is not None else {}),
             }
             self._write_agent_lifecycle()
-            publish_live_agent_lifecycle(
-                self.agent_lifecycle_path, self._agent_lifecycle
-            )
-            post_child_progress(self, self._agent_lifecycle)
+
+    def announce_agent_lifecycle_start(
+        self, publish_start: Callable[[dict[str, Any]], None] | None = None
+    ) -> None:
+        """Publish the recorded start, then its first progress fact."""
+
+        with self._append_lock():
+            lifecycle = self._agent_lifecycle
+            assert lifecycle is not None
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
+            if publish_start is not None:
+                publish_start(lifecycle)
+            post_child_progress(self, lifecycle)
+
+    def record_agent_provider_switch(
+        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None] | None,
+        current_step: str | None = None,
+    ) -> None:
+        """Durably record this child's provider switch or account move (``record`` None), then publish its row."""
+        resolve_recorded_child_model({"model": model})
+        if record is not None:
+            _validate_provider_switch({"provider_switch": record})
+        with self._append_lock():
+            self._load_session_state_with_live_lifecycle()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or lifecycle.get("finished_at") is not None:
+                return
+            lifecycle.update(model=model, selected_accounts=selected_accounts)
+            if record is not None:
+                lifecycle["provider_switch"] = record
+            if current_step is not None:
+                lifecycle["current_step"] = current_step
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
+            post_child_progress(self, lifecycle)
+
+    def record_agent_worktree_state(self, state: str) -> None:
+        """Durably record what became of the child's own worktree (`removed` or `kept: <reason>`)."""
+        if not state:
+            raise ValueError("agent worktree state must be nonempty")
+        with self._append_lock():
+            self._load_session_state_with_live_lifecycle()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or type(lifecycle.get("worktree")) is not dict:
+                return
+            lifecycle["worktree"] = {**lifecycle["worktree"], "state": state}
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
 
     def update_agent_lifecycle(
         self,
@@ -780,8 +984,14 @@ class AgentStateMixin:
         tool_calls: int | None = None,
         state: str | None = None,
         idle_since: str | None = None,
+        progress: bool = False,
     ) -> None:
-        """Update live progress and the account snapshot; ``tool_calls`` adds to its total."""
+        """Update live progress and the account snapshot; ``tool_calls`` adds to its total.
+
+        ``last_progress_at`` moves only on semantic progress: a finished turn, a
+        tool call start (or ``progress`` for its end), or a state change. Step text
+        alone (holds, stalls, countdowns) and account snapshots are not progress.
+        """
 
         if current_step is not None and not current_step:
             raise ValueError("agent lifecycle step must be nonempty")
@@ -793,13 +1003,17 @@ class AgentStateMixin:
             raise ValueError("agent lifecycle live state is invalid")
         if idle_since is not None and not isinstance(idle_since, str):
             raise ValueError("agent lifecycle idle timestamp is invalid")
-        if self._agent_lifecycle is None:
+        # A finished lifecycle is final: a late turn-end or progress write must not reopen or republish it.
+        if self._agent_lifecycle is None or self._agent_lifecycle.get("finished_at") is not None:
             return
         before = (
             self._agent_lifecycle.get("current_step"),
             self._agent_lifecycle.get("state"),
             self._agent_lifecycle.get("account_status"),
         )
+        progress = progress or bool(tool_calls) or (
+            turns_used is not None and turns_used != self._agent_lifecycle.get("turns_used")
+        ) or (state is not None and state != before[1])
         if account_status is not None:
             self._agent_lifecycle["account_status"] = account_status
         if current_step is not None:
@@ -812,6 +1026,9 @@ class AgentStateMixin:
             self._agent_lifecycle["state"] = state
         if idle_since is not None:
             self._agent_lifecycle["idle_since"] = idle_since
+        if progress:
+            # In memory only: the next turn, state, or periodic lifecycle save persists it.
+            self._agent_lifecycle["last_progress_at"] = _now()
         self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
         publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
         # Only semantic changes, not turns or elapsed, publish progress.
@@ -823,15 +1040,12 @@ class AgentStateMixin:
             post_child_progress(self, self._agent_lifecycle)
 
     def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> None:
-        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
                 return
-            if (state, turns, current_step) == (None, None, None) and (live or self._agent_lifecycle)["state"] != "running":
+            if (state, turns, current_step) == (None, None, None) and self._agent_lifecycle["state"] != "running":
                 return  # a progress save queued behind a rest must not write the rested state
-            if live is not None:
-                self._agent_lifecycle.update(live)
             self.update_agent_lifecycle(
                 state=state, turns_used=turns,
                 current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
@@ -847,23 +1061,18 @@ class AgentStateMixin:
     ) -> dict[str, Any] | None:
         if not self.child_recovery_enabled:
             raise ValueError("child recovery is unavailable at this epoch")
-        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return None
             if provider_retry is not None or retry_progress:
                 if not self.provider_recovery_enabled:
                     raise ValueError("provider recovery is unavailable at this epoch")
-                if live is not None:
-                    lifecycle.update(live)
                 _apply_provider_retry(lifecycle, None if retry_progress else provider_retry)
             elif reason is not None and lifecycle["state"] != "suspended":
-                if live is not None:
-                    lifecycle.update(live)
                 lifecycle.update(
-                    state="suspended", current_step="suspended", suspended_at=_now(),
+                    state="suspended", current_step="suspended", suspended_at=(now := _now()), last_progress_at=now,
                     suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
                     resume_mode="idle" if lifecycle["state"] == "idle" else "active",
                     # Bank this episode's time; a later process cannot read this monotonic clock.
@@ -881,6 +1090,7 @@ class AgentStateMixin:
                 elapsed = _lifecycle_elapsed(lifecycle)
                 lifecycle.update(elapsed=elapsed, started_monotonic=time.monotonic() - elapsed, monotonic_pid=os.getpid())
                 lifecycle["state"] = "idle" if lifecycle["resume_mode"] == "idle" else "running"
+                lifecycle["last_progress_at"] = _now()
                 lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
                 if retry_schedule is not None:
                     lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
@@ -912,11 +1122,14 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool | None = None,
         canonical_receipt: bool = False,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         """Persist a terminal child state and its final result text."""
 
         if state not in {"completed", "canceled", "failed"} or not final_result:
             raise ValueError("invalid terminal agent lifecycle")
+        if terminal_error is not None and (state != "failed" or read_terminal_error(terminal_error) is None):
+            raise ValueError("invalid child terminal_error")
         if turns_used is not None and (type(turns_used) is not int or turns_used < 0):
             raise ValueError("agent lifecycle turns must be nonnegative")
         killed_task_fields = {
@@ -926,16 +1139,11 @@ class AgentStateMixin:
         }
         if not valid_killed_task_fields(killed_task_fields):
             raise ValueError("invalid killed task fields")
-        live_lifecycle = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             if self._agent_lifecycle is None:
                 return
-            if live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
-                    if field in live_lifecycle:
-                        self._agent_lifecycle[field] = live_lifecycle[field]
             if self._agent_lifecycle.get("finished_at") is not None:
                 return
             persisted_killed_task_fields = {
@@ -955,6 +1163,8 @@ class AgentStateMixin:
             _clear_terminal_suspension(self._agent_lifecycle, current_step)
             self._agent_lifecycle["finished_at"] = resolved_finished_at
             self._agent_lifecycle["final_result"] = final_result
+            if terminal_error is not None:
+                self._agent_lifecycle["terminal_error"] = terminal_error
             if canonical_receipt:
                 self._agent_lifecycle["final_result_is_receipt"] = True
             if turns_used is not None:
@@ -1053,6 +1263,7 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool,
         canceled_tool_call_id: str | None = None,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> tuple[str, ...]:
         """Transfer direct markers and durably publish one terminal lifecycle."""
 
@@ -1062,30 +1273,42 @@ class AgentStateMixin:
             _FinishAgentParentCommand,
             _MarkAgentCanceledCommand,
             _RegisterAgentChildCommand,
+            _UpdateAgentLifecycleResultCommand,
         )
 
-        transferred: list[str] = []
         if canceled_tool_call_id is not None:
             await self._commit_storage_command(
                 _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
             )
-        else:
-            for marker_key, marker in self.agent_children().items():
-                tool_call, registration_values = _agent_child_registration_values(
-                    marker
+        transferred: list[str] = []
+        for marker_key, marker in self.agent_children().items():
+            tool_call, registration_values = _agent_child_registration_values(
+                marker
+            )
+            await parent_store._commit_storage_command(
+                _RegisterAgentChildCommand(
+                    tool_call=tool_call, **registration_values
                 )
-                await parent_store._commit_storage_command(
-                    _RegisterAgentChildCommand(
-                        tool_call=tool_call, **registration_values
-                    )
+            )
+            await self._commit_storage_command(
+                _FinishAgentChildCommand(marker_key=marker_key)
+            )
+            child_instance_id = marker.get("child_instance_id")
+            if type(child_instance_id) is str:
+                transferred.append(child_instance_id)
+        if canceled_tool_call_id is not None:
+            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
+            await self._commit_storage_command(
+                _UpdateAgentLifecycleResultCommand(
+                    final_result=final_result,
+                    turns_used=turns_used,
+                    killed_task_ids=killed_task_ids,
+                    killed_task_count=killed_task_count,
+                    killed_task_ids_truncated=killed_task_ids_truncated,
                 )
-                await self._commit_storage_command(
-                    _FinishAgentChildCommand(marker_key=marker_key)
-                )
-                child_instance_id = marker.get("child_instance_id")
-                if type(child_instance_id) is str:
-                    transferred.append(child_instance_id)
-            await self._commit_storage_command(_FinishAgentParentCommand())
+            )
+            return tuple(transferred)
+        await self._commit_storage_command(_FinishAgentParentCommand())
         await self._commit_storage_command(
             _FinishAgentLifecycleCommand(
                 state=terminal_state,
@@ -1096,9 +1319,22 @@ class AgentStateMixin:
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 canonical_receipt=True,
                 current_step=current_step,
+                terminal_error=terminal_error,
             )
         )
         return tuple(transferred)
+
+    def _load_session_state_with_live_lifecycle(self) -> None:
+        """Reload session state and lifecycle, then lay this process's unsaved live lifecycle over a running one."""
+
+        self._load_session_state()
+        lifecycle = self._agent_lifecycle
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
+        if (
+            lifecycle is not None and live is not None and lifecycle.get("finished_at") is None
+            and live.get("handle") == lifecycle.get("handle")
+        ):
+            lifecycle.update(live)
 
     def _write_agent_lifecycle(self) -> None:
         """Atomically write lifecycle data without changing session state bytes."""

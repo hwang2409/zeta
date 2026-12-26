@@ -1,16 +1,42 @@
 
-from tests.support.owned import await_or_fail
-
-"""Explicit completion controls for tests that call providers directly."""
+"""Explicit deadline and completion controls for tests."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
+import pytest
+
+from tests.support.owned import await_or_fail
 from zeta.providers.completion import (
     CompletionControl,
     CompletionRetryBudget,
     DeadlineClock,
     ResetPolicy,
 )
+
+
+def control_completion_deadline(
+    monkeypatch: pytest.MonkeyPatch, seconds: float,
+) -> Callable[[asyncio.Event], Awaitable[None]]:
+    """Return a trigger for the one deadline armed before provider readiness."""
+    real_timeout = asyncio.timeout
+    completion = None
+
+    def capture(delay: float | None) -> asyncio.Timeout:
+        nonlocal completion
+        timeout = real_timeout(delay)
+        if delay == seconds:
+            assert completion is None, "completion deadline armed twice"
+            completion = timeout
+        return timeout
+
+    async def expire_after(provider_ready: asyncio.Event) -> None:
+        await asyncio.wait_for(provider_ready.wait(), 10)
+        assert completion is not None, "completion deadline not armed at provider start"
+        completion.reschedule(asyncio.get_running_loop().time())
+
+    monkeypatch.setattr(asyncio, "timeout", capture)
+    return expire_after
 
 
 class ManualDeadlineClock(DeadlineClock):

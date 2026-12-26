@@ -568,7 +568,9 @@ async def serve_turn(root, settings, prompt, image, monkeypatch, *, first_run=Fa
     assert not (home / "accounts").exists()
     with monkeypatch.context() as local:
         local.setenv("ZETA_ACCOUNT_HOME", str(home))
-        contract = await ServeContract.start(root, "unix", provider="openai", model=MODEL, settings=settings)
+        contract = await ServeContract.start(
+            root, "unix", scripted_provider=False, provider="openai", model=MODEL, settings=settings,
+        )
         try:
             if first_run:
                 old = await contract.connect()

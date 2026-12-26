@@ -6,6 +6,7 @@ import base64
 import errno
 import fcntl
 import gc
+import io
 import json
 import multiprocessing
 import os
@@ -30,17 +31,19 @@ from io import StringIO
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import httpx
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import create_app_session, set_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
@@ -53,10 +56,12 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import patch_stdout
+from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 
 import zeta.accounts.session as account_session_module
@@ -65,8 +70,14 @@ import zeta.providers.login as provider_login_module
 import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
 import zeta.tui.slash_handlers as slash_handlers_module
+from tests.support.account_homes import build_account_home
 from tests.support.account_processes import hold_provider_login_lock
-from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
+from tests.support.branch_reads import (
+    branch_entries,
+    branch_messages,
+    ends_between_turns,
+    resident_entries,
+)
 from tests.support.completion import completion_control
 from tests.support.credentials import (
     anthropic_credentials,
@@ -75,9 +86,20 @@ from tests.support.credentials import (
 )
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import reject_provider_token_exchange
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    bind_notice_owner,
+    notification_payloads,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
-from tests.support.processes import open_pty, read_pty_until, reap_process
+from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
+    open_pty,
+    read_pty_until,
+    reap_process,
+    wait_ready,
+)
 from tests.support.tui_render import render_full_screen as _render_full_screen
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from zeta.accounts import (
@@ -108,7 +130,7 @@ from zeta.providers.anthropic import (
     OAuthTokens,
 )
 from zeta.providers.codex import DEFAULT_CODEX_MODEL, CodexBackend
-from zeta.providers.completion import owned_completion
+from zeta.providers.completion import MAX_PROVIDER_ATTEMPTS, owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop import persistence as persistence_module
@@ -151,6 +173,7 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
+from zeta.protocol import host_context
 from zeta.protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_FAILED,
@@ -163,7 +186,6 @@ from zeta.protocol.types import (
     Message,
     MessageOrigin,
     MessageRole,
-    RedactedThinkingContent,
     StreamEvent,
     StreamEventType,
     TextContent,
@@ -172,17 +194,19 @@ from zeta.protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
+    flatten_tool_content,
     harness_notice,
     with_message_origin,
 )
 from zeta.tui import theme
 from zeta.tui.bootstrap import surface_shutdown_notifications
 from zeta.tui.cards import markdown as markdown_module
-from zeta.tui.cards.base import compact_tool_card, failure_status
+from zeta.tui.cards.base import Fold, failure_status
 from zeta.tui.cards.decisions import DecisionsPanel
 from zeta.tui.cards.shared import MAX_CARD_LINES
 from zeta.tui.cards.tasks_panel import BackgroundTasksPanel
 from zeta.tui.cards.tool import TOOL_CARD_REGISTRY
+from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.layout import (
     QueuedPanel,
     composer_content_width,
@@ -193,10 +217,16 @@ from zeta.tui.layout import (
 )
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.render import (
+    BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
+    EVENT_ROWS,
     STREAM_EVENTS_HANDLED_ELSEWHERE,
     STREAM_EVENTS_HIDDEN,
     STREAM_EVENTS_RENDERED,
+    EventRow,
     _render_tool_output,
+    _scan_tool_output,
+    display_state,
+    event_row,
     format_status,
     format_thought,
     infer_language,
@@ -211,7 +241,6 @@ from zeta.tui.render import (
     render_thought,
     render_thought_live,
     render_tool_progress,
-    tool_render_mode,
 )
 from zeta.tui.theme import ACCENT, BODY, DIM, ERROR, RICH_THEME
 from zeta.tui.todo import TodoWidget
@@ -250,6 +279,12 @@ def _fixed_terminal_env(home: Path) -> dict[str, str]:
         ),
     )
     return env
+
+
+def _scripted_terminal_env(home: Path) -> dict[str, str]:
+    account = (AccountId("codex", "default"),)
+    build_account_home(home, account, available=account, defaults=account)
+    return _fixed_terminal_env(home)
 
 
 def _force_terminal_env(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
@@ -330,7 +365,7 @@ def _capture_until(
     marker: str,
     cleanup: Callable[[], None],
 ) -> str:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while True:
         capture = _capture_pane(socket, session)
         if marker in capture:
@@ -715,7 +750,7 @@ async def test_live_notification_presentation_survives_tui_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-presentation",
         child_session_path="/tmp/child-presentation",
         description="child",
@@ -732,18 +767,14 @@ async def test_live_notification_presentation_survives_tui_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids == (notification.id,)
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
 
-    await app._print_special_event(
-        event,
-        rendered,
-        suppress_errors=False,
-        user_text="",
-        retry_message=Message(MessageRole.USER, [TextContent("")]),
+    assert await await_or_fail(
+        app._present_agent_notification(event, blank_before=True), what="present notification"
     )
 
     assert store.agent_notifications()
@@ -766,8 +797,11 @@ async def test_live_notification_presentation_survives_tui_resume(
     )
     try:
         await resumed_app._rebuild_transcript_async()
-        visible = output.getvalue() + resumed_output.getvalue()
-        assert visible.count("child child-presentation · completed") == 1
+        # Shown once live, and once by the resume from its presentation marker.
+        assert output.getvalue().count("child child-presentation · completed") == 1
+        assert resumed_output.getvalue().count("child child-presentation · completed") == 1
+        # No agent card here shows the reply, so the stored completion keeps it.
+        assert "child presentation done" in resumed_output.getvalue()
     finally:
         await resumed_app.loop.close()
         reopened.close()
@@ -776,12 +810,107 @@ async def test_live_notification_presentation_survives_tui_resume(
 
 
 @pytest.mark.asyncio
-async def test_canceled_live_notification_marks_presentation_before_resume(
+async def test_display_only_update_prints_once_live_and_recovers_from_history(tmp_path: Path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+
+    output = StringIO()
+    with ConversationStore(tmp_path) as store:
+        app = _test_tui_app(store, output)
+        data = {**notification_payloads()["child_idle"], "display_only": True}
+        live = store._append_row("notification", {**data, "text": "live progress only"})
+        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION,
+                            data={"notification_id": live.id, **live.data}, row_seq=live.seq)
+        async with owned_app(app):
+            app._handle_background_event(event)
+            app._handle_background_event(event)
+            await await_or_fail(app._background_drain, what="present live progress card")
+            assert output.getvalue().count("live progress only") == 1
+            assert store.is_agent_notification_presented_to_tui(live.id)
+            assert not app.loop.schedule_notification_turn()
+            lost_live = store._append_row("notification", {**data, "text": "recovered progress only"})
+            assert not store.is_agent_notification_presented_to_tui(lost_live.id)
+            flow = await app.loop._ensure_step_delivery()
+            prepared = await flow.prepare_request("after_tools", [], include_update_digest=True)
+            assert prepared.notification_ids == (live.id, lost_live.id)
+            assert not (await flow.acknowledge_active()).notifications
+            session_id = store.session_id
+
+    resumed_output = StringIO()
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        app = _test_tui_app(store, resumed_output)
+        async with owned_app(app):
+            await app._rebuild_transcript_async()
+            assert resumed_output.getvalue().count("live progress only") == 1
+            assert resumed_output.getvalue().count("recovered progress only") == 1
+            assert "Ordinary child updates" not in resumed_output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path) -> None:
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session")
+    seed_completion(store, "child-race", child_session_path="/tmp/child-race",
+                    description="child", status="completed", text="child race done")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+    async with owned_app(app):
+        flow = await loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = loop._delivery_publication_events(flow.active_publications)[0]
+        # The turn and the background handler both see the card before its marker exists.
+        shown = await await_or_fail(
+            asyncio.gather(
+                app._present_agent_notification(event, blank_before=True),
+                app._present_agent_notification(event, blank_before=False),
+            ),
+            what="both presentations",
+        )
+        assert sorted(shown) == [False, True]
+        assert output.getvalue().count("child child-race · completed") == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_marker_write_fails_still_prints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    seed_completion(store, "child-failed-marker", child_session_path="/tmp/child-failed-marker",
+                    description="child", status="completed", text="child marker done")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+
+    async def failed_write(notification_ids: list[str]) -> list[str]:
+        raise OSError("disk full")
+
+    # test-contract: seam fails the presentation marker write
+    monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", failed_write)
+    async with owned_app(app):
+        flow = await loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = loop._delivery_publication_events(flow.active_publications)[0]
+        printed = []
+        # test-contract: seam records whether the card printed as an echo or a notice
+        monkeypatch.setattr(app, "_print_event_row", lambda *args, **kwargs: printed.append(kwargs))
+        with pytest.raises(OSError, match="disk full"):
+            await await_or_fail(
+                app._present_agent_notification(event, blank_before=True), what="presentation"
+            )
+        # The card still prints, as a notice: no stored row echoes it.
+        assert [kwargs["stored"] for kwargs in printed] == [False]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_canceled_live_notification_marks_presentation_before_resume(
+    tmp_path: Path
+) -> None:
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session")
+    notification = seed_completion(store,
         "child-canceled-presentation",
         child_session_path="/tmp/child-canceled-presentation",
         description="child",
@@ -798,37 +927,18 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
-    rendered_output = asyncio.Event()
-    original_print_unit = app._print_unit
-
-    def record_print(*args: object, **kwargs: object) -> None:
-        original_print_unit(*args, **kwargs)
-        rendered_output.set()
-
-    monkeypatch.setattr(app, "_print_unit", record_print)
     await store._async_write_lock.acquire()
     presentation = asyncio.create_task(
-        app._print_special_event(
-            event,
-            rendered,
-            suppress_errors=False,
-            user_text="",
-            retry_message=Message(MessageRole.USER, [TextContent("")]),
-        )
+        app._present_agent_notification(event, blank_before=True)
     )
     try:
-        await await_or_fail(
-            rendered_output.wait(), what="notification render output"
-        )
-        assert (
-            output.getvalue().count("child child-canceled-presentation · completed")
-            == 1
-        )
-        assert not store.is_agent_notification_presented_to_tui(notification.id)
+        await asyncio.sleep(0)
+        # The card prints after its marker write, so it waits on the held write.
+        assert "child child-canceled-presentation" not in output.getvalue()
         presentation.cancel()
         await asyncio.sleep(0)
         store._async_write_lock.release()
@@ -836,6 +946,11 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
             await await_or_fail(
                 presentation, what="canceled notification presentation"
             )
+        # The cancel still let the write finish and the card print.
+        assert (
+            output.getvalue().count("child child-canceled-presentation · completed")
+            == 1
+        )
 
         reopened = ConversationStore(store.root_dir, session_id=store.session_id)
         resumed_output = StringIO()
@@ -853,8 +968,10 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         try:
             assert reopened.is_agent_notification_presented_to_tui(notification.id)
             await resumed_app._rebuild_transcript_async()
-            visible = output.getvalue() + resumed_output.getvalue()
-            assert visible.count("child child-canceled-presentation · completed") == 1
+            assert (
+                resumed_output.getvalue().count("child child-canceled-presentation · completed")
+                == 1
+            )
         finally:
             await resumed_app.loop.close()
             reopened.close()
@@ -957,7 +1074,7 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "macro:late-kill",
         child_session_path="/tmp/macro.log",
         description="/deploy",
@@ -977,6 +1094,30 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     assert not store.is_agent_notification_presented_to_tui(entry.id)
     assert store.agent_notifications() == [entry]
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        entry = seed_completion(store,
+            "macro:zz-exit",
+            child_session_path="/tmp/macro.log",
+            description="/zzdeploy",
+            status="canceled",
+            text="background macro /zzdeploy canceled",
+            background_metadata=("background_macro", "session_shutdown"),
+        )
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            # zeta exits while a child view owns the transcript.
+            app._agent_navigation.current_path = tmp_path / "child"
+            assert app._agent_navigation.child_view_active
+
+            surface_shutdown_notifications(app, set())
+
+        assert "/zzdeploy" in Text.from_ansi(output.getvalue()).plain, output.getvalue()
+        assert store.is_agent_notification_presented_to_tui(entry.id)
 
 
 @pytest.mark.asyncio
@@ -1095,6 +1236,160 @@ def test_background_agent_card_survives_parent_tool_completion() -> None:
     )
     assert not presenter.has_active_agent
     assert "completed" in Text.from_ansi(transcript.render(120)).plain
+
+
+@pytest.mark.parametrize(
+    ("call", "data", "expected"),
+    [
+        (
+            ToolCall("macro-1", "bash", {"command": "make"}),
+            {"macro": "build"},
+            "/build · running · log /tmp/build.log",
+        ),
+        (ToolCall("mcp-1", "mcp__jobs__submit", {}), {}, "job queued"),
+    ],
+)
+def test_non_agent_running_status_renders_result_and_closes_region(
+    call: ToolCall, data: dict[str, object], expected: str
+) -> None:
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call, data=data),
+        aborted=False,
+    )
+    presenter.handle_tool_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "job queued",
+                structured_content={"status": "running", "log_path": "/tmp/build.log"},
+            ),
+            data=data,
+        ),
+        aborted=False,
+    )
+
+    assert not presenter._background_tool_ids
+    assert presenter._tool_region is None
+    assert expected in "\n".join(renderable_plain(unit) for unit in output)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "label"),
+    [({"state": "idle"}, "fix bug :3 · idle · 0 turns"), ({}, "fix bug :3 · started")],
+)
+def test_replayed_background_start_shows_live_state_or_started_without_handoff_text(
+    lifecycle: dict[str, object], label: str
+) -> None:
+    call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.replay_tool_result(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "background agent started",
+                structured_content={"status": "running", "child_instance_id": "abc:3"},
+                lifecycle_projection=lifecycle,
+            ),
+        )
+    )
+
+    plain = "\n".join(renderable_plain(unit) for unit in output)
+    assert label in plain
+    assert "completed" not in plain
+    assert "background agent started" not in plain
+    if not lifecycle:
+        assert "turns" not in plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [("canceled", "canceled"), ("completed", "completed"), ("error", "failed")],
+)
+async def test_resident_background_agent_card_shows_terminal_state_and_tail(
+    tmp_path: Path, status: str, label: str
+) -> None:
+    from zeta.agent.receipt import receipt_tool_result
+    from zeta.tools.agent import agent_result
+
+    def write_child_tail() -> Path:
+        with ConversationStore(tmp_path / "agents", session_id="1") as child:
+            child.append_message(
+                Message(MessageRole.ASSISTANT, [TextContent("native child tail")])
+            )
+            return child.session_dir
+
+    child_path = await asyncio.to_thread(write_child_tail)
+    call = ToolCall(
+        "background-1",
+        "agent",
+        {"prompt": "inspect", "description": "ordinary native child", "background": True},
+    )
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript,
+        _test_console(),
+        lambda: True,
+        lambda renderable: transcript.append(renderable) if renderable else None,
+    )
+
+    def settle(state: str, text: str) -> None:
+        turns = 0 if state == "running" else 1
+        payload = agent_result(
+            text,
+            error=state in {"error", "canceled"},
+            turns_used=turns,
+            child_session_path=str(child_path),
+            status=state,
+            stats={"turns_used": turns, "elapsed": 1.0, "tool_calls": 0},
+            canceled=state == "canceled",
+        )
+        presenter.handle_tool_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=call,
+                tool_result=receipt_tool_result(call.id, payload),
+                # The background terminal event carries its completion notification id.
+                data={} if state == "running" else {"notification_id": "note-1"},
+            ),
+            aborted=False,
+        )
+
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call),
+        aborted=False,
+    )
+    settle("running", "background agent started")
+    pending = Text.from_ansi(transcript.render(120)).plain
+    settle(status, "background child stopped by user" if status == "canceled" else "result")
+    await await_or_fail(transcript.drain_final_tails(), what="final child tail")
+    final = Text.from_ansi(transcript.render(120)).plain
+    if status == "completed":
+        # A finished successful agent folds to its header line; failures stay open.
+        assert len(final.splitlines()) == 1 and "native child tail" not in final
+        assert transcript.toggle_fold_in_view()
+        final = Text.from_ansi(transcript.render(120)).plain
+    else:
+        assert not transcript.toggle_fold_in_view(), "a failed or canceled agent does not fold"
+
+    assert " · running" in pending
+    assert "assistant: native child tail" in final
+    header = next(line for line in final.splitlines() if "ordinary native child" in line)
+    assert f" · {label}" in header
+    assert " · running" not in header
+    if status == "canceled":
+        assert "background child stopped by user" in final
 
 
 def _contains_background_sgr(value: str) -> bool:
@@ -1465,6 +1760,12 @@ class WaitingFailureBackend(CompletionBackend):
 class RaisedErrorBackend(CompletionBackend):
     def __init__(self, error: Exception) -> None:
         self.error = error
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1473,6 +1774,7 @@ class RaisedErrorBackend(CompletionBackend):
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
         del messages, tool_schemas
+        self.attempts += 1
         raise self.error
         yield
 
@@ -1498,6 +1800,12 @@ class GhostPreviewBackend(CompletionBackend):
 class EventBackend(CompletionBackend):
     def __init__(self, event: StreamEvent) -> None:
         self.event = event
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1505,6 +1813,7 @@ class EventBackend(CompletionBackend):
         messages: Sequence[Message],
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
+        self.attempts += 1
         yield StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             content=TextContent("| name | value |\n| --- | --- |"),
@@ -1648,11 +1957,26 @@ def paced_vi_timeouts(session: PromptSession[str]) -> None:
     session.app.timeoutlen = 0.5
 
 
+def _shown_by_default(renderable: object) -> object:
+    if isinstance(renderable, Fold):
+        return renderable.full if renderable.default_open else renderable.summary
+    return renderable
+
+
+def _unfolded(renderable: object) -> object:
+    """The full card behind a Fold, as an open fold shows it."""
+    return renderable.full if isinstance(renderable, Fold) else renderable
+
+
 def renderable_plain(renderable: object) -> str:
+    renderable = _shown_by_default(renderable)
     if hasattr(renderable, "plain"):
         return renderable.plain
     if hasattr(renderable, "code"):
         return renderable.code
+    if isinstance(renderable, Table):
+        # Tool headers are one-row grids: the tool name, its command, then any status.
+        return " ".join(renderable_plain(cell) for column in renderable.columns for cell in column.cells)
     children = getattr(renderable, "renderables", None)
     if children is not None:
         return "\n".join(renderable_plain(child) for child in children)
@@ -1665,14 +1989,31 @@ def renderable_plain(renderable: object) -> str:
 
 
 def renderable_spans(renderable: object) -> list[object]:
+    renderable = _shown_by_default(renderable)
     spans = getattr(renderable, "spans", None)
     if spans is not None:
         return list(spans)
+    if isinstance(renderable, Table):
+        return [span for column in renderable.columns for cell in column.cells for span in renderable_spans(cell)]
     children = getattr(renderable, "renderables", None)
     if children is not None:
         return [span for child in children for span in renderable_spans(child)]
     inner = getattr(renderable, "renderable", None)
     return renderable_spans(inner) if inner is not None else []
+
+
+def _record_prints(app: TUIApp) -> list[object]:
+    """Keep every renderable the app prints, and still print it."""
+
+    printed: list[object] = []
+    show = app._print
+
+    def record(renderable: object) -> None:
+        printed.append(renderable)
+        show(renderable)
+
+    app._print = record
+    return printed
 
 
 def terminal_plain(renderable: object) -> str:
@@ -1686,7 +2027,10 @@ def _notification_payloads() -> dict[str, dict[str, object]]:
 
 
 def test_task_safety_kill_renders_cause() -> None:
-    cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    cause = (
+        "task task-safety (watch ci) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
@@ -1706,8 +2050,12 @@ def test_task_safety_kill_renders_cause() -> None:
 
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
-def test_every_durable_notification_kind_renders_without_payload_dump(kind: str) -> None:
-    _assert_readable_notification(_notification_payloads()[kind])
+def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
+    payload = _notification_payloads()[kind]
+    if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
+        assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
+    else:
+        _assert_readable_notification(payload)
 
 
 _COMPLETION = _notification_payloads()["agent_completion"]
@@ -1723,7 +2071,7 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
     [
         pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
         pytest.param({
-            **_COMPLETION, "stats": _COMPLETION_STATS, "display_only": True,
+            **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
         }, "summary: checks passed", id="explicit-finish"),
@@ -1777,6 +2125,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
         name,
         {
             "path": "sample.txt",
+            "agent": "sample",
             "command": "printf sample",
             "script": "output(\"sample\")",
             "content": "sample",
@@ -1785,6 +2134,8 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             "query": "sample",
             "prompt": "sample",
             "description": f"{name} sample",
+            # agent_status without a handle is the list view, which names no child.
+            **({"handle": "sample"} if name == "agent_status" else {}),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -1803,7 +2154,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
 
 def _assert_tool_contract(name: str) -> None:
     start, success, error = _tool_contract_events(name)
-    rendered = [render_event(event) for event in (start, success, error)]
+    rendered = [_unfolded(render_event(event)) for event in (start, success, error)]
     assert all(item is not None for item in rendered), name
     plain = [terminal_plain(item).lower() for item in rendered]
     assert name.lower() in plain[0], name
@@ -1825,13 +2176,18 @@ async def test_default_registered_tools_render_start_and_end(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> None:
+async def test_every_session_mode_tool_renders_start_and_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
 
+    # Exercise config-gated tools in the same render contract as unconditional built-ins.
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
         for index in range(5)
@@ -1960,7 +2316,7 @@ def test_generic_tool_card_surfaces_structured_only_result() -> None:
     )
 
     assert rendered is not None
-    assert '"answer":"structured result"' in terminal_plain(rendered)
+    assert '"answer":"structured result"' in terminal_plain(_unfolded(rendered))
 
 
 def test_session_controlled_serve_error_uses_generic_tui_error_render_path() -> None:
@@ -2008,6 +2364,35 @@ def test_every_stream_event_has_one_tui_owner() -> None:
     assert sum(len(owner) for owner in owners) == len(set(StreamEventType))
 
 
+def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
+    # TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
+    rendered = (
+        STREAM_EVENTS_RENDERED
+        | BACKGROUND_EVENTS_RENDERED_IMMEDIATELY
+        | {StreamEventType.TURN_END}
+    )
+    assert set(EVENT_ROWS) == rendered
+    for kind in rendered:
+        for stored in (True, False):
+            assert event_row(StreamEvent(kind), stored=stored) in set(EventRow), kind
+
+    def row(event_type: StreamEventType, *, stored: bool = False, **data: object) -> EventRow:
+        return event_row(StreamEvent(event_type, data=data), stored=stored)
+
+    assert row(StreamEventType.MESSAGE_END, truncated=True) is EventRow.NOTICE
+    assert row(StreamEventType.MESSAGE_END) is EventRow.ECHO
+    assert row(StreamEventType.TURN_END, completion="refusal") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END, completion="content_filter") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END) is EventRow.ECHO
+    assert row(StreamEventType.ERROR, stored=True) is EventRow.ECHO
+    assert row(StreamEventType.ERROR) is EventRow.NOTICE
+    assert row(StreamEventType.RETRY, kind="output_limit_recovery") is EventRow.ECHO
+    assert row(StreamEventType.RETRY, kind="provider_rate_limit_hold") is EventRow.NOTICE
+    assert row(StreamEventType.AGENT_NOTIFICATION, kind="harness_notice") is EventRow.ECHO
+    assert row(StreamEventType.AGENT_NOTIFICATION, status="completed") is EventRow.NOTICE
+    assert row(StreamEventType.CONFIG_CHANGED) is EventRow.ECHO
+
+
 def test_rate_limit_hold_renders_as_waiting_text() -> None:
     rendered = render_event(
         StreamEvent(
@@ -2026,6 +2411,10 @@ def test_rate_limit_hold_renders_as_waiting_text() -> None:
 
 
 def test_scrollback_stream_events_render() -> None:
+    from zeta.core.session_tree_budget import _window_event_id
+
+    window = "2026-12-14"
+    warning = {"metric": "tokens", "threshold_percent": 70, "source_session_id": "root", "source_kind": "foreground"}
     call = ToolCall("contract-1", "future_tool", {"query": "sample"})
     fixtures = {
         StreamEventType.MESSAGE_END: StreamEvent(
@@ -2038,13 +2427,73 @@ def test_scrollback_stream_events_render() -> None:
             StreamEventType.AGENT_NOTIFICATION,
             data=_notification_payloads()["agent_completion"],
         ),
+        StreamEventType.SESSION_TREE_BUDGET_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+            data={
+                "transition": "warning", "metric": "tokens",
+                "source_session_id": "root", "source_kind": "foreground",
+                "session_tree_budget": {
+                    "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+            },
+        ),
+        StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+            data={
+                "transition": "warning", "window_id": window, **warning,
+                "event_id": _window_event_id("root", window, "warning", warning),
+                "session_tree_budget_window": {
+                    "root_session_id": "root", "state": "warning", "kind": "utc_day",
+                    "window_id": window, "starts_at": "2026-12-14T00:00:00Z",
+                    "ends_at": "2026-12-15T00:00:00Z",
+                    "warning_percents": [70, 90], "next_warning_percent": 90,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+            },
+        ),
+        StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
+            data={
+                "change_id": "a" * 64,
+                "state": "active",
+                "session_tree_budget": {
+                    "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+                "session_tree_budget_window": None,
+            },
+        ),
+        StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: StreamEvent(
+            StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
+            data={"items": [{
+                "correlation_key": "request", "work": {"kind": "child_run", "id": "root:1"},
+                "source": {"notification_id": "completion"},
+            }]},
+        ),
+        StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: StreamEvent(
+            StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
+            data={"tools": "base", "approval_mode": "ask", "revision": 1},
+        ),
+        StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
+            StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
+        ),
         StreamEventType.CONFIG_CHANGED: StreamEvent(
             StreamEventType.CONFIG_CHANGED,
             data={"message": "agent profiles changed: added specialist"},
         ),
         StreamEventType.CHILD_MESSAGE_DELIVERED: StreamEvent(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
-            data={"child_label": "root:1", "preview": "check the retry"},
+            data={"agent_instance_id": "root:1", "child_label": "root:1", "preview": "check the retry"},
         ),
         StreamEventType.ACCOUNT_LIMIT: StreamEvent(
             StreamEventType.ACCOUNT_LIMIT,
@@ -2077,7 +2526,12 @@ def test_scrollback_stream_events_render() -> None:
     for kind in STREAM_EVENTS_RENDERED:
         rendered = render_event(fixtures[kind])
         assert rendered is not None, kind
-        assert "unavailable" not in terminal_plain(rendered).lower(), kind
+        text = terminal_plain(rendered)
+        assert "unavailable" not in text.lower(), kind
+        if kind is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+            assert f"root budget {window} warning: tokens reached 70% (8/10)" in text
+        if kind is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+            assert "root budget replaced: requests 1/10, tokens 8/10, provider turns 1/10" in text
 
 
 def test_render_event_compacts_tool_call_and_result() -> None:
@@ -2097,7 +2551,7 @@ def test_render_event_compacts_tool_call_and_result() -> None:
     assert "read" in renderable_plain(start)
     assert "README.md" in renderable_plain(start)
     assert result is not None
-    assert isinstance(result, Panel)
+    assert isinstance(_unfolded(result), Panel)
     assert "read README.md" in renderable_plain(result)
 
 
@@ -2171,7 +2625,7 @@ def test_agent_notification_renders_one_compact_receipt_line() -> None:
     rendered = render_event(event)
 
     assert rendered is not None
-    assert rendered.plain == "⏺ inspect repository · completed · 4m02s · 12 turns"
+    assert rendered.plain == "⏺ inspect repository · completed · 12 turns · 4m02s"
     assert "full child result" not in rendered.plain
     assert "/tmp/child-session" not in rendered.plain
 
@@ -2222,13 +2676,13 @@ def _render_notification_transcript(
 
 def test_agent_notification_adds_one_blank_line_before_receipt() -> None:
     assert _render_notification_transcript() == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_agent_notification_does_not_double_existing_blank_line() -> None:
     assert _render_notification_transcript(preceding_blank=True) == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2244,15 +2698,15 @@ def test_first_agent_notification_has_no_leading_blank_line() -> None:
     presenter.print_unit(render_event(_agent_notification_event()), blank_before=True)
 
     assert Text.from_ansi(transcript.render(120)).plain == (
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_consecutive_agent_notifications_have_one_blank_line_between_receipts() -> None:
     assert _render_notification_transcript(receipts=2) == (
         "pr link\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s\n\n"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2260,7 +2714,7 @@ def test_tool_card_then_agent_notification_has_one_blank_line() -> None:
     rendered = _render_notification_transcript(tool_card=True)
 
     assert "read README.md" in rendered
-    assert "\n\n⏺ inspect repository · completed · 1.0s · 1 turn" in rendered
+    assert "\n\n⏺ inspect repository · completed · 1 turn · 1.0s" in rendered
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
@@ -2365,7 +2819,7 @@ def test_agent_notification_wide_name_reserves_status_and_stats() -> None:
     )
 
     assert rendered is not None
-    assert "completed · 1.0s · 2 turns" in rendered.plain
+    assert "completed · 2 turns · 1.0s" in rendered.plain
     assert cell_len(rendered.plain) <= 78
 
 
@@ -2473,9 +2927,9 @@ def test_read_card_highlights_content_and_shows_line_range() -> None:
     assert rendered is not None
     assert "src/example.py" in renderable_plain(rendered)
     assert "lines 5-7" in renderable_plain(rendered)
-    assert any(isinstance(item, Syntax) for item in rendered.renderable.renderables)
+    assert any(isinstance(item, Syntax) for item in _unfolded(rendered).renderable.renderables)
     output = StringIO()
-    _test_console(output).print(rendered)
+    _test_console(output).print(_unfolded(rendered))
     assert not _contains_background_sgr(output.getvalue())
 
 
@@ -2495,7 +2949,7 @@ def test_read_card_uses_the_path_lexer(path: str, lexer: str) -> None:
 
     assert rendered is not None
     syntax = next(
-        item for item in rendered.renderable.renderables if isinstance(item, Syntax)
+        item for item in _unfolded(rendered).renderable.renderables if isinstance(item, Syntax)
     )
     assert syntax.lexer.name == lexer
 
@@ -2516,7 +2970,7 @@ def test_read_card_uses_no_background_with_custom_code_palette() -> None:
         )
         assert rendered is not None
         output = StringIO()
-        _test_console(output).print(rendered)
+        _test_console(output).print(_unfolded(rendered))
         assert not _contains_background_sgr(output.getvalue())
         assert render_code("print('hi')", "python").background_color == "#123456"
     finally:
@@ -2535,7 +2989,7 @@ def test_read_card_bounds_long_lines_before_syntax_rendering() -> None:
 
     assert rendered is not None
     syntax = next(
-        item for item in rendered.renderable.renderables if isinstance(item, Syntax)
+        item for item in _unfolded(rendered).renderable.renderables if isinstance(item, Syntax)
     )
     assert syntax.code == "x" * MAX_CARD_COLUMNS
 
@@ -2575,12 +3029,12 @@ def test_read_card_handles_the_builtin_image_result_shape() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "filename=plot.png bytes=70 format=png" in plain
     assert "[image block]" not in plain
 
 
-def test_per_tool_cards_start_expanded_and_toggle_their_body() -> None:
+def test_per_tool_cards_start_folded_and_toggle_their_body() -> None:
     call = ToolCall("read-toggle", "read", {"path": "example.py"})
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
     end = StreamEvent(
@@ -2592,17 +3046,15 @@ def test_per_tool_cards_start_expanded_and_toggle_their_body() -> None:
     transcript.start_tool(call.id, call, render_event(start))
     transcript.finish_tool(call.id, render_event(end), end)
 
+    collapsed = Text.from_ansi(transcript.render(120)).plain
+    assert collapsed == "⏺ read example.py · lines 1-3"
+    assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert "line-0" in expanded
     assert "expand: ctrl+x ctrl+o" not in expanded
     assert "collapse: ctrl+x ctrl+o" not in expanded
-    assert transcript.toggle_latest_agent()
-    collapsed = Text.from_ansi(transcript.render(120)).plain
-    assert "line-0" not in collapsed
-    assert "expand: ctrl+x ctrl+o" not in collapsed
-    assert "collapse: ctrl+x ctrl+o" not in collapsed
-    assert transcript.toggle_latest_agent()
-    assert "line-0" in Text.from_ansi(transcript.render(120)).plain
+    assert transcript.toggle_fold_in_view()
+    assert "line-0" not in Text.from_ansi(transcript.render(120)).plain
 
 
 @pytest.mark.parametrize(
@@ -2612,7 +3064,7 @@ def test_per_tool_cards_start_expanded_and_toggle_their_body() -> None:
         ("mystery", {"value": "kept"}, "generic output"),
     ],
 )
-def test_bash_and_unknown_cards_start_expanded_and_toggle(
+def test_bash_and_unknown_cards_start_folded_and_toggle(
     tool_name: str, arguments: dict[str, str], content: str
 ) -> None:
     call = ToolCall(f"{tool_name}-toggle", tool_name, arguments)
@@ -2626,15 +3078,14 @@ def test_bash_and_unknown_cards_start_expanded_and_toggle(
     transcript.start_tool(call.id, call, render_event(start))
     transcript.finish_tool(call.id, render_event(end), end)
 
+    collapsed = Text.from_ansi(transcript.render(120)).plain
+    assert content not in collapsed
+    assert len(collapsed.splitlines()) == 1
+    assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert content in expanded
     assert "expand: ctrl+x ctrl+o" not in expanded
     assert "collapse: ctrl+x ctrl+o" not in expanded
-    assert transcript.toggle_latest_agent()
-    collapsed = Text.from_ansi(transcript.render(120)).plain
-    assert content not in collapsed
-    assert "expand: ctrl+x ctrl+o" not in collapsed
-    assert "collapse: ctrl+x ctrl+o" not in collapsed
 
 
 def test_short_read_card_toggles_to_a_highlighted_body() -> None:
@@ -2649,14 +3100,12 @@ def test_short_read_card_toggles_to_a_highlighted_body() -> None:
     transcript.start_tool(call.id, call, render_event(start))
     transcript.finish_tool(call.id, render_event(end), end)
 
-    assert "return 1" in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
     assert "return 1" not in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert "return 1" in expanded
     unit = next(iter(transcript._card_units.values()))
-    children = getattr(unit.renderable.renderable, "renderables", ())
+    children = getattr(unit.renderable.full.renderable, "renderables", ())
     assert any(isinstance(child, Syntax) for child in children)
 
 
@@ -2671,7 +3120,7 @@ def test_read_card_truncates_at_the_shared_line_budget() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "line-14" in plain
     assert "line-15" not in plain
     assert "… +5 lines" in plain
@@ -2699,7 +3148,7 @@ def test_edit_card_renders_colored_unified_diff_without_background() -> None:
     assert any(theme.DIFF_REMOVE in str(span.style) for span in spans)
     assert any(theme.DIFF_ADD in str(span.style) for span in spans)
     output = StringIO()
-    _test_console(output).print(rendered)
+    _test_console(output).print(_unfolded(rendered))
     assert not _contains_background_sgr(output.getvalue())
 
 
@@ -2747,18 +3196,14 @@ def test_edit_card_finds_a_late_change_before_capping_the_diff() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "-line-29" in plain
     assert "+changed-29" in plain
 
 
-@pytest.mark.parametrize(
-    ("changed_line", "expected_header"),
-    [(29, "@@ -27,7 +27,7 @@"), (149, "@@ -147,7 +147,7 @@")],
-)
-def test_edit_card_preserves_bounded_diff_coordinates(
-    changed_line: int, expected_header: str
-) -> None:
+@pytest.mark.parametrize("changed_line", [1, 149])
+def test_edit_card_shows_no_old_string_line_numbers(changed_line: int) -> None:
+    # old_string starts anywhere in the file, so its own line numbers are not file lines.
     old = "\n".join(f"line-{index}" for index in range(200))
     new_lines = old.splitlines()
     new_lines[changed_line] = "changed"
@@ -2780,7 +3225,57 @@ def test_edit_card_preserves_bounded_diff_coordinates(
     )
 
     assert rendered is not None
-    assert expected_header in renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
+    assert f"-line-{changed_line}" in plain and "+changed" in plain
+    assert re.search(r"@@ -\d", plain) is None, f"the edit card shows old_string line numbers:\n{plain}"
+
+
+def _edit_line_card_texts(old: str, new: str, start_line: int) -> list[str]:
+    """The live folded, live open, and replayed open edit card, as plain text."""
+    call = ToolCall("edit-line", "edit", {"path": "src/zeta/tui/user.py", "old_string": old, "new_string": new})
+    structured = {"path": "/repo/src/zeta/tui/user.py", "bytes_before": 1, "bytes_after": 1,
+                  "sha256_after": "0" * 64, "start_line": start_line}
+    result = ToolResult(call.id, "edited", structured_content=structured)
+    live = render_event(StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result))
+    units: list[object] = []
+    tool_calls: dict[str, ToolCall] = {}
+    stored = [Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+              Message(MessageRole.TOOL_RESULT, [], tool_result=result)]
+    for message in stored:
+        render_replayed_message(Message.from_dict(message.to_dict()), presenter=SimpleNamespace(render_event=render_event),
+                                print_unit=units.append, tool_calls=tool_calls, entry_id=None)
+    assert live is not None and len(units) == 1
+    return [renderable_plain(live), renderable_plain(_unfolded(live)), renderable_plain(_unfolded(units[0]))]
+
+
+@pytest.mark.parametrize(
+    ("changed", "title"),
+    [
+        ({3: "value_3 = compute(30)"}, "edit src/zeta/tui/user.py:120 · diff"),
+        # Two hunks: the title spans the first through the last changed line.
+        ({3: "value_3 = compute(30)", 11: "value_11 = compute(110)"}, "edit src/zeta/tui/user.py:120-128 · diff"),
+    ],
+)
+def test_edit_card_title_names_the_changed_file_lines(changed: dict[int, str], title: str) -> None:
+    old_lines = [f"value_{index} = compute({index})" for index in range(20)]
+    new_lines = [changed.get(index, line) for index, line in enumerate(old_lines)]
+    texts = _edit_line_card_texts("\n".join(old_lines), "\n".join(new_lines), start_line=117)
+    for text in texts:
+        rows = [row.strip("│ ") for row in text.splitlines()]
+        assert title in rows, f"the edit card title has no file line range:\n{text}"
+        assert not any(row.startswith(("--- ", "+++ ")) for row in rows), f"the edit card repeats the file name:\n{text}"
+    assert texts[1] == texts[2], "replay renders a different edit card than the live run"
+
+
+def test_edit_card_without_a_start_line_keeps_the_bare_path() -> None:
+    texts = _edit_line_card_texts("a\nb", "a\nB", start_line=0)
+    assert all("edit src/zeta/tui/user.py · diff" in text for text in texts)
+
+
+def test_edit_card_names_the_line_before_a_deletion_at_end_of_file() -> None:
+    # Deleting the last line leaves no line 6; the title names line 5, where the deletion is.
+    texts = _edit_line_card_texts("x\na", "x", start_line=5)
+    assert all("edit src/zeta/tui/user.py:5 · diff" in text for text in texts)
 
 
 def test_edit_card_omits_identical_input_diff() -> None:
@@ -2817,8 +3312,89 @@ def test_write_card_uses_all_additions_without_rereading() -> None:
     assert "new file · pre-image unavailable" in plain
     assert "--- /dev/null" in plain
     output = StringIO()
-    _test_console(output).print(rendered)
+    _test_console(output).print(_unfolded(rendered))
     assert not _contains_background_sgr(output.getvalue())
+
+
+def test_write_card_labels_an_overwrite_without_a_new_file_header() -> None:
+    call = ToolCall("write-overwrite", "write", {"path": "old.py", "content": "print(2)"})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "wrote 8 bytes to old.py",
+                structured_content={"was_created": False, "was_overwritten": True},
+            ),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert "+print(2)" in plain
+    assert "overwritten · pre-image unavailable" in plain
+    assert "new file" not in plain
+    assert "/dev/null" not in plain
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "omitted"),
+    [
+        ("a\nb\nc\n", "a\nB\nc\n", False),
+        ("l0\nl1\nl2\nl3\nl4", "l0\nl1\nX\nl3\nl4", False),
+        (
+            "\n".join(f"l{i}" for i in range(20)),
+            "\n".join("X" if i == 1 else f"l{i}" for i in range(20)),
+            True,
+        ),
+    ],
+)
+def test_edit_card_marks_trailing_lines_only_when_omitted(
+    old: str, new: str, omitted: bool
+) -> None:
+    call = ToolCall(
+        "edit-trailing", "edit", {"path": "f.py", "old_string": old, "new_string": new}
+    )
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(_unfolded(rendered))
+    assert " · diff" in plain
+    assert ("unchanged lines omitted" in plain) is omitted
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"},
+        {"old_string": "x" * 300 + "a\nq\n", "new_string": "x" * 300 + "b\nq\n"},
+        {"edits": [{"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"}]},
+    ],
+)
+def test_edit_card_notes_a_change_past_the_column_limit(
+    arguments: dict[str, object],
+) -> None:
+    call = ToolCall("edit-wide", "edit", {"path": "f.py", **arguments})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert " · diff" in plain
+    assert "change past column 240" in plain
+    assert "unchanged lines omitted" not in plain
 
 
 def test_diff_card_truncates_at_the_shared_line_budget() -> None:
@@ -2836,7 +3412,7 @@ def test_diff_card_truncates_at_the_shared_line_budget() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "+line-11" in plain
     assert "+line-12" not in plain
     assert "… +18 diff lines" in plain
@@ -2869,7 +3445,7 @@ def test_list_attention_tool_result_renders_owner_and_age() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "Choose a path" in plain
     assert "4m" in plain
     assert "session-1" in plain
@@ -2886,7 +3462,7 @@ def test_unknown_tool_keeps_the_generic_fallback_card() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "mystery" in plain
     assert "value=kept" in plain
     assert "generic output" in plain
@@ -3760,7 +4336,7 @@ def test_tool_output_strips_terminal_controls() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "abc" in plain
     assert "2J" not in plain
     assert "title" not in plain
@@ -3781,7 +4357,7 @@ def test_forced_terminal_strips_c1_sgr_osc_and_dcs() -> None:
     assert rendered is not None
 
     output = StringIO()
-    _test_console(output).print(rendered)
+    _test_console(output).print(_unfolded(rendered))
 
     plain = Text.from_ansi(output.getvalue()).plain
     assert "abcde" in plain
@@ -3813,6 +4389,9 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected_start = render_event(
         StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -3825,6 +4404,8 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
                 call.id,
                 "stdout:\nchunk\nstderr:\n",
                 structured_content={"stdout": "chunk", "stderr": "", "exit_code": 0},
+                started_at=stored.started_at,
+                ended_at=stored.ended_at,
             ),
         )
     )
@@ -3881,12 +4462,15 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=call,
-            tool_result=ToolResult(call.id, final_text),
+            tool_result=ToolResult(call.id, final_text, started_at=stored.started_at, ended_at=stored.ended_at),
         )
     )
     assert expected is not None
@@ -4006,8 +4590,8 @@ def test_render_event_preserves_multiline_tool_result_formatting() -> None:
     )
 
     assert rendered is not None
-    assert "first" in renderable_plain(rendered)
-    assert "third" in renderable_plain(rendered)
+    assert "first" in renderable_plain(_unfolded(rendered))
+    assert "third" in renderable_plain(_unfolded(rendered))
 
 
 def test_bash_card_unchanged_by_stream_truncation_facts() -> None:
@@ -4068,7 +4652,9 @@ def test_render_event_shows_tool_result_truncation_metadata() -> None:
     )
 
     assert rendered is not None
-    assert "[truncated; full_size=8 bytes]" in renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
+    assert "[truncated: 4 of 8 bytes]" in plain
+    assert "[truncated; full_size" not in plain
 
 
 def test_render_event_shows_non_text_tool_block_placeholders() -> None:
@@ -4096,7 +4682,7 @@ def test_render_event_shows_non_text_tool_block_placeholders() -> None:
     )
 
     assert rendered is not None
-    rendered_text = renderable_plain(rendered)
+    rendered_text = renderable_plain(_unfolded(rendered))
     assert "answer" in rendered_text
     assert "[image block]" in rendered_text
     assert "[resource: file:///tmp/note.txt]" in rendered_text
@@ -4104,7 +4690,7 @@ def test_render_event_shows_non_text_tool_block_placeholders() -> None:
 
 def test_image_placeholders_use_dim_style() -> None:
     rendered = _render_tool_output(
-        "[image block] media_type=image/png bytes=70\nanswer"
+        _scan_tool_output("[image block] media_type=image/png bytes=70\nanswer")
     )
 
     assert any(span.start == 0 and span.style == DIM for span in rendered.spans)
@@ -4137,10 +4723,11 @@ def test_command_tool_card_highlights_extracted_command() -> None:
     )
 
     assert rendered is not None
-    header = rendered.renderable
-    assert isinstance(header.renderables[1], Syntax)
-    assert header.renderables[1].code == command
-    plain = renderable_plain(rendered)
+    header = _unfolded(rendered).renderable
+    [command_cell] = header.columns[1].cells
+    assert isinstance(command_cell, Syntax)
+    assert command_cell.code == command
+    plain = renderable_plain(_unfolded(rendered))
     assert command in plain
     assert '{"command"' not in plain
 
@@ -4158,7 +4745,7 @@ def test_command_tool_card_keeps_header_left_aligned(width: int) -> None:
 
     assert rendered is not None
     output = StringIO()
-    Console(file=output, force_terminal=False, width=width).print(rendered.renderable)
+    Console(file=output, force_terminal=False, width=width).print(_unfolded(rendered).renderable)
 
     assert output.getvalue().splitlines()[0] == f"bash {command}"
 
@@ -4179,7 +4766,7 @@ def test_command_syntax_has_no_background_sgr() -> None:
         force_terminal=True,
         color_system="truecolor",
         width=100,
-    ).print(rendered.renderable)
+    ).print(_unfolded(rendered).renderable)
 
     assert "\x1b[48" not in output.getvalue()
 
@@ -4208,14 +4795,15 @@ def test_tool_card_renders_nested_arguments_without_json_escapes() -> None:
     assert r"\n" not in plain
 
 
-def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
+def test_tool_card_omits_empty_output_sections() -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-1", "bash", {"cmd": "true"}),
             tool_result=ToolResult(
                 "bash-1",
-                "exit_code: 0\nstdout:\nstderr:\n",
+                "stdout:\nstderr:\n",
+                structured_content={"exit_code": 0},
             ),
         )
     )
@@ -4225,31 +4813,49 @@ def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
     assert "true" in plain
     assert "stdout:" not in plain
     assert "stderr:" not in plain
-    assert "exit_code:" not in plain
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_never_displays_exit_codes(exit_code: int) -> None:
+def test_bash_card_states_exit_code_once(exit_code: int) -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-2", "bash", {"command": "false"}),
             tool_result=ToolResult(
                 "bash-2",
-                f"exit_code: {exit_code}\nstdout:\nstderr:\nfailed",
+                "stdout:\nexit_code: 3\nstderr:\nfailed",
                 is_error=exit_code != 0,
+                structured_content={"exit_code": exit_code},
             ),
         )
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "failed" in plain
-    assert "exit_code:" not in plain
+    assert f"· exit {exit_code}" in plain
+    # Output lines that look like a receipt field are the command's own output.
+    assert "stdout:\nexit_code: 3" in plain
+
+
+def test_generic_tool_card_keeps_exit_code_lines() -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("task-1", "task_output", {"task_id": "t1"}),
+            tool_result=ToolResult(
+                "task-1",
+                "task_id: t1\ncursor: 5\nrunning: False\nexit_code: 3\nhello\n",
+            ),
+        )
+    )
+
+    assert rendered is not None
+    assert "running: False\nexit_code: 3\nhello" in renderable_plain(_unfolded(rendered))
 
 
 def _bash_card(exit_code: int) -> Panel:
-    rendered = render_event(
+    rendered = _unfolded(render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-x", "bash", {"command": "run"}),
@@ -4264,7 +4870,7 @@ def _bash_card(exit_code: int) -> Panel:
                 is_error=exit_code != 0,
             ),
         )
-    )
+    ))
     assert isinstance(rendered, Panel)
     return rendered
 
@@ -4297,6 +4903,7 @@ def test_failed_read_card_keeps_success_border_and_shows_marker() -> None:
             tool_result=ToolResult("read-bad", "file not found", is_error=True),
         )
     )
+    success, failure = _unfolded(success), _unfolded(failure)
     assert isinstance(success, Panel)
     assert isinstance(failure, Panel)
 
@@ -4315,7 +4922,7 @@ def _generic_failed_card(result: ToolResult) -> Panel:
             tool_result=result,
         )
     )
-    assert isinstance(rendered, Panel)
+    assert isinstance(rendered, Panel), "a failed card stays open and does not fold"
     return rendered
 
 
@@ -4360,27 +4967,20 @@ def test_failure_status_classifies_outcomes_neutrally() -> None:
     assert failure_status(ToolResult("x", "ok")) is None
 
 
-def test_failed_generic_tool_card_marker_survives_compact_toggle() -> None:
+def test_failed_generic_tool_card_keeps_its_marker_on_the_header() -> None:
     failure = _generic_failed_card(ToolResult("gen", "boom", is_error=True))
-    expanded = renderable_plain(failure)
-    compact = renderable_plain(compact_tool_card(failure))
-    # The marker lives in the header, so it shows in both the expanded card and
-    # the collapsed (header-only) card instead of vanishing on toggle.
-    assert "· error" in expanded
-    assert "· error" in compact
+    header = renderable_plain(failure).splitlines()[0]
+    assert "· error" in header
 
 
 def test_canceled_tool_card_shows_single_neutral_canceled_status() -> None:
     failure = _generic_failed_card(
         ToolResult("gen", "tool execution canceled", is_error=True, is_canceled=True)
     )
-    for view in (
-        renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
-    ):
-        assert view.count("· canceled") == 1
-        assert "· error" not in view
-        assert "· denied" not in view
+    view = renderable_plain(failure)
+    assert view.count("· canceled") == 1
+    assert "· error" not in view
+    assert "· denied" not in view
 
 
 def test_denied_tool_card_shows_single_neutral_denied_status() -> None:
@@ -4392,38 +4992,29 @@ def test_denied_tool_card_shows_single_neutral_denied_status() -> None:
             structured_content={"error": {"kind": "denied"}},
         )
     )
-    for view in (
-        renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
-    ):
-        assert view.count("· denied") == 1
-        assert "· error" not in view
-        assert "· canceled" not in view
+    view = renderable_plain(failure)
+    assert view.count("· denied") == 1
+    assert "· error" not in view
+    assert "· canceled" not in view
 
 
 def test_real_failure_tool_card_shows_single_error_status() -> None:
     failure = _generic_failed_card(ToolResult("gen", "boom", is_error=True))
-    for view in (
-        renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
-    ):
-        assert view.count("· error") == 1
-        assert "· canceled" not in view
-        assert "· denied" not in view
+    view = renderable_plain(failure)
+    assert view.count("· error") == 1
+    assert "· canceled" not in view
+    assert "· denied" not in view
 
 
-def test_failed_bash_card_keeps_single_exit_status_in_both_views() -> None:
+def test_failed_bash_card_keeps_single_exit_status() -> None:
     failure = _bash_card(1)
-    for view in (
-        renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
-    ):
-        # Bash surfaces failure through its own exit status, never a second
-        # generic "· error" marker, and the status survives the compact toggle.
-        assert "exit 1" in view
-        assert "· error" not in view
-        assert "· canceled" not in view
-        assert "· denied" not in view
+    view = renderable_plain(failure)
+    # Bash surfaces failure through its own exit status, never a second
+    # generic "· error" marker.
+    assert "exit 1" in view
+    assert "· error" not in view
+    assert "· canceled" not in view
+    assert "· denied" not in view
 
 
 def test_error_card_uses_normal_border() -> None:
@@ -4457,10 +5048,88 @@ def test_no_tui_card_uses_a_red_border() -> None:
             )
         ),
     ]
-    for card in cards:
+    for card in map(_unfolded, cards):
         assert isinstance(card, Panel)
         assert card.border_style != theme.ERROR
         assert card.border_style == theme.CARD_BORDER
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "structured", "present", "absent"),
+    [
+        # 40 lines fit the bounded scan: the count is exact.
+        ("fetch", "\n".join(f"line{i}" for i in range(40)), None, ["… +25 lines"], ["… more lines"]),
+        # 500 lines exceed the scan: the total is unknown, never the scan size.
+        ("fetch", "\n".join(f"line{i}" for i in range(500)), None, ["… more lines"], ["… +45 lines"]),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["stdout:\no0", "… more lines", "stderr:\nBOOM"],
+            ["… +44 lines"],
+        ),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(20)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["… +5 lines", "stderr:\nBOOM"],
+            [],
+        ),
+        # Repeated label lines (for example a cat of bash spill files) stay in the last section.
+        ("bash", "a\nstderr:\nb\n" * 20000, {"exit_code": 0}, ["a\n\nstderr:\nb"], []),
+    ],
+    ids=["generic-40", "generic-500", "bash-100-stderr", "bash-20-stderr", "bash-repeated-labels"],
+)
+def test_tool_card_counts_omitted_lines_from_the_whole_output(
+    name: str,
+    content: str,
+    structured: dict[str, object] | None,
+    present: list[str],
+    absent: list[str],
+) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("count-1", name, {"command": "run"}),
+            tool_result=ToolResult("count-1", content, structured_content=structured),
+        )
+    )
+
+    plain = renderable_plain(_unfolded(rendered))
+    for value in present:
+        assert value in plain
+    for value in absent:
+        assert value not in plain
+    assert plain.count("\n") < 80, "a tool card stays bounded"
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("fetch", "\n".join(f"line{i}" for i in range(30))),
+        # A cut stdout before a short stderr: the flattened note stays visible at the end.
+        ("bash", "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM"),
+    ],
+    ids=["generic", "bash-cut-stdout"],
+)
+def test_tool_card_repeats_cut_truncation_note_once(name: str, text: str) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("cut-1", name, {"command": "x"}),
+            tool_result=ToolResult(
+                "cut-1",
+                text,
+                content_blocks=[
+                    {"type": "text", "text": text, "truncated": True, "full_size": 9999}
+                ],
+            ),
+        )
+    )
+
+    plain = renderable_plain(_unfolded(rendered))
+    assert plain.count("truncated") == 1, plain[-200:]
+    assert plain.endswith("9999 bytes]")
 
 
 def test_tool_card_renders_only_nonempty_output_sections() -> None:
@@ -4476,7 +5145,7 @@ def test_tool_card_renders_only_nonempty_output_sections() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "stderr:\nerr" in plain
     assert "stdout:" not in plain
 
@@ -4494,7 +5163,7 @@ def test_tool_card_renders_nonempty_result_section_without_misnesting() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "stdout:\nout" in plain
     assert "result:\nanswer" in plain
     assert "stderr:" not in plain
@@ -4546,7 +5215,7 @@ def test_tool_card_preserves_preamble_before_multiple_sections() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "warning" in plain
     assert "stdout:\nout" in plain
     assert "stderr:\nerr" in plain
@@ -4566,56 +5235,107 @@ def test_tool_card_keeps_trailing_text_in_active_section() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "stderr:\nerr\ntrailing detail" in plain
     assert "result:" not in plain
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_omits_exit_codes_in_any_section_position(
-    position: str, exit_code: int
-) -> None:
-    sections = {
-        "leading": f"exit_code: {exit_code}\nstdout:\nout",
-        "middle": f"stdout:\nout\nexit_code: {exit_code}\nstderr:\nerr",
-        "trailing": f"stdout:\nout\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
+def test_markdown_and_tool_headers_drop_non_sgr_terminal_controls() -> None:
+    evil = "hi\x1b]0;PWNED\x07 \x1b[2J\x1b]52;c;ZXZpbA==\x07 \x1b[31mred\x1b[0m end"
+    renderables = [
+        render_markdown(evil),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_START,
+                tool_call=ToolCall("evil-1", "bash", {"command": evil}),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-2", "fetch", {"url": evil}),
+                tool_result=ToolResult("evil-2", "line\n" * 5),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-3", "read", {"path": evil}),
+                tool_result=ToolResult("evil-3", "ok"),
+            )
+        ),
+    ]
+    for renderable in renderables:
+        output = io.StringIO()
+        Console(
+            file=output, force_terminal=True, color_system="truecolor", width=200
+        ).print(renderable)
+        # The full-screen transcript converts through prompt_toolkit ANSI(), which keeps SGR.
+        visible = "".join(text for _, text in to_formatted_text(ANSI(output.getvalue())))
+        assert "hi" in visible and "end" in visible
+        assert "PWNED" not in visible
+        assert "52;c" not in visible
+        assert "2J" not in visible
+
+    # The header cuts long arguments before stripping; a cut SGR sequence leaves no visible residue.
+    cut = render_event(
         StreamEvent(
-            StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-3", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-3", sections[position]),
+            StreamEventType.TOOL_EXECUTION_START,
+            tool_call=ToolCall("evil-4", "fetch", {"url": "a" * 131 + "\x1b[31m" + "b" * 50}),
         )
     )
-
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "exit_code:" not in plain
+    assert "a..." in renderable_plain(cut)
+    assert "[" not in renderable_plain(cut)
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_preserves_unlabeled_output_around_exit_codes(
-    position: str, exit_code: int
-) -> None:
-    outputs = {
-        "leading": f"exit_code: {exit_code}\nbefore\nafter",
-        "middle": f"before\nexit_code: {exit_code}\nafter",
-        "trailing": f"before\nafter\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
+def test_markdown_keeps_text_after_unterminated_escape_sequences() -> None:
+    # An unterminated OSC must not hide the paragraphs after it.
+    plain = renderable_plain(render_markdown("see\x1b]0;x\n\nimportant paragraph\n\nmore"))
+    assert "important paragraph" in plain and "more" in plain
+
+    # Many unterminated OSC starts strip in linear time and keep their text.
+    plain = renderable_plain(render_markdown("\x1b]x" * 5_000 + "\n\nthe end"))
+    assert "]x]x]x" in plain and "the end" in plain
+
+
+def test_tool_output_cut_inside_an_escape_shows_no_escape_tail() -> None:
+    # The 181-char line cut lands inside the color sequence.
+    lines, _ = _rendered_lines(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-4", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-4", outputs[position]),
-        )
+            tool_call=ToolCall("cut-1", "bash", {"cmd": "paint"}),
+            tool_result=ToolResult("cut-1", "x" * 175 + "\x1b[38;2;255;0;0mRED\nnext"),
+        ),
+        width=260,
     )
+    assert any("x" * 100 in line for line in lines)
+    assert not any("[38" in line for line in lines), lines
 
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "before\nafter" in plain
-    assert "exit_code:" not in plain
+
+def test_long_command_header_is_capped_and_folds_to_its_first_line() -> None:
+    original = theme.active_palette()
+    theme.set_active_palette(theme.GRUVBOX_DARK)
+    try:
+        heredoc = "cat <<'EOF' > notes.txt\n" + "".join(f"line {n}\n" for n in range(30)) + "EOF"
+        folded = render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("long-1", "bash", {"cmd": heredoc}),
+                tool_result=ToolResult("long-1", "ok"),
+            )
+        )
+        assert isinstance(folded, Fold)
+        assert folded.summary.plain == "⏺ bash cat <<'EOF' > notes.txt …"
+        rendered = folded.full
+        console = _test_console(width=120)
+        expanded_lines = console.render_lines(rendered, pad=False)
+        expanded_text = "\n".join("".join(segment.text for segment in line) for line in expanded_lines)
+        assert len(expanded_lines) < 12
+        assert "… +29 lines" in expanded_text
+        assert "line 0" in expanded_text and "line 5" not in expanded_text
+        assert rendered.box is box.MINIMAL
+    finally:
+        theme.set_active_palette(original)
 
 
 def test_render_event_error_is_visible() -> None:
@@ -4666,6 +5386,22 @@ def test_account_lock_timeout_renders_as_retryable_error() -> None:
     assert "account busy · account_lock_timeout" in plain
     assert f"reason: {message}" in plain
     assert "retry: ctrl+y" in plain
+
+
+def test_secret_detected_renders_as_non_retryable_write_refusal() -> None:
+    message = "document looks like it contains a secret"
+    event = StreamEvent(
+        StreamEventType.ERROR,
+        error=ErrorInfo("secret_detected", message),
+    )
+    rendered = render_event(event)
+
+    assert isinstance(rendered, Panel)
+    plain = renderable_plain(rendered)
+    assert "write refused · secret_detected" in plain
+    assert f"reason: {message}" in plain
+    assert "retry: ctrl+y" not in plain
+    assert is_retryable_error(event.error) is False
 
 
 def test_render_error_card_bounds_and_labels_json_payload() -> None:
@@ -4787,9 +5523,10 @@ async def test_oauth_refresh_rejection_renders_as_login_problem(tmp_path: Path) 
 async def test_transport_failure_shapes_render_error_cards(
     tmp_path: Path, error: Exception
 ) -> None:
+    backend = RaisedErrorBackend(error)
     app = TUIApp(
         AgentLoop(
-            RaisedErrorBackend(error),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -4805,6 +5542,9 @@ async def test_transport_failure_shapes_render_error_cards(
     plain = "\n".join(renderable_plain(item) for item in rendered)
     assert "provider failure · " in plain
     assert str(error) in plain
+    retried = not isinstance(error, ValueError)
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -4969,7 +5709,7 @@ async def test_compaction_failure_renders_reason_and_retry_succeeds(
     assert app.retry_available()
     assert "provider failure · backend_error" in rendered
     assert "summary completion failed" in rendered
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
     app.retry_failed_turn()
     assert app._active_task is not None
@@ -5046,7 +5786,7 @@ async def test_compaction_error_event_aborts_and_preserves_source(
     assert "compaction stream aborted" in rendered
     assert store.compaction_marker_count() == 0
     assert [entry.id for entry in branch_entries(store)][: len(baseline)] == baseline
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
     app.retry_failed_turn()
     assert app._active_task is not None
@@ -5371,37 +6111,6 @@ async def test_rapid_buffer_sends_keep_each_staged_image_owned(
     await app.loop.close()
 
 
-def test_tool_render_mode_keeps_receipt_rule_in_one_place() -> None:
-    read = ToolCall("read-1", "read", {"path": "README.md"})
-    short = StreamEvent(
-        StreamEventType.TOOL_EXECUTION_END,
-        tool_call=read,
-        tool_result=ToolResult(read.id, "one\ntwo"),
-    )
-    long_read = StreamEvent(
-        StreamEventType.TOOL_EXECUTION_END,
-        tool_call=read,
-        tool_result=ToolResult(read.id, "one\ntwo\nthree"),
-    )
-    glob = ToolCall("glob-1", "glob", {"pattern": "**/*.py"})
-    search = StreamEvent(
-        StreamEventType.TOOL_EXECUTION_END,
-        tool_call=glob,
-        tool_result=ToolResult(glob.id, "\n".join(f"file-{i}.py" for i in range(38))),
-    )
-    bash = ToolCall("bash-1", "bash", {"cmd": "printf hi"})
-    generic = StreamEvent(
-        StreamEventType.TOOL_EXECUTION_END,
-        tool_call=bash,
-        tool_result=ToolResult(bash.id, "hi"),
-    )
-
-    assert tool_render_mode(short) == "receipt"
-    assert tool_render_mode(long_read) == "card"
-    assert tool_render_mode(search) == "receipt"
-    assert tool_render_mode(generic) == "card"
-
-
 def test_agent_rendering_stays_on_one_status_line() -> None:
     call = ToolCall(
         "agent-1",
@@ -5528,7 +6237,38 @@ def test_idle_agent_card_reports_count_fd_floor_and_warning(tmp_path: Path) -> N
     assert "warning: more than 16 idle children" in plain
 
 
-def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
+def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_path: Path) -> None:
+    from zeta.core.agent_progress import remove_live_agent_lifecycle
+
+    started = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    with ConversationStore(tmp_path) as parent:
+        children = [ConversationStore(parent.session_dir / "agents", session_id=str(index)) for index in (1, 2)]
+        try:
+            for index, child in enumerate(children, 1):
+                child.start_agent_lifecycle(
+                    handle=f"{parent.session_id}:{index}", started_at=started,
+                    depth=1, agent_type="worker", description="stalled", model="offline",
+                )
+            old = children[1]
+            record = json.loads(old.agent_lifecycle_path.read_text(encoding="utf-8"))
+            del record["last_progress_at"]
+            old.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+            remove_live_agent_lifecycle(old.agent_lifecycle_path)
+            rendered = []
+            for child in children:
+                card = AgentCard(ToolCall("agent-stalled", "agent", {"prompt": "inspect", "description": "stalled"}))
+                card.set_child_session_path(str(child.session_dir))
+                rendered.append(renderable_plain(card.current()))
+                card.release_transcript_source()
+        finally:
+            for child in children:
+                remove_live_agent_lifecycle(child.agent_lifecycle_path)
+                child.close()
+    assert "last progress 5m00s ago" in rendered[0] or "last progress 5m01s ago" in rendered[0]
+    assert "last progress unknown" in rendered[1]
+
+
+def test_agent_running_card_counts_turns_used_like_its_receipt() -> None:
     call = ToolCall(
         "agent-running",
         "agent",
@@ -5540,9 +6280,19 @@ def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
         'task research: turn 3: tool: read {"path":"README.md"}',
         elapsed_seconds=4.2,
     )
+    # The same child canceled during turn 3 has used two turns.
+    receipt = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, "canceled", is_canceled=True,
+            structured_content={"turns_used": 2, "status": "canceled", "child_session_path": ""},
+        ),
+    ))
 
     plain = renderable_plain(rendered)
-    assert "task research · 4.2s · 3 turns" in plain
+    assert "task research · 2 turns · 4.2s" in plain
+    assert "canceled · 2 turns" in renderable_plain(receipt)
     assert "tool: read" in plain
     assert "README.md" in plain
 
@@ -5581,6 +6331,39 @@ def test_agent_receipts_show_success_and_canceled_status() -> None:
     assert "error=" not in canceled_plain
     assert "canceled=" not in canceled_plain
     assert "depth 2" in canceled_plain
+
+
+def test_agent_row_and_completion_card_show_one_duration_in_one_order() -> None:
+    from zeta.tools.agent import agent_result
+
+    call = ToolCall("agent-61", "agent", {"prompt": "x", "description": "sleep child"})
+    stats = {"turns_used": 2, "elapsed": 61.0, "tool_calls": 1}
+    payload = agent_result(
+        "PONG", error=False, turns_used=2, child_session_path="", status="completed",
+        child_instance_id="root:2", description="sleep child", stats=stats,
+    )
+    row = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, payload["content"][0]["text"], structured_content=payload["structuredContent"]
+        ),
+    ))
+    card = render_event(StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "background_owner": "background_macro",
+            "description": "sleep child",
+            "status": "completed",
+            "text": "PONG",
+            "stats": stats,
+        },
+    ))
+
+    assert card is not None
+    # Was "2 turns · 61.0s" on the row and "1m01s · 2 turns" on the card.
+    assert "completed · 2 turns · 1m01s" in renderable_plain(row)
+    assert "completed · 2 turns · 1m01s" in card.plain
 
 
 _CHILD_PATH = "/home/u/.zeta/sessions/s/agents/41"
@@ -5632,7 +6415,7 @@ def _background_receipt_event(
 
 def _rendered_lines(event: StreamEvent, width: int = 160) -> tuple[list[str], set]:
     console = _test_console(width=width)
-    segments = list(console.render(render_event(event)))
+    segments = list(console.render(_unfolded(render_event(event))))
     plain = "".join(segment.text for segment in segments)
     styles = {segment.style for segment in segments if segment.text.strip()}
     return plain.rstrip("\n").split("\n"), styles
@@ -5756,6 +6539,41 @@ def test_background_start_event_reaches_presenter_with_depth(tmp_path: Path) -> 
     assert "depth 2" in output.getvalue()
 
 
+@pytest.mark.asyncio
+async def test_approval_and_resumed_tool_end_leave_an_idle_root_idle(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("child-approval", "bash", {"command": "ls"})
+    resumed = ToolCall("resumed", "bash", {"command": "ls"})
+    with ConversationStore(tmp_path) as store:
+        app = _test_tui_app(store, StringIO())
+        async with owned_app(app):
+            for event_type in (
+                StreamEventType.TOOL_APPROVAL_START,
+                StreamEventType.TOOL_APPROVAL_END,
+            ):
+                app._handle_background_event(
+                    StreamEvent(
+                        event_type,
+                        tool_call=call,
+                        data={"child_instance_id": "root:1"},
+                    )
+                )
+            assert display_state(app._loop_state) == "idle", "child approval end left the root streaming"
+
+            app._handle_tool_event(
+                StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=resumed)
+            )
+            app._handle_tool_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_END,
+                    tool_call=resumed,
+                    tool_result=ToolResult(resumed.id, "ok"),
+                )
+            )
+            assert display_state(app._loop_state) == "idle", "resumed tool end left the root streaming"
+
+
 def test_child_message_delivered_background_event_renders_parent_receipt(
     tmp_path: Path,
 ) -> None:
@@ -5767,13 +6585,13 @@ def test_child_message_delivered_background_event_renders_parent_receipt(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
             data={
                 "agent_instance_id": "root:1",
-                "child_label": "worker",
+                "child_label": "root:1",
                 "preview": "check the retry",
             },
         )
     )
 
-    assert "delivered to worker: check the retry" in output.getvalue()
+    assert "delivered to child :1: check the retry" in output.getvalue()
 
 
 def test_nested_stalled_idle_background_event_renders_last_message(
@@ -5801,23 +6619,25 @@ def test_nested_stalled_idle_background_event_renders_last_message(
 
 
 @pytest.mark.parametrize(
-    ("text", "header", "body"),
+    ("text", "header", "body", "display_only"),
     [
         (
             "child root:1 notes (no reply needed; it keeps working): PR opened #1",
             "note ← worker :1 · running",
-            "PR opened #1",
+            "PR opened #1", True,
         ),
-        ("waiting for review", "idle ← worker :1 · idle", "waiting for review"),
+        ("child root:1 needs a decision (it keeps working): choose A or B",
+         "decision ← worker :1 · running", "choose A or B", False),
+        ("child root:1 reports a blocker (it keeps working): access denied",
+         "blocker ← worker :1 · running", "access denied", False),
+        ("waiting for review", "idle ← worker :1 · idle", "waiting for review", True),
     ],
-    ids=["note", "idle"],
+    ids=["note", "decision", "blocker", "idle"],
 )
 def test_child_idle_card_names_a_note_as_note(
-    text: str, header: str, body: str
+    text: str, header: str, body: str, display_only: bool,
 ) -> None:
-    from zeta.tui.cards.agent_message import render_agent_notification_message
-
-    card = render_agent_notification_message(
+    card = render_event(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
@@ -5826,10 +6646,11 @@ def test_child_idle_card_names_a_note_as_note(
                 "description": "worker",
                 "status": "child_idle",
                 "text": text,
+                **({"display_only": True} if display_only else {}),
             },
         ),
-        None,
     )
+    assert card is not None
     output = StringIO()
     Console(file=output, width=100, color_system=None).print(card)
     rendered = output.getvalue()
@@ -5838,18 +6659,18 @@ def test_child_idle_card_names_a_note_as_note(
 
 
 @pytest.mark.asyncio
-async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> None:
+async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path: Path) -> None:
     output = StringIO()
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
     child_store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
         description="stopped worker",
     )
-    child_store.append_agent_notification(
+    seed_completion(child_store,
         "root:notice",
         child_session_path=str(child_store.session_dir),
         description="held input",
@@ -5865,6 +6686,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
         agent_instance_id="root:1",
         agent_depth=1,
     )
+    bind_notice_owner(app.loop._background_owner, child_store, "root:1")
     child_loop.set_background_event_sink(app.loop._publish_background_event)
     try:
         flow = await await_or_fail(
@@ -5886,9 +6708,15 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
             backend.started.clear()
         [event async for event in child_loop.run_notification_turn()]
 
-        rendered = output.getvalue()
-        assert "stopped worker" in rendered
-        assert "Input not delivered" in rendered
+        assert "Input not delivered" not in output.getvalue()
+        receipts = app.loop.store.agent_notifications(pending_only=False)
+        assert any(
+            entry.data.get("kind") == "child_idle"
+            and entry.data.get("display_only") is True
+            and entry.data.get("child_instance_id") == "root:1"
+            and "Input not delivered" in entry.data["text"]
+            for entry in receipts
+        )
         assert backend.calls == 2
     finally:
         await await_or_fail(child_loop.close(), what="child loop close")
@@ -5899,7 +6727,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
 def test_agent_card_reads_process_local_progress(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:child",
+        model="offline", handle="parent:child",
         started_at="2026-10-12T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -5951,6 +6779,28 @@ def test_typed_agent_cards_and_receipts_show_type() -> None:
     assert "explore · task research" in receipt.plain
 
 
+@pytest.mark.parametrize(("lifecycle", "lead"), [
+    # the card reads the same stored harness field the completion notification badges
+    ({"harness": "agy", "model": "gemini-4-neon-low"}, "task research :3 (agy) · completed"),
+    ({"model": "gpt-5"}, "task research :3 · completed"),
+    ({"harness": "other"}, "task research :3 · completed"),
+])
+def test_agent_card_receipt_shows_external_harness_badge(lifecycle, lead) -> None:
+    call = ToolCall("agy-agent", "agent", {"prompt": "inspect", "description": "task research"})
+    receipt = AgentCard.render_receipt(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "done", structured_content={"turns_used": 1, "child_instance_id": "root:3"},
+            ),
+        ),
+        lifecycle=lifecycle,
+    )
+    assert receipt is not None
+    assert renderable_plain(receipt).startswith(lead), renderable_plain(receipt)
+
+
 def test_nested_agent_card_shows_depth_and_reaches_grandchild_tail(
     tmp_path: Path,
 ) -> None:
@@ -5989,12 +6839,13 @@ def test_nested_agent_card_shows_depth_and_reaches_grandchild_tail(
         call,
         elapsed_seconds=1.0,
         turns_used=1,
+        depth=2,
         child_session_path=str(child.session_dir),
     )
 
     assert rendered is not None
     plain = Text.from_ansi(renderable_plain(rendered)).plain
-    assert "depth 1" in plain
+    assert "depth 2" in plain
     assert "grandchild receipt" in plain
 
 
@@ -6262,7 +7113,7 @@ def test_agent_cards_remain_in_sequential_order() -> None:
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert rendered.index("task 0") < rendered.index("task 1")
-    assert len(transcript._agent_units) == 2
+    assert len(transcript._card_units) == 2
 
 
 def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
@@ -6300,8 +7151,8 @@ def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
     units = presenter._tool_region_units
     assert units[(None, "agent-1")].card._child_session_path == "/tmp/child-1"
     assert units[(None, "agent-2")].card._child_session_path == "/tmp/child-2"
-    assert "step-1" in "\n".join(units[(None, "agent-1")].output)
-    assert "step-2" in "\n".join(units[(None, "agent-2")].output)
+    assert "step-1" in units[(None, "agent-1")].output
+    assert "step-2" in units[(None, "agent-2")].output
 
     for index, call in enumerate(calls, start=1):
         presenter.handle_tool_event(
@@ -6345,7 +7196,8 @@ def test_running_agent_card_can_expand_and_read_live_tail(tmp_path: Path) -> Non
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "live tail" in rendered
-    assert "1 turns" in rendered
+    assert "task research" in rendered
+    assert "0 turns" not in rendered
 
 
 def test_background_agent_card_stores_path_at_start_and_expands(
@@ -6489,7 +7341,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     assert "live tail" in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
     assert "expand: ctrl+x ctrl+o" not in transcript.render(120)
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     assert "live tail" not in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
     assert "expand: ctrl+x ctrl+o" not in transcript.render(120)
@@ -6508,8 +7360,8 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     )
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "completed · 1 turns · 0.1s" in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
+    assert "completed · 1 turn · 0.1s" in Text.from_ansi(transcript.render(120)).plain
+    assert transcript.toggle_fold_in_view()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
     assert "collapse: ctrl+x ctrl+o" not in rendered
@@ -6733,8 +7585,8 @@ async def test_mcp_mount_notice_is_suppressed_after_terminal_restore(
         monkeypatch.setattr(session, "restore_terminal", restore_terminal)
         run_task = asyncio.create_task(app.run(session))
         await wait_until(lambda: app._input_loop_active)
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(run_task, what="run_task")
 
     assert notices == []
 
@@ -6761,7 +7613,7 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         first_task = asyncio.create_task(app.run(first))
         await wait_until(lambda: app._input_loop_active)
         app.request_open_fork("discussion")
-        await asyncio.wait_for(first_task, timeout=2)
+        await await_or_fail(first_task, what="first_task")
         sink = app.loop._mcp_notice_sink
         assert sink is None
         if sink is not None:
@@ -6775,8 +7627,8 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         assert app.loop._mcp_notice_sink is not None
         app.loop._mcp_notice_sink("after resume")
         assert notices == ["after resume"]
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(resumed_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(resumed_task, what="resumed_task")
 
 
 @pytest.mark.asyncio
@@ -6838,19 +7690,71 @@ async def test_code_cell_shortcut_reveals_source(tmp_path: Path, resume: bool) -
                 ))
             before = Text.from_ansi(app._transcript.render(120)).plain
             assert "code · 2 calls" in before
-            for label in ("read pointer", "grep", "target-name"):
+            # The nested calls are finished cards too: each folds to its one line.
+            for label in ("read pointer · lines 1-1", "grep"):
                 assert label in before
+            assert "target-name" not in before
             assert script not in before, "code cell source must start collapsed"
             # The following character confirms the key processor consumed the chord.
             pipe.send_text("\x18\x0fx")
             await wait_until(lambda: session.default_buffer.text == "x")
             after = Text.from_ansi(app._transcript.render(120)).plain
             assert script in after, "Ctrl-X Ctrl-O did not reveal the code cell source"
-            for label in ("read pointer", "grep", "target-name"):
+            for label in ("read pointer", "grep"):
                 assert label in after
         finally:
             app.request_exit()
             await asyncio.wait_for(running, timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resume"])
+async def test_code_cell_renders_nested_agent_send_card(tmp_path: Path, resume: bool) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    outer = ToolCall("cell", "code", {"script": "await tools.agent_send(answer);"})
+    inner = ToolCall("cell:code:1", "agent_send", {"child_instance_id": "root:1", "message": "Re q-7f2a: approved"})
+    sent = ToolResult(inner.id, "queued a follow-up for root:1", structured_content={"child_instance_id": "root:1"})
+    output = ToolResult(outer.id, "done", structured_content={"code_mode": {
+        "version": 1, "state": "completed",
+        "calls": [{"id": inner.id, "name": inner.name, "summary": sent.content, "state": "completed"}],
+    }})
+    if resume:
+        try:
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("answer the child")]), MessageOrigin.USER,
+            ))
+            for message in (
+                Message(MessageRole.ASSISTANT, [ToolUseContent(outer)]),
+                Message(MessageRole.ASSISTANT, [ToolUseContent(inner)]),
+                Message(MessageRole.TOOL_RESULT, tool_result=sent),
+                Message(MessageRole.TOOL_RESULT, tool_result=output),
+            ):
+                store.append_message(message)
+        finally:
+            store.close()
+        store = ConversationStore(store.root_dir, session_id=store.session_id)
+
+    app = _test_tui_app(store, StringIO())
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        running = asyncio.create_task(app.run(app._make_session()))
+        try:
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            if not resume:
+                data = {"code_parent_id": outer.id, "code_call_index": 1}
+                for event in (
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=outer),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=inner, data=data),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=inner, data=data, tool_result=sent),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=outer, tool_result=output),
+                ):
+                    app._handle_tool_event(event)
+            rendered = Text.from_ansi(app._transcript.render(120)).plain
+            # The nested send keeps its own agent card, as at top level.
+            for line in ("code · 1 call", "send → child :1 · answer to q-7f2a · queued", "Re q-7f2a: approved"):
+                assert line in rendered, rendered
+        finally:
+            app.request_exit()
+            await await_or_fail(running, what="TUI exits")
 
 
 def test_agent_card_binding_preserves_native_ctrl_o_in_both_edit_modes() -> None:
@@ -6861,11 +7765,15 @@ def test_agent_card_binding_preserves_native_ctrl_o_in_both_edit_modes() -> None
         on_exit=lambda: None,
         on_toggle_agent=lambda: None,
     )
-    assert not bindings.get_bindings_for_keys((Keys.ControlO,))
+    # The navigation Keys.Any binding takes printable keys only, never ctrl+o.
+    def own(found: list) -> list:
+        return [binding for binding in found if binding.keys != (Keys.Any,)]
+
+    assert not own(bindings.get_bindings_for_keys((Keys.ControlO,)))
     assert bindings.get_bindings_for_keys((Keys.ControlX, Keys.ControlO))
     for mode in (EditingMode.EMACS, EditingMode.VI):
         session = PromptSession(key_bindings=bindings, editing_mode=mode)
-        assert not session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,))
+        assert not own(session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,)))
 
 
 def test_transcript_navigation_bindings_are_full_screen_only() -> None:
@@ -7047,13 +7955,12 @@ def test_long_single_line_read_uses_a_cropped_card() -> None:
         tool_result=ToolResult(call.id, "x" * 240),
     )
 
-    assert tool_render_mode(event) == "card"
     rendered = render_event(event)
     assert rendered is not None
-    assert "x" * 240 in renderable_plain(rendered)
+    assert "x" * 240 in renderable_plain(_unfolded(rendered))
 
 
-def test_receipt_mode_forces_errors_and_non_text_results_into_cards() -> None:
+def test_errors_stay_open_and_non_text_results_fold_to_their_card() -> None:
     call = ToolCall("read-special", "read", {"path": "missing.txt"})
     error = StreamEvent(
         StreamEventType.TOOL_EXECUTION_END,
@@ -7073,10 +7980,126 @@ def test_receipt_mode_forces_errors_and_non_text_results_into_cards() -> None:
         ),
     )
 
-    assert tool_render_mode(error) == "card"
-    assert tool_render_mode(mixed) == "card"
+    assert not isinstance(render_event(error), Fold)
     assert "permission denied" in renderable_plain(render_event(error))
-    assert "[image block]" in renderable_plain(render_event(mixed))
+    assert "[image block]" in renderable_plain(_unfolded(render_event(mixed)))
+
+
+def _completed_tool(
+    name: str,
+    arguments: dict[str, object],
+    content: str,
+    *,
+    blocks: list[dict[str, object]] | None = None,
+    structured: dict[str, object] | None = None,
+    is_error: bool = False,
+    is_canceled: bool = False,
+) -> StreamEvent:
+    call = ToolCall(f"{name}-1", name, arguments)
+    return StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id,
+            content,
+            is_error=is_error,
+            content_blocks=blocks,
+            structured_content=structured,
+            is_canceled=is_canceled,
+        ),
+    )
+
+
+def _screen_lines(renderable: object) -> list[str]:
+    console = Console(width=100, record=True, color_system=None, file=StringIO())
+    console.print(renderable)
+    return [line.strip(" │╭╮╰╯─") for line in console.export_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("payload", "blocks", "expected"),
+    [
+        # one long JSON answer line used to force the generic card
+        (
+            {"backend": "codex", "answer": "word " * 80, "sources": [{"url": "https://x"}]},
+            None,
+            '⏺ websearch "q" · codex · 1 results',
+        ),
+        # a truncated payload is not valid JSON and used to fall into the grep receipt
+        (
+            {"backend": "duckduckgo", "results": [{"title": "t", "url": "u"}] * 30},
+            "truncated",
+            '⏺ websearch "q" · duckduckgo · 30 results',
+        ),
+    ],
+)
+def test_websearch_receipt_uses_structured_content(payload, blocks, expected) -> None:
+    text = json.dumps(payload, indent=2)
+    if blocks == "truncated":
+        blocks = [{"type": "text", "text": text[:400], "truncated": True, "full_size": len(text)}]
+        text = flatten_tool_content(blocks)
+    event = _completed_tool("websearch", {"query": "q"}, text, blocks=blocks, structured=payload)
+
+    rendered = render_event(event)
+
+    assert isinstance(rendered, Fold)
+    assert rendered.summary.plain == expected
+
+
+def test_read_card_header_and_truncation_footer() -> None:
+    empty = _completed_tool("read", {"path": "e.txt"}, "", structured={"path": "e.txt", "line_count": 0})
+    image_blocks = [
+        {"type": "text", "text": "filename=p.png original=10x20", "truncated": False, "full_size": 29},
+        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+    ]
+    image = _completed_tool(
+        "read",
+        {"path": "p.png"},
+        "filename=p.png original=10x20\n[image]",
+        blocks=image_blocks,
+        structured={"path": "p.png", "format": "png", "original": {"width": 10, "height": 20}},
+    )
+    truncated_blocks = [{"type": "text", "text": "l1\nl2\nl3", "truncated": True, "full_size": 99999}]
+    truncated = _completed_tool(
+        "read",
+        {"path": "t.py"},
+        flatten_tool_content(truncated_blocks),
+        blocks=truncated_blocks,
+        structured={"path": "t.py", "line_count": 3},
+    )
+
+    assert _screen_lines(_unfolded(render_event(empty)))[1] == "read e.txt · empty"
+    assert _screen_lines(_unfolded(render_event(image)))[1] == "read p.png · image 10x20"
+    rendered = render_event(truncated)
+    assert _screen_lines(_unfolded(rendered))[1:6] == [
+        "read t.py · lines 1-3", "l1", "l2", "l3", "[truncated: 8 of 99999 bytes]",
+    ]
+    _header, body = _unfolded(rendered).renderable.renderables
+    assert isinstance(body.renderables[0], Syntax) and body.renderables[0].code == "l1\nl2\nl3"
+
+
+def test_handoff_code_and_todo_cards_show_status() -> None:
+    handoff = _completed_tool(
+        "agent_handoff", {"reason": "r", "outputs": "o"}, "handoff refused", is_error=True
+    )
+    code = _completed_tool(
+        "code", {"script": "a\n" * 200}, "tool execution canceled", is_error=True, is_canceled=True
+    )
+    todo = _completed_tool(
+        "todo",
+        {"items": []},
+        "todo list: 5 pending",
+        structured={
+            "counts": {"pending": 5, "in_progress": 0, "completed": 0},
+            "items": [{"content": "x", "status": "pending"}] * 5,
+        },
+    )
+
+    assert _screen_lines(render_event(handoff))[1].endswith("· error")
+    code_lines = _screen_lines(_unfolded(render_event(code)))
+    assert code_lines[1] == "code · 200 lines · canceled"
+    assert len(code_lines) < 25 and "… +185 lines" in code_lines
+    assert _screen_lines(_unfolded(render_event(todo)))[1] == "todo · 0 active · 5 pending · 0 done"
 
 
 def test_tool_card_truncates_at_fifteen_lines() -> None:
@@ -7090,34 +8113,52 @@ def test_tool_card_truncates_at_fifteen_lines() -> None:
     )
 
     assert rendered is not None
-    plain = renderable_plain(rendered)
+    plain = renderable_plain(_unfolded(rendered))
     assert "line-0" in plain and "line-14" in plain
     assert "line-15" not in plain
     assert "… +5 lines" in plain
 
 
-def test_live_tool_preview_reuses_the_fifteen_line_limit() -> None:
-    call = ToolCall("live-1", "bash", {"cmd": "seq 20"})
-    rendered = render_tool_progress(call, "\n".join(f"line-{i}" for i in range(20)))
-    plain = renderable_plain(rendered)
-
-    assert "line-14" in plain
-    assert "line-15" not in plain
-    assert "… +5 lines" in plain
-
-
-def test_thought_renders_full_trace_with_header_and_duration() -> None:
-    rendered = render_event(
-        StreamEvent(
-            StreamEventType.MESSAGE_UPDATE,
-            content=ThinkingContent("Plan first.\nHide the rest."),
-            data={"duration": 2.7},
+def test_live_tool_preview_shows_the_latest_raw_output() -> None:
+    call = ToolCall("live-1", "bash", {"cmd": "seq 30"})
+    transcript = TranscriptWidget()
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    transcript.start_tool(call.id, call, render_event(start), start)
+    # Pipe chunks are not line aligned: one line arrives split across two chunks.
+    for delta in ["a1\na2\n", "b1 part", "ial\n", *(f"L{i}\n" for i in range(3))]:
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=delta,
+            data={"stream": "stdout"},
         )
-    )
+        transcript.update_tool(call.id, render_event(update), update)
+    unit = transcript._tools[(None, call.id)]
+    assert renderable_plain(unit.renderable).splitlines()[-6:] == [
+        "a1", "a2", "b1 partial", "L0", "L1", "L2",
+    ]
 
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "✱ thought · 2.7s\nPlan first.\nHide the rest."
-    assert all("italic" in span.style for span in rendered.spans)
+    for index in range(3, 30):
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=f"L{index}\n",
+            data={"stream": "stdout"},
+        )
+        transcript.update_tool(call.id, render_event(update), update)
+    plain = renderable_plain(unit.renderable)
+    assert "L29" in plain and "L15" in plain
+    assert "L14" not in plain
+    assert "… earlier lines" in plain
+
+
+def test_thought_folds_to_its_header_and_opens_to_the_full_trace() -> None:
+    rendered = render_thought("Plan first.\nHide the rest.", 2.7, key="t")
+
+    assert isinstance(rendered, Fold) and not rendered.default_open
+    assert terminal_plain(rendered) == "✱ thought · 2.7s"
+    assert rendered.full.plain == "✱ thought · 2.7s\nPlan first.\nHide the rest."
+    assert all("italic" in span.style for span in rendered.full.spans)
 
 
 @pytest.mark.parametrize(
@@ -7137,9 +8178,9 @@ def test_thought_renders_full_trace_with_header_and_duration() -> None:
 def test_thought_rendering_strips_only_paired_markers_outside_code(
     value: str, expected: str
 ) -> None:
-    rendered = render_thought(value, provider="codex")
+    rendered = render_thought(value, provider="codex", key="t")
 
-    assert terminal_plain(rendered) == f"✱ thought\n{expected}"
+    assert terminal_plain(rendered.full) == f"✱ thought\n{expected}"
 
 
 def test_live_thought_rendering_strips_matched_markers() -> None:
@@ -7151,34 +8192,21 @@ def test_live_thought_rendering_strips_matched_markers() -> None:
 def test_anthropic_thought_rendering_preserves_model_markers() -> None:
     value = "**claude thought**"
 
-    rendered = render_thought(value, provider="claude")
+    rendered = render_thought(value, provider="claude", key="t")
     live = render_thought_live(value, provider="claude")
 
-    assert terminal_plain(rendered) == f"✱ thought\n{value}"
+    assert terminal_plain(rendered.full) == f"✱ thought\n{value}"
     assert terminal_plain(live) == value
 
 
 def test_empty_thought_rendering_keeps_empty_trace() -> None:
-    rendered = render_thought("", provider="codex")
+    rendered = render_thought("", provider="codex", key="t")
 
-    assert terminal_plain(rendered) == "✱ thought\n"
+    assert terminal_plain(rendered.full) == "✱ thought\n"
 
 
 def test_thought_header_has_duration_only() -> None:
     assert format_thought(2.7).plain == "✱ thought · 2.7s"
-
-
-def test_redacted_thought_renders_as_collapsed_line_with_duration() -> None:
-    rendered = render_event(
-        StreamEvent(
-            StreamEventType.MESSAGE_UPDATE,
-            content=RedactedThinkingContent("opaque"),
-            data={"duration": 1.25},
-        )
-    )
-
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "✱ thought · redacted · 1.2s"
 
 
 @pytest.mark.asyncio
@@ -7282,15 +8310,17 @@ async def test_codex_thought_blocks_reach_tui_as_separate_units(
         model=DEFAULT_CODEX_MODEL,
         console=Console(file=output, force_terminal=False),
     )
+    printed = _record_prints(app)
 
     await app._consume_turn("hello")
     await client.aclose()
 
     rendered = output.getvalue()
     assert rendered.count("✱ thought ·") == expected_thought_rows
-    assert all(text in rendered for text in expected)
+    traces = "\n".join(terminal_plain(row.full) for row in printed if isinstance(row, Fold))
+    assert all(text in traces for text in expected)
     if case == "summary-and-raw":
-        assert "raw" not in rendered
+        assert "raw" not in traces
 
 
 @pytest.mark.asyncio
@@ -7365,6 +8395,7 @@ async def test_anthropic_mixed_thinking_blocks_reach_tui_as_separate_lines(
         model="claude-sonnet-4-6",
         console=Console(file=output, force_terminal=False),
     )
+    printed = _record_prints(app)
 
     await app._consume_turn("hello")
     await client.aclose()
@@ -7372,7 +8403,8 @@ async def test_anthropic_mixed_thinking_blocks_reach_tui_as_separate_lines(
     rendered = output.getvalue()
     assert rendered.count("✱ thought · redacted") == 1
     assert rendered.count("✱ thought ·") == 2
-    assert rendered.count("\n  plan") == 1
+    traces = [terminal_plain(row.full) for row in printed if isinstance(row, Fold)]
+    assert [trace.splitlines()[1:] for trace in traces] == [["plan"]]
 
 
 def test_status_card_output_fixture_uses_shared_status_text() -> None:
@@ -7435,21 +8467,18 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\nlive_pending_approvals: 1 (approval-1 (bash))\n"
+        "checkpoint_count: 2\napproval_mode: ask\napproval_policy_lock: off\n"
+        "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
-        "  cache_hit_rate: 60.0%\n  child_cache_read_tokens: 0\n"
-        "  child_cache_write_tokens: 0\n  child_uncached_input_tokens: 0\n"
-        "  child_output_tokens: 0\n  child_cache_hit_rate: n/a\n"
+        "  cache_hit_rate: 60.0%\n"
         "  cache_hit_trend: 1:60%\n  estimated_cost_usd: $0.000123\n"
-        "prompt_cache_read: 60\nprompt_cache_write: 30\n"
-        "prompt_cache_uncached_input: 10\nprompt_cache_hit_rate: 60.0%\n"
-        "output_tokens_this_session: 50\ncontext:\n  window: 120 / 1050000\n"
+        "context:\n  window: 120 / 1050000\n"
         "  fill: [--------------------] 0%\ncompaction_history:\n  none\n"
         "context_files: /repo/AGENTS.md\n"
-        "hooks: stop: true\nautomatic_memory_failure: none\n"
+        "hooks: stop: true\nautomatic_memory: off\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
-        "relay authority: information\n"
+        "relay_assignment_senders: none\n"
         "\0overlay-rule\0\n"
         "↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"
     )
@@ -7504,6 +8533,48 @@ async def test_status_card_wraps_complete_project_context_health(
 
         assert expected in compact
         assert all(cell_len(line) <= width for line in rendered_lines)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_status_names_a_fresh_home_without_the_registry_error_code(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+    )
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    # A fresh zeta home has no projects directory yet: a normal state, not an error.
+    registry_root = tmp_path / "fresh-home" / "projects"
+    projection = await await_or_fail(
+        asyncio.to_thread(lambda: ProjectRegistry(registry_root).project_context_projection(None)),
+        what="fresh-home project projection",
+    )
+    app.loop.project_context_health = projection.health
+
+    try:
+        await await_or_fail(app._slash_commands.dispatch_async(app, "/status"), what="/status")
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        app._status_card.bottom()
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        rows = [
+            "".join(screen.data_buffer[row][column].char for column in range(80)).strip(" │")
+            for row in range(60)
+        ]
+
+        assert "project_context_health: no project registry yet" in rows
+        assert not any("project_registry_unavailable" in row for row in rows)
     finally:
         await app.close()
 
@@ -7647,7 +8718,8 @@ def test_status_bar_supports_all_session_states(state: str) -> None:
         width=120,
     )
 
-    assert state in rendered.plain
+    # idle is the resting state, so the bar leaves it out.
+    assert (state in rendered.plain) is (state != "idle")
     assert "abcdef12" in rendered.plain
 
 
@@ -7768,6 +8840,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     class EarlyCloseRetryBackend(CompletionBackend):
         def __init__(self) -> None:
             self.calls = 0
+            self.retry_waits: list[float] = []
+
+        async def _completion_wait(self, delay: float) -> None:
+            self.retry_waits.append(delay)
 
         @owned_completion
         async def complete(
@@ -7801,9 +8877,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
             )
 
     output = StringIO()
+    backend = EarlyCloseRetryBackend()
     app = TUIApp(
         AgentLoop(
-            EarlyCloseRetryBackend(),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             tool_schemas=[],
             skill_catalog=SkillCatalog.empty(),
@@ -7820,6 +8897,8 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     assert "post-retry reply" in plain
     assert "pre-close partial" not in plain
     assert "discard-me" not in plain
+    assert backend.calls == 2
+    assert len(backend.retry_waits) == 1
 
 
 @pytest.mark.asyncio
@@ -7907,9 +8986,10 @@ def test_stream_kind_switch_keeps_partial_assistant_transient(tmp_path: Path) ->
         )
     )
 
-    assert rendered[0].plain.startswith("✱ thought · ")
-    assert rendered[0].plain.endswith("\nplan\n")
-    assert all("| name | value |" not in item.plain for item in rendered)
+    assert isinstance(rendered[0], Fold)
+    assert rendered[0].full.plain.startswith("✱ thought · ")
+    assert rendered[0].full.plain.endswith("\nplan\n")
+    assert all("| name | value |" not in terminal_plain(item) for item in rendered)
 
 
 def test_thought_stream_is_visible_before_completion(tmp_path: Path) -> None:
@@ -7947,7 +9027,9 @@ def test_thought_stream_is_visible_before_completion(tmp_path: Path) -> None:
 
     app._flush_pending_stream()
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
-    assert rendered[0].startswith("✱ thought · ")
+    assert len(rendered) == 1 and rendered[0].startswith("✱ thought · ")
+    assert app._transcript.toggle_all_folds()
+    rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert rendered[1:] == ["first", "second"]
 
 
@@ -7972,6 +9054,8 @@ def test_adjacent_signed_thought_blocks_keep_separate_units(tmp_path: Path) -> N
 
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert sum(line.startswith("✱ thought ·") for line in rendered) == 2
+    assert app._transcript.toggle_all_folds()
+    rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert rendered.count("block-one") == 1
     assert rendered.count("block-two") == 1
 
@@ -7998,8 +9082,9 @@ def test_thought_commit_keeps_logical_lines_for_resize(tmp_path: Path) -> None:
     app._flush_pending_stream()
 
     assert any(
-        source in getattr(unit, "plain", "") for unit in app._transcript.units if unit
+        isinstance(unit, Fold) and source in unit.full.plain for unit in app._transcript.units
     )
+    assert app._transcript.toggle_all_folds()
     narrow = [Text.from_ansi(line).plain for line in app._transcript.lines(18)]
     wide = [Text.from_ansi(line).plain for line in app._transcript.lines(80)]
     assert len([line for line in narrow if line]) > len(wide)
@@ -8023,7 +9108,8 @@ def test_thought_updates_keep_active_unit_after_interleaved_output(
     app._presenter.start_thinking(render_thought_live("partial"))
     app._transcript.append(Text("tool output"))
     app._presenter.update_thinking(render_thought_live("complete"))
-    app._presenter.finish_thinking(render_thought("complete", 1.0))
+    app._presenter.finish_thinking(render_thought("complete", 1.0, key="t"))
+    assert app._transcript.toggle_all_folds()
 
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert sum(line.startswith("✱ thought ·") for line in rendered) == 1
@@ -8060,6 +9146,7 @@ def test_thought_duration_survives_unrelated_background_output(
             )
         )
         app._flush_pending_stream()
+        assert app._transcript.toggle_all_folds()
 
         rendered = "\n".join(
             Text.from_ansi(line).plain for line in app._transcript.lines(120)
@@ -8098,7 +9185,9 @@ def test_thought_duration_uses_local_monotonic_lifecycle_clock(
     rendered = "\n".join(
         line.strip() for line in Text.from_ansi(output.getvalue()).plain.splitlines()
     )
-    assert "✱ thought · 0.2s\nplan" in rendered
+    # Printed outside the full-screen view, a thought shows its folded line.
+    assert "✱ thought · 0.2s" in rendered
+    assert "plan" not in rendered
     monkeypatch.undo()
     asyncio.run(app.close())
 
@@ -8254,9 +9343,10 @@ async def test_verbose_transition_flushes_before_raw_event(
     event: StreamEvent,
     raw_marker: str,
 ) -> None:
+    backend = EventBackend(event)
     app = TUIApp(
         AgentLoop(
-            EventBackend(event),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -8287,6 +9377,10 @@ async def test_verbose_transition_flushes_before_raw_event(
         if getattr(item, "plain", "").startswith("{") and raw_marker in item.plain
     )
     assert line_index < raw_index
+    # a thinking-only stream ends early and retries; tool events end the turn at once
+    retried = event.type is StreamEventType.MESSAGE_UPDATE
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -8359,9 +9453,6 @@ async def test_queued_panel_follows_the_viewed_session(
 
 @pytest.mark.asyncio
 async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> None:
-    # Backslash-prefixed submissions opt into the legacy follow-up behavior
-    # (deliver as a fresh turn once the running turn ends) instead of the
-    # ZETA-82 default of steering-mid-turn.
     backend = QueueOrderBackend()
     output = StringIO()
     app = TUIApp(
@@ -8377,8 +9468,8 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
     with create_pipe_input() as pipe:
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
         pipe.send_text("first\r")
-        await backend.started.wait()
-        pipe.send_text("\\ second\r")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        pipe.send_text("second\r")
         await wait_until(lambda: app.queued_messages == ("second",))
         assert "› second" in "".join(
             text for _style, text in queued_lines(_panel(app), 80)
@@ -8387,10 +9478,62 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
         await wait_until(lambda: len(backend.calls) == 2)
         assert app.queued_messages == ()
         pipe.send_text("\x04")
-        await run_task
+        await await_or_fail(run_task, what="app exit")
 
     rendered = output.getvalue()
     assert rendered.index("name") < rendered.index("second")
+
+
+@pytest.mark.asyncio
+async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GateBackend()
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(
+            backend,
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False),
+    )
+    loop = asyncio.get_running_loop()
+    after_failure = loop.create_future()
+    presented: list[str] = []
+    print_user = app._print_user
+
+    def fail_once(message: Message) -> None:
+        text = next(
+            block.text for block in message.content if isinstance(block, TextContent)
+        )
+        presented.append(text)
+        if text == "broken" and presented.count("broken") == 1:
+            loop.call_soon(lambda: after_failure.set_result(presented.copy()))
+            raise RuntimeError("failed to present steer")
+        print_user(message)
+
+    # test-contract: seam inject a presentation exception before provider admission
+    monkeypatch.setattr(app, "_print_user", fail_once)
+    try:
+        app._submit_input("first")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        app._submit_input("broken", steer=True)
+        app._submit_input("follow-up")
+
+        assert await await_or_fail(after_failure, what="steer presentation") == [
+            "first",
+            "broken",
+        ]
+        backend.release.set()
+        await wait_until(lambda: "reply 1" in output.getvalue())
+        assert presented == ["first", "broken", "follow-up"]
+        assert output.getvalue().index("reply 0") < output.getvalue().index("follow-up")
+    finally:
+        backend.release.set()
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -8426,9 +9569,50 @@ async def test_ctrl_d_resets_cursor_before_prompt_toolkit_exit() -> None:
             await asyncio.wait_for(prompt, 10)
 
 
+
+@pytest.mark.asyncio
+async def test_modify_other_keys_is_on_only_while_zeta_owns_the_terminal() -> None:
+    stream = StringIO()
+    output = Vt100_Output(stream, lambda: Size(rows=24, columns=80))
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=output,
+            key_bindings=build_key_bindings(
+                on_interrupt=lambda: None,
+                on_exit=lambda: session.app.exit(exception=EOFError()),
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+            ),
+            multiline=True,
+        )
+        ready = asyncio.Event()
+        prompt = asyncio.create_task(session.prompt_async(pre_run=ready.set))
+        await await_or_fail(ready.wait(), what="prompt start")
+        await wait_until(lambda: "\x1b[>4;1m" in stream.getvalue())
+        # Ctrl+Z and $EDITOR hand the terminal over through run_in_terminal.
+        await await_or_fail(
+            run_in_terminal(lambda: stream.write("<other program>")),
+            what="run_in_terminal",
+        )
+        await wait_until(lambda: stream.getvalue().count("\x1b[>4;1m") == 2)
+        pipe.send_text("\x04")
+        with pytest.raises(EOFError):
+            await await_or_fail(prompt, what="prompt exit")
+        session.restore_terminal()
+
+    written = stream.getvalue()
+    before, after = written.split("<other program>")
+    switch = r"\x1b\[>4(;1)?m"
+    # On for zeta, off for the other program, on again, then off at exit and
+    # again in restore_terminal.
+    assert re.findall(switch, before) == [";1", ""]
+    assert re.findall(switch, after) == [";1", "", ""]
+
+
 def test_main_exits_on_ctrl_d_at_empty_prompt(tmp_path: Path) -> None:
     with open_pty() as (master_fd, slave_fd):
-        env = _fixed_terminal_env(tmp_path / "zeta-home")
+        env = _scripted_terminal_env(tmp_path / "zeta-home")
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -8469,7 +9653,7 @@ def test_main_pty_emits_vim_cursor_shapes_and_resets_on_toggle(
     tmp_path: Path,
 ) -> None:
     master_fd, slave_fd = pty.openpty()
-    env = _fixed_terminal_env(tmp_path / "zeta-home")
+    env = _scripted_terminal_env(tmp_path / "zeta-home")
     process = subprocess.Popen(
         [
             sys.executable,
@@ -8521,7 +9705,7 @@ def test_main_pty_normal_command_then_queued_enter_submits(
     tmp_path: Path,
 ) -> None:
     with open_pty() as (master_fd, slave_fd):
-        env = _fixed_terminal_env(tmp_path / "zeta-home")
+        env = _scripted_terminal_env(tmp_path / "zeta-home")
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -9213,16 +10397,18 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     async def delayed_replay(*, batch_size: int = 1) -> bool:
         del batch_size
         replay_started.set()
-        await replay_release.wait()
+        await await_or_fail(replay_release.wait(), what="replay release")
         return True
 
     async def delayed_mcp() -> None:
         mcp_started.set()
-        await mcp_release.wait()
+        await await_or_fail(mcp_release.wait(), what="mcp release")
 
-    def observed_submit(value: str, *, internal: bool = False) -> bool:
+    def observed_submit(
+        value: str, *, internal: bool = False, steer: bool = False
+    ) -> bool:
         if app._startup_replay_active and app._input_loop_active:
-            return submit_input(value, internal=internal)
+            return submit_input(value, internal=internal, steer=steer)
         submitted.append(value)
         return True
 
@@ -9233,14 +10419,14 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     app._begin_startup_replay()
 
     preparation = asyncio.create_task(app._prepare_prompt(resume_ui=False))
-    await replay_started.wait()
+    await await_or_fail(replay_started.wait(), what="replay start")
     app._submit_input("first")
     replay_release.set()
-    await mcp_started.wait()
+    await await_or_fail(mcp_started.wait(), what="mcp start")
     app._submit_input("second")
     assert submitted == [], "startup input reached the pipeline before setup completed"
     mcp_release.set()
-    assert await preparation
+    assert await await_or_fail(preparation, what="prompt preparation")
 
     assert submitted == ["first", "second"], "startup input order changed"
     await app.close()
@@ -9397,6 +10583,69 @@ async def test_prompt_crash_during_activation_keeps_accepted_input_in_draft(
     assert DraftPersistence(app._draft.path).load() == "queued before render crash", (
         "input accepted during activation was lost when the prompt crashed"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["outer_run", "prompt_itself"])
+async def test_full_screen_run_cancel_propagates_only_from_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: str
+) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=True),
+    )
+    if cancel == "prompt_itself":
+        # The prompt ends canceled on its own (no outer cancel): run absorbs it.
+        async def self_canceled_prompt(session: object, owner: object) -> object:
+            del session, owner
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(prompt_runtime_module, "run_prompt_toolkit", self_canceled_prompt)
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=build_key_bindings(
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+                on_interrupt=app.abort_active,
+                on_exit=app.request_exit,
+            ),
+            multiline=True,
+        )
+        input_ready = asyncio.Event()
+        run_full_screen = app._run_full_screen
+
+        async def run_full_screen_after_ready(*args: object) -> None:
+            input_ready.set()
+            await run_full_screen(*args)
+
+        app._run_full_screen = run_full_screen_after_ready  # type: ignore[method-assign]
+        run = asyncio.create_task(app.run(session))
+        try:
+            if cancel == "prompt_itself":
+                await await_or_fail(run, what="run after the prompt's own cancel")
+                assert not run.cancelled()
+                return
+            await await_or_fail(input_ready.wait(), what="full-screen input loop")
+            await asyncio.sleep(0)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(run, what="canceled full-screen run")
+            assert run.cancelled(), "full-screen run swallowed an outer cancel"
+        finally:
+            if not run.done():
+                run.cancel()
+            await await_or_fail(
+                asyncio.gather(run, return_exceptions=True), what="run cleanup"
+            )
+            await app.close()
 
 
 @pytest.mark.asyncio
@@ -9582,6 +10831,44 @@ def test_startup_replay_coalesces_tool_updates_without_reordering_boundaries(
 
 
 @pytest.mark.asyncio
+async def test_startup_replay_shows_root_notices_after_replay(tmp_path: Path) -> None:
+    output = StringIO()
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), output)
+    async with owned_app(app):
+        app._begin_startup_replay()
+        for event in (
+            StreamEvent(StreamEventType.ERROR, error=ErrorInfo("auth_error", "login expired")),
+            StreamEvent(
+                StreamEventType.CHILD_MESSAGE_DELIVERED,
+                data={
+                    "agent_instance_id": "root:1",
+                    "child_label": "worker",
+                    "preview": "check the retry",
+                },
+            ),
+            StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={
+                    "kind": "child_idle",
+                    "child_instance_id": "root:2",
+                    "description": "verifier",
+                    "status": "child_idle",
+                    "text": "verifier is waiting for review",
+                },
+            ),
+        ):
+            app._handle_background_event(event)
+        assert output.getvalue() == ""
+
+        app._finish_startup_replay(completed=True)
+
+        rendered = output.getvalue()
+        assert "login expired" in rendered
+        assert "delivered to child :1: check the retry" in rendered
+        assert "verifier is waiting for review" in rendered
+
+
+@pytest.mark.asyncio
 async def test_exit_during_committed_recovery_persists_child_completion_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9598,7 +10885,7 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         )
         child.mark_agent_parent(call.id, agent_type="worker")
         child.start_agent_lifecycle(
-            handle=f"{root.session_id}:{number}",
+            model="offline", handle=f"{root.session_id}:{number}",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
@@ -9650,8 +10937,9 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
                     time.sleep(0.01)
             return bool(should_stop and should_stop())
 
-        recover_agent_children(loop, home_epoch, should_stop=observed_stop)
+        bounds = recover_agent_children(loop, home_epoch, should_stop=observed_stop)
         recovery_steps += children_before - len(loop.store.agent_children())
+        return bounds
 
     # test-contract: seam recovery must stop while the TUI is shutting down.
     monkeypatch.setattr(zeta.agent.background_lifecycle, "_recover_agent_children", gated_recovery)
@@ -9659,12 +10947,23 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         AgentLoop(FakeBackend([]), root, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     monkeypatch.setattr(
         "zeta.tui.runtime.prompt.start_tui_stall_watchdog", lambda *args, **kwargs: None
     )
 
+    watcher_started = asyncio.Event()
+    watcher = None
+    watch_proxy_status = app._watch_proxy_status
+
+    async def observe_proxy_status():
+        nonlocal watcher
+        watcher = asyncio.current_task()
+        watcher_started.set()
+        await watch_proxy_status()
+
+    # test-contract: seam capture the real watcher's lifetime with the watchdog disabled.
+    monkeypatch.setattr(app, "_watch_proxy_status", observe_proxy_status)
     with create_pipe_input() as pipe:
         session = FullScreenPromptSession(input=pipe, output=DummyOutput())
         run_task = asyncio.create_task(app.run(session))
@@ -9673,11 +10972,16 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
             "TUI input did not start during activation recovery"
         )
         try:
+            await await_or_fail(watcher_started.wait(), what="proxy status watcher started")
             app.request_exit()
             await asyncio.wait_for(activation_cancelled.wait(), 10)
             recovery_release.set()
             await asyncio.wait_for(run_task, 10)
+            assert watcher is not None and watcher.done(), "proxy status watcher outlived TUI run"
         finally:
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join proxy status watcher")
             recovery_release.set()
             if not run_task.done():
                 run_task.cancel()
@@ -9754,7 +11058,7 @@ async def test_empty_session_activation_does_not_construct_recovery_store(
 
 
 @pytest.mark.asyncio
-async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
+async def test_exit_aborts_startup_replay_before_mcp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
@@ -9768,10 +11072,8 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     mcp_calls: list[None] = []
-    freeze_calls: list[None] = []
     replay_started = asyncio.Event()
     release_replay = asyncio.Event()
     source_page = app._history_source.page
@@ -9788,11 +11090,6 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
     monkeypatch.setattr(app.loop, "ensure_mcp_servers", ensure_mcp)
     # test-contract: seam Pause after the bounded page read, before TUI paint.
     monkeypatch.setattr(app._history_source, "page", observed_page)
-    # test-contract: seam Observe the production heap-freeze boundary.
-    monkeypatch.setattr(
-        "zeta.tui.checkpoints.freeze_long_lived_heap",
-        lambda: freeze_calls.append(None),
-    )
 
     with create_pipe_input() as pipe:
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
@@ -9811,7 +11108,6 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
 
     assert "99" not in Text.from_ansi(app._transcript.render(120)).plain
     assert mcp_calls == []
-    assert freeze_calls == []
 
 
 @pytest.mark.asyncio
@@ -9828,7 +11124,6 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     replay_started = asyncio.Event()
     release_replay = asyncio.Event()
@@ -9887,65 +11182,98 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
     assert store.directory_fd == -1
 
 
-@pytest.mark.asyncio
-async def test_async_rebuild_freezes_once_per_process_only_for_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from zeta.tui import checkpoints
+def test_tui_heap_policy_freezes_full_collection_survivors_and_bounds_frozen_garbage() -> None:
+    # A subprocess keeps the frozen generation out of the pytest process.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
 
-    freezes: list[None] = []
-    monkeypatch.setattr(checkpoints, "_PROCESS_HEAP_FROZEN", False, raising=False)
-    monkeypatch.setattr(
-        checkpoints, "freeze_long_lived_heap", lambda: freezes.append(None)
-    )
+class Node:
+    pass
 
-    def make_app(name: str, *, resumed: bool) -> TUIApp:
-        store = ConversationStore(tmp_path / name)
-        for index in range(25):
-            store.append_message(
-                with_message_origin(
-                    Message(MessageRole.USER, [TextContent(f"message {index}")]),
-                    MessageOrigin.USER,
-                )
-            )
-        return TUIApp(
-            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-            provider="codex",
-            model="offline",
-            resumed=resumed,
-        )
-
-    fresh = make_app("fresh", resumed=False)
-    await fresh._rebuild_transcript_async(batch_size=8)
-    assert freezes == []
-
-    resumed = make_app("resumed", resumed=True)
-    await resumed._rebuild_transcript_async(batch_size=8)
-    await resumed._rebuild_transcript_async(batch_size=8)
-    assert freezes == [None]
-
-    second_resume = make_app("second-resume", resumed=True)
-    await second_resume._rebuild_transcript_async(batch_size=8)
-    new_session = make_app("new-session", resumed=False)
-    await new_session._rebuild_transcript_async(batch_size=8)
-    assert freezes == [None]
-    for app in (fresh, resumed, second_resume, new_session):
-        await app.close()
-
-
-def test_gc_freeze_helper_populates_permanent_generation() -> None:
+callbacks = len(gc.callbacks)
+with tui_heap_policy():
+    node = Node()
+    node.cycle = node
+    ref = weakref.ref(node)
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    assert baseline > 0, "survivors of a full collection are frozen"
+    del node
+    gc.collect()
+    assert ref() is not None, "a frozen cycle waits for the rescan"
+    grown = [[] for _ in range(sys.getallocatedblocks())]
+    gc.collect()
+    gc.collect()
+    assert gc.get_freeze_count() == 0, "heap growth past the bound starts a rescan"
+    gc.collect()
+    assert ref() is None, "the rescan reclaims cycles that died while frozen"
+    assert gc.get_freeze_count() > 0
+assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
+"""
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import gc; from zeta.core.gc_policy import freeze_long_lived_heap; "
-                "freeze_long_lived_heap(); assert gc.get_freeze_count() > 0"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_does_not_rescan_for_frozen_survivors_that_were_freed() -> None:
+    # ZETA-466: survivors frozen by one full collection and freed afterwards are
+    # not heap growth; counting them made the policy rescan the whole heap often.
+    script = """
+import gc
+from zeta.core.gc_policy import tui_heap_policy
+
+whole_heap_scans = []
+def watch(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        whole_heap_scans.append(gc.get_freeze_count() == 0)
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    gc.callbacks.insert(0, watch)
+    for _ in range(6):
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn
+    gc.callbacks.remove(watch)
+    assert not any(whole_heap_scans), f"whole-heap rescans: {whole_heap_scans}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_frees_dead_frozen_cycles_whose_payload_adds_no_blocks() -> None:
+    # A dead cycle that holds a large bytes payload adds almost no pymalloc
+    # blocks, so heap growth alone never starts a rescan; the backstop must.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
+
+class Node:
+    pass
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    blocks = sys.getallocatedblocks()
+    refs = []
+    for _ in range(12):
+        node = Node()
+        node.cycle = node
+        node.payload = bytes(200_000)
+        refs.append(weakref.ref(node))
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn, node
+    assert sys.getallocatedblocks() < blocks * 1.5, "the block count stays flat"
+    assert refs[0]() is None, "dead frozen payload cycles are freed within a bounded number of checks"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
 
@@ -10183,7 +11511,7 @@ def test_rebuild_renders_compaction_marker_as_chrome(tmp_path: Path) -> None:
     app._rebuild_transcript()
 
     rendered = Text.from_ansi(app._transcript.render(120)).plain
-    assert "[compaction marker: entries 1–2]" in rendered
+    assert "compacted entries 1–2" in rendered
     assert "provider summary" not in rendered
 
 
@@ -10350,83 +11678,6 @@ def _test_tui_app(store: ConversationStore, output: StringIO) -> TUIApp:
     )
 
 
-@pytest.mark.parametrize(
-    "states",
-    [
-        (("running", "provider recovered"), ("completed", "· completed")),
-        (("stopped", "suspended: provider unavailable, retry stopped"),),
-        (("failed", "· failed"),),
-        (("canceled", "· canceled"),),
-        (("running", "provider recovered"), ("normal_exit", "suspended for restart")),
-        (("idle", "provider recovered"), ("finishing", "provider recovered")),
-    ],
-    ids=["completed", "retry-cap", "failed", "canceled", "restart", "active"],
-)
-async def test_provider_suspension_notice_tracks_lifecycle(
-    tmp_path: Path, states: tuple[tuple[str, str], ...]
-) -> None:
-    from zeta.core.agent_progress import post_child_progress, publish_child_ended
-
-    store = ConversationStore(tmp_path / "sessions")
-    app = _test_tui_app(store, StringIO())
-    run_id = f"{store.session_id}:1"
-    first = "2026-11-27T08:11:48+00:00"
-    later = "2026-11-27T08:12:18+00:00"
-    retrying = "suspended: provider unavailable, retrying (next retry: {})"
-    lifecycle = {
-        "handle": run_id, "description": "worker", "agent_type": "general",
-        "turns_used": 0, "tool_calls": 0, "current_step": "thinking",
-        "started_at": first, "finished_at": None, "elapsed": 0.0,
-    }
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(app.run(_display_session(app, pipe, True)))
-        try:
-            await wait_until(lambda: app._full_screen_active() and app.interaction_ready())
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": first,
-            })
-            await asyncio.sleep(0)  # Drain the already queued lifecycle callback.
-            app._handle_background_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
-                "kind": "child_suspended", "child_instance_id": run_id,
-                "description": "worker", "next_retry_at": first,
-            }))
-            assert retrying.format(first) in app._transcript.render(120)
-
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": later,
-            })
-            await asyncio.sleep(0)
-            display = Text.from_ansi(app._transcript.render(120)).plain
-            assert retrying.format(later) in display
-            assert first not in display
-
-            mismatches = []
-            for state, expected in states:
-                row = {**lifecycle, "state": state}
-                if state in {"completed", "failed", "canceled"}:
-                    publish_child_ended(run_id, 1, {**row, "finished_at": later})
-                else:
-                    if state == "stopped":
-                        row.update(state="suspended", suspension_reason="provider_unavailable", retry_state="stopped")
-                    elif state == "normal_exit":
-                        row.update(state="suspended", suspension_reason="normal_exit")
-                    post_child_progress(store, row)
-                await asyncio.sleep(0)
-                display = Text.from_ansi(app._transcript.render(120)).plain
-                if expected not in display or "retrying" in display or later in display:
-                    lines = [line.strip(" │") for line in display.splitlines() if "│" in line]
-                    mismatches.append((state, expected, lines))
-            assert not mismatches, "the same card must replace the retry text at each lifecycle transition"
-        finally:
-            pipe.send_text("\x04")
-            try:
-                await await_or_fail(task, what="close the TUI prompt")
-            finally:
-                await close_owned_app(app)
-
-
 async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> str:
     reopened = ConversationStore(store.root_dir, session_id=store.session_id)
     output = StringIO()
@@ -10437,7 +11688,7 @@ async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> 
         await asyncio.sleep(0)
         await wait_until(lambda: not app._startup_replay_active)
         pipe.send_text("\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        await await_or_fail(run_task, what="run_task")
     return _rendered_display(app, output, full_screen)
 
 
@@ -10485,7 +11736,7 @@ async def test_resume_replays_only_the_forked_branch(
     assert "new branch" in rendered
     assert "abandoned branch" not in rendered
     assert "filtered warning" not in rendered
-    assert "[compaction marker: entries 1–4]" in rendered
+    assert "compacted entries 1–4" in rendered
     assert "checkpoint 'saved'" in rendered
     assert "forked to checkpoint 'saved'" in rendered
     assert "task research · completed · 2 turns" in rendered
@@ -10632,7 +11883,7 @@ def test_inline_message_commits_canonical_text_once(
     assert plain.count("before bold after") == 1
     assert "**" not in plain
     if boundary == "thinking":
-        assert plain.count("plan") == 1
+        assert plain.count("✱ thought") == 1
 
 
 def test_rebuild_user_attachment_hides_file_content(
@@ -10670,6 +11921,38 @@ def test_rebuild_user_attachment_hides_file_content(
     assert "inspect @notes.txt" in rendered
     assert "file · /tmp/notes.txt · 12 bytes" in rendered
     assert "secret contents" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_rebuild_user_message_shows_host_context_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    store = ConversationStore(tmp_path / "sessions")
+    context = host_context.validate({"label": "NM-174 · ticket", "data": {"title": "fix sync"}})
+    store.append_message(
+        host_context.attach(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("what blocks this?")]),
+                MessageOrigin.USER,
+            ),
+            context,
+        )
+    )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    async with owned_app(app):
+        app._active_session = app._make_session()
+        await app._rebuild_transcript_async()
+
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+    assert "what blocks this?" in rendered
+    assert f"context · NM-174 · ticket · {host_context.size(context)} bytes" in rendered
+    assert "fix sync" not in rendered
 
 
 def test_markdown_stream_keeps_model_blank_lines_without_inserting_more(
@@ -10739,7 +12022,7 @@ def test_full_stream_hostile_inline_markers_finish_within_timeout() -> None:
             app = TUIApp(
                 AgentLoop(
                     FakeBackend([]),
-                    ConversationStore(Path(directory)),
+                    ConversationStore(Path(directory).resolve() / "home" / "sessions"),
                     skill_catalog=SkillCatalog.empty(),
                 ),
                 provider="codex",
@@ -10788,6 +12071,36 @@ def test_status_includes_provider_state_and_usage() -> None:
     assert "2 (0%)" in status.plain
 
 
+def test_status_keeps_the_thousands_unit_on_whole_context_sizes() -> None:
+    status = format_status("openai", "gpt-5.4", "idle", token_count=4_000, model_window=200_000)
+
+    assert status.plain == "4K (2%)"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "shown", "hidden"),
+    [
+        ({"approval_mode": "ask"}, ("claude-haiku-4-5",), ("ask", "claude/", "idle", "(0%)")),
+        ({"approval_mode": "allow"}, ("allow",), ()),
+        ({"approval_mode": "ask", "plan_state": "PLAN"}, ("PLAN",), ("ask",)),
+        ({"approval_mode": "ask", "token_count": 4_000}, ("4K (2%)",), ()),
+    ],
+)
+def test_quiet_status_bar_hides_only_defaults(
+    kwargs: dict[str, Any], shown: tuple[str, ...], hidden: tuple[str, ...]
+) -> None:
+    status = format_status(
+        "claude", "claude-haiku-4-5", "idle", session_id="abcdef12", cwd="/w", width=100, **kwargs
+    )
+
+    assert all(value in status.plain for value in (*shown, "abcdef12"))
+    assert all(value not in status.plain for value in hidden)
+    if "allow" in shown:
+        start = status.plain.index("allow")
+        assert status.spans[0].style == theme.WARNING
+        assert (status.spans[0].start, status.spans[0].end) == (start, start + 5)
+
+
 def test_footer_builder_formats_context_usage_and_hints() -> None:
     footer = format_status(
         "openai",
@@ -10798,7 +12111,7 @@ def test_footer_builder_formats_context_usage_and_hints() -> None:
         session_id="abcdef12",
     )
 
-    assert footer.plain == ("idle  18.6K (9%)  /status · abcdef12")
+    assert footer.plain == ("18.6K (9%)  abcdef12")
     assert "ctrl+u undo" not in footer.plain
 
     undo_footer = format_status(
@@ -10871,7 +12184,7 @@ def test_footer_shows_vim_state_and_degrades_as_a_whole_segment() -> None:
         width=80,
         vim_state="NORMAL",
     )
-    assert footer.plain.startswith("NORMAL  idle")
+    assert footer.plain.startswith("NORMAL  14 (0%)")
 
     narrow = format_status(
         "fake",
@@ -10879,11 +12192,11 @@ def test_footer_shows_vim_state_and_degrades_as_a_whole_segment() -> None:
         "idle",
         token_count=14,
         session_id="abcdef12",
-        width=30,
+        width=20,
         vim_state="NORMAL",
     )
     assert "NORMAL" not in narrow.plain
-    assert "idle" in narrow.plain
+    assert "14 (0%)" in narrow.plain
 
 
 def test_status_bar_includes_session_context_and_streaming_indicator() -> None:
@@ -10902,7 +12215,7 @@ def test_status_bar_includes_session_context_and_streaming_indicator() -> None:
 
     assert len(status.plain) <= 120
     assert "42 (0%)" in status.plain
-    assert "/status" in status.plain
+    assert "abc12345" in status.plain
     assert "ctrl+c interrupt" not in status.plain
     assert "ctrl+d quit" not in status.plain
 
@@ -10919,7 +12232,7 @@ def test_status_bar_drops_whole_segments_at_narrow_widths() -> None:
         )
 
         assert cell_len(status.plain) <= width
-        assert "/stat" not in status.plain or "/status" in status.plain
+        assert "abcdef1" not in status.plain or "abcdef12" in status.plain
 
 
 def test_status_bar_fits_segments_and_pulses() -> None:
@@ -10945,8 +12258,8 @@ def test_status_bar_fits_segments_and_pulses() -> None:
     assert all(
         marker in statuses[index].plain for index, marker in enumerate(("·", "•", "●"))
     )
-    assert "/status" in statuses[1].plain
-    assert all(value in statuses[2].plain for value in ("abc12345", "/status"))
+    assert "abc12345" in statuses[1].plain
+    assert "abc12345" in statuses[2].plain
 
     narrow = format_status(
         "provider-with-a-long-name",
@@ -10970,8 +12283,7 @@ def test_status_bar_fits_segments_and_pulses() -> None:
         streaming=False,
         width=80,
     )
-    assert "idle" in cleared.plain
-    assert "abc12345" in cleared.plain
+    assert cleared.plain.strip() == "abc12345"
 
 
 @pytest.mark.asyncio
@@ -11080,7 +12392,7 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
         ),
         provider="codex",
         model="offline",
-        approval_policy=ApprovalPolicy(default="ask"),
+        approval_policy=ApprovalPolicy(default="allow"),
     )
     output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
     monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
@@ -11091,10 +12403,9 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
     meta = "".join(value for _, value in app._status_toolbar())
 
     assert "codex/offline" in meta
-    assert "ask" in meta
+    assert "allow" in meta
     assert "~" in meta
     assert "INSERT" in meta
-    assert "/status" in meta
 
 
 @pytest.mark.parametrize(
@@ -11103,7 +12414,7 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
         pytest.param(
             40,
             ("tool-running", "1.2K", "bg 1"),
-            ("claude/claude-opus-4-1", "ask", "…/"),
+            ("claude-opus-4-1", "ask", "…/"),
             id="composer-width-38",
         ),
         pytest.param(
@@ -11112,11 +12423,10 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
                 "tool-running",
                 "1.2K",
                 "bg 1",
-                "claude/claude-opus-4-1",
-                "ask",
+                "claude-opus-4-1",
                 "INSERT",
             ),
-            ("…/composer-style", "/status"),
+            ("claude/", "ask"),
             id="composer-width-78",
         ),
     ],
@@ -11159,6 +12469,7 @@ def test_status_toolbar_preserves_live_state_at_production_widths(
     assert cell_len(meta) <= composer_content_width(terminal_width)
     assert all(value in meta for value in required)
     assert all(value not in meta for value in omitted)
+    assert not meta.rstrip().endswith("·"), "footer ends in a dangling separator"
 
 
 def test_full_screen_layout_pins_composer_and_footer(tmp_path: Path) -> None:
@@ -11268,9 +12579,9 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     app, session = _agent_list_session(tmp_path, 2)
     navigation = app._agent_navigation
     navigation.bind_layout(session.layout, session.default_buffer)
-    navigation.selected_index = 2
 
     navigation.focus_list()
+    navigation.move_selection(1)
     focused = render_full_screen(session, 80, 12)
     focused_list_styles = [
         focused.data_buffer[row][column].style
@@ -11309,6 +12620,7 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     assert all("agent-list.selected" not in style for style in unfocused_list_styles)
     assert "> Agent 2" not in unfocused_text
 
+    # Down from the composer lands on the first child again.
     navigation.focus_list()
     refocused = render_full_screen(session, 80, 12)
     refocused_text = "\n".join(
@@ -11319,7 +12631,37 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
             for column in range(80)
         )
     )
-    assert "> Agent 2" in refocused_text
+    assert "> Agent 1" in refocused_text
+
+
+@pytest.mark.asyncio
+async def test_agent_list_up_and_down_stop_at_the_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_terminal_env(monkeypatch, tmp_path / "zeta-home")
+    app, session = _agent_list_session(tmp_path, 2)
+    navigation = app._agent_navigation
+    navigation.bind_layout(session.layout, session.default_buffer)
+
+    def press(key: Keys) -> str:
+        with set_app(session.app):
+            session.app.key_processor.feed(KeyPress(key))
+            session.app.key_processor.process_keys()
+        return navigation.entries[navigation.selected_index].label
+
+    try:
+        press(Keys.Down)
+        assert navigation.list_focused()
+        # main, Agent 1, Agent 2: Up on the first row and Down on the last row do not wrap.
+        assert [press(Keys.Up), press(Keys.Up)] == ["main", "main"]
+        assert [press(Keys.Down), press(Keys.Down), press(Keys.Down)] == [
+            "Agent 1",
+            "Agent 2",
+            "Agent 2",
+        ]
+        assert navigation.list_focused()
+    finally:
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -11433,7 +12775,7 @@ async def test_pruned_agent_list_returns_focus_to_composer(
 @pytest.mark.parametrize(
     ("terminal_width", "right_segments"),
     [
-        (120, ("/status", "abcdef12")),
+        (120, ("abcdef12",)),
         (80, ()),
         (40, ()),
     ],
@@ -11508,7 +12850,7 @@ def test_full_screen_pty_keeps_padded_margins_clean(
     session = f"zeta-pty-{uuid.uuid4().hex[:10]}"
     socket_dir = Path(tempfile.mkdtemp(prefix="zeta-tmux-", dir="/tmp"))
     socket = socket_dir / "sock"
-    env = _fixed_terminal_env(tmp_path / "zeta-home")
+    env = _scripted_terminal_env(tmp_path / "zeta-home")
 
     def cleanup() -> None:
         subprocess.run(["tmux", "-S", str(socket), "kill-server"], check=False)
@@ -11708,7 +13050,9 @@ def test_full_screen_transcript_reflows_logical_text_at_narrow_widths(
     assert "abcdefghijk" in plain
 
 
-def test_app_status_prefers_latest_provider_usage(tmp_path: Path) -> None:
+def test_app_status_prefers_latest_provider_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
+    monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
     app = TUIApp(
         AgentLoop(
             GateBackend(),
@@ -11925,6 +13269,60 @@ async def test_app_surfaces_compacting_state_before_provider_output(
 
 
 @pytest.mark.asyncio
+# stored: a resumed session already holds the marker, so a compacting step that writes none prints no row.
+@pytest.mark.parametrize("stored", [False, True], ids=["live-marker", "stored-marker"])
+async def test_compaction_row_matches_live_and_rebuild(tmp_path: Path, stored: bool) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    store.append_message(
+        with_message_origin(Message(MessageRole.USER, [TextContent("old user")]), MessageOrigin.USER)
+    )
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("old reply")]))
+    if stored:
+        store.append_compaction_marker("provider summary", 1, 2)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("one")]), ScriptedTurn(content=[TextContent("two")])])
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    assembler = app.loop.context_assembler
+    assemble = assembler.assemble
+
+    async def compacted_assemble(*args: object, **kwargs: object) -> list[Message]:
+        messages = await assemble(*args, **kwargs)
+        if store.compaction_marker_count() == 0:
+            store.append_compaction_marker("provider summary", 1, 2)
+        # Every later step reports a compacted context, as the loop does after one compaction.
+        assembler.last_context = replace(assembler.last_context, compacted=True)
+        return messages
+
+    async def prepare_context(**kwargs: object) -> bool:
+        return True
+
+    # test-contract: seam force one compaction marker without a summary model call.
+    assembler.assemble = compacted_assemble  # type: ignore[method-assign]
+    # test-contract: seam skip the warm-up so the turn reaches assemble.
+    assembler.prepare_context = prepare_context  # type: ignore[method-assign]
+    app._active_session = app._make_session()
+
+    def compaction_rows() -> list[str]:
+        plain = Text.from_ansi(app._transcript.render(120)).plain
+        return [line.strip() for line in plain.splitlines() if "compact" in line]
+
+    try:
+        if stored:
+            assert await app._rebuild_transcript_async()
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        live = compaction_rows()
+        assert await app._rebuild_transcript_async()
+        assert live == compaction_rows() == ["system · compacted entries 1–2"]
+    finally:
+        await close_owned_app(app)
+
+
+@pytest.mark.asyncio
 async def test_empty_max_tokens_completion_does_not_print_neutral_fallback(
     tmp_path: Path,
 ) -> None:
@@ -12128,10 +13526,12 @@ async def test_visual_snapshot_fake_turn_has_cards_receipt_and_thought(
     panel_lines = [line for line in lines if line.startswith(("  ╭", "  │", "  ╰"))]
     assert "inspect the session" in snapshot
     assert "✱ thought ·" in snapshot
-    assert "Plan the inspection.\n  More reasoning stays visible." in snapshot
-    assert "read README.md" in snapshot
+    assert "Plan the inspection." not in snapshot
+    assert any(re.fullmatch(r"  ⏺ bash seq 24 \d+\.\ds", line) for line in lines), "a timed card shows its run time"
+    assert any(re.fullmatch(r"  ⏺ read README.md · lines 1-2 \d+\.\ds", line) for line in lines)
+    assert "line-0" not in snapshot, "finished successful cards fold to one line"
     assert "finished" in snapshot
-    assert len(panel_lines) == 28
+    assert len(panel_lines) == 4, "only the running bash card draws a box"
     assert all(cell_len(line) <= 72 for line in panel_lines)
     assert all(
         cell_len(line) == 70 for line in panel_lines if line.startswith(("  ╭", "  ╰"))
@@ -12609,7 +14009,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -12645,7 +14045,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
             )
         )
         pipe.send_text("\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["keep this buffer"]
 
@@ -12693,7 +14093,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
     with create_pipe_input() as pipe:
         session: FullScreenPromptSession | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -12714,7 +14114,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
         pipe.send_text("line one\x1b\rline two\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["line one\nline two"]
 
@@ -12839,7 +14239,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -12868,7 +14268,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
             )
         )
         pipe.send_text("\x1b[200~\n" + long_line + "\x1b[201~\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["pasted line 1\npasted line 2\n" + long_line]
 
@@ -12945,14 +14345,60 @@ async def test_vi_composer_can_show_approval_prompt_while_in_normal_mode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("newline", ["\x1b[27;2;13~", "\x1b\r", "\x0a"])
+@pytest.mark.parametrize("newline", ["\x1b\r", "\x0a"])
 async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
+    assert await _vi_composer_submissions(f"line one{newline}line two\r") == [
+        ("line one\nline two", False)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vim_mode", [False, True], ids=["emacs", "vi"])
+async def test_full_screen_alt_enter_inserts_newline_and_keeps_tui_running(
+    tmp_path: Path, vim_mode: bool
+) -> None:
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), StringIO())
+    app.vim_mode = vim_mode
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        session = app._make_session()
+        running = asyncio.create_task(app.run(session))
+        try:
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            # A terminal sends Alt+Enter as Escape and CR in one read.
+            pipe.send_text("a\x1b\rb")
+            await wait_until(
+                lambda: running.done() or session.default_buffer.text.endswith("b")
+            )
+            assert not running.done(), "Alt+Enter ended the TUI"
+            assert session.default_buffer.text == "a\nb"
+        finally:
+            app.request_exit()
+            await await_or_fail(running, what="TUI exits")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enter", "steer"),
+    [
+        ("\r", False),
+        ("\x1b[27;2;13~", True),  # Shift+Enter
+        ("\x1b[27;5;13~", True),  # Ctrl+Enter
+        ("\x1b[27;6;13~", True),  # Ctrl+Shift+Enter
+    ],
+)
+async def test_vi_composer_modified_enter_submits_as_steer(
+    enter: str, steer: bool
+) -> None:
+    assert await _vi_composer_submissions(f"go{enter}") == [("go", steer)]
+
+
+async def _vi_composer_submissions(keys: str) -> list[tuple[str, bool]]:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
-        submitted: list[str] = []
+        submitted: list[tuple[str, bool]] = []
 
-        def submit(value: str) -> None:
-            submitted.append(value)
+        def submit(value: str, steer: bool) -> None:
+            submitted.append((value, steer))
             assert session is not None
             session.app.exit()
 
@@ -12971,10 +14417,9 @@ async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
         )
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
-        pipe.send_text(f"line one{newline}line two\r")
-        await task
-
-    assert submitted == ["line one\nline two"]
+        pipe.send_text(keys)
+        await await_or_fail(task, what="submit")
+    return submitted
 
 
 @pytest.mark.asyncio
@@ -14247,7 +15692,10 @@ async def test_unhandled_loop_exception_shows_ui_error_without_leaking_secret(
                 break
         await asyncio.sleep(0.01)
     assert len(records) == 1
-    assert "sk-test-SECRET123" in json.loads(records[0])["traceback"]
+    record = json.loads(records[0])
+    assert "sk-test-SECRET123" in record["traceback"]
+    assert record["session_id"] == app.loop.store.session_id
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", record["time"]), record
     assert os.stat(log_path).st_mode & 0o777 == 0o600
     assert os.stat(log_path.parent).st_mode & 0o777 == 0o700
     await app.close()
@@ -14533,7 +15981,7 @@ async def test_mcp_prompt_error_restores_draft_and_attachments(
         ]
     )
     rendered: list[Text] = []
-    app._print_unit = rendered.append
+    app._print_unit = lambda value, **_kwargs: rendered.append(value)
 
     async def fail(_name: str, _arguments: dict[str, str]) -> str:
         raise RuntimeError("prompt unavailable")
@@ -14788,6 +16236,33 @@ async def test_unknown_slash_command_is_rendered_without_model_request(
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_unknown_slash_command_clears_the_composer_so_the_next_command_is_not_merged(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend([])
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = TUIApp(
+            AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+            provider="codex",
+            model="offline",
+            console=Console(file=StringIO(), force_terminal=False),
+        )
+        async with owned_app(app):
+            session = app._make_session()
+            app._active_session = session
+            rendered: list[str] = []
+            app._print_system = rendered.append
+            for text in ("/exit", "/quit", "/exti"):
+                await app._handle_prompt_value(text)
+
+                assert session.default_buffer.text == "", "rejected command stayed in the composer"
+                assert rendered[-1] == (
+                    f"unknown command {text}. ctrl+d exits. type // to send it as text."
+                )
+            assert backend.calls == []
+
+
 @pytest.mark.parametrize(
     ("text", "model_text"),
     [
@@ -14866,7 +16341,7 @@ async def test_background_wake_and_submission_share_one_provider_consumer(
 
     backend = SerialBackend()
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -14958,7 +16433,7 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         )
     )
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("working")]))
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -14981,7 +16456,8 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         await app._consume_turn("", notification=True)
 
         rendered = Text.from_ansi(output.getvalue()).plain
-        assert "turn started by agent completion" in rendered
+        assert "turn started by" not in rendered
+        assert "complete ← child child-1 · completed" in rendered
         assert "model returned an empty response" not in rendered
         assert "no response" not in rendered
 
@@ -14989,7 +16465,8 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         output.seek(0)
         await app._rebuild_transcript_async()
         replayed = Text.from_ansi(output.getvalue()).plain
-        assert replayed.count("turn started by agent completion") == 1
+        assert "turn started by" not in replayed
+        assert replayed.count("complete ← child child-1 · completed") == 1
     finally:
         await app.loop.close()
         store.close()
@@ -15120,7 +16597,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
         expected_allowance = 512 if expected_budget == 8_192 else 8_192
         assert loop.context_assembler.delivery_notification_budget == expected_allowance
         assert payloads[0]["options"]["num_ctx"] == expected_budget
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15128,7 +16605,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await loop.close()
@@ -15144,7 +16621,7 @@ async def test_tui_model_command_respects_unknown_fence_and_uses_transition(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -15200,7 +16677,7 @@ async def test_tui_model_command_does_no_lock_work_on_loop(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -15307,6 +16784,8 @@ async def test_tui_accounts_open_and_session_switch_run_store_calls_off_loop(
     resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, opened.metadata
     )
+    # Composition pins the active account right after load.
+    await asyncio.to_thread(resolver.resolve, "codex")
     backend = FakeBackend([])
     loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty())
     loop.manager = manager
@@ -15564,7 +17043,7 @@ async def test_account_switch_serializes_real_prompt_submission(
     loop.tool_registry.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._active_session = app._make_session()
-    app._presenter.print_unit = lambda _renderable: None
+    app._presenter.print_unit = lambda _renderable, **_kwargs: None
     entered = asyncio.Event()
     release = asyncio.Event()
     original_switch = SessionAccountContext.switch_active
@@ -15596,14 +17075,10 @@ async def test_account_switch_serializes_real_prompt_submission(
         await asyncio.sleep(0)
         assert not app.account_switch_pending
         assert loop.backend is switched_backend
-        await wait_until(
-            lambda: any(
-                entry.state.value == "dispatched"
-                for entry in app._submissions._entries.values()
-            )
-        )
+        await wait_until(lambda: bool(switched_backend.calls))
         await wait_until(lambda: not app._submissions.active)
         assert await asyncio.to_thread(context.resolve, "codex") == second
+        assert len(switched_backend.calls) == 1
         assert initial_backend.calls == []
     finally:
         release.set()
@@ -15737,7 +17212,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
         assert loop.context_assembler.trigger_token_budget == 900_000
         assert loop.context_assembler.delivery_notification_budget == 8_192
         assert loop.backend.token_budget == 1_000_000
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15745,7 +17220,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        assert (await flow.prepare_request("after_tools", [], None)).notification_ids
+        assert (await flow.prepare_request("after_tools", [])).notification_ids
     finally:
         await loop.close()
         opened.store.close()
@@ -16184,32 +17659,37 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
-    manager = SessionManager(home)
-    opened = await asyncio.to_thread(
-        manager.create, provider="codex", model="offline", cwd=tmp_path
-    )
-    account_context = await asyncio.to_thread(
-        SessionAccountContext.load, home, manager, opened.metadata
-    )
-    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
-    loop.account_context = account_context
-    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-    app._presenter.print_unit = lambda _renderable: None
     try:
-        result = await app._slash_commands.dispatch_async(
-            app, "/accounts login anthropic work"
+        # the holder bootstraps the fresh home; the test writer must not race its lease
+        wait_ready(ready, what="provider login lock holder")
+        manager = SessionManager(home)
+        opened = await asyncio.to_thread(
+            manager.create, provider="codex", model="offline", cwd=tmp_path
         )
+        account_context = await asyncio.to_thread(
+            SessionAccountContext.load, home, manager, opened.metadata
+        )
+        loop = AgentLoop(
+            FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()
+        )
+        loop.account_context = account_context
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
+        app._presenter.print_unit = lambda _renderable: None
+        try:
+            result = await app._slash_commands.dispatch_async(
+                app, "/accounts login anthropic work"
+            )
 
-        assert result == (
-            "login failed: a login for this provider is already in progress; "
-            "close the other login and retry"
-        )
+            assert result == (
+                "login failed: a login for this provider is already in progress; "
+                "close the other login and retry"
+            )
+        finally:
+            await app.close()
+            opened.store.close()
     finally:
         release.set()
         holder.join(timeout=10)
-        await app.close()
-        opened.store.close()
     assert holder.exitcode == 0
 
 
@@ -16501,17 +17981,18 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
     )
     assert loop.step_delivery is not None
     await loop.step_delivery.initialize()
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,
         status="completed",
-        text="x" * 256,
+        # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+        text="界" * 256,
         report={
             "status": "done",
             "verdict": "pass",
             "head_sha": "a" * 40,
-            "summary": "x" * 256,
+            "summary": "界" * 256,
             "pr_number": 1_111_111_111,
         },
     )
@@ -16585,7 +18066,6 @@ async def test_root_history_finder_pages_to_oldest_prompt(tmp_path: Path) -> Non
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
     buffer = Buffer(document=Document("prompt-0"))
@@ -16653,7 +18133,6 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     started = asyncio.Event()
     release = asyncio.Event()
@@ -16832,7 +18311,6 @@ async def test_root_prompt_history_skips_non_user_pages_in_one_scan(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -17121,7 +18599,6 @@ async def test_root_tui_resume_keeps_unresolved_lifecycle_history_bounded(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -17391,7 +18868,6 @@ async def test_root_tui_paging_render_path_table(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -17588,10 +19064,9 @@ async def test_root_tui_paging_render_path_table(
                 )
                 assert Text.from_ansi(app._transcript.render(120)).plain.strip()
                 owner = navigation.transcript_control
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "root and child retained more than the one global page budget"
-                )
+                root_pages = owner.history_pager.descriptors
+                assert 0 < len(root_pages) <= 4
+                assert not owner._child_pager.descriptors
 
                 session.layout.focus(session.default_buffer)
                 session.app.key_processor.feed(KeyPress(Keys.Down))
@@ -17608,13 +19083,10 @@ async def test_root_tui_paging_render_path_table(
                     "returning to a child lost its parked durable anchor"
                 )
                 assert owner.history_pager.source is owner._source
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "active child retained root descriptors outside the global page budget"
-                )
-                assert not app._transcript.units, (
-                    "active child left rendered units in the inactive root widget"
-                )
+                assert 0 < len(owner.history_pager.descriptors) <= 4
+                assert app._root_pager.descriptors == root_pages
+                assert app._transcript.durable_scroll_anchor == root_anchor
+                assert app._transcript.units, "active child discarded the parked root paint"
 
                 navigation.refresh(force=True)
                 await navigation.wait_for_publication()
@@ -18023,9 +19495,11 @@ async def test_root_tui_paging_render_path_table(
             assert app._transcript.durable_scroll_anchor == moved_anchor
         elif journey == "mixed-live-durable":
             app._agent_navigation.transcript_control.history_pager.reset(endpoint_id=durable.id)
-            app._agent_navigation.transcript_control.history_pager.append_live(durable.id, Text("live-A"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-B", Text("live-B"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-C", Text("live-C"))
+            pager = app._agent_navigation.transcript_control.history_pager
+            tail = app.loop.store.active_branch_length()
+            pager.append_live(durable.id, Text("live-A"), position=tail - 1)
+            pager.append_live("live-B", Text("live-B"), position=tail)
+            pager.append_live("live-C", Text("live-C"), position=tail)
             page = await app._history_source.reveal(durable.id)
             app._agent_navigation.transcript_control.history_pager.adopt(page, direction="newer")
             app._render_resident_history()
@@ -18043,7 +19517,9 @@ async def test_root_tui_paging_render_path_table(
                 len(page.units) for page in app._agent_navigation.transcript_control.history_pager.pages
             ) <= app._agent_navigation.transcript_control.history_pager.max_segment_rows
             rendered = Text.from_ansi(app._transcript.render(120)).plain
-            assert "result-127" in rendered
+            assert "⏺ read 127 · lines 1-1" in rendered
+            assert app._transcript.toggle_all_folds()
+            assert "result-127" in Text.from_ansi(app._transcript.render(120)).plain
         elif journey == "close-search":
             started = threading.Event()
             release = threading.Event()
@@ -18287,7 +19763,6 @@ async def test_root_tui_page_uses_nearest_duplicate_tool_call_dependency(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -18297,7 +19772,51 @@ async def test_root_tui_page_uses_nearest_duplicate_tool_call_dependency(
         assert "new.txt" in rendered
         assert "old.txt" not in rendered
         assert rendered.count("new.txt") == 1
+        assert app._transcript.toggle_all_folds()
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
         assert rendered.count("nearest result") == 1
+
+
+@pytest.mark.asyncio
+async def test_root_tui_page_names_every_parallel_call_of_an_older_owner(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    names = ("alpha.txt", "bravo.txt", "charlie.txt")
+    store.append_message(
+        Message(
+            MessageRole.ASSISTANT,
+            [
+                TextContent("owner text"),
+                *(
+                    ToolUseContent(ToolCall(f"call-{name}", "read", {"path": name}))
+                    for name in names
+                ),
+            ],
+        )
+    )
+    for index in range(140):
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"gap-{index}")]))
+    for name in names:
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [],
+                tool_result=ToolResult(f"call-{name}", f"result {name}"),
+            )
+        )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    app._active_session = app._make_session()
+
+    async with owned_app(app):
+        assert await app._rebuild_transcript_async()
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+        for name in names:
+            assert name in rendered, f"a parallel call's result lost its name: {name}"
 
 
 @pytest.mark.asyncio
@@ -18324,7 +19843,6 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
     started = asyncio.Event()
@@ -18360,7 +19878,7 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         rendered = Text.from_ansi(app._transcript.render(120)).plain
         assert navigation.current_path == navigation.root_path
         assert navigation._path_stack == [navigation.root_path]
-        assert navigation.transcript_control._history_pager.source is app._history_source
+        assert navigation.transcript_control.history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
 
@@ -18484,3 +20002,346 @@ async def test_openai_provider_errors_reach_full_screen_as_safe_receipts(tmp_pat
         assert "login required · auth_error" in visible
         assert "insufficient_credits" in visible
         assert "provider body must stay private" not in visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True])
+async def test_codex_proxy_process_status_renders_separately_from_viewed_session(tmp_path, monkeypatch, child):
+    from zeta.subscription_proxy.status import ProcessStatusSnapshot
+    from zeta.tui.runtime import prompt
+
+    monkeypatch.setattr(prompt.time, "monotonic_ns", lambda: 100_000_000_000)
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path, codex_proxy_configured=True,
+    )
+    # test-contract: seam supply the latest process-only reading without filesystem polling.
+    app._proxy_process_status = ProcessStatusSnapshot(4321, "a" * 32, 137_000_000_000)
+    if child:
+        app._agent_navigation.current_path = app._agent_navigation.root_path / "fake-child"
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    width, height = 120, 40
+    payload = "subscription proxy (PID 4321): saving Codex token, up to 37s"
+
+    def paint():
+        screen = render_full_screen(session, width, height=height)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        return "\n".join("".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height))
+
+    try:
+        assert payload in paint()
+        await asyncio.wait_for(app._slash_commands.dispatch_async(app, "/status"), 10)
+        rendered = paint()
+        assert rendered.count(payload) == 2
+        assert ("parent codex_proxy: configured" in rendered) == child
+        assert "codex_proxy: configured" in rendered
+        assert "parent subscription proxy" not in rendered
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        (
+            "agent_completion",
+            {
+                "origin": "notification",
+                "kind": "agent_completion",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "completed",
+                "text": "worker finished",
+            },
+        ),
+        (
+            "child_idle",
+            {
+                "origin": "notification",
+                "kind": "child_idle",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "child_idle",
+                "text": "worker idle",
+            },
+        ),
+        (
+            "child_question",
+            {
+                "origin": "notification",
+                "kind": "child_question",
+                "child_instance_id": "root:1:1",
+                "question_id": "q-orphan",
+                "question": "Continue?",
+                "description": "child question",
+                "agent_description": "worker",
+                "status": "pending",
+                "text": "child root:1:1 asks: Continue?",
+            },
+        ),
+        (
+            "child_hold",
+            {
+                "origin": "notification",
+                "kind": "child_hold",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "held",
+                "reason": "rate_limit",
+                "until": "2026-12-12T20:00:00+00:00",
+                "provider": "codex",
+                "account": "acct-1",
+                "retry_after": 60.0,
+                "text": "rate limited",
+            },
+        ),
+        (
+            "child_stall",
+            {
+                "origin": "notification",
+                "kind": "child_stall",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "stalled",
+                "last_progress_at": "2026-12-12T19:00:00+00:00",
+                "stalled_seconds": 600,
+                "current_step": "waiting",
+                "text": "no progress",
+            },
+        ),
+    ],
+    ids=["agent_completion", "child_idle", "child_question", "child_hold", "child_stall"],
+)
+def test_orphaned_notice_label_renders(kind: str, payload: dict[str, object]) -> None:
+    del kind
+    plain_labeled = _assert_readable_notification({**payload, "orphaned_from": "root:1"})
+    assert "orphaned from :1" in plain_labeled
+
+    plain_unlabeled = _assert_readable_notification(payload)
+    assert "orphaned from" not in plain_unlabeled
+
+
+@pytest.mark.platform
+def test_generic_mcp_card_and_checkpoint_replay_show_auto_memory_exclusion(
+    tmp_path: Path,
+) -> None:
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+    )
+    call = ToolCall("mcp-excl-1", "vault__read_note", {"id": "n-1"})
+    blocks = [
+        {
+            "type": "text",
+            "text": "visible normal output",
+            "truncated": False,
+            "full_size": 21,
+            "_meta": dict(meta),
+        },
+        {
+            "type": "image",
+            "data": png_b64,
+            "mimeType": "image/png",
+            "caption": "private diagram",
+            "_meta": dict(meta),
+        },
+    ]
+    result = ToolResult(
+        call.id,
+        "visible normal output\n[image: image/png]",
+        content_blocks=blocks,
+        structured_content={"note": "visible normal output"},
+    )
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result
+    )
+
+    # Real live render_event path: both folded summary and expanded card show suffix & normal output.
+    rendered = render_event(event)
+    assert rendered is not None
+    assert "auto-memory excluded: 2 spans" in renderable_plain(rendered)
+    unfolded = renderable_plain(_unfolded(rendered))
+    assert "auto-memory excluded: 2 spans" in unfolded
+    assert "visible normal output" in unfolded
+
+    # Single span uses singular "1 span"; unmarked omits suffix; error card keeps both markers.
+    single = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "visible normal output", content_blocks=[blocks[0]], is_error=True
+            ),
+        )
+    )
+    assert single is not None
+    single_plain = renderable_plain(_unfolded(single))
+    assert "· error" in single_plain
+    assert "auto-memory excluded: 1 span" in single_plain
+    assert "visible normal output" in single_plain
+
+    unmarked = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "plain output"),
+        )
+    )
+    assert unmarked is not None
+    assert "auto-memory excluded" not in renderable_plain(unmarked)
+    assert "auto-memory excluded" not in renderable_plain(_unfolded(unmarked))
+
+    # Real checkpoint replay path after store close/reopen.
+    store = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-excl")
+    try:
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)])
+        )
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent(result.content)],
+                tool_result=result,
+            )
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-excl")
+    try:
+        replayed_units: list[object] = []
+        tool_calls: dict[str, ToolCall] = {}
+        for ref in reopened.branch_refs():
+            entry = reopened.entry(ref)
+            if entry.type != "message":
+                continue
+            render_replayed_message(
+                Message.from_dict(entry.data["message"]),
+                entry_id=entry.id,
+                presenter=SimpleNamespace(render_event=render_event),
+                print_user=lambda _msg: None,
+                print_unit=replayed_units.append,
+                tool_calls=tool_calls,
+                replay_tool_start=lambda _cid: False,
+                replay_tool_results=False,
+            )
+    finally:
+        reopened.close()
+
+    assert len(replayed_units) == 1
+    replayed_folded = renderable_plain(replayed_units[0])
+    replayed_open = renderable_plain(_unfolded(replayed_units[0]))
+    assert "auto-memory excluded: 2 spans" in replayed_folded
+    assert "auto-memory excluded: 2 spans" in replayed_open
+    assert "visible normal output" in replayed_open
+
+
+@pytest.mark.platform
+def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
+    tmp_path: Path,
+) -> None:
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    call = ToolCall("mcp-vis-1", "chat__send_reply", {"channel": "c-1"})
+    blocks = [
+        {
+            "type": "text",
+            "text": "delivered reply receipt",
+            "truncated": False,
+            "full_size": 23,
+            "_meta": dict(meta),
+        }
+    ]
+    result = ToolResult(
+        call.id,
+        "delivered reply receipt",
+        content_blocks=blocks,
+        visible_response=True,
+    )
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result
+    )
+
+    # Real live render_event path: both folded summary and expanded card show the receipt.
+    rendered = render_event(event)
+    assert rendered is not None
+    folded_plain = renderable_plain(rendered)
+    open_plain = renderable_plain(_unfolded(rendered))
+    assert "visible response delivered" in folded_plain
+    assert "auto-memory excluded: 1 span" in folded_plain
+    assert "visible response delivered" in open_plain
+    assert "auto-memory excluded: 1 span" in open_plain
+    assert "delivered reply receipt" in open_plain
+    assert "io.github.hwang2409.zeta/visible_response" not in open_plain
+    assert "_meta" not in open_plain
+
+    # Failed, canceled, and unmarked results never show the visible-response label.
+    for non_qualifying in (
+        ToolResult(call.id, "failed", is_error=True, visible_response=True),
+        ToolResult(
+            call.id, "canceled", is_error=True, is_canceled=True, visible_response=True
+        ),
+        ToolResult(call.id, "plain", visible_response=False),
+    ):
+        rendered_other = render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=call,
+                tool_result=non_qualifying,
+            )
+        )
+        assert rendered_other is not None
+        assert "visible response delivered" not in renderable_plain(rendered_other)
+        assert "visible response delivered" not in renderable_plain(
+            _unfolded(rendered_other)
+        )
+
+    # Real checkpoint replay path after store close/reopen: transient label is absent,
+    # while persisted auto-memory exclusion remains intact.
+    store = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-vis")
+    try:
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent(result.content)],
+                tool_result=result,
+            )
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-vis")
+    try:
+        replayed_units: list[object] = []
+        tool_calls: dict[str, ToolCall] = {}
+        for ref in reopened.branch_refs():
+            entry = reopened.entry(ref)
+            if entry.type != "message":
+                continue
+            render_replayed_message(
+                Message.from_dict(entry.data["message"]),
+                entry_id=entry.id,
+                presenter=SimpleNamespace(render_event=render_event),
+                print_user=lambda _msg: None,
+                print_unit=replayed_units.append,
+                tool_calls=tool_calls,
+                replay_tool_start=lambda _cid: False,
+                replay_tool_results=False,
+            )
+    finally:
+        reopened.close()
+
+    assert len(replayed_units) == 1
+    replayed_folded = renderable_plain(replayed_units[0])
+    replayed_open = renderable_plain(_unfolded(replayed_units[0]))
+    assert "visible response delivered" not in replayed_folded
+    assert "visible response delivered" not in replayed_open
+    assert "auto-memory excluded: 1 span" in replayed_folded
+    assert "delivered reply receipt" in replayed_open

@@ -2,44 +2,118 @@ name: CI macOS PR
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, closed]
+
+concurrency:
+  # An unrelated label event must not cancel an active macOS run. A closed event joins the PR's group
+  # with no jobs, so it cancels the running run on the head that will never merge again.
+  group: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-skip-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
   pull-requests: read
 
 jobs:
-  macos:
-    if: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
-    name: pytest (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 60
-    # Only jobs that request macOS enter this group. Main uses ci-macos-main.
-    concurrency:
-      group: ci-macos-pr-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+  # A head that is a macOS-green head plus main merges touching no PR file and no macOS test-environment
+  # file skips the shards (ZETA-389). The merge gate applies the same rule (scripts/merge_gate.py
+  # macos_cover) and never trusts this skip. Any error or doubt runs macOS: only exit 0 skips.
+  plan:
+    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
+    name: macOS cover
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: read
+    outputs:
+      covered: ${{ steps.cover.outputs.covered }}
+      why: ${{ steps.cover.outputs.why }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: ./.github/workflows/pytest
-      - name: Start fresh zeta on old home
-        id: fresh-old-home
-        if: ${{ !cancelled() }}
-        run: python scripts/smoke_old_home.py
-      - name: Compare stored-format predecessor
-        id: storage-format
-        if: ${{ !cancelled() && steps.fresh-old-home.outcome == 'success' }}
+          persist-credentials: false
+      - id: cover
         env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
-      - name: Archive stored-format selection and probes
-        if: ${{ !cancelled() && steps.storage-format.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if out=$(python3 scripts/merge_gate.py macos-cover "$PR" "$HEAD_SHA"); then
+            printf '%s\n' "$out"
+            echo "covered=true" >> "$GITHUB_OUTPUT"
+            echo "why=$(printf '%s\n' "$out" | tail -n 1)" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$out"
+            echo "covered=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos-shards:
+    needs: plan
+    if: ${{ github.event.action != 'closed' && !cancelled() && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && needs.plan.outputs.covered != 'true' }}
+    name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
+    # While the repository variable MACOS_RUNNER is `self-hosted`, a PR from a branch of this
+    # repository runs on the self-hosted macOS runner (ZETA-583). A fork PR, and every PR while the
+    # variable is unset or anything else, runs on GitHub's macos-latest.
+    # The runner's own job hook (scripts/ci_runner/job_started.sh) refuses fork jobs too, because a
+    # fork PR can edit this file. The job name stays: the merge gate matches it.
+    runs-on: ${{ (github.event.pull_request.head.repo.full_name == github.repository && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-neenerpro"]') || 'macos-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: storage-format-macos-latest-${{ github.sha }}
-          path: |
-            storage-format-artifacts/storage-format-predecessor-sha
-            storage-format-artifacts/storage-format-predecessor.json
-            storage-format-artifacts/storage-format-candidate.json
-            storage-format-artifacts/uv.lock
+          fetch-depth: 0
+      # The PR runs the platform subset plus every test file it changes (ZETA-470); main
+      # runs the full macOS suite. The checkout is the PR's merge ref: HEAD^1 is the base
+      # and HEAD^2 the PR head. Anything else runs the full suite.
+      - id: changed
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]] && ! git rev-parse -q --verify HEAD^3 >/dev/null; then
+            echo "merge ref: base HEAD^1=$(git rev-parse HEAD^1) head HEAD^2=$PR_HEAD"
+            changed=$(git -c core.quotePath=false diff --name-only --diff-filter=d HEAD^1...HEAD^2)
+            echo "subset=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "files<<EOF"
+              grep -E '(^|/)test_[^/]*\.py$' <<< "$changed" || true
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=macOS full suite::the checkout is not the merge ref of $PR_HEAD"
+          fi
+      - uses: ./.github/workflows/pytest
+        with:
+          python-version: "3.12"
+          shard: ${{ matrix.shard }}
+          shard-count: 2
+          platform-subset: ${{ steps.changed.outputs.subset }}
+          platform-include: ${{ steps.changed.outputs.files }}
+      - name: Check old homes and stored format
+        uses: ./.github/workflows/stored-format
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        with:
+          platform: macos-latest
+
+  macos:
+    name: pytest (macos-latest)
+    needs: [plan, macos-shards]
+    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - if: ${{ needs.plan.outputs.covered == 'true' }}
+        env:
+          WHY: ${{ needs.plan.outputs.why }}
+        run: |
+          echo "::notice title=macOS covered::$WHY"
+          echo "$WHY" >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ needs.plan.outputs.covered != 'true' }}
+        env:
+          SHARD_RESULT: ${{ needs.macos-shards.result }}
+        run: test "$SHARD_RESULT" = success

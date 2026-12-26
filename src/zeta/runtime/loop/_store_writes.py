@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationEntry
 from ...core.store._approval_display import ApprovalAuditRequest
-from ...protocol.types import ContentBlock, Message
+from ...protocol.types import ContentBlock, ErrorInfo, Message
 from ...transcript_search.index import (
     TranscriptIndexError,
     is_indexable_top_level_project_session,
@@ -46,10 +46,14 @@ class StoreWriteMixin:
         self: AgentLoop,
         partial_blocks: list[ContentBlock],
         assistant_message: Message | None,
+        held: ErrorInfo | None = None,
     ) -> None:
+        """Keep a stopped turn's partial output; with no output, a held attempt's record."""
         try:
             self._persist_partial_with_cancelled_tools(
-                partial_blocks, assistant_message
+                partial_blocks,
+                assistant_message,
+                failure=held if not partial_blocks and assistant_message is None else None,
             )
         except Exception as exc:  # noqa: BLE001 - warn when persistence fails
             try:
@@ -108,7 +112,7 @@ class StoreWriteMixin:
         if registry is None or project_id is None:
             return None
         return transcript_index_refresh_failure(
-            registry.root,
+            registry,
             project_id,
             session_id or self.store.session_id,
         )
@@ -179,9 +183,6 @@ class StoreWriteMixin:
         message: Message,
         approval_requests: Sequence[ApprovalAuditRequest],
     ) -> ConversationEntry:
-        # Provider completion and parallel tool dispatch observe this append as
-        # one atomic transition; yielding to a worker here can reorder child
-        # startup and queued TUI submissions around that boundary.
-        return self.store.append_message_with_approval_requests(
+        return await self.store.append_message_with_approval_requests_async(
             message, approval_requests
         )

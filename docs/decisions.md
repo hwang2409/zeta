@@ -29,13 +29,45 @@ options. Move with `↑/↓` (or `j/k`). For the selected decision:
 - Press `Esc` to close the popup. This never switches sessions.
 
 A quick answer (an option or a typed line) is staged while the popup stays open.
-The TUI delivers all staged answers in one inbox message when you answer the
-last item or close the popup, then closes those items. This reduces lag and lets
-the asking orchestrator process the answers in one turn. Quick answers work for
+The TUI delivers each staged answer as its own inbox message, naming its item
+with `in_reply_to`, when you answer the last item or close the popup, then
+closes those items. Quick answers work for
 decisions from any live session. If you answer an orchestrator's pending
 decision in the main chat, the orchestrator can call `resolve_attention` with
 the attention id and answer to close its own item without sending an inbox
 message.
+
+## Answering with an inbox message
+
+You can also answer from any session with a user inbox message that names the
+item: `/inbox send --in-reply-to <attention id> <project> reply <title> -- <answer>`
+(serve clients use `project_inbox_send` with `in_reply_to`). The session that
+owns the item closes it with your message text as the decision and shows a
+`closed <id> ... by user reply` notice. If the owner is dead, the next live
+session of that project closes it. The first user reply wins; a later one
+changes nothing and the owner shows that it arrived after the item was
+resolved.
+
+Only a message you send closes an item. A message from an agent (also one with
+delegated authority) or from a relay that names the item is shown as an
+unverified reply: the item stays open, and its `/decisions` row shows one dim
+`unverified reply:` line per message (the newest 5) with the sender and message
+id, never its text.
+
+A reply that cannot close the item (empty, over 32,000 bytes, an item with a
+staged popup answer, or a home below the needed storage epoch) is refused, and
+the owner shows the reason. A refused reply to the item of a dead owner gives no
+notice anywhere; the item stays open in `/decisions` and `state_attention`, so
+answer it again.
+
+`/decisions closed` lists the items of the project closed by a reply in the
+last 7 days, newest first, with the session and message that closed each one.
+The popup shows the same items, at most 5, under a non-selectable
+`closed by reply` footer.
+
+The inbox `done` directory keeps only the newest 100 messages. A reply to a dead
+owner's item, in a project with no live session, can be pruned before a
+successor starts; the item then stays open and you answer it again.
 
 ## Discussing a decision
 

@@ -14,10 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.processes import kill_group_if_present
+from tests.support.owned import await_or_fail
+from tests.support.processes import _group_exists, kill_group_if_present
 from zeta.tools._shared import background_spawn
 from zeta.tools._shared import process as process_module
-from zeta.tools._shared.background_spawn import _group_exists
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice, TaskExitInput
 from zeta.tools._shared.process import BackgroundTaskRegistry
 
@@ -240,12 +240,12 @@ async def test_terminal_notice_follows_durable_record(
 async def test_shutdown_joins_inflight_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str | None,
 ) -> None:
-    registry = BackgroundTaskRegistry(term_grace=5 if interruption == "cleanup" else 0.03)
+    registry = BackgroundTaskRegistry(term_grace=0.03)
     spawn_ready = asyncio.Event()
     release_spawn = asyncio.Event()
     shutdown_started = asyncio.Event()
-    term_sent = asyncio.Event()
-    release_wait = asyncio.Event()
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
     spawned: list[asyncio.subprocess.Process] = []
     use_fd = interruption == "spawn"
     spawn = (
@@ -287,17 +287,16 @@ async def test_shutdown_joins_inflight_start(
         async with asyncio.timeout(5):
             await spawn_ready.wait()
             process = spawned[0]
-            original_wait = process.wait
+            original_stop = process.stop
 
-            async def paused_wait():
-                if interruption == "cleanup" and not term_sent.is_set():
-                    term_sent.set()
-                    await release_wait.wait()
-                    # Trigger escalation without depending on a wall-clock race.
-                    raise TimeoutError
-                return await original_wait()
+            async def paused_stop(grace):
+                if interruption == "cleanup" and not stop_entered.is_set():
+                    stop_entered.set()
+                    await asyncio.wait_for(release_stop.wait(), 10)
+                await original_stop(grace)
 
-            monkeypatch.setattr(process, "wait", paused_wait)
+            # test-contract: seam the in-flight rejection cleanup before it signals.
+            monkeypatch.setattr(process, "stop", paused_stop)
             closing = asyncio.create_task(registry.close())
             await shutdown_started.wait()
             if interruption == "spawn":
@@ -305,7 +304,7 @@ async def test_shutdown_joins_inflight_start(
                 await asyncio.sleep(0)
             release_spawn.set()
             if interruption == "cleanup":
-                await term_sent.wait()
+                await stop_entered.wait()
                 starting.cancel()
                 closing.cancel()
                 await asyncio.sleep(0)
@@ -315,7 +314,7 @@ async def test_shutdown_joins_inflight_start(
                 assert not closing.done()
                 assert registry._directory_fd is not None
                 assert _group_exists(process.pid)
-                release_wait.set()
+                release_stop.set()
             result, close_result = await asyncio.gather(
                 starting, closing, return_exceptions=True,
             )
@@ -343,7 +342,7 @@ async def test_shutdown_joins_inflight_start(
                     os.fstat(cwd_fd)
     finally:
         release_spawn.set()
-        release_wait.set()
+        release_stop.set()
         for process in spawned:
             kill_group_if_present(process.pid)
         starting.cancel()
@@ -363,3 +362,144 @@ async def test_shutdown_joins_inflight_start(
         await asyncio.wait_for(
             asyncio.gather(registry.close(), return_exceptions=True), 10
         )
+
+
+_DELIVERY_ROWS = (
+    "success",
+    "restart",
+    "duplicate",
+    "cancel-in-sink",
+    "cancel-in-commit",
+    "fail-in-sink",
+    "fail-in-commit",
+    "close-during-owner-delivery",
+    "close-during-recovered-delivery",
+    "after-close",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", _DELIVERY_ROWS)
+async def test_exit_delivery_persists_only_inside_its_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str,
+) -> None:
+    """Every exit-delivery persist is owned, and close joins it before storage goes."""
+    loop = asyncio.get_running_loop()
+    delivered: list[str] = []
+    order: list[str] = []
+    sink_entered = asyncio.Event()
+    release_sink = asyncio.Event()
+    commit_entered = asyncio.Event()
+    release_commit = threading.Event()
+    gate_sink = row in {"duplicate", "cancel-in-sink", "close-during-owner-delivery", "close-during-recovered-delivery"}
+
+    async def sink(item: TaskExitInput) -> None:
+        sink_entered.set()
+        if gate_sink:
+            await asyncio.wait_for(release_sink.wait(), 10)
+        if row == "fail-in-sink":
+            raise RuntimeError("sink failed")
+        delivered.append(item.task_id)
+
+    recovered = row not in {"success", "close-during-owner-delivery"}
+    if recovered:
+        # a pending receipt left by the previous session
+        (tmp_path / "background_tasks.json").write_text(json.dumps([{
+            "task_id": "old", "command": "old command", "pid": 12345,
+            "running": False, "exit_code": 0, "note": "done",
+            "owner": "run_background", "notify_on_exit": True, "receipt_pending": True,
+        }]))
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    registry = BackgroundTaskRegistry(
+        session_dir=tmp_path, directory_fd=directory_fd, term_grace=0.03,
+    )
+    os.close(directory_fd)
+    pending = registry.set_notification_sink(sink)
+    original_persist = registry._persist
+
+    def observe_persist(rows=None) -> None:
+        if row == "cancel-in-commit":
+            loop.call_soon_threadsafe(commit_entered.set)
+            assert release_commit.wait(10)
+        if row == "fail-in-commit" and recovered:
+            raise OSError("commit failed")
+        if registry._directory_fd is not None:
+            order.append("persisted")
+        original_persist(rows)
+
+    # test-contract: durability records whether each persist ran on an open directory
+    monkeypatch.setattr(registry, "_persist", observe_persist)
+    closing: asyncio.Task[tuple[str, ...]] | None = None
+    delivery: asyncio.Task[None] | None = None
+    try:
+        if recovered:
+            (item,) = pending
+            assert item.task_id == "old"
+        else:
+            assert pending == ()
+        if row == "success":
+            task_id, _ = await registry.start("true", tmp_path)
+            await await_or_fail(registry.wait(task_id), what="task exit delivered")
+            assert delivered == [task_id]
+        elif row == "restart":
+            await await_or_fail(registry.deliver_recovered_exit(item), what="recovered delivery")
+            await await_or_fail(registry.deliver_recovered_exit(item), what="delivered exit is not sent again")
+            assert delivered == ["old"]
+        elif row == "duplicate":
+            first = asyncio.create_task(registry.deliver_recovered_exit(item))
+            await await_or_fail(sink_entered.wait(), what="first delivery in sink")
+            second = asyncio.create_task(registry.deliver_recovered_exit(item))
+            release_sink.set()
+            await await_or_fail(asyncio.gather(first, second), what="both deliveries")
+            assert delivered == ["old"]
+        elif row in {"cancel-in-sink", "cancel-in-commit"}:
+            delivery = asyncio.create_task(registry.deliver_recovered_exit(item))
+            entered = sink_entered if row == "cancel-in-sink" else commit_entered
+            await await_or_fail(entered.wait(), what=f"delivery blocked at {row}")
+            delivery.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(delivery, what="cancelled caller returns")
+            order.append("caller cancelled")
+            release_sink.set()
+            release_commit.set()
+        elif row in {"fail-in-sink", "fail-in-commit"}:
+            error = RuntimeError if row == "fail-in-sink" else OSError
+            with pytest.raises(error):
+                await await_or_fail(registry.deliver_recovered_exit(item), what="failed delivery")
+        elif row.startswith("close-during"):
+            if recovered:
+                delivery = asyncio.create_task(registry.deliver_recovered_exit(item))
+            else:
+                task_id, _ = await registry.start("true", tmp_path)
+            await await_or_fail(sink_entered.wait(), what="delivery in sink")
+            order.clear()
+            # the exit is mid-delivery: close starts before the receipt commit
+            closing = asyncio.create_task(registry.close())
+            await asyncio.sleep(0)
+            release_sink.set()
+        elif row == "after-close":
+            await registry.close()
+            await await_or_fail(registry.deliver_recovered_exit(item), what="delivery after close")
+            assert delivered == []
+            assert not sink_entered.is_set()
+        if closing is None and row != "after-close":
+            closing = asyncio.create_task(registry.close())
+        if closing is not None:
+            closing.add_done_callback(lambda _task: order.append("closed"))
+            assert await await_or_fail(closing, what="close") == ()
+    finally:
+        release_sink.set()
+        release_commit.set()
+        if delivery is not None:
+            await asyncio.wait_for(asyncio.gather(delivery, return_exceptions=True), 10)
+        await asyncio.wait_for(registry.close(), 10)
+
+    rows = json.loads((tmp_path / "background_tasks.json").read_text())
+    receipt_pending = row in {"fail-in-sink", "fail-in-commit", "after-close"}
+    assert [r["receipt_pending"] for r in rows] == [receipt_pending]
+    assert registry.exit_delivery_pending is False
+    if row.startswith("close-during"):
+        assert order == ["persisted", "closed"]
+    if row.startswith("cancel-in"):
+        assert order[-2:] == ["persisted", "closed"]
+        assert delivered == ["old"]

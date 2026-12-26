@@ -22,7 +22,7 @@ from ..skills.catalog import (
     discover_session_skills,
     skill_roots_signature,
 )
-from ..tools.agent import agent_tool_schema
+from ..tools.agent import agent_model_policy
 from ..tools.registry import ToolDefinition
 
 _FileStat = tuple[int, int, int, int]
@@ -364,8 +364,10 @@ def _prepared_agent_definition(
     schemas = base.tool_schemas
     if definition is None or not changed:
         return definition, schemas
-    description, parameters = agent_tool_schema(agents)
-    definition = replace(definition, description=description, parameters=parameters)
+    policy = agent_model_policy(agents)
+    definition = replace(
+        definition, description=policy.registered_description, parameters=policy.registered_parameters,
+    )
     if base.explicit_tool_schemas:
         schemas = _replace_agent_schema(schemas, definition.schema())
     return definition, schemas

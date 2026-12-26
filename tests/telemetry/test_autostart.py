@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -22,23 +23,24 @@ from tests.telemetry.test_serve_propagation import (  # noqa: F401 - traced is a
     _server,
     traced,
 )
-from zeta.server.handlers.telemetry import live_view
-from zeta.telemetry import ReceiverState, Telemetry
+from zeta.telemetry import OTLP_URL, ReceiverState, Telemetry
+from zeta.telemetry.health import live_view
 from zeta.telemetry.receiver import autostart, process
-from zeta.telemetry.receiver.process import OTLP_URL, receiver_ready
+from zeta.telemetry.receiver.process import receiver_ready
+from zeta.telemetry.spool import CAPTURE_PROTOCOL
 
 
 class Checks:
     """Wake the test after each of the supervisors' health checks, which run on their own threads."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, health: Callable[[], str | None] = autostart._health) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, health: Callable[[], dict | None] = autostart._health) -> None:
         self._changed = threading.Condition()
         self._health = health
         monkeypatch.setattr(autostart, "POLL_SECONDS", 0.1)
         # test-contract: seam the health check is where the supervisor observes the receiver process
         monkeypatch.setattr(autostart, "_health", self._check)
 
-    def _check(self) -> str | None:
+    def _check(self) -> dict | None:
         try:
             return self._health()
         finally:
@@ -58,15 +60,17 @@ class Launches:
         self.children: list[tuple[subprocess.Popen, Path]] = []
         self.options: list[dict] = []
         self._popen = subprocess.Popen
+        self._lock = threading.Lock()
 
     def __call__(self, command: list[str], **options: object) -> subprocess.Popen:
         if self.barrier is not None:
             self.barrier.wait(timeout=20)  # both starters launch together, before either sees a receiver
-        self.options.append({**options, "command": command})
-        output = self.directory / f"receiver-{len(self.children)}.log"
-        with output.open("wb") as file:
-            child = self._popen(command, **{**options, "stdout": file, "stderr": file})
-        self.children.append((child, output))
+        with self._lock:
+            self.options.append({**options, "command": command})
+            output = self.directory / f"receiver-{len(self.children)}.log"
+            with output.open("wb") as file:
+                child = self._popen(command, **{**options, "stdout": file, "stderr": file})
+            self.children.append((child, output))
         return child
 
     def alive(self) -> list[subprocess.Popen]:
@@ -88,13 +92,13 @@ def test_concurrent_starters_produce_one_receiver(tmp_path: Path, builtin_port: 
     home.mkdir()
     (home / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
     launches = Launches(tmp_path, threading.Barrier(2))
-    monkeypatch.setattr(autostart.subprocess, "Popen", launches)
+    monkeypatch.setattr(autostart, "Popen", launches)
     checks = Checks(monkeypatch)
     starters = [autostart.supervisor_for(home, OTLP_URL), autostart.supervisor_for(home, OTLP_URL)]
     try:
         for starter in starters:
             starter.start()
-        checks.until(lambda: all(starter.snapshot() == ReceiverState("ready") for starter in starters), "both starters see the receiver")
+        checks.until(lambda: all(starter.snapshot().state == "ready" for starter in starters), "both starters see the receiver")
         checks.until(lambda: len(launches.alive()) == 1, "the losing launch exits")
 
         assert len(launches.children) == 2
@@ -116,12 +120,12 @@ def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: Non
     home.mkdir()
     (home / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
     launches = Launches(tmp_path)
-    monkeypatch.setattr(autostart.subprocess, "Popen", launches)
+    monkeypatch.setattr(autostart, "Popen", launches)
     checks = Checks(monkeypatch)
     supervisor = autostart.supervisor_for(home, OTLP_URL)
     try:
         supervisor.start()
-        checks.until(lambda: supervisor.snapshot() == ReceiverState("ready"), "the first receiver starts")
+        checks.until(lambda: supervisor.snapshot().state == "ready", "the first receiver starts")
         (first,) = launches.alive()
         assert os.getsid(first.pid) == first.pid, "the receiver shares the starter's session and dies with its terminal"
 
@@ -129,13 +133,31 @@ def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: Non
         first.wait(timeout=10)
         assert (home / "telemetry" / "receiver.lock").exists()
 
-        checks.until(lambda: len(launches.alive()) == 1 and supervisor.snapshot() == ReceiverState("ready"), "a new receiver takes the stale lock")
+        checks.until(lambda: len(launches.alive()) == 1 and supervisor.snapshot().state == "ready", "a new receiver takes the stale lock")
         assert receiver_ready(home)
         assert len(launches.children) == 2
         assert launches.alive()[0].pid != first.pid
     finally:
         supervisor.stop()
         launches.close()
+
+
+def test_stop_waits_for_the_in_flight_health_check_and_launches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launched: list[Path] = []
+    # test-contract: seam a launch after stop would start a real process; the test records that none happens
+    monkeypatch.setattr(autostart, "_launch", launched.append)
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts the health request and never answers it
+        # test-contract: seam the health check targets this silent port instead of the shared built-in one
+        monkeypatch.setattr(autostart, "PORT", silent.getsockname()[1])
+        supervisor = autostart.ReceiverSupervisor(tmp_path, "ab" * 16)
+        supervisor.start()
+        silent.settimeout(10)
+        connection, _ = silent.accept()  # the supervisor's first health check is now in flight
+        with connection:
+            supervisor.stop()
+
+            assert not supervisor._thread.is_alive(), "stop returned while the supervisor thread still ran"
+            assert launched == [], "the supervisor launched a receiver after stop"
 
 
 @pytest.mark.parametrize("endpoint", [
@@ -164,22 +186,24 @@ def test_status_reads_never_check_health_on_the_caller(tmp_path: Path, monkeypat
     (tmp_path / "telemetry" / "home-id").write_text(home_id + "\n")
     callers: list[int] = []
 
-    def health(host: str, port: int) -> str:
+    def health(host: str, port: int) -> dict:
         callers.append(threading.get_ident())
-        return home_id
+        return {"home_id": home_id, "capture_protocol": CAPTURE_PROTOCOL}
 
     # test-contract: seam the /health request is the I/O a status read must never do
-    monkeypatch.setattr(process, "_running_home_id", health)
+    monkeypatch.setattr(process, "running_health", health)
     # test-contract: seam a ready receiver is never launched again
     monkeypatch.setattr(autostart, "_launch", lambda home: pytest.fail("a ready receiver was launched again"))
     checks = Checks(monkeypatch)
     instance = Telemetry.configure(OTLP_URL, tmp_path)
     try:
-        checks.until(lambda: instance.receiver() == ReceiverState("ready"), "the supervisor sees the receiver")
+        checks.until(lambda: instance.receiver().state == "ready", "the supervisor sees the receiver")
         reads = [instance.receiver(), live_view(instance), instance.receiver()]
 
         assert threading.get_ident() not in callers, "a status read checked health on the caller's thread"
-        assert reads[1] == {"receiver": "ready", "last_export": None, "last_export_ns": None}
+        assert reads[1]["receiver"] == "ready"
+        assert reads[1]["health"]["receiver"] is None  # old receiver, no health extension
+        assert reads[1]["health"]["exporter"]["version"]
     finally:
         instance.shutdown()
 
@@ -216,6 +240,59 @@ async def test_serve_status_and_telemetry_status_show_the_same_receiver(tmp_path
     assert status["telemetry"]["last_export_ns"] == read["last_export_ns"]
     assert isinstance(read["last_export_ns"], int)
     assert read["endpoint"] == "builtin"
+    exporter = read["health"]["exporter"]
+    assert exporter["process_generation"] == status["telemetry"]["health"]["exporter"]["process_generation"]
+    assert 0 <= exporter["queue_depth"] <= 2048
+    assert exporter["queue_byte_high_water"] is None
+    assert exporter["version"]
+    assert read["health"]["receiver"] is None
+
+
+_STALE = {"pid": 4000, "kind": "session_sync", "producer_protocol": 0, "first_seen_ns": 7, "unsent": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "version"), [
+    ("error", {"state": "receiver_version_mismatch", "action": "stop_receiver", "receiver_protocol": 0}),
+    ("error", {"state": "receiver_version_mismatch", "action": "wait_idle", "receiver_protocol": 0}),
+    ("error", {"state": "receiver_version_mismatch", "action": "restart_session", "receiver_protocol": 2,
+               "relaunched": True}),
+    ("starting", {"state": "replacing", "action": None, "receiver_protocol": 0}),
+    ("ready", {"state": "compatible", "action": None, "receiver_protocol": CAPTURE_PROTOCOL,
+               "stale_producers": [_STALE]}),
+])
+async def test_serve_shows_the_receiver_version(tmp_path: Path, traced, monkeypatch: pytest.MonkeyPatch, state: str, version: dict) -> None:  # noqa: F811
+    from tests.support.serve_contract import validate_reply
+    from zeta.telemetry.receiver import store
+    from zeta.telemetry.receiver.paths import database_path
+
+    configured, _memory = traced
+    (tmp_path / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
+    (tmp_path / "telemetry").mkdir(mode=0o700)
+    writer = store.Writer(database_path(tmp_path))
+    writer.start()
+    writer.close()
+    full = {"producer_protocol": CAPTURE_PROTOCOL, "relaunched": False, "stale_producers": [],
+            "stale_producers_omitted": 0, **version}
+    error = "receiver_version_mismatch" if state == "error" else None
+    telemetry = Telemetry(configured._implementation, _Fixed(ReceiverState(state, error, version=full)))
+    server = _server(tmp_path, "websocket", telemetry, monkeypatch)
+    wire = Wire(server, "websocket")
+    await wire.open()
+    replies = {}
+    try:
+        await wire.rpc("hello", "hello", {"protocol_version": "1.2", "features": ["telemetry_read_v1"]})
+        for method in ("status", "telemetry_status", "telemetry_overview"):
+            replies[method] = json.loads(await wire.rpc(method, method))
+    finally:
+        await close_serve(server, wire.writer)
+
+    for method, reply in replies.items():
+        validate_reply(method, {}, reply)
+    assert replies["status"]["result"]["telemetry"]["receiver_version"] == full
+    assert replies["telemetry_status"]["result"]["receiver_version"] == full
+    assert replies["telemetry_status"]["result"]["receiver"] == state
+    assert replies["telemetry_overview"]["result"]["status"]["receiver_version"] == full
 
 
 def test_a_foreign_home_receiver_is_reported_and_gets_no_spans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,7 +315,7 @@ def test_a_foreign_home_receiver_is_reported_and_gets_no_spans(tmp_path: Path, m
     monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", Recorder)
     # test-contract: seam a launch would start a real process; none may start while another home holds the port
     monkeypatch.setattr(autostart, "_launch", lambda home: pytest.fail("started a receiver over another home's"))
-    checks = Checks(monkeypatch, health=lambda: "e" * 32)
+    checks = Checks(monkeypatch, health=lambda: {"home_id": "e" * 32})
     instance = Telemetry.configure(OTLP_URL, tmp_path)
     try:
         checks.until(lambda: instance.receiver() == ReceiverState("error", autostart.FOREIGN_HOME), "the supervisor reports the other home")
@@ -270,12 +347,12 @@ def test_a_flush_before_the_first_health_check_sends_nothing_to_a_foreign_home(t
         def shutdown(self) -> None:
             pass
 
-    def health() -> str | None:
+    def health() -> dict | None:
         if threading.current_thread().name == "zeta-otel-receiver":
             released.wait(30)  # the supervisor's first check answers only after the test ends
-            return "e" * 32
+            return {"home_id": "e" * 32}
         assert flush_requested.is_set(), "health was checked before the flush"
-        return "e" * 32  # another home's receiver, answering only now
+        return {"home_id": "e" * 32}  # another home's receiver, answering only now
 
     monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", Recorder)
     # test-contract: seam a launch would start a real process; this test needs the supervisor still starting
@@ -291,7 +368,9 @@ def test_a_flush_before_the_first_health_check_sends_nothing_to_a_foreign_home(t
         assert instance._implementation._provider.force_flush(10_000)
 
         assert sent == [], "a flush before the first health check exported to another home's receiver"
-        assert instance._receiver.dropped_spans == 1
+        assert live_view(instance)["health"]["exporter"]["observations"] == [
+            {"kind": "span", "outcome": "dropped", "reason": "receiver_unavailable", "count": 1},
+        ]
         assert live_view(instance)["last_export"] == "error"
     finally:
         released.set()
@@ -311,13 +390,13 @@ def test_launched_receivers_that_exit_while_the_starter_lives_are_reaped(tmp_pat
         children.append(child)
         return child
 
-    monkeypatch.setattr(autostart.subprocess, "Popen", launch)
+    monkeypatch.setattr(autostart, "Popen", launch)
     starters = [autostart.supervisor_for(home, OTLP_URL), autostart.supervisor_for(home, OTLP_URL)]
-    checks = Checks(monkeypatch, health=lambda: starters[0].home_id if len(children) == 2 else None)
+    checks = Checks(monkeypatch, health=lambda: {"home_id": starters[0].home_id, "capture_protocol": CAPTURE_PROTOCOL} if len(children) == 2 else None)
     try:
         for starter in starters:
             starter.start()
-        checks.until(lambda: all(starter.snapshot() == ReceiverState("ready") for starter in starters), "both starters see a receiver")
+        checks.until(lambda: all(starter.snapshot().state == "ready" for starter in starters), "both starters see a receiver")
         for child in children:
             try:
                 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # until it exits; leaves it for the reaper

@@ -59,7 +59,10 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.agent import ChildApprovalPolicy
 from zeta.tui.app import TUIApp, create_app
+from zeta.tui.cards.base import Fold
+from zeta.tui.first_run import guide
 from zeta.tui.layout import CONTENT_MARGIN, content_width
+from zeta.tui.render import render_event
 
 
 def _args(*values: str):
@@ -813,7 +816,7 @@ def test_project_instructions_unregistered_git_repo_suggests_project_init(
     root = tmp_path / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("auto_project = false\n")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(root)
@@ -862,6 +865,29 @@ def test_status_lists_private_instructions_file(
     assert f"context_files: {private.resolve()}" in output
 
 
+def _opened_cards(store: ConversationStore) -> str:
+    """The stored tool results as their opened cards: a finished card folds to one line."""
+
+    messages = branch_messages(store)
+    calls = {
+        block.tool_call.id: block.tool_call
+        for message in messages
+        for block in message.content
+        if isinstance(block, ToolUseContent)
+    }
+    output = StringIO()
+    console = Console(file=output, width=80, force_terminal=False)
+    for message in messages:
+        if message.tool_result is not None:
+            card = render_event(StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=calls.get(message.tool_result.tool_call_id),
+                tool_result=message.tool_result,
+            ))
+            console.print(card.full if isinstance(card, Fold) else card)
+    return output.getvalue()
+
+
 def test_resume_renders_removed_automation_session_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -887,7 +913,7 @@ def test_resume_renders_removed_automation_session_fixture(
 
     assert "automation" in rendered
     assert "action=list" in rendered
-    assert "No automations found." in rendered
+    assert "No automations found." in _opened_cards(resumed.loop.store)
     assert "Automation interrupted; not automatically replayed." in rendered
     assert "saved automation prompt" in rendered
     messages = branch_messages(resumed.loop.store)
@@ -1075,7 +1101,8 @@ def test_legacy_resume_does_not_marker_scan_skill_index(
 ) -> None:
     home = tmp_path / "zeta-home"
     skill_path = home / "skills" / "legacy.md"
-    skill_path.parent.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    skill_path.parent.mkdir()
     skill_path.write_text(
         "---\nname: legacy\ndescription: legacy skill\n---\n\nlegacy body\n",
         encoding="utf-8",
@@ -1331,7 +1358,8 @@ async def test_resume_rebuilds_current_skill_catalog_for_prompt_and_tool(
 ) -> None:
     home = tmp_path / "zeta-home"
     skills_dir = home / "skills"
-    skills_dir.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    skills_dir.mkdir()
     (skills_dir / "first.md").write_text(
         "---\nname: first\ndescription: first skill\n---\n\nfirst body\n",
         encoding="utf-8",
@@ -1569,8 +1597,9 @@ async def test_completed_turn_refreshes_recency_off_loop_and_flushes_on_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancels", [1, 2])
 async def test_persist_metadata_change_converges_when_cancelled(
-    tmp_path: Path,
+    tmp_path: Path, cancels: int
 ) -> None:
     manager = SessionManager(tmp_path / "zeta-home")
     opened = await asyncio.to_thread(
@@ -1588,10 +1617,13 @@ async def test_persist_metadata_change_converges_when_cancelled(
         persist_metadata_change(manager, opened.metadata, change)
     )
     assert await asyncio.to_thread(started.wait, 1)
-    task.cancel()
+    for _ in range(cancels):
+        # a second cancel while the change still runs must not skip its result
+        task.cancel()
+        await await_or_fail(asyncio.sleep(0), what="cancel delivery")
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await await_or_fail(task, what="cancelled metadata change")
 
     assert opened.metadata.name == "persisted"
     persisted = await asyncio.to_thread(
@@ -1840,7 +1872,7 @@ async def test_removed_browser_tool_session_loads_renders_and_resumes(
         assert await resumed._rebuild_transcript_async()
         rendered = capsys.readouterr().out
         assert "browser" in rendered
-        assert "Example Domain" in rendered
+        assert "Example Domain" in _opened_cards(resumed.loop.store)
         assert "The page loaded." in rendered
     finally:
         await resumed.close()
@@ -2440,7 +2472,7 @@ def test_resume_picker_render_shows_preview(
         monkeypatch.setattr("builtins.input", lambda prompt: "1")
         original.loop.store.close()
         resumed = create_app(
-            build_parser().parse_args(["--resume", "--provider", "codex"])
+            build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide
         )
 
         assert "visible picker preview" in capsys.readouterr().out
@@ -2465,7 +2497,7 @@ def test_resume_picker_rejects_zero_and_negative_choices(
     for choice in ("0", "-1"):
         monkeypatch.setattr("builtins.input", lambda prompt, choice=choice: choice)
         with pytest.raises(SessionError, match="invalid resume session selection"):
-            create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+            create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
 
 
 def test_resume_picker_matches_direct_resume(
@@ -2504,7 +2536,7 @@ def test_resume_picker_matches_direct_resume(
         monkeypatch.setattr("builtins.input", lambda prompt: "2")
 
         picked = create_app(
-            build_parser().parse_args(["--resume", "--provider", "codex"])
+            build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide
         )
         picked_session_id = picked.loop.store.session_id
         picked.loop.store.close()
@@ -2547,7 +2579,7 @@ def test_resume_picker_stays_within_shared_content_width(
     )
     session.loop.store.close()
     monkeypatch.setattr(
-        "zeta.tui.app.get_terminal_size",
+        "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=terminal_width, lines=24),
     )
     prompts: list[str] = []
@@ -2556,7 +2588,7 @@ def test_resume_picker_stays_within_shared_content_width(
         lambda prompt: prompts.append(prompt) or "1",
     )
 
-    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
 
     output = capsys.readouterr().out.splitlines()
     assert output
@@ -2587,6 +2619,8 @@ def test_main_resume_renders_bounded_corrupt_transcript_diagnosis(
     with path.open("ab") as stream:
         stream.write(b'{"private":"must-not-leak"\n')
 
+    monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+    monkeypatch.setattr("zeta.tui.stderr_capture.start_capture", lambda home: None)
     assert main(["--resume", session_id]) == 1
 
     rendered = capsys.readouterr()
@@ -2926,6 +2960,9 @@ async def test_slash_approve_and_deny_answer_pending_by_key(
         signal_a.abort()
         signal_b.abort()
         await asyncio.wait_for(asyncio.gather(task_a, task_b, return_exceptions=True), timeout=10)
+        child_a.close()
+        child_b.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -3073,7 +3110,9 @@ async def test_resume_pending_tool_executes_and_persists_result(
         assert policy.deny(call.id)
 
     events = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
+    result = await loop.resume_pending_tool(
+        loop.prepare_resume_pending_tool(call), event_sink=events.append
+    )
 
     assert result is not None
     assert branch_messages(opened.store)[-1].tool_result == result
@@ -3162,7 +3201,9 @@ async def test_resumed_tool_direct_cancel_persists_canceled_result(
     policy.approve(call.id)
     events: list[StreamEvent] = []
     task = asyncio.create_task(
-        loop.resume_pending_tool(call.id, event_sink=events.append)
+        loop.resume_pending_tool(
+            loop.prepare_resume_pending_tool(call), event_sink=events.append
+        )
     )
     await asyncio.wait_for(started.wait(), timeout=10)
     task.cancel()
@@ -3205,9 +3246,10 @@ async def test_resumed_tool_immediate_abort_persists_canceled_result(
     )
     policy.approve(call.id)
 
-    assert loop.prepare_resume_pending_tool(call)
+    batch = loop.prepare_resume_pending_tool(call)
+    assert batch is not None
     loop.abort()
-    result = await loop.resume_pending_tool(call.id, prepared=True)
+    result = await loop.resume_pending_tool(batch)
 
     assert result is not None
     assert result.content == "tool execution canceled"
@@ -3292,6 +3334,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
         [(call.id, call)],
     )
     assert policy.approve(call.id)
+    batch = loop.prepare_resume_pending_tool(call)
     writer = store._new_persistent_durable_writer()
     ready = threading.Event()
     process = threading.Thread(
@@ -3301,7 +3344,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
     process.start()
     assert ready.wait(timeout=2)
 
-    result = await loop.resume_pending_tool(call.id)
+    result = await loop.resume_pending_tool(batch)
 
     process.join(timeout=2)
     writer.close()
@@ -3345,12 +3388,8 @@ async def test_resume_pending_tool_rejects_existing_result(tmp_path: Path) -> No
         )
     )
 
-    events: list[StreamEvent] = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
-
-    assert result == success
+    assert loop.prepare_resume_pending_tool(call) is None
     assert executed == []
-    assert events == []
 
 
 @pytest.mark.asyncio
@@ -3561,7 +3600,7 @@ async def test_resume_replays_historical_agent_wait_call_with_scripted_backend(
 
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     backend = FakeBackend([ScriptedTurn(content=[TextContent("resumed")])])
     loop = AgentLoop(backend, resumed.store, skill_catalog=SkillCatalog.empty())
     [event async for event in loop.run_turn("continue", origin=MessageOrigin.USER)]
@@ -3583,7 +3622,7 @@ async def test_resume_replays_the_same_context_branch(tmp_path: Path) -> None:
     expected = await ContextAssembler(opened.store).assemble()
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     actual = await ContextAssembler(resumed.store).assemble()
 
     assert actual == expected
@@ -3881,6 +3920,7 @@ def test_session_rename_cli_persists_and_clears(tmp_path, monkeypatch):
     assert main(["session", "rename", "missing", "name"]) == 1
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize("link_location", ["session", "lock", "nested", "root"])
 def test_session_delete_does_not_follow_links(tmp_path, link_location):
     manager = SessionManager(tmp_path / "home")
@@ -3890,11 +3930,12 @@ def test_session_delete_does_not_follow_links(tmp_path, link_location):
     outside.mkdir()
     sentinel = outside / "keep"
     sentinel.write_text("keep")
-    session = root / "session"
+    session_id = "ab" * 16
+    session = root / session_id
     if link_location == "root":
         root.rmdir()
         root.symlink_to(outside, target_is_directory=True)
-        (outside / "session").mkdir()
+        (outside / session_id).mkdir()
     elif link_location == "session":
         session.symlink_to(outside, target_is_directory=True)
     else:
@@ -3903,11 +3944,11 @@ def test_session_delete_does_not_follow_links(tmp_path, link_location):
             sentinel if link_location == "lock" else outside
         )
     if link_location == "nested":
-        manager.delete("session")
+        manager.delete(session_id)
         assert not session.exists()
     else:
         with pytest.raises(SessionError, match="could not be deleted"):
-            manager.delete("session")
+            manager.delete(session_id)
     assert sentinel.read_text() == "keep"
 
 
@@ -4024,7 +4065,7 @@ async def test_tui_resume_renders_legacy_summary_marker_fixture(
     try:
         await resumed._rebuild_transcript_async()
         rendered = Text.from_ansi(resumed._transcript.render(120)).plain
-        assert "[compaction marker: entries 1–2]" in rendered
+        assert "compacted entries 1–2" in rendered
         assert "current question" in rendered
     finally:
         await resumed.close()
@@ -4087,3 +4128,56 @@ def test_legacy_summary_session_setting_resumes_with_eviction(
 
     assert "recall_history" in resumed.loop.tool_registry.registered_names
     assert "session requested removed summary compaction; using eviction" in caplog.text
+
+
+def test_metadata_listing_skips_one_session_with_unknown_prompt_component_key(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session import list_session_metadata_read_only
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    broken = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    broken.store.close()
+    healthy = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    healthy.store.close()
+    meta = manager.sessions_dir / broken.metadata.session_id / "meta.json"
+    data = json.loads(meta.read_text())
+    data.update(system_prompt="x", context_files=[], prompt_recipe="default")
+    data["prompt_components"] = {
+        "identity": {
+            "offset": 0,
+            "length": 1,
+            "digest": hashlib.sha256(b"x").hexdigest(),
+            "unknown_future_key": 1,
+        }
+    }
+    meta.write_text(json.dumps(data))
+
+    listed = list_session_metadata_read_only(manager.sessions_dir)
+
+    assert [item.session_id for item in listed] == [healthy.metadata.session_id]
+
+
+def test_create_refused_by_reference_gate_leaves_no_claimed_directory(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session_files import SessionReferenceUnavailable
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    parent = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    parent.store.close()
+    reservation = (
+        manager.home / "session-trash" / "reservations"
+        / f"{parent.metadata.session_id}.json"
+    )
+    reservation.parent.mkdir(parents=True)
+    reservation.write_text("{}\n", encoding="utf-8")
+    child_id = uuid.uuid4().hex
+
+    with pytest.raises(SessionReferenceUnavailable):
+        manager.create(
+            provider="codex", model="offline", cwd=tmp_path,
+            parent_session_id=parent.metadata.session_id, _session_id=child_id,
+        )
+
+    assert not (manager.sessions_dir / child_id).exists()

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
-from ..accounts.home import AccountHomes
+from ..accounts.home import AccountHomes, keep_request_admission
 from ..runtime.cleanup import CloseOnce, close_session
 from .bootstrap import surface_shutdown_notifications
 
@@ -54,10 +54,18 @@ class RuntimeCloseMixin:
             asyncio.gather(task, return_exceptions=True), timeout=10
         )
 
+    async def _cancel_observer_start(self) -> None:
+        # Settle first: a late start failure must not print after the terminal is restored.
+        task = getattr(self, "_observer_start", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _close_runtime(self) -> None:
         self._closing = True
+        await self._cancel_observer_start()
         if self._account_homes is not None:
-            self._account_homes.freeze()
+            self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         first_error: BaseException | None = None
 
         def attempt(action: Callable[[], object]) -> object | None:
@@ -84,6 +92,9 @@ class RuntimeCloseMixin:
                 attempt(self._stop_child_activity_watch)
                 self._stop_child_activity_watch = None
             attempt(self._cancel_background_invalidation)
+            clear_status_notice = getattr(self, "clear_status_notice", None)
+            if clear_status_notice is not None:
+                attempt(clear_status_notice)
             await attempt_async(self.stop_decisions_poll)
             await attempt_async(self._cancel_account_switch)
             await attempt_async(self._cancel_model_catalog_load)
@@ -160,6 +171,7 @@ class RuntimeCloseMixin:
                 attempt(foreground_event_publisher.close)
             attempt(lambda: self.loop.set_background_wake_callback(None))
             attempt(self._detach_ui_notice_sinks)
+            await attempt_async(self._transcript.drain_final_tails)
             attempt(lambda: self.loop.set_mcp_prompt_refresh(None))
             attempt(
                 lambda: self.loop.tool_registry.background_tasks.set_notice_sink(None)

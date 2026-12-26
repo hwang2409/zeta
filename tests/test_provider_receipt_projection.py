@@ -10,15 +10,20 @@ from typing import Any
 import pytest
 
 from zeta.context_eviction import evict_messages, eviction_view
+from zeta.context_eviction.notification_lanes import (
+    RawNotificationSource,
+    notification_lane_candidate,
+)
 from zeta.context_eviction.receipt_constructors import (
     _collapsed_assistant_receipt,
-    _notification_receipt_from_fields,
     is_receipt_echo,
     receipt_tokens,
 )
+from zeta.core.checkpoints import ConversationEntry
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     MESSAGE_ORIGIN_METADATA,
     Message,
     MessageOrigin,
@@ -33,7 +38,6 @@ from zeta.providers.anthropic import serialize_request_payload
 from zeta.providers.anthropic_payload import build_messages_payload
 from zeta.providers.codex_payload import _cache_affinity_json, build_responses_payload
 from zeta.providers.ollama import _messages as build_ollama_messages
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 
 NOTE_PREFIX = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n[zeta] context eviction: "
 THINKING = ThinkingContent("weighing the options " * 40, signature="sig")
@@ -343,19 +347,33 @@ def test_receipts_become_harness_notes_with_pairing_intact(provider: str, row: s
 
 @pytest.mark.parametrize("provider", ["anthropic", "codex", "ollama"])
 def test_head_notification_receipt_stays_out_of_system_prompt(provider: str) -> None:
-    receipt = _notification_receipt_from_fields(
-        role=MessageRole.SYSTEM,
+    raw = notification()
+    entry = ConversationEntry(
         seq=2,
-        payload={"notifications": [{"kind": "child_idle", "child_instance_id": "c1"}]},
-        content_digest="abc",
+        id="n1",
+        parent_id=None,
+        lane="main",
+        type="agent_notification",
+        data={"kind": "child_idle", "child_instance_id": "c1"},
     )
+    lanes = notification_lane_candidate(
+        [(2, raw)],
+        sources=[RawNotificationSource(source_seq=2, message=raw, notifications=(entry,))],
+        pending_question_ids=frozenset(),
+        latest=(),
+        allows=lambda _seq: True,
+        inbox_done=frozenset(),
+    )
+    ((_, receipt),) = lanes.records
     messages = [Message(MessageRole.SYSTEM, [TextContent("you are zeta")]), receipt, user("hi")]
 
     _, users, system = wire_view(provider, messages)
 
-    assert "notification receipt" not in system
+    assert "[notification lane c1]" not in system
     assert "you are zeta" in system
-    assert sum(text.startswith(NOTE_PREFIX) for text in users) == 1
+    notes = [text for text in users if text.startswith(NOTE_PREFIX)]
+    assert len(notes) == 1
+    assert "[notification lane c1]" in notes[0]
 
 
 def history() -> list[Message]:
@@ -484,3 +502,93 @@ def test_receipt_grammar_accepts_only_whole_receipt_text(text: str, tokens: int 
     assert not is_receipt_echo(
         Message(MessageRole.ASSISTANT, [TextContent(text)], metadata={"context_evicted": True})
     )
+
+
+CODEX_ARGS = {"path": "src/" + "evicted-arg-" * 40}
+
+
+def codex_tool_turn() -> Message:
+    call = ToolCall("call_1", "read", CODEX_ARGS)
+    return Message(
+        MessageRole.ASSISTANT,
+        [ThinkingContent("plan", "enc-reasoning"), ToolUseContent(call)],
+        metadata={
+            "codex_output_items": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                    "encrypted_content": "enc-reasoning",
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": json.dumps(CODEX_ARGS),
+                },
+            ]
+        },
+    )
+
+
+def evicted_codex_call_only() -> list[Message]:
+    """Eviction that stops after the tool-call receipt step, like a near-budget turn."""
+    records = list(
+        enumerate(
+            [user("go"), codex_tool_turn(), result("call_1", "ok"), user("tail")],
+            start=1,
+        )
+    )
+
+    def count(message: Message) -> int:
+        calls = [b for b in message.content if isinstance(b, ToolUseContent)]
+        return 1000 if any(b.tool_call.arguments == CODEX_ARGS for b in calls) else 1
+
+    outcome = evict_messages(records, fixed_tokens=0, target_tokens=10, token_counter=count)
+    assert outcome.reached_target
+    view = eviction_view(records, outcome)
+    stored = [item["message"].get("metadata", {}) for item in view]
+    assert [m["source_seq"] for m in stored if m.get("context_evicted")] == [2]
+    assert not any("codex_output_items" in m for m in stored if m.get("context_evicted"))
+    return ContextAssembler._eviction_view_messages(view)
+
+
+def legacy_stored_codex_receipt() -> list[Message]:
+    """A receipt persisted before receipts dropped Codex replay items."""
+    receipt = Message(
+        MessageRole.ASSISTANT,
+        [
+            ThinkingContent("plan", "enc-reasoning"),
+            ToolUseContent(ToolCall("call_1", "read", {"eviction_receipt": {"source_seq": 2}})),
+        ],
+        metadata={
+            **codex_tool_turn().metadata,
+            "context_evicted": True,
+            "eviction_receipt": "tool_call",
+            "source_seq": 2,
+        },
+    )
+    view = [
+        {"seq": seq, "message": message.to_dict()}
+        for seq, message in enumerate(
+            [user("go"), receipt, result("call_1", "ok"), user("tail")], start=1
+        )
+    ]
+    return ContextAssembler._eviction_view_messages(view)
+
+
+@pytest.mark.parametrize("build", [evicted_codex_call_only, legacy_stored_codex_receipt])
+def test_evicted_codex_call_sends_only_the_receipt(build: Callable[[], list[Message]]) -> None:
+    messages = build()
+
+    payload = build_responses_payload(messages, [], model="gpt-5.6-sol")
+
+    calls = [item for item in payload["input"] if item.get("type") == "function_call"]
+    assert [json.loads(item["arguments"]) for item in calls] == [
+        {"eviction_receipt": {"source_seq": 2}}
+    ], "the evicted arguments are still sent to the provider"
+    assert "evicted-arg-" not in json.dumps(payload)
+    outputs = [item for item in payload["input"] if item.get("type") == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == [calls[0]["call_id"]] == ["call_1"]
+    assert not any("codex_output_items" in message.metadata for message in messages)

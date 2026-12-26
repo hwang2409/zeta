@@ -11,11 +11,10 @@ from collections.abc import Callable
 from io import StringIO
 
 from prompt_toolkit.application.current import get_app
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from rich.console import Console, RenderableType
 
+from ..hyperlinks import ansi_lines
 from ..theme import RICH_THEME
 
 # The highlighted row of every picker starts with this marker.
@@ -138,7 +137,7 @@ class PickerCardControl(UIControl):
             width=max(1, width),
             theme=RICH_THEME,
         ).print(renderable)
-        return list(split_lines(to_formatted_text(ANSI(output.getvalue().rstrip("\n")))))
+        return ansi_lines(output.getvalue().rstrip("\n"))
 
     def preferred_height(
         self,

@@ -13,7 +13,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from zeta.oauth import ProviderLoginRequiredError
@@ -23,11 +23,13 @@ from zeta.providers.completion import CompletionRetryBudget
 from .entry_request import (
     _MAX_OPERATIONS,
     _MAX_PROPOSED_TEXT_BYTES,
+    _EntryPreparedRequest,
     _prepare_request,
     _stored_rank,
 )
 from .entry_store import (
     MAX_ENTRY_TEXT_BYTES,
+    MAX_OPERATIONS,
     UNSET,
     AddOperation,
     ExpireOperation,
@@ -42,7 +44,6 @@ from .entry_store import (
 )
 from .provider import use_response_byte_limit
 from .reconciler import (
-    PreparedRequest,
     ReconciliationError,
     ReconciliationResponse,
     RequestTooLargeError,
@@ -124,6 +125,10 @@ class EntryReconciliationFailure(ReconciliationError):
     def __init__(self, message: str, usage: Mapping[str, int]) -> None:
         self.usage = dict(usage)
         super().__init__(message)
+
+
+class EntryReconciliationConflict(Exception):
+    """Another writer changed format-2 memory between the read and the CAS."""
 
 
 class _ProposalError(ReconciliationError):
@@ -280,11 +285,12 @@ def _temporal(value: object, label: str, index: int) -> str | None:
     candidate = f"{value}T00:00:00.000000Z" if len(value) == 10 else value
     try:
         parsed = datetime.fromisoformat(candidate)
-    except ValueError as exc:
+        utc = parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError) as exc:
         raise _ProposalError((f"operations[{index}].{label} is invalid",)) from exc
-    if parsed.tzinfo is None:
+    if utc is None:
         raise _ProposalError((f"operations[{index}].{label} requires a timezone",))
-    return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _operation_expiry(
@@ -642,8 +648,9 @@ def _select_groups(
     key: str,
     now: str,
     visible_entry_ids: frozenset[str],
-) -> tuple[tuple[MemoryOperation, ...], tuple[str, ...]]:
+) -> tuple[tuple[MemoryOperation, ...], frozenset[str], tuple[str, ...]]:
     accepted: list[MemoryOperation] = []
+    targets: set[str] = set()
     rejected: list[str] = []
     working_state = state
     for group_index, group in enumerate(_dependency_groups(items)):
@@ -668,7 +675,8 @@ def _select_groups(
             rejected.append(f"group[{group_index}]: {error}"[:512])
         else:
             accepted.extend(item.operation for item in group)
-    return tuple(accepted), tuple(rejected)
+            targets.update(target for item in group for target in item.targets)
+    return tuple(accepted), frozenset(targets), tuple(rejected)
 
 
 def _expired_operations(state: MemoryState, now: str) -> tuple[ExpireOperation, ...]:
@@ -693,7 +701,7 @@ def _expired_operations(state: MemoryState, now: str) -> tuple[ExpireOperation, 
 
 
 def _repair_prompt(
-    request: PreparedRequest, error: _ProposalError, invalid: str
+    request: _EntryPreparedRequest, error: _ProposalError, invalid: str
 ) -> str:
     errors = json.dumps(list(error.errors), ensure_ascii=False, separators=(",", ":"))
     safe_invalid = str(_sanitized(invalid))
@@ -751,95 +759,108 @@ async def reconcile_entry_range(
     transcript: Transcript,
     reconciliation_key: ReconciliationKey,
     invoke: EntryInvoke,
-    cas_retries: int,
     as_of: date,
     now: str,
 ) -> EntryReconciliationResult:
     """Reconcile one durable transcript fragment into format-2 state."""
     usage: dict[str, int] = {}
     budget = CompletionRetryBudget()
-    for attempt in range(cas_retries):
-        projection = await asyncio.to_thread(
-            registry.memory_transactions.read, project_id
-        )
-        if projection.format != 2:
-            raise UnsupportedMemoryFormatError("project uses legacy memory format")
-        snapshot = projection.snapshot
-        request = _prepare_request(
-            transcript,
-            snapshot.state,
-            as_of=as_of,
-            snapshot_digest=snapshot.digest,
-        )
-        selected_start = min(int(row["seq"]) for row in request.transcript.rows)
-        selected_end = max(int(row["seq"]) for row in request.transcript.rows)
-        key = (
-            reconciliation_key(selected_start, selected_end)
-            if callable(reconciliation_key)
-            else reconciliation_key
-        )
-        raw, first_usage, first_truncated = await _invoke(
-            invoke, request.prompt, budget
-        )
-        usage = _sum_usage(usage, first_usage)
-        try:
-            if first_truncated:
-                raise _ProposalError(("response exceeds 32768 bytes",))
-            parsed = _parse(raw, snapshot.state, request.transcript, now)
-        except _ProposalError as first_error:
-            try:
-                repaired, repair_usage, repair_truncated = await _invoke(
-                    invoke, _repair_prompt(request, first_error, raw), budget
-                )
-                usage = _sum_usage(usage, repair_usage)
-                if repair_truncated:
-                    raise _ProposalError(("response exceeds 32768 bytes",))
-                parsed = _parse(repaired, snapshot.state, request.transcript, now)
-            except (ProviderLoginRequiredError, RequestTooLargeError):
-                raise
-            except Exception as exc:
-                raise EntryReconciliationFailure(str(exc), usage) from exc
-        operations, rejected = _select_groups(
-            parsed, snapshot.state, key, now, request.visible_entry_ids
-        )
-        operations = (*_expired_operations(snapshot.state, now), *operations)
-        if not operations:
-            return EntryReconciliationResult(
-                (), rejected, usage, selected_start, selected_end, key
-            )
-        evidence = (
-            transcript.session_id,
-            selected_start,
-            selected_end,
-        )
-        try:
-            result = await asyncio.to_thread(
-                registry._compare_and_swap_entries,
-                project_id,
-                expected_digest=snapshot.digest,
-                operations=tuple(operations),
-                reconciliation_key=key,
-                automatic=True,
-                evidence=evidence,
-                rejected_groups=rejected,
-                now=now,
-            )
-        except ProjectRegistryError as exc:
-            if "digest mismatch" in str(exc) and attempt + 1 < cas_retries:
-                continue
-            raise EntryReconciliationFailure(str(exc), usage) from exc
-        changed = (
-            tuple(
-                dict.fromkeys(
-                    entry_id
-                    for receipt in result.receipts
-                    for entry_id in (*receipt.target_ids, *receipt.result_ids)
-                )
-            )
-            if result.changed
-            else ()
-        )
+    projection = await asyncio.to_thread(
+        registry.memory_transactions.read, project_id
+    )
+    if projection.format != 2:
+        raise UnsupportedMemoryFormatError("project uses legacy memory format")
+    snapshot = projection.snapshot
+    request = _prepare_request(
+        transcript,
+        snapshot.state,
+        as_of=as_of,
+        snapshot_digest=snapshot.digest,
+    )
+    selected_start = min(int(row["seq"]) for row in request.transcript.rows)
+    selected_end = max(int(row["seq"]) for row in request.transcript.rows)
+    key = (
+        reconciliation_key(selected_start, selected_end)
+        if callable(reconciliation_key)
+        else reconciliation_key
+    )
+    # A crash after the publish and before the cursor write repeats a range.
+    if await asyncio.to_thread(
+        registry._entry_range_reconciled, project_id, key
+    ):
         return EntryReconciliationResult(
-            changed, rejected, usage, selected_start, selected_end, key
+            (), (), usage, selected_start, selected_end, key
         )
-    raise ReconciliationError("format-2 memory changed during reconciliation")
+    raw, first_usage, first_truncated = await _invoke(
+        invoke, request.prompt, budget
+    )
+    usage = _sum_usage(usage, first_usage)
+    try:
+        if first_truncated:
+            raise _ProposalError(("response exceeds 32768 bytes",))
+        parsed = _parse(raw, snapshot.state, request.transcript, now)
+    except _ProposalError as first_error:
+        try:
+            repaired, repair_usage, repair_truncated = await _invoke(
+                invoke, _repair_prompt(request, first_error, raw), budget
+            )
+            usage = _sum_usage(usage, repair_usage)
+            if repair_truncated:
+                raise _ProposalError(("response exceeds 32768 bytes",))
+            parsed = _parse(repaired, snapshot.state, request.transcript, now)
+        except (ProviderLoginRequiredError, RequestTooLargeError):
+            raise
+        except Exception as exc:
+            raise EntryReconciliationFailure(str(exc), usage) from exc
+    operations, targets, rejected = _select_groups(
+        parsed, snapshot.state, key, now, request.visible_entry_ids
+    )
+    # A model operation on an expiring entry wins; expiries beyond one
+    # group wait for the next pass.
+    expired = tuple(
+        operation
+        for operation in _expired_operations(snapshot.state, now)
+        if operation.entry_id not in targets
+    )
+    operations = (*expired[: MAX_OPERATIONS - len(operations)], *operations)
+    if not operations:
+        return EntryReconciliationResult(
+            (), rejected, usage, selected_start, selected_end, key
+        )
+    evidence = (
+        transcript.session_id,
+        selected_start,
+        selected_end,
+    )
+    try:
+        result = await asyncio.to_thread(
+            registry._compare_and_swap_entries,
+            project_id,
+            expected_digest=snapshot.digest,
+            operations=tuple(operations),
+            reconciliation_key=key,
+            automatic=True,
+            evidence=evidence,
+            rejected_groups=rejected,
+            now=now,
+        )
+    except ProjectRegistryError as exc:
+        # The caller owns the re-queue: the next pass reads the new snapshot,
+        # so a conflict never pays a second model call in this pass.
+        if "digest mismatch" in str(exc):
+            raise EntryReconciliationConflict from exc
+        raise EntryReconciliationFailure(str(exc), usage) from exc
+    changed = (
+        tuple(
+            dict.fromkeys(
+                entry_id
+                for receipt in result.receipts
+                for entry_id in (*receipt.target_ids, *receipt.result_ids)
+            )
+        )
+        if result.changed
+        else ()
+    )
+    return EntryReconciliationResult(
+        changed, rejected, usage, selected_start, selected_end, key
+    )

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.http_servers import LoopbackHTTPServer
 from zeta.cli.main import build_parser, main
 from zeta.core.store import ConversationStore
 from zeta.mcp import fs as mcp_fs
@@ -404,6 +405,42 @@ async def test_trust_fingerprint_covers_every_security_field_and_untrusts(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_trust_fingerprint_covers_tool_filters_when_present(tmp_path):
+    baseline = {"transport": "stdio", "command": "cmd"}
+    # Pinned so adding the filter keys never untrusts existing records.
+    assert MCPManagementService.trust_fingerprint(baseline) == (
+        "55e9232520b430e18dad57d5c3f6bb0221657f947b28222a43d70d09dcf2c770"
+    )
+    for key in ("allowed_tools", "disallowed_tools"):
+        assert MCPManagementService.trust_fingerprint(
+            {**baseline, key: ["safe"]}
+        ) != MCPManagementService.trust_fingerprint(baseline), key
+
+    manager = service(tmp_path)
+    await manager.add("x", scope="project", command=sys.executable)
+    path = manager.path("project")
+    data = json.loads(path.read_text())
+    data["servers"]["x"]["allowed_tools"] = ["safe"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    await manager.set_trusted("x", trusted=True)
+    assert (await manager.resolve("x", scope="project")).trusted
+
+    del data["servers"]["x"]["allowed_tools"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    assert (await manager.resolve("x", scope="project")).status == "pending trust"
+
+
+def test_redact_masks_secret_between_env_references():
+    redacted = MCPManagementService.redact(
+        {"auth": {"token": "${A}sk-live-123${B}"}, "env": {"KEY": "${KEY}"}}
+    )
+
+    assert redacted == {"auth": {"token": "<redacted>"}, "env": {"KEY": "${KEY}"}}
+
+
+@pytest.mark.asyncio
 async def test_project_servers_of_every_transport_require_trust(tmp_path):
     manager = service(tmp_path)
     await manager.add("http", scope="project", url="https://example.test")
@@ -414,7 +451,7 @@ async def test_project_servers_of_every_transport_require_trust(tmp_path):
     assert (await manager.runtime_config()).configured_servers == {}
 
 
-class _RecordingServer(ThreadingHTTPServer):
+class _RecordingServer(LoopbackHTTPServer):
     """Count accepted TCP connections; reply 404 to every request."""
 
     connections = 0
@@ -1377,6 +1414,28 @@ async def test_mcp_startup_does_not_recreate_missing_session_cwd(
 
 
 @pytest.mark.asyncio
+async def test_mcp_startup_and_reads_create_nothing_in_the_workspace(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    store = ConversationStore(tmp_path / "sessions", cwd=project)
+    loop = AgentLoop(
+        FakeBackend([]),
+        store,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    loop.set_mcp_scope(home=tmp_path / "home", project_dir=project)
+    try:
+        await loop.ensure_mcp_servers()
+        assert "mcp error" not in await loop.slash_mcp("status")
+        assert sorted(project.iterdir()) == [], "a read created workspace files"
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("config_kind", ["owned_home", "external_config"])
 async def test_mcp_startup_does_not_recreate_deleted_config_root(
     tmp_path: Path,
@@ -1483,6 +1542,31 @@ async def test_login_uses_the_explicit_scope_when_project_shadows_user(
 
     assert calls[0]["server_name"] == "oauth"
     assert calls[0]["server_url"] == "https://user.example.test"
+
+
+@pytest.mark.asyncio
+async def test_headless_login_passes_authorization_params(tmp_path, monkeypatch):
+    manager = service(tmp_path)
+    await manager.add("oauth", scope="user", url="https://example.test", oauth=True)
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["oauth"]["auth"]["authorization_params"] = {"audience": "api"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    async def fake_authorize(**kwargs):
+        calls.append(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr("zeta.mcp.oauth.authorize", fake_authorize)
+    with pytest.raises(_Stop):
+        await manager.login("oauth", scope="user", launch_ready=lambda _url: None)
+
+    assert calls[0]["authorization_params"] == {"audience": "api"}
 
 
 @pytest.mark.asyncio
@@ -1603,6 +1687,35 @@ async def test_stdio_test_only_lists_tools_without_changing_definition_state(
 
 
 @pytest.mark.asyncio
+async def test_management_test_reports_unusable_definitions_without_spawning(tmp_path):
+    marker = tmp_path / "SPAWNED"
+    manager = service(tmp_path)
+    await manager.add(
+        "noenv",
+        scope="user",
+        command=sys.executable,
+        args=("-c", f"open({str(marker)!r}, 'w').close()", "${ZV_MISSING_VAR}"),
+    )
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["bad"] = {"transport": "stdio"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+
+    bad = await manager.test("bad", scope="user")
+    noenv = await manager.test("noenv", scope="user")
+
+    assert (bad["status"], bad["tools"]) == ("malformed", [])
+    assert noenv == {
+        "name": "noenv",
+        "tools": [],
+        "status": "skipped-missing-env",
+        "detail": "missing environment variable(s): ZV_MISSING_VAR",
+    }
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
 async def test_untrusted_project_stdio_server_is_not_spawned_by_test(tmp_path):
     marker = tmp_path / "SPAWNED"
     source = f"open({str(marker)!r}, 'w').close()"
@@ -1716,12 +1829,12 @@ async def test_missing_project_root_is_not_recreated_during_transaction(
     original_acquire = manager._acquire_locks
     removed = False
 
-    def remove_project_before_lock(paths):
+    def remove_project_before_lock(paths, *, write):
         nonlocal removed
         if not removed and any(path == project / ".zeta" / "mcp.json" for path in paths):
             removed = True
             project.rmdir()
-        return original_acquire(paths)
+        return original_acquire(paths, write=write)
 
     # test-contract: seam remove the project after paths resolve but before locking
     monkeypatch.setattr(manager, "_acquire_locks", remove_project_before_lock)
@@ -1747,8 +1860,8 @@ async def test_transaction_refuses_project_recreated_after_lock_decision(
     lock_decided = threading.Event()
     release = threading.Event()
 
-    def pause_after_lock_decision(paths):
-        result = original_acquire(paths)
+    def pause_after_lock_decision(paths, *, write):
+        result = original_acquire(paths, write=write)
         lock_decided.set()
         if not release.wait(10):
             raise AssertionError("transaction was not released")

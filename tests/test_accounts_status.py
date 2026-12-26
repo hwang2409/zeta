@@ -4,11 +4,9 @@ import asyncio
 import errno
 import json
 import os
-import select
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,12 +17,13 @@ import zeta.accounts.store as account_store_module
 import zeta.cli.main as cli_main
 import zeta.server.accounts as server_accounts
 from tests.support.credentials import named_account_credentials
+from tests.support.owned import hang_guard
+from tests.support.processes import wait_path, wait_readable
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountError, AccountId, AccountStore
 from zeta.accounts.session import SessionAccountContext
 from zeta.accounts.usage import AccountUsage
 from zeta.core.session import SessionManager
-from zeta.core.session_files import SessionFileReplaced
 from zeta.oauth import OAuthTokens
 
 _ACCESS_SECRET = "access-secret-marker"
@@ -198,34 +197,6 @@ def test_accounts_status_missing_login_is_nonzero(
     assert status["access_token_expires_at"] is None
 
 
-def test_accounts_status_retries_registry_replacement_and_keeps_json_valid(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _save_account(tmp_path)
-    store = AccountStore(tmp_path)
-    real_open = account_store_module.open_session_file
-    replace_next_read = True
-
-    def replacing_open(directory_fd: int, name: str, flags: int) -> int:
-        nonlocal replace_next_read
-        if name == "accounts.json" and replace_next_read:
-            replace_next_read = False
-            raise SessionFileReplaced("registry replaced during validation")
-        replace_next_read = True
-        return real_open(directory_fd, name, flags)
-
-    monkeypatch.setattr(account_store_module, "open_session_file", replacing_open)
-
-    for _ in range(20):
-        assert [item.account for item in store.list_catalog()] == [
-            AccountId("codex", "default")
-        ]
-        assert _run_json(tmp_path, monkeypatch) == 0
-        assert json.loads(capsys.readouterr().out)[0]["logged_in"] is True
-
-
 def test_accounts_status_keeps_migrated_account_when_legacy_file_remains(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -347,8 +318,7 @@ def test_accounts_status_is_bounded_while_every_account_lock_is_held(
         process.stdin.flush()
 
     def expect(stream, event: str) -> None:
-        readable, _, _ = select.select([stream], [], [], 10)
-        assert readable, f"timed out waiting for {event}"
+        wait_readable(stream, what=f"waiting for {event}")
         assert stream.readline() == event + "\n"
 
     status_process: subprocess.Popen[str] | None = None
@@ -396,7 +366,7 @@ def test_accounts_status_is_bounded_while_every_account_lock_is_held(
             expect(holder.stdout, "reacquired")
             send(status_process, "continue")
 
-        stdout, stderr = status_process.communicate(timeout=2)
+        stdout, stderr = status_process.communicate(timeout=hang_guard())
         assert stderr == ""
         assert status_process.returncode == 1
         rows = json.loads(stdout)
@@ -442,15 +412,11 @@ def test_accounts_status_lock_timeout_keeps_json_valid_and_reports_other_account
             str(release),
         ]
     )
-    deadline = time.monotonic() + 10
-    while not ready.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert ready.exists()
-    monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.1, raising=False)
     fallback_release = threading.Timer(1, release.touch)
-    fallback_release.start()
-
     try:
+        wait_path(ready, what="lock holder ready")
+        monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.1, raising=False)
+        fallback_release.start()
         assert _run_json(tmp_path, monkeypatch) == 1
         # Status must answer while the other process still holds the lock.
         # Only the 1 s fallback timer can release it before this point.
@@ -458,7 +424,8 @@ def test_accounts_status_lock_timeout_keeps_json_valid_and_reports_other_account
     finally:
         release.touch()
         fallback_release.cancel()
-        fallback_release.join(timeout=2)
+        if fallback_release.ident is not None:  # not started when the holder never got ready
+            fallback_release.join(timeout=2)
         process.wait(timeout=10)
     assert process.returncode == 0
     assert lock_was_still_held
@@ -529,10 +496,7 @@ def test_accounts_status_refresh_lock_timeout_after_initial_read(
                     str(release),
                 ],
             )
-            deadline = time.monotonic() + 10
-            while not ready.exists() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            assert ready.exists()
+            await asyncio.to_thread(wait_path, ready, what="refresh lock holder ready")
         return result
 
     monkeypatch.setattr(cli_main, "_read_safe_account_status", read_then_lock)
@@ -580,13 +544,9 @@ def test_accounts_status_refresh_lock_timeout_has_refresh_result(
             str(release),
         ]
     )
-    deadline = time.monotonic() + 10
-    while not ready.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert ready.exists()
-    monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.01, raising=False)
-
     try:
+        wait_path(ready, what="refresh lock holder ready")
+        monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.01, raising=False)
         assert _run_json(tmp_path, monkeypatch, "--refresh") == 1
     finally:
         release.touch()
@@ -1108,7 +1068,7 @@ def test_one_unreadable_account_fails_alone_with_a_message(
     assert str(work) in json.loads((tmp_path / "accounts.json").read_text())["accounts"]
 
 
-def test_startup_with_a_symlinked_login_is_a_bad_login_not_a_read_error(
+def test_startup_with_a_symlinked_login_keeps_it_as_a_bad_login(
     tmp_path: Path,
 ) -> None:
     credential = _save_account(tmp_path)
@@ -1117,12 +1077,11 @@ def test_startup_with_a_symlinked_login_is_a_bad_login_not_a_read_error(
     credential.symlink_to(target)
     original = target.read_bytes()
 
-    for migrate in (
-        AccountStore(tmp_path).migrate,
-        lambda: asyncio.run(server_accounts.migrate(tmp_path)),
-    ):
-        with pytest.raises(AccountError, match="OAuth credentials are invalid; login required"):
-            migrate()
+    # startup keeps going, as for any other label; a new login replaces the bad one
+    assert AccountStore(tmp_path).migrate() == ()
+    assert asyncio.run(server_accounts.migrate(tmp_path)) == ()
+    with pytest.raises(AccountError, match="OAuth credentials are invalid; login required"):
+        named_account_credentials(tmp_path, "codex").read()
     assert credential.is_symlink()
     assert target.read_bytes() == original
 

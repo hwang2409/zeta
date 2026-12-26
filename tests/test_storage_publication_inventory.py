@@ -6,6 +6,12 @@ from pathlib import Path
 # Direct durability callbacks are permitted only behind a gated writer, for
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
+    ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
+    ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
+    ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
+    # Both ledger versions publish through this root-scoped, epoch-gated flock.
+    ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
+    ("core/session_tree_budget/_receipts.py", "publish_receipt", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "write_json_file"),
@@ -23,8 +29,11 @@ _DURABILITY_CALLBACKS = {
     ("project_registry.py", "_publish", "atomic_publish_file"),
     ("project_registry.py", "publish", "atomic_publish_file"),
     ("project_registry.py", "_backup_session_records", "write_session_file_if_absent"),
+    ("project_inbox.py", "_publish_once", "write_session_file_if_absent"),
     ("core/agent_state.py", "ensure_turn_limit_handoff", "write_session_file_if_absent"),
     ("skills/resource_store.py", "write", "write_session_file_if_absent"),
+    ("config/home_instruction.py", "write", "write_session_file_if_absent"),
+    ("config/home_instruction.py", "read_or_seed_for_composition", "write_session_file_if_absent"),
     ("project_inbox_sent/__init__.py", "publish", "atomic_publish_file"),
     ("project_inbox_sent/__init__.py", "_write_spill", "atomic_publish_file"),
     ("project_inbox.py", "_publish_record", "atomic_publish_file"),
@@ -41,24 +50,35 @@ _DURABILITY_CALLBACKS = {
     ("remote_sync/project_publish.py", "_publish_payloads", "atomic_publish_file"),
     ("remote_sync/project_publish.py", "_publish_side_files", "atomic_publish_file"),
     ("runtime/loop/persistence.py", "_persist", "write_json_file"),
+    # Derived-index side file, rebuildable like the index it sits beside.
+    ("transcript_search/index.py", "_write_dirty", "write_json_file"),
 }
 
 # Raw replace/rename sites are classified so a newly named direct writer cannot
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
     ("project_inbox.py", "claim", "os.rename"),
     ("project_inbox.py", "done_with_outcome", "os.rename"),
+    # Batched resident-reply state moves: fsync each replacement file and the
+    # source directory before renames, then fsync the destination before the
+    # source directory again to persist removals.
+    ("project_inbox.py", "_publish_and_move", "os.rename"),
     ("project_inbox.py", "_recover_stale", "os.rename"),
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
+    # worktree receipts live in the repository's git dir, not the zeta home.
+    ("worktrees/__init__.py", "_write_receipt_atomic", "os.replace"),
     ("core/session.py", "_publish_created_session", "os.replace"),
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
     ("core/session_files.py", "bump_generation", "os.replace"),
+    # disposable derived sidecar: a rebuild installs its staged copy whole
+    ("core/store/_history_index.py", "_rebuild", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
     # Rebuildable model metadata cache, not stored session state.
@@ -68,6 +88,10 @@ _RAW_PUBLICATION = {
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
+    # Redacted transient process status, visible only under the active lease.
+    ("subscription_proxy/status.py", "_publish", "os.replace"),
+    # Lease-checked diagnostic projection, not authoritative session or budget state.
+    ("resident/health.py", "write_resident_health", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -85,19 +109,40 @@ _RAW_PUBLICATION = {
     ("remote_sync/project_publish.py", "atomic_publish_file", "os.replace"),
     ("accounts/publication.py", "atomic_publish", "os.replace"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "os.replace"),
-    ("transcript_search/index.py", "_publish", "os.replace"),
+    ("transcript_search/index.py", "_replacement_database", "os.replace"),
+    ("transcript_search/index.py", "_rebuild_slice_locked", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
+    # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
+    ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
+    # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
+    ("cli/process_name.py", "_materialize_alias", "os.replace"),
 }
 
 _RAW_DELETION = {
+    ("session_incarnation/__init__.py", "_create", "unlink"),
+    # a removed worktree's receipt, in the repository's git dir
+    ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
+    ("worktrees/__init__.py", "remove", "unlink"),
+    # Private macOS executable alias staging temp and superseded build aliases; not stored session or project data.
+    ("cli/process_name.py", "_materialize_alias", "unlink"),
+    ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
+    # Stale unpublished credential temps only; the canonical file is untouched.
+    ("accounts/publication.py", "discard_credential_temps", "unlink"),
+    # Only a new login or import removes a credential that does not parse, then publishes its own.
+    ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
+    ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
+    # Bounded cleanup of inactive process-status files, not stored session data.
+    ("subscription_proxy/status.py", "_remove", "unlink"),
+    # Failed publication cleans up only its private staging file.
+    ("resident/health.py", "write_resident_health", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
     # Removes only the metadata cache's unpublished temporary file.
@@ -109,7 +154,9 @@ _RAW_DELETION = {
     ("core/checkpoints/workspace.py", "_write_current_shadow_commit", "unlink"),
     ("core/checkpoints/workspace.py", "reset_corruption", "unlink"),
     ("core/project_context.py", "_load_home_identity", "unlink"),
-    ("core/session.py", "_reconcile_project_link_gated", "unlink"),
+    ("core/session.py", "_reconcile_project_link", "unlink"),
+    # Removes only the unpublished generation temp after a failed write.
+    ("core/session_files.py", "bump_generation", "unlink"),
     ("core/session_files.py", "copy_session_tree", "unlink"),
     ("core/session_files.py", "unlink_session_file", "unlink"),
     ("core/session_files.py", "write_session_file", "unlink"),
@@ -119,6 +166,14 @@ _RAW_DELETION = {
     ("tui/stderr_capture.py", "_open_capture", "unlink"),
     ("tui/stderr_capture.py", "_retain_logs", "unlink"),
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
+    # Producer markers: own temp and files at exit, and a dead producer's files (free lock) by readers.
+    ("telemetry/receiver/process.py", "_unlink", "unlink"),
+    # Ephemeral capture socket and receiver-owned 0600 spool files only.
+    ("telemetry/receiver/capture.py", "_bind_socket", "unlink"),
+    ("telemetry/receiver/capture.py", "close", "unlink"),
+    ("telemetry/spool.py", "open_and_cleanup", "unlink"),
+    ("telemetry/spool.py", "create_file", "unlink"),
+    ("telemetry/spool.py", "_purge_locked", "unlink"),
     ("core/transcript_recovery/__init__.py", "_unlink_if_present", "unlink"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "unlink"),
     ("mcp/management.py", "_atomic_json", "unlink"),
@@ -147,7 +202,7 @@ _RAW_DELETION = {
     ("remote_sync/project_publish.py", "_remove_incoming", "unlink"),
     ("remote_sync/project_publish.py", "atomic_publish_file", "unlink"),
     ("runtime/loop/persistence.py", "_unlink", "unlink"),
-    ("server/server.py", "_unlink_if_owned", "unlink"),
+    ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
     ("storage_format.py", "_publish_manifest", "unlink"),
@@ -157,6 +212,7 @@ _RAW_DELETION = {
     ("tools/_atomic_replace.py", "atomic_replace", "unlink"),
     ("tools/_shared/background_output_archive.py", "_remove_generated_log", "unlink"),
     ("tools/_shared/tool_process_record.py", "remove", "unlink"),
+    ("tools/_shared/tool_process_record.py", "clear_external_record", "unlink"),
     ("tools/_shared/tool_process_record.py", "sweep", "unlink"),
     ("attention_forks.py", "remove_attention_source_links", "unlink"),
     ("attention_replies.py", "stage", "unlink"),
@@ -168,8 +224,9 @@ _RAW_DELETION = {
     ("tools/_spill.py", "_try_unlink", "unlink"),
     ("tools/_spill.py", "_unlink_if_safe", "unlink"),
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
-    ("transcript_search/index.py", "_temporary_database", "unlink"),
-    ("transcript_search/index.py", "_clear_building_path", "unlink"),
+    ("transcript_search/index.py", "_replacement_database", "unlink"),
+    ("transcript_search/index.py", "_discard_staging", "unlink"),
+    ("transcript_search/index.py", "_clear_legacy_build_marker", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
@@ -20,7 +21,8 @@ from typing import Any
 import pytest
 
 from tests.support.branch_reads import resident_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -29,7 +31,9 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.support.storage_homes import initialize_storage_home
 from zeta.core.checkpoints import load_session_json
+from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.store._async_writes import _AppendApprovalHistoryCommand
 from zeta.protocol.types import (
@@ -56,7 +60,7 @@ FEATURES = (
 TERMINAL = {"completed", "failed", "canceled"}
 
 
-class Actors:
+class Actors(OfflineBackend):
     """One scripted backend per actor, chosen by the actor's first prompt.
 
     A gated actor holds its first model call until the test releases it; a failing
@@ -585,7 +589,7 @@ def _seed_child(
     )
     parent.append_child_run_started(run_id, parent_run_id, "general", prompt, NOW)
     child.start_agent_lifecycle(
-        handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
+        model="offline", handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
     )
     return child
 
@@ -596,7 +600,7 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
     child.finish_agent_lifecycle("completed", final_result="target done")
     if route.background:
-        parent.append_agent_notification(
+        seed_completion(parent,
             run_id, child_session_path=str(child.session_dir), description="target",
             status="completed", text="target done",
         )
@@ -613,8 +617,6 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
 
 def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]:
-    from zeta.core.session import SessionManager
-
     opened = SessionManager(home).create(provider="codex", model="offline", cwd=home)
     top = opened.store
     session_id = top.session_id
@@ -641,7 +643,7 @@ def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]
             _install_receipt(parent, target_store, route, target, call_id)
         elif route.state == "mirrored":
             target_store.finish_agent_lifecycle("completed", final_result="target done")
-            top.append_agent_notification(
+            seed_completion(top,
                 target, child_session_path=str(target_store.session_dir), description="target",
                 status="completed", text="target done", display_only=True,
             )
@@ -678,6 +680,67 @@ async def _resumed(tmp_path: Path, transport: Transport, session_id: str) -> Ser
         await _close(serve)
         raise
     return serve
+
+
+@pytest.mark.asyncio
+async def test_relocated_session_replays_terminal_child(tmp_path: Path) -> None:
+    source_home = tmp_path / "source"
+    opened = await asyncio.to_thread(
+        SessionManager(source_home).create, provider="codex", model="offline", cwd=tmp_path
+    )
+    root = opened.store
+    session_id = root.session_id
+    run_id = f"{session_id}:1"
+    source = root.session_dir
+    try:
+        child = _seed_child(root, "call", "child work", run_id, None, background=True, depth=1)
+        with child:
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child answer")]))
+            child.finish_agent_lifecycle("completed", final_result="child answer")
+            receipt, appended = seed_completion_once(
+                root, run_id, child_session_path=str(child.session_dir), description="child work",
+                status="completed", text="child answer",
+            )
+            assert appended is True
+            root.append_many([("notification_ack", {"notification_id": receipt.id})])
+    finally:
+        root.close()
+
+    def transcripts(tree: Path) -> dict[Path, tuple[bytes, list[str]]]:
+        snapshot = {}
+        for path in sorted(tree.rglob("conversation.jsonl")):
+            data = path.read_bytes()
+            rows = [load_session_json(line) for line in data.splitlines()]
+            snapshot[path.relative_to(tree)] = (data, [row["id"] for row in rows if row["type"] != "header"])
+        return snapshot
+
+    original = transcripts(source)
+    assert len(original) == 2
+    home = initialize_storage_home(tmp_path / "relocated")
+    target = home / "sessions" / session_id
+    assert shutil.disk_usage(tmp_path).free >= 20 * 1024**3
+    shutil.copytree(source, target)
+    offline = source.rename(source.with_name("offline"))
+    assert not source.exists()
+
+    # The serve resume route reopens through SessionManager.open.
+    serve = await _resumed(home, "unix", session_id)
+    try:
+        observer = await serve.observer()
+        internal = (await serve.join(observer, None))["messages"]
+        params = {"session_id": session_id}
+        plain = (await serve.controller.request(10, "session_history", params))["result"]["messages"]
+        runs = (await serve.controller.request(11, "child_run_list", params))["result"]["runs"]
+        assert not any(row.get("event") in {"child_started", "child_ended"} for row in plain)
+        actual = (
+            len(_lifecycle(internal, "child_started", run_id)),
+            len(_lifecycle(internal, "child_ended", run_id)),
+            [(row["run_id"], row["status"]) for row in runs],
+        )
+        assert actual == (1, 1, [(run_id, "completed")]), "expected one start, one end and one terminal run"
+    finally:
+        await _close(serve)
+    assert transcripts(offline) == transcripts(target) == original
 
 
 @pytest.mark.asyncio
@@ -764,14 +827,14 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
     raced: list[bool] = []
     original = ConversationStore.append_agent_notification_if_absent
 
-    def racing(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        if child_instance_id == target and not kwargs.get("display_only") and not raced:
+    def racing(self: Any, data: dict[str, Any]) -> Any:
+        if data["child_instance_id"] == target and not data.get("display_only") and not raced:
             # the other process's receipt commits first
-            self.append_agent_notification(child_instance_id, **kwargs)
-            entry, created = original(self, child_instance_id, **kwargs)
+            original(self, data)
+            entry, created = original(self, data)
             raced.append(created)
             return entry, created
-        return original(self, child_instance_id, **kwargs)
+        return original(self, data)
 
     # test-contract: seam force the other writer's commit inside the check-then-append window
     monkeypatch.setattr(ConversationStore, "append_agent_notification_if_absent", racing)
@@ -1166,9 +1229,9 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
 
     append_if_absent = ConversationStore.append_agent_notification_if_absent
 
-    def receipt_notification(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        entry, created = append_if_absent(self, child_instance_id, **kwargs)
-        if created and child_instance_id == state.get("target") and not kwargs.get("display_only"):
+    def receipt_notification(self: Any, data: dict[str, Any]) -> Any:
+        entry, created = append_if_absent(self, data)
+        if created and data["child_instance_id"] == state.get("target") and not data.get("display_only"):
             observe(self)
         return entry, created
 
@@ -1440,11 +1503,9 @@ async def test_cancel_at_each_background_transition_await_still_publishes_one_co
         release.set()
         await await_or_fail(asyncio.wait({watcher}), what="background watcher ended")
         assert watcher.cancelled(), "the deferred cancel was not re-raised"
-        loop = asyncio.get_running_loop()
-        hop = loop.create_future()
-        loop.call_soon_threadsafe(hop.set_result, None)
-        await await_or_fail(hop, what="lifecycle callbacks applied")
-        live = await serve.drain(top)
+        # Status is not a replay barrier; wait for the target's end on the wire.
+        live = await _until(top, "child_ended", target)
+        live += await serve.drain(top)
 
         ends = _lifecycle(live, "child_ended", target)
         assert len(ends) == 1, live

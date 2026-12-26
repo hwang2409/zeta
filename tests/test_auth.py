@@ -128,6 +128,31 @@ def test_error_body_excerpt_redacts_sensitive_text_in_invalid_json() -> None:
     assert "Bearer" not in excerpt
 
 
+@pytest.mark.parametrize(
+    ("body", "secrets"),
+    [
+        (b"access-token-FAKE123; refresh_token=FAKE456", ("FAKE123", "FAKE456")),
+        (b'{"error":{"message":"Invalid API key: sk-ant-api03-FAKE"}}', ("sk-ant", "FAKE")),
+        (b'{"error":{"message":"Invalid API key: opaque-FAKE"}}', ("FAKE",)),
+        (b'{"error":{"message":"rejected sk-proj-FAKE"}}', ("sk-proj", "FAKE")),
+        (b'{"error":{"message":"Invalid Bearer eyJhbGciOiJ9.eyJzdWIifQ.SIG"}}', ("eyJ", "SIG")),
+        (b'{"error":{"message":"Invalid bearer opaque-FAKE"}}', ("FAKE",)),
+        (b"bad token eyJhbGciOiJ9.eyJzdWIifQ.SIG", ("eyJ", "SIG")),
+        (b"X-Api-Key: fake1\nmore-FAKE\nX-Request-Id: req_123\ncookie: a=FAKE", ("fake1", "FAKE")),
+    ],
+)
+def test_error_body_excerpt_redacts_bare_tokens(body: bytes, secrets: tuple[str, ...]) -> None:
+    excerpt = error_body_excerpt(body)
+
+    assert all(secret not in excerpt for secret in secrets), excerpt
+
+
+def test_error_body_excerpt_keeps_lines_after_folded_header() -> None:
+    excerpt = error_body_excerpt(b"X-Api-Key: fake1\n more-fake\nX-Request-Id: req_123")
+
+    assert excerpt == "X-Api-Key:[redacted] [redacted] X-Request-Id: req_123"
+
+
 def test_error_body_excerpt_replaces_html_with_placeholder() -> None:
     body = b" \n<!doctype html><html><body>origin error</body></html>"
 

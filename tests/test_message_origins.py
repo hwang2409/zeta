@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import date
 from io import StringIO
 from pathlib import Path
@@ -15,6 +16,7 @@ from rich.console import Console
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.test_agent import (
@@ -25,11 +27,16 @@ from tests.test_agent import (
 )
 from tests.test_server import _connect, _frames_until_event, _request
 from tests.test_steering import SteerToolBackend
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.commands.slash_registry import SlashLock
+from zeta.core.session import env_home
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.mcp import MCPPrompt, MCPPromptArgument
-from zeta.memory.reconciler import Transcript, prepare_request
+from zeta.memory.entry_request import _prepare_request
+from zeta.memory.entry_store import empty_state, state_digest
+from zeta.memory.profiles import memory_profile
+from zeta.memory.reconciler import Transcript
 from zeta.model_input import ModelInputEnvelope
 from zeta.project_inbox import InboxMessageSender
 from zeta.protocol.types import (
@@ -46,7 +53,6 @@ from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.empty_turn import build_nudge_message
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog, discover_session_skills
-from zeta.tools.agent_send import send_to_run
 from zeta.tui._attachments import build_user_message
 from zeta.tui.app import TUIApp
 from zeta.tui.slash_handlers import SlashHandlerMixin
@@ -55,8 +61,12 @@ SESSION_ID = "a" * 32
 
 
 def _rendered(row: dict[str, object]) -> dict[str, object]:
-    request = prepare_request(
-        Transcript(SESSION_ID, (row,)), {}, as_of=date(2026, 10, 7)
+    state = empty_state("p_" + "a" * 32, memory_profile("zeta"))
+    request = _prepare_request(
+        Transcript(SESSION_ID, (row,)),
+        state,
+        as_of=date(2026, 10, 7),
+        snapshot_digest=state_digest(state),
     )
     rows = json.loads(request.prompt.split("Completed transcript rows:\n", 1)[1])
     return rows[0]
@@ -300,43 +310,12 @@ _MODEL_INPUT_AUDIT = (
 )
 
 
-class _AuditSlashSession(SlashHandlerMixin):
-    active = False
-    pending_approvals: tuple[object, ...] = ()
-
-    def __init__(self, *, plan_mode: bool = False) -> None:
-        self.loop = self
-        self.plan_mode = plan_mode
-
-    def set_plan_mode(self, enabled: bool) -> None:
-        self.plan_mode = enabled
-
-    def _invalidate_prompt(self) -> None:
-        pass
-
-    async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
-        return f"resolved {name} {arguments['topic']}"
-
-
 def _write_audit_skill(tmp_path: Path) -> None:
     skill = tmp_path / ".zeta" / "skills" / "review.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
     skill.write_text(
         "---\nname: review\ndescription: Review code\n---\nReview carefully.",
         encoding="utf-8",
-    )
-
-
-def _envelope_row(envelope: ModelInputEnvelope) -> dict[str, object]:
-    return _message_row(
-        Message(
-            MessageRole.USER,
-            [TextContent(envelope.text)],
-            metadata={
-                MESSAGE_ORIGIN_METADATA: envelope.origin.value,
-                "zeta.user_display_text": envelope.display_text,
-            },
-        )
     )
 
 
@@ -434,7 +413,7 @@ async def _audit_tui_row(path: str, tmp_path: Path) -> dict[str, object]:
         first = asyncio.create_task(app._handle_prompt_value("start"))
         assert isinstance(backend, SteerToolBackend)
         await await_or_fail(backend.turn1_streaming.wait(), what="turn1 streaming")
-        await app._handle_prompt_value(typed)
+        await app._handle_prompt_value(typed, steer=True)
         backend.release_turn1.set()
         await await_or_fail(first, what="first prompt task")
     else:
@@ -630,8 +609,8 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
                 return ()
 
             @staticmethod
-            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...]]:
-                return Scanner.scan(), Scanner.scan_sent()
+            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...], tuple]:
+                return Scanner.scan(), Scanner.scan_sent(), ()
 
         loop._inbox_scanner = Scanner()
         await loop._check_project_inbox()
@@ -692,7 +671,16 @@ def test_headless_entry_persists_user_origin(
         provider="codex",
         model="offline",
     )
-    monkeypatch.setattr("zeta.tui.app.create_app", lambda _args: app)
+    def fake_create_app(
+        _args: object,
+        *,
+        before_writers: Callable[[Path], None] | None = None,
+    ) -> TUIApp:
+        if before_writers is not None:
+            before_writers(env_home())
+        return app
+
+    monkeypatch.setattr("zeta.tui.app.create_app", fake_create_app)
     monkeypatch.setattr(sys, "stdout", StringIO())
     monkeypatch.setattr(sys, "stderr", StringIO())
 
@@ -744,13 +732,13 @@ async def test_agent_send_entry_persists_agent_send_origin(tmp_path: Path) -> No
     await asyncio.wait_for(backend.child_started.wait(), timeout=2)
     handle = _run_handle_from_receipt(store)
     child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-    assert await send_to_run(
+    assert isinstance(await send_to_run(
         store,
         handle,
         "also check tests",
         owner=loop._background_owner,
         channel=loop._background_owner.conversation_channel,
-    ) is None
+    ), FollowUpQueued)
     backend.release_child.set()
     await wait_background_owner(loop)
     assert store.agent_notifications(pending_only=False)[-1].data["status"] == "completed"
@@ -784,7 +772,7 @@ def test_empty_turn_nudge_is_not_labeled_user() -> None:
 
 
 def test_agent_completion_notification_is_not_labeled_user(tmp_path: Path) -> None:
-    entry = ConversationStore(tmp_path).append_agent_notification(
+    entry = seed_completion(ConversationStore(tmp_path),
         "child",
         child_session_path="/tmp/child",
         description="review",

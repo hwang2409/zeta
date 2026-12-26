@@ -62,7 +62,6 @@ class ObserverSnapshotMixin:
                 self._check_observer_source(g0, retry_source_change)
                 return
             candidate = raw[:complete_end]
-            baseline = (len(self._resident_rows.rows), self._entry_prefix_digest)
             validation = self._validate_observer_range(fd, g0, candidate)
             has_suffix = complete_end < g0.st_size
             full_validation: _ObserverValidation | None = None
@@ -82,15 +81,7 @@ class ObserverSnapshotMixin:
             for attribute in _FullLoadValidator._STATE_ATTRIBUTES:
                 setattr(self, attribute, getattr(validation.state, attribute))
             self._resident_rows = validation.state._resident_rows
-            delta = (
-                self._installed_delta_from_baseline(
-                    self._resident_rows.stream_rows(self._resident_rows.rows), baseline
-                )
-                if self.on_entries_installed is not None
-                else ()
-            )
             self._set_observer_log_stat(g0, len(candidate), raw)
-            self._publish_entries_installed(delta)
         finally:
             os.close(fd)
 

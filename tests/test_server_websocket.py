@@ -571,6 +571,7 @@ async def test_websocket_token_file_lifecycle_and_loopback_bind(tmp_path: Path) 
             "controller_token": server._websocket.controller_token,
             "observer_token": server._websocket.observer_token,
             "pid": os.getpid(),
+            "instance_id": server.instance_id,
             "origins": ["http://127.0.0.1:5173"],
             "ws_auth": ["subprotocol", "query"],
         }
@@ -675,6 +676,47 @@ async def test_observer_credential_cannot_claim_controller_before_or_after_disco
     finally:
         observer[1].close()
         await observer[1].wait_closed()
+        await close_serve(server)
+
+
+@pytest.mark.asyncio
+async def test_observer_credential_controller_hello_is_refused_before_admission(
+    tmp_path: Path,
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
+    await server.start()
+    assert server._websocket is not None
+    controller = await _connect(
+        server, token=None, protocol_token=server._websocket.controller_token
+    )
+    observer = None
+    try:
+        await _send_json(
+            controller[1],
+            {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.0"}},
+        )
+        assert (await _read_json(controller[0]))["result"]["server"] == "zeta"
+        observer = await _connect(
+            server, token=None, protocol_token=server._websocket.observer_token
+        )
+        await _send_json(
+            observer[1],
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "hello",
+                "params": {"protocol_version": "1.1", "role": "controller", "features": ["serve_observers"]},
+            },
+        )
+        assert (await _read_json(observer[0]))["error"] == {
+            "code": -32602,
+            "message": "credential permits observer role only",
+        }
+    finally:
+        for connection in (controller, observer):
+            if connection is not None:
+                connection[1].close()
+                await connection[1].wait_closed()
         await close_serve(server)
 
 
@@ -899,7 +941,7 @@ async def test_websocket_child_history_reads_child(tmp_path: Path) -> None:
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import Message, MessageRole
     child = ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
-    child.start_agent_lifecycle(handle=f"{metadata.session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="child")
+    child.start_agent_lifecycle(model="offline", handle=f"{metadata.session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="child")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("websocket-child")]))
     child.close()
     await server.start()
@@ -931,7 +973,7 @@ async def test_websocket_child_history_ignores_production_partial_append(
         _storage_lease=root._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{metadata.session_id}:1",
+        model="offline", handle=f"{metadata.session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",

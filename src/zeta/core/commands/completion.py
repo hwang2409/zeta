@@ -14,8 +14,8 @@ _zeta() {
     local context state line command_index command_name token
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
-    commands=(login accounts decisions serve session project inbox mcp otel stalls storage-format remote relay completion)
-    session_verbs=(list rename delete export push pull)
+    commands=(login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay resident completion)
+    session_verbs=(list rename delete export stats push pull)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
     mcp_verbs=(add list show remove enable disable test login logout trust untrust)
@@ -84,10 +84,13 @@ _zeta() {
                     _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '--profile=[OpenAI endpoint profile]:profile:' '--paste[import API key without echo]' '1:action:(default login logout refresh rename status)' '2:account or provider:' '3:new label:'
                     ;;
                 decisions)
-                    _arguments '--input=[input text file]:file:_files' '--questions=[JSON question array]:file:_files' '*--question=[JSON question object]:JSON:'
+                    _arguments '--account=[Codex account name]:account:' '--input=[input text file]:file:_files' '--questions=[JSON question array]:file:_files' '*--question=[JSON question object]:JSON:'
                     ;;
                 serve)
                     _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    ;;
+                subscription-proxy)
+                    _arguments '--port=[localhost TCP port]:port:'
                     ;;
                 stalls)
                     _arguments '--top=[top stacks]:count:' '--json[print JSON]'
@@ -104,15 +107,23 @@ _zeta() {
                         *) _arguments '1:action:(enroll)' ;;
                     esac
                     ;;
+                resident)
+                    case ${original_words[command_index+1]} in
+                        run) _arguments '1:action:(run)' '--session=[exact 32-hex session id]:session id:' '--project=[exact project id]:project id:' ;;
+                        health) _arguments '1:action:(health)' '--session=[exact 32-hex session id]:session id:' ;;
+                        *) _arguments '1:action:(run health)' ;;
+                    esac
+                    ;;
                 completion)
                     _arguments '1:shell:(zsh bash)'
                     ;;
                 session)
                     case ${original_words[command_index+1]} in
-                        list) _message 'no arguments' ;;
+                        list) _arguments '--retention-dry-run[list sessions retention would delete now]' ;;
                         rename) _arguments '1:session id:' '2:display name:' ;;
                         delete) _arguments '--force[skip confirmation]' '1:session id:' ;;
                         export) _arguments '--out=[output file]:file:_files' '1:session id:' ;;
+                        stats) _arguments '--json[print JSON]' '1:session id:' ;;
                         push) _arguments '--force[replace divergent remote state]' '--remote-home=[remote ZETA_HOME]:directory:' '1:host:' '2:session id:' ;;
                         pull) _arguments '--force[replace divergent local state]' '--remote-home=[remote ZETA_HOME]:directory:' '--cwd=[mapped working directory]:directory:_directories' '1:host:' '2:session id:' ;;
                         *) _describe 'verb' session_verbs ;;
@@ -136,7 +147,8 @@ _zeta() {
                 otel)
                     case ${original_words[command_index+1]} in
                         receiver) _arguments '--idle-exit[exit after 15 idle minutes]' ;;
-                        *) _arguments '1:action:(receiver)' ;;
+                        reclaim) _message 'no arguments' ;;
+                        *) _arguments '1:action:(receiver reclaim)' ;;
                     esac
                     ;;
                 mcp)
@@ -208,7 +220,7 @@ def bash_script() -> str:
         verb="${COMP_WORDS[command_index+1]}"
     fi
     local top_flags="-h --help --provider --model --continue -c --resume --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
-    local commands="login accounts decisions serve session project inbox mcp otel stalls storage-format remote relay completion"
+    local commands="login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay resident completion"
 
     if (( command_index == 0 )); then
         if [[ "$cur" == -* ]]; then
@@ -227,10 +239,13 @@ def bash_script() -> str:
             COMPREPLY=( $(compgen -W "--json --refresh --replace --profile --paste default login logout refresh rename status anthropic codex openai" -- "$cur") )
             ;;
         decisions)
-            COMPREPLY=( $(compgen -W "--input --questions --question" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--account --input --questions --question" -- "$cur") )
             ;;
         serve)
             COMPREPLY=( $(compgen -W "--socket --port --ws --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
+            ;;
+        subscription-proxy)
+            COMPREPLY=( $(compgen -W "--port" -- "$cur") )
             ;;
         stalls)
             COMPREPLY=( $(compgen -W "--top --json" -- "$cur") )
@@ -248,6 +263,15 @@ def bash_script() -> str:
                 COMPREPLY=( $(compgen -W "--server --machine --replace" -- "$cur") )
             fi
             ;;
+        resident)
+            if (( COMP_CWORD <= command_index + 1 )); then
+                COMPREPLY=( $(compgen -W "run health" -- "$cur") )
+            elif [[ "$verb" == run && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--session --project" -- "$cur") )
+            elif [[ "$verb" == health && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--session" -- "$cur") )
+            fi
+            ;;
         completion)
             COMPREPLY=( $(compgen -W "zsh bash" -- "$cur") )
             ;;
@@ -256,8 +280,10 @@ def bash_script() -> str:
                 COMPREPLY=( $(compgen -W "list rename delete export stats push pull" -- "$cur") )
             else
                 case "$verb" in
+                    list) COMPREPLY=( $(compgen -W "--retention-dry-run" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--force" -- "$cur") ) ;;
                     export) COMPREPLY=( $(compgen -W "--out" -- "$cur") ) ;;
+                    stats) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;
                     push) COMPREPLY=( $(compgen -W "--force --remote-home" -- "$cur") ) ;;
                     pull) COMPREPLY=( $(compgen -W "--force --remote-home --cwd" -- "$cur") ) ;;
                 esac
@@ -280,8 +306,8 @@ def bash_script() -> str:
             ;;
         otel)
             if (( COMP_CWORD <= command_index + 1 )); then
-                COMPREPLY=( $(compgen -W "receiver" -- "$cur") )
-            else
+                COMPREPLY=( $(compgen -W "receiver reclaim" -- "$cur") )
+            elif [[ "$verb" == receiver ]]; then
                 COMPREPLY=( $(compgen -W "--idle-exit" -- "$cur") )
             fi
             ;;

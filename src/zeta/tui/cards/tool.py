@@ -14,7 +14,10 @@ from rich.text import Text
 from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
+from ..hyperlinks import linked_lines
 from .base import (
+    Fold,
+    failure_status,
     header_with_status,
     safe_text,
     strip_terminal_controls,
@@ -34,6 +37,11 @@ from .shared import (
 ToolCardRenderer = Callable[[StreamEvent, bool], RenderableType]
 TOOL_CARD_REGISTRY: dict[str, ToolCardRenderer] = {}
 DIFF_CONTEXT_LINES = 3
+SHORT_DIFF_LINES = 8
+LEADING_EXIT_CODE_RE = re.compile(r"\Aexit_code:[^\n]*\n?")
+# The bash tool appends one `hint:` line for the model after the output (and
+# before any truncation note); the transcript shows the output only.
+BASH_MODEL_HINT_RE = re.compile(r"\nhint: [^\n]*(?=(?:\n\[truncated: [^\n]*)?\Z)")
 
 
 def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCardRenderer]:
@@ -50,26 +58,27 @@ def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCar
 def card_path(call: ToolCall, result: Any | None = None) -> str:
     arguments_path = call.arguments.get("path")
     if isinstance(arguments_path, str) and arguments_path:
-        return arguments_path
+        return strip_terminal_controls(arguments_path)
     structured = getattr(result, "structured_content", None)
     result_path = structured.get("path") if isinstance(structured, dict) else None
-    return result_path if isinstance(result_path, str) else "<unknown>"
+    return strip_terminal_controls(result_path) if isinstance(result_path, str) else "<unknown>"
 
 
-def read_content(event: StreamEvent) -> str:
-    """Return text for a read card while preserving image read receipts."""
+def read_content(event: StreamEvent) -> tuple[str, list[str]]:
+    """Return the read text and its truncation notes, kept apart from the text."""
 
     result = event.tool_result
-    blocks = result.content_blocks if result is not None else None
-    structured = result.structured_content if result is not None else None
-    if (
-        blocks
-        and any(block.get("type") == "image" for block in blocks)
-        and isinstance(structured, dict)
-        and structured.get("format") in {"png", "jpeg", "gif", "webp"}
-    ):
-        return flatten_tool_content([block for block in blocks if block.get("type") == "text"])
-    return tool_content(event)
+    if result is None:
+        return "", []
+    blocks = [block for block in result.content_blocks or [] if block["type"] == "text"]
+    if not blocks:
+        return result.content, []
+    notes = [
+        flatten_tool_content([block])[len(block["text"]) :].strip()
+        for block in blocks
+        if block["truncated"]
+    ]
+    return "\n".join(block["text"] for block in blocks), notes
 
 
 def card_line_count(value: str) -> int:
@@ -94,16 +103,34 @@ def bounded_card_lines(value: str) -> tuple[list[str], int]:
     return visible, max(0, total - len(visible))
 
 
-def read_header(call: ToolCall, content: str, result: Any | None) -> Text:
+def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> Text:
     path = card_path(call, result)
-    offset = call.arguments.get("offset", 0)
-    line_start = offset + 1 if type(offset) is int and offset >= 0 else 1
-    line_count = max(1, card_line_count(content))
-    line_end = line_start + line_count - 1
+    if image_read:
+        original = result.structured_content.get("original")
+        span = (
+            f"image {original.get('width')}x{original.get('height')}"
+            if isinstance(original, dict)
+            else "image"
+        )
+    elif not content:
+        span = "empty"
+    else:
+        offset = call.arguments.get("offset", 0)
+        line_start = offset + 1 if type(offset) is int and offset >= 0 else 1
+        span = f"lines {line_start}-{line_start + card_line_count(content) - 1}"
     return Text.assemble(
         (call.name, theme.COMMAND),
         (f" {path}", theme.BODY),
-        (f" · lines {line_start}-{line_end}", theme.DIM),
+        (f" · {span}", theme.DIM),
+    )
+
+
+def is_image_read(result: Any) -> bool:
+    return bool(
+        result.content_blocks
+        and any(block.get("type") == "image" for block in result.content_blocks)
+        and isinstance(result.structured_content, dict)
+        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
     )
 
 
@@ -119,18 +146,13 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
             no_wrap=True,
         )
     result = event.tool_result
-    image_read = (
-        result.content_blocks
-        and any(block.get("type") == "image" for block in result.content_blocks)
-        and isinstance(result.structured_content, dict)
-        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
-    )
+    image_read = is_image_read(result)
     if result.is_error or (
         any(block.get("type") != "text" for block in result.content_blocks or [])
         and not image_read
     ):
         return tool_card(event)
-    content = read_content(event)
+    content, notes = read_content(event)
     raw_visible, omitted = bounded_card_lines(content)
     visible = [strip_terminal_controls(line) for line in raw_visible]
     syntax = Syntax(
@@ -140,14 +162,17 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         word_wrap=True,
         background_color=theme.active_palette().read_bg or "default",
     )
+    footer = [f"… +{omitted} lines"] if omitted else []
+    footer.extend(notes)
     body: RenderableType = syntax
-    if omitted:
-        body = Group(syntax, Text(f"… +{omitted} lines", style=theme.AFFORDANCE))
-    return tool_panel(call, body, header=read_header(call, content, result))
+    if footer:
+        body = Group(syntax, safe_text("\n".join(footer), style=theme.AFFORDANCE))
+    return tool_panel(call, body, header=read_header(call, content, result, image_read))
 
 
 def cap_diff_lines(lines: list[str]) -> tuple[list[str], int]:
-    visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
+    head = diff_head(lines, MAX_CARD_LINES, free_hunks=False)
+    visible = [line[:MAX_CARD_COLUMNS] for line in head]
     return visible, max(0, len(lines) - len(visible))
 
 
@@ -239,35 +264,70 @@ def offset_hunk_header(line: str, old_start: int, new_start: int) -> str:
     )
 
 
-def bounded_unified_diff(old: str, new: str, path: str) -> tuple[list[str], int]:
-    if old == new:
-        return [], 0
+def unnumbered_hunks(lines: list[str]) -> list[str]:
+    # An edit diffs old_string, not the file, so its hunk line numbers are not file lines.
+    return ["@@" if HUNK_RE.match(line) else line for line in lines]
+
+
+def changed_line_bounds(old: str, new: str) -> tuple[int, int, int]:
+    """The shared prefix length and the end of the changed lines in old and in new."""
+
     old_count = card_line_count(old)
     new_count = card_line_count(new)
     prefix = common_line_prefix(old, new, min(old_count, new_count))
     suffix_limit = min(old_count - prefix, new_count - prefix)
     suffix = common_line_suffix(old, new, suffix_limit)
-    old_change_end = old_count - suffix
-    new_change_end = new_count - suffix
+    return prefix, old_count - suffix, new_count - suffix
+
+
+def bounded_unified_diff(old: str, new: str) -> tuple[list[str], int]:
+    """Hunks of the change from old to new, with no ---/+++ file header rows."""
+
+    if old == new:
+        return [], 0
+    prefix, old_change_end, new_change_end = changed_line_bounds(old, new)
     if prefix == old_change_end == new_change_end:
         return [], 0
 
+    old_count = card_line_count(old)
+    new_count = card_line_count(new)
     old_start, old_end = diff_window_bounds(old_count, prefix, old_change_end)
     new_start, new_end = diff_window_bounds(new_count, prefix, new_change_end)
     old_window = card_line_window(old, old_start, old_end)
     new_window = card_line_window(new, new_start, new_end)
-    lines = list(
-        unified_diff(old_window, new_window, fromfile=path, tofile=path, lineterm="")
-    )
+    lines = list(unified_diff(old_window, new_window, lineterm=""))[2:]
+    if not lines:
+        return [f"  … change past column {MAX_CARD_COLUMNS}"], 0
     lines = [
         offset_hunk_header(line, old_start, new_start) if line.startswith("@@") else line
         for line in lines
     ]
     if old_start or new_start:
-        lines.insert(3, "  … unchanged lines omitted")
-    if old_end < old_change_end or new_end < new_change_end or suffix:
+        lines.insert(1, "  … unchanged lines omitted")
+    if old_end < old_count or new_end < new_count:
         lines.append("  … unchanged lines omitted")
     return cap_diff_lines(lines)
+
+
+def edit_line_range(call: ToolCall, result: Any) -> str:
+    """`:first-last` new-file lines of a single edit, or "" when the result has no start line."""
+
+    structured = result.structured_content
+    start = structured.get("start_line") if isinstance(structured, dict) else None
+    old = call.arguments.get("old_string")
+    new = call.arguments.get("new_string")
+    if type(start) is not int or start < 1 or not isinstance(old, str) or not isinstance(new, str):
+        return ""
+    # The full span from the first to the last changed line, so a multi-hunk edit stays one title.
+    # shortcut: the range comes from the old/new strings, so an edit that splits or joins a line
+    # mid-line can be one line off; compute it from the whole file if that matters.
+    prefix, _, new_change_end = changed_line_bounds(old, new)
+    if new_change_end == prefix:
+        # A pure deletion leaves no new line; name the line before the deletion point.
+        return f":{start + max(prefix - 1, 0)}"
+    first = start + prefix
+    last = start + new_change_end - 1
+    return f":{first}" if first == last else f":{first}-{last}"
 
 
 def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] | None:
@@ -282,8 +342,40 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
     old = next((structured.get(key) for key in ("old_content", "before", "pre_image")), None)
     new = next((structured.get(key) for key in ("new_content", "after")), None)
     if isinstance(old, str) and isinstance(new, str):
-        visible, omitted = bounded_unified_diff(old, new, path)
-        return visible, "structured pre-image", omitted
+        body, omitted = bounded_unified_diff(old, new)
+        visible, hidden = cap_diff_lines([f"--- {path}", f"+++ {path}", *body])
+        return visible, "structured pre-image", omitted + hidden
+    return None
+
+
+def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int] | None:
+    """The diff an edit call's arguments describe, or None when they hold no edit."""
+
+    old = arguments.get("old_string")
+    new = arguments.get("new_string")
+    if isinstance(old, str) and isinstance(new, str):
+        visible, omitted = bounded_unified_diff(old, new)
+        return unnumbered_hunks(visible), "", omitted
+    edits = arguments.get("edits")
+    if isinstance(edits, list):
+        lines: list[str] = []
+        omitted = 0
+        for index, edit in enumerate(edits, start=1):
+            if not isinstance(edit, dict):
+                continue
+            old = edit.get("old_string")
+            new = edit.get("new_string")
+            if not isinstance(old, str) or not isinstance(new, str):
+                continue
+            snippet, skipped = bounded_unified_diff(old, new)
+            if snippet:
+                body = unnumbered_hunks(snippet)
+                if body[:1] == ["@@"]:
+                    body = body[1:]
+                lines.extend((f"@@ replacement {index} @@", *body))
+                omitted += skipped
+        visible, hidden = cap_diff_lines(lines)
+        return visible, f"{len(edits)} replacements", omitted + hidden
     return None
 
 
@@ -292,28 +384,9 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
     result = event.tool_result
     assert call is not None and result is not None
     if call.name.strip().lower() == "edit":
-        old = call.arguments.get("old_string")
-        new = call.arguments.get("new_string")
-        if isinstance(old, str) and isinstance(new, str):
-            visible, omitted = bounded_unified_diff(old, new, path)
-            return visible, "", omitted
-        edits = call.arguments.get("edits")
-        if isinstance(edits, list):
-            lines: list[str] = []
-            omitted = 0
-            for index, edit in enumerate(edits, start=1):
-                if not isinstance(edit, dict):
-                    continue
-                old = edit.get("old_string")
-                new = edit.get("new_string")
-                if not isinstance(old, str) or not isinstance(new, str):
-                    continue
-                snippet, skipped = bounded_unified_diff(old, new, path)
-                if snippet:
-                    lines.extend((f"@@ replacement {index} @@", *snippet[2:]))
-                    omitted += skipped
-            visible, hidden = cap_diff_lines(lines)
-            return visible, f"{len(edits)} replacements", omitted + hidden
+        edit_diff = edit_argument_diff(call.arguments)
+        if edit_diff is not None:
+            return edit_diff
     structured_diff = diff_from_structured(result, path)
     if structured_diff is not None:
         return structured_diff
@@ -324,15 +397,17 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
     if not content_lines:
         return [], "", 0
     total = len(content_lines) + content_omitted
-    lines = [
-        "--- /dev/null",
-        f"+++ {path}",
-        f"@@ -0,0 +1,{total} @@",
-        *(f"+{line}" for line in content_lines),
-    ]
+    structured = result.structured_content
+    if isinstance(structured, dict) and structured.get("was_overwritten") is True:
+        header = [f"+++ {path}"]
+        note = "overwritten · pre-image unavailable"
+    else:
+        header = ["--- /dev/null", f"+++ {path}", f"@@ -0,0 +1,{total} @@"]
+        note = "new file · pre-image unavailable"
+    lines = [*header, *(f"+{line}" for line in content_lines)]
     visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
-    omitted = total + 3 - len(visible)
-    return visible, "new file · pre-image unavailable", omitted
+    omitted = total + len(header) - len(visible)
+    return visible, note, omitted
 
 
 def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
@@ -360,6 +435,69 @@ def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
     return rendered
 
 
+def _run_length(lines: list[str], start: int, prefix: str) -> int:
+    end = start
+    while end < len(lines) and lines[end].startswith(prefix):
+        end += 1
+    return end - start
+
+
+def diff_head(lines: list[str], budget: int, *, free_hunks: bool) -> list[str]:
+    """Head of a diff in at most ``budget`` rows; ``free_hunks`` rows of '@@' cost none.
+
+    A replace too long for the budget keeps the head of its removed rows and of its
+    added rows, so the head shows what was written as well as what was removed.
+    """
+
+    preview: list[str] = []
+    index = 0
+    while index < len(lines) and budget > 0:
+        if free_hunks and lines[index].startswith("@@"):
+            preview.append(lines[index])
+            index += 1
+            continue
+        removed = _run_length(lines, index, "-")
+        added = _run_length(lines, index + removed, "+")
+        if removed and removed + added > budget:
+            keep_removed = min(removed, budget - min(added, budget // 2))
+            keep_added = min(added, budget - keep_removed)
+            added_start = index + removed
+            preview += lines[index : index + keep_removed]
+            preview += lines[added_start : added_start + keep_added]
+            return preview
+        preview.append(lines[index])
+        index += 1
+        budget -= 1
+    return preview
+
+
+def short_diff(lines: list[str]) -> list[str]:
+    """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted."""
+
+    index = 0
+    while index < len(lines) and lines[index].startswith(("--- ", "+++ ")):
+        index += 1
+    return lines[:index] + diff_head(lines[index:], SHORT_DIFF_LINES, free_hunks=True)
+
+
+def diff_preview(
+    lines: list[str], note: str, omitted: int, *, hint_style: str = theme.AFFORDANCE
+) -> tuple[Text, bool]:
+    """The folded view of a diff, and whether it hides any of the diff's rows.
+
+    ``hint_style`` styles the hidden-rows count: a view with no fold to open passes a plain style.
+    """
+
+    preview = short_diff(lines)
+    hidden = len(lines) + omitted - len(preview)
+    short = render_diff(preview, "")
+    if hidden > 0:
+        short.append(f"\n… +{hidden} lines", style=hint_style)
+    if note:
+        short.append(f"\n{note}", style=theme.DIM)
+    return short, hidden > 0
+
+
 @register_tool_card("write", "edit")
 def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -376,10 +514,17 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         return tool_card(event)
     header = Text.assemble(
         (call.name, theme.COMMAND),
-        (f" {path}", theme.BODY),
+        (f" {path}{edit_line_range(call, result)}", theme.BODY),
         (" · diff", theme.DIM),
     )
-    return tool_panel(call, render_diff(lines, note, omitted), header=header)
+    card = tool_panel(call, render_diff(lines, note, omitted), header=header)
+    # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
+    short, folded = diff_preview(lines, note, omitted)
+    if not folded:
+        return card
+    return Fold(
+        ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
+    )
 
 
 @register_tool_card("read")
@@ -398,7 +543,14 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     structured = result.structured_content
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
-    body = tool_body(event)
+    # Old exec results open with an `exit_code:` line; the header already states it.
+    content = LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1)
+    hint = BASH_MODEL_HINT_RE.search(content) if call.name == "bash" else None
+    stderr = structured.get("stderr")
+    # A real stderr that ends in a `hint:` line (git prints them) stays visible.
+    if hint is not None and not (isinstance(stderr, str) and stderr.rstrip("\n").endswith(hint.group()[1:])):
+        content = content[: hint.start()] + content[hint.end() :]
+    body = tool_body(event, content=content)
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (
@@ -418,6 +570,24 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     )
 
 
+def code_label(event: StreamEvent) -> str:
+    """The code cell's size: its calls and output once finished, else its script lines."""
+
+    assert event.tool_call is not None
+    script = event.tool_call.arguments.get("script", "")
+    result = event.tool_result
+    projection = code_projection(result.structured_content if result else None)
+    calls = projection.get("calls")
+    if not isinstance(calls, list) or result is None:
+        return f"{len(script.splitlines()) if isinstance(script, str) else 0} lines"
+    omitted = projection.get("omitted_calls", 0)
+    label = f"{len(calls) + (omitted if type(omitted) is int else 0)} calls"
+    output_bytes = projection.get("output_bytes")
+    if type(output_bytes) is int:
+        label += f" · emitted {output_bytes} bytes"
+    return label
+
+
 @register_tool_card("code")
 def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -427,21 +597,36 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(script, str):
         script = ""
     result = event.tool_result
-    projection = code_projection(result.structured_content if result else None)
-    calls = projection.get("calls")
-    label = f"{len(script.splitlines())} lines"
-    if isinstance(calls, list) and result is not None:
-        omitted = projection.get("omitted_calls", 0)
-        count = len(calls) + (omitted if type(omitted) is int else 0)
-        label = f"{count} calls · emitted {len(result.content)} chars"
-    if result is not None and result.is_error:
-        label += " · error"
-    header = header_with_status(Text("code", style=theme.COMMAND), Text(f"· {label}", style=theme.DIM))
+    header = header_with_status(
+        Text("code", style=theme.COMMAND), Text(f"· {code_label(event)}", style=theme.DIM)
+    )
+    marker = failure_status(result) if result is not None else None
+    if marker is not None:
+        header = header_with_status(header, marker)
     if running:
         return tool_panel(call, Text("running…", style=theme.DIM), header=header)
+    raw_visible, omitted_lines = bounded_card_lines(script)
+    source: RenderableType = Syntax(
+        "\n".join(strip_terminal_controls(line) for line in raw_visible),
+        "javascript",
+        theme=theme.CODE_THEME,
+        word_wrap=True,
+        background_color="default",
+    )
+    if omitted_lines:
+        source = Group(source, Text(f"… +{omitted_lines} lines", style=theme.AFFORDANCE))
     output = tool_body(event)
-    source = Syntax(strip_terminal_controls(script), "javascript", word_wrap=True)
     return tool_panel(call, Group(source, output) if output is not None else source, header=header)
+
+
+def todo_label(structured: Any) -> str | None:
+    counts = structured.get("counts") if isinstance(structured, dict) else None
+    if not isinstance(counts, dict):
+        return None
+    active = counts.get("in_progress", 0)
+    pending = counts.get("pending", 0)
+    complete = counts.get("completed", 0)
+    return f"{active} active · {pending} pending · {complete} done"
 
 
 @register_tool_card("todo")
@@ -452,15 +637,10 @@ def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if running or event.tool_result is None or event.tool_result.is_error:
         return tool_card(event, running=running)
     structured = event.tool_result.structured_content
-    counts = structured.get("counts") if isinstance(structured, dict) else None
-    if not isinstance(counts, dict):
+    label = todo_label(structured)
+    if label is None:
         return tool_card(event)
-    active = counts.get("in_progress", 0)
-    complete = counts.get("completed", 0)
-    header = Text.assemble(
-        ("todo", theme.COMMAND),
-        (f" · {active} active · {complete} done", theme.DIM),
-    )
+    header = Text.assemble(("todo", theme.COMMAND), (f" · {label}", theme.DIM))
     items = structured.get("items", [])
     current = (
         next(
@@ -488,18 +668,32 @@ class _BoundedDetail:
 
     def __rich_console__(self, _console: Any, options: ConsoleOptions):
         width = max(1, options.max_width)
-        rendered: list[str] = []
+        rendered: list[Text] = []
         for label, value in self.fields:
             prefix = f"{label}: " if label else ""
             lines = hard_wrap_by_cells(value, max(1, width - len(prefix)))
             lines = lines or [""]
             visible = lines[:MAX_CARD_LINES]
-            rendered.append(prefix + visible[0])
-            rendered.extend(" " * len(prefix) + line for line in visible[1:])
+            prefixes = [prefix, *[" " * len(prefix)] * (len(visible) - 1)]
+            if strip_terminal_controls(value) == value:
+                # Link from the unfolded value, so a folded URL stays whole.
+                rendered.extend(
+                    Text(lead, style=theme.BODY) + line
+                    for lead, line in zip(
+                        prefixes, linked_lines(value, visible, theme.BODY)
+                    )
+                )
+            else:
+                rendered.append(
+                    safe_text(
+                        "\n".join(map(str.__add__, prefixes, visible)),
+                        style=theme.BODY,
+                    )
+                )
             omitted = len(lines) - len(visible)
             if omitted:
-                rendered.append(f"… +{omitted} lines")
-        yield safe_text("\n".join(rendered), style=theme.BODY, wrap=False)
+                rendered.append(Text(f"… +{omitted} lines", style=theme.BODY))
+        yield Text("\n", overflow="ellipsis", no_wrap=True).join(rendered)
 
 
 def _wrapped_detail_card(
@@ -532,7 +726,7 @@ def finish_tool_card(event: StreamEvent, running: bool) -> RenderableType:
 @register_tool_card("agent_handoff")
 def agent_handoff_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
-    if call is None or running or event.tool_result is None:
+    if call is None or running or event.tool_result is None or event.tool_result.is_error:
         return tool_card(event, running=running)
     detail = tool_content(event)
     if not detail:

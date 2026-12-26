@@ -76,6 +76,8 @@ def _console_environment(home: Path) -> dict[str, str]:
     environment.update(
         {
             "ZETA_HOME": str(home),
+            "ZETA_ALLOW_API_KEY": "1",
+            "ANTHROPIC_API_KEY": "fixture-not-used",
             "TERM": "xterm-256color",
             "COLUMNS": "100",
             "LINES": "30",
@@ -168,13 +170,13 @@ def _run_console_surface(
         "headless": [
             str(console),
             "--provider",
-            "codex",
+            "claude",
             "--model",
             "offline",
             "-p",
-            "hello",
+            "/status",
         ],
-        "tui": [str(console), "--provider", "codex", "--model", "offline"],
+        "tui": [str(console), "--provider", "claude", "--model", "offline"],
         "serve": [
             str(console),
             "serve",
@@ -183,7 +185,7 @@ def _run_console_surface(
             "--socket",
             str(socket_path),
             "--provider",
-            "codex",
+            "claude",
             "--model",
             "offline",
             "--no-auto-memory",
@@ -348,7 +350,7 @@ def test_every_session_mapping_writer_preserves_unknown_nested_keys(
     _assert_future(state_path)
 
     store.start_agent_lifecycle(
-        handle="agent-1",
+        model="offline", handle="agent-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -540,6 +542,8 @@ def test_too_new_refusal_is_visible_in_tui_and_server(
 ) -> None:
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":999}\n')
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+    monkeypatch.setattr("zeta.tui.stderr_capture.start_capture", lambda _home: None)
     assert main(["--provider", "codex", "--model", "offline"]) == 2
     assert "newer than writer capability" in capsys.readouterr().err
     assert main(["serve", "--provider", "codex", "--model", "offline"]) == 2

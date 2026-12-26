@@ -14,6 +14,7 @@ from ..core.child_runs import (
     read_child_run_metadata,
     run_row_identity,
 )
+from ..core.process.background_catalog import read_background_task_records
 from ..core.session import (
     list_session_metadata_read_only,
     read_session_metadata,
@@ -27,7 +28,6 @@ from ..core.session_files import (
     session_root,
 )
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
-from ..tools._shared.process import read_background_task_records
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible
@@ -90,6 +90,8 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
 
 def _agent_rows(fd, path, session_id):
     for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id):
+        if lifecycle is None:
+            continue
         session_id, parent_run_id = run_row_identity(run_id)
         status = {"completed": "finished", "canceled": "cancelled", "finishing": "waiting"}.get(
             lifecycle["state"], lifecycle["state"],
@@ -149,13 +151,14 @@ def _parse(method, params, collection, detail):
 
 
 def read_session_page(
-    home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None, in_scope=False,
+    home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
 ):
-    """``scope`` and ``registry`` are required for a ``session_id`` select. ``in_scope``: the
-    session list adds that flag to each row, from ``scope`` (None: unresolved, unknown)."""
+    """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
-    if not sessions and select is not None and scope is None:
+    by_id = not sessions and select is not None
+    scope = read_scope() if read_scope is not None and (in_scope or by_id) else None
+    if by_id and scope is None:
         raise ValueError("a session_id select needs the read scope")
     total = 1000 if detail else None
     room = page_room(start, limit, total)

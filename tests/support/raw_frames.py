@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
+
+_INSTANCE_ID = r'"instance_id":"[0-9a-f]{32}",'
+
+
+def without_instance_id[T: (str, bytes)](raw: T) -> T:
+    """Drop hello's per-start random ``instance_id`` so a pinned wire fixture stays comparable."""
+    if isinstance(raw, bytes):
+        return re.sub(_INSTANCE_ID.encode(), b"", raw)
+    return re.sub(_INSTANCE_ID, "", raw)
 
 
 def assert_raw_frames_preserved(actual: bytes, expected: bytes) -> None:
     """Compare response bytes without asserting their undefined event interleaving."""
-    actual_frames = actual.splitlines(keepends=True)
+    actual_frames = without_instance_id(actual).splitlines(keepends=True)
     expected_frames = expected.splitlines(keepends=True)
     actual_responses = Counter(
         (parsed["id"], frame)

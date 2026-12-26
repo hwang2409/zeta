@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 from .attributes import GEN_AI_PROVIDER_NAMES
+
+# The built-in receiver's fixed loopback endpoint. It lives here, not in the receiver
+# package, so product modules can compare settings with it without loading the receiver.
+HOST = "127.0.0.1"
+PORT = 4323
+AUTHORITY = f"{HOST}:{PORT}"
+URL = f"http://{AUTHORITY}/"
+OTLP_URL = f"{URL}v1/traces"
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,11 @@ class ReceiverState:
 
     state: str  # starting | ready | stopped | error
     error: str | None = None
+    health: dict[str, Any] | None = None
+    storage: dict[str, Any] | None = None
+    capture: dict[str, Any] | None = None
+    # The capture protocol check (``receiver.process.receiver_version``); None before the first health check.
+    version: dict[str, Any] | None = None
 
 
 class TelemetryError(RuntimeError):
@@ -127,12 +141,35 @@ class SpanHandle:
 _NOOP = SpanHandle()
 
 
+def builtin_capture_home(home: Path) -> Path | None:
+    """Return ``home`` when its settings select the built-in receiver, else None (unreadable settings count as off)."""
+    from ..config.settings import SettingsError, load_settings
+
+    try:
+        return home if load_settings(home=home).settings.otel_endpoint == OTLP_URL else None
+    except (OSError, SettingsError, ValueError):
+        return None
+
+
 class Telemetry:
     """A process-owned, optional telemetry provider."""
 
-    def __init__(self, implementation: object | None = None, receiver: object | None = None) -> None:
+    def __init__(
+        self,
+        implementation: object | None = None,
+        receiver: object | None = None,
+        *,
+        capture_home: Path | None = None,
+    ) -> None:
         self._implementation = implementation
         self._receiver = receiver
+        self._capture_home = capture_home
+
+    def capture_home(self) -> Path | None:
+        """Return the home directory for built-in local capture, or None when disabled/external."""
+        if self._capture_home is not None:
+            return self._capture_home
+        return None if self._receiver is None else getattr(self._receiver, "_home", None)
 
     @classmethod
     def disabled(cls) -> Telemetry:
@@ -164,11 +201,23 @@ class Telemetry:
             return TelemetryStatus(False, "off")
         return self._implementation.status()
 
+    def exporter_health(self) -> dict[str, Any] | None:
+        return None if self._implementation is None else self._implementation.exporter_health()
+
     def receiver(self) -> ReceiverState | None:
         """The latest built-in receiver state, or None when this process does not supervise it; never does I/O."""
         return None if self._receiver is None else self._receiver.snapshot()
 
     def shutdown(self) -> None:
+        from .attempt_output import CAPTURE_DRAIN_SECONDS, drain_capture
+        from .capture_client import flush_controls, wait_uploads
+
+        # Mandatory capture is sent before the exporter and receiver supervision stop:
+        # outputs and facts, then request uploads, then the terminals still in the bank.
+        deadline = time.monotonic() + CAPTURE_DRAIN_SECONDS
+        drain_capture(CAPTURE_DRAIN_SECONDS)
+        wait_uploads(max(0.0, deadline - time.monotonic()))
+        flush_controls(max(0.0, deadline - time.monotonic()))
         if self._receiver is not None:
             self._receiver.stop()  # the receiver itself keeps running for the home's other processes
         if self._implementation is not None:

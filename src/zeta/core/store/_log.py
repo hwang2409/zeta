@@ -12,15 +12,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import os
 import threading
 import time
 import warnings
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import encode_json
 from ...protocol.types import Message
@@ -32,7 +32,6 @@ from ..checkpoints import (
     _now,
     load_session_json,
 )
-from ..checkpoints.entry_types import sent_message_receipts
 from ..session_files import open_session_file
 from ..transcript_recovery import (
     TranscriptFailureKind,
@@ -42,7 +41,7 @@ from ..transcript_recovery import (
     reconcile_pending,
     repair_transcript,
 )
-from ..transcript_recovery.stream import TranscriptStream
+from ..transcript_recovery.stream import TranscriptObservation, TranscriptStream
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 from ._delivery_fold import DeliveryFold
 from ._incremental_validation import _ApprovalValidationOverlay
@@ -71,9 +70,6 @@ class PersistedAppend:
 SCHEMA = "zeta.conversation.v1"
 PREFIX_FINGERPRINT_BYTES = 64 * 1024
 MAX_PENDING_APPEND_RECEIPTS = 256
-type InstalledEntriesDelta = tuple[ConversationEntry, ...] | Literal["reset"]
-
-_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,8 +89,6 @@ class _DetachedLogState:
     log_offset: int
     log_mtime_ns: int
     log_prefix_fingerprint: bytes
-    installed_delta: InstalledEntriesDelta = ()
-    publication_delta: InstalledEntriesDelta = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +101,28 @@ class _PhysicalRow:
     terminated: bool
     final: bool
     torn: bool = False
+
+
+def _encode_with_member(value: dict[str, Any], key: str, encoded: bytes) -> bytes:
+    """``encode_json(value)`` where ``encoded`` is ``encode_json(value[key])``.
+
+    With sorted keys and fixed separators an object encodes as its members in
+    key order, and a member value encodes the same wherever it sits. ``key``
+    is a plain ASCII name, so it needs no escaping.
+    """
+    before = {name: item for name, item in value.items() if name < key}
+    after = {name: item for name, item in value.items() if name > key}
+    members = [encode_json(before)[1:-1]] if before else []
+    members.append(b'"' + key.encode() + b'":' + encoded)
+    if after:
+        members.append(encode_json(after)[1:-1])
+    return b"{" + b",".join(members) + b"}"
+
+
+def _message_entry_line(entry: ConversationEntry, message_json: bytes) -> bytes:
+    """``_encoded_entry_line(entry)``, reusing ``encode_json`` of its message."""
+    data = _encode_with_member(entry.data, "message", message_json)
+    return _encode_with_member(entry.to_dict(), "data", data) + b"\n"
 
 
 class _FullLoadValidator:
@@ -235,6 +251,8 @@ class _FullLoadValidator:
             raise self._error(
                 row, kind="invalid_row", reason_code="invalid_common_fields"
             ) from exc
+        if isinstance(self.source, TranscriptObservation):
+            self.source.entries[row.row_number] = entry
         try:
             validated_payload = self.state._validate_entry_payload(entry)
             if entry.type == "fork":
@@ -243,6 +261,9 @@ class _FullLoadValidator:
             raise self._error(
                 row, kind="invalid_row", reason_code="invalid_payload"
             ) from (exc.__cause__ or exc)
+
+        if isinstance(self.source, TranscriptObservation) and isinstance(validated_payload, Message):
+            self.source.messages[row.row_number] = validated_payload
 
         reason_code = None
         if entry.seq != row.row_number - 1:
@@ -269,8 +290,13 @@ class _FullLoadValidator:
                 )
             except ConversationIntegrityError as exc:
                 self._warm_semantic_error = (row, exc)
+        # One encode of the message serves its identity digest and its line.
+        message_json = (
+            encode_json(entry.data["message"]) if entry.type == "message" else None
+        )
         self.state._resident_rows.append_loaded(
-            entry, offset=row.byte_offset, length=row.length
+            entry, offset=row.byte_offset, length=row.length,
+            message_json=message_json,
         )
         metadata = (
             entry.data["message"].get("metadata", {})
@@ -284,10 +310,17 @@ class _FullLoadValidator:
         self.by_id[entry.id] = self.state._resident_rows.rows[-1]
         self.rows_by_id[entry.id] = replace(row, value=None)
         self.state._entry_ids.add(entry.id)
-        self.state._record_entry_prefix(entry)
+        self.state._record_entry_prefix(
+            self.state._encoded_entry_line(entry)
+            if message_json is None
+            else _message_entry_line(entry, message_json)
+        )
         if len(self.state._resident_rows.rows) == self.baseline[0]:
             self._digest_at_baseline = self.state._entry_prefix_digest
-        self.state._sent_message_receipts.extend(sent_message_receipts(entry))
+        facts = self.state._resident_rows.rows[-1].facts
+        if isinstance(facts, MessageFacts):
+            # `sent_message_receipts(entry)`, already computed for the row facts.
+            self.state._sent_message_receipts.extend(facts.receipts)
         self.state._record_physical_entry(entry)
         return entry
 
@@ -313,9 +346,10 @@ class _FullLoadValidator:
         entry: ConversationEntry,
         row: _PhysicalRow,
         approvals: _ApprovalValidationOverlay,
+        message: Message | None = None,
     ) -> None:
         try:
-            self.state._apply_to_working_fold(entry, approvals)
+            self.state._apply_to_working_fold(entry, approvals, message)
         except ConversationIntegrityError as exc:
             raise self._error(
                 row,
@@ -344,6 +378,14 @@ class _FullLoadValidator:
         self.state._reset_incremental_validation_state()
         self.state._entry_ids = entry_ids
         approvals = _ApprovalValidationOverlay()
+        if isinstance(self.source, TranscriptObservation):
+            for ref in reversed(branch):
+                number = ref.seq + 1
+                self._apply_semantic_entry(
+                    self.source.entries[number], self.rows_by_id[ref.id], approvals,
+                    self.source.messages.get(number),
+                )
+            return
         for entry in self.state._resident_rows.stream_loaded_entries(
             reversed(branch), self.source.fd
         ):
@@ -425,12 +467,8 @@ class _FullLoadValidator:
 class ConversationLogMixin:
     """Load a log once, then synchronize only bytes appended by other writers."""
 
-    def _initialize_entries_installed(self: ConversationStore) -> None:
-        self.on_entries_installed: Callable[[InstalledEntriesDelta], None] | None = None
-        self._installed_callback_lock = threading.Lock()
-        self._installed_callback_pending: deque[InstalledEntriesDelta] = deque()
-        self._installed_callback_draining = False
-        self._installed_callback_local = threading.local()
+    def _initialize_append_unlock_work(self: ConversationStore) -> None:
+        self._append_unlock_local = threading.local()
         self._full_reload_count = 0
 
     def _detach_log_state(self: ConversationStore) -> _DetachedLogState:
@@ -476,84 +514,30 @@ class ConversationLogMixin:
         digest.update(encoded_line)
         return digest.digest()
 
-    def _record_entry_prefix(self: ConversationStore, entry: ConversationEntry) -> None:
+    def _record_entry_prefix(self: ConversationStore, encoded_line: bytes) -> None:
+        """Advance the prefix digest by one row's `_encoded_entry_line` bytes."""
         self._entry_prefix_digest = self._next_entry_prefix_digest(
-            self._entry_prefix_digest, self._encoded_entry_line(entry)
+            self._entry_prefix_digest, encoded_line
         )
 
-    @staticmethod
-    def _owned_installed_delta(
-        delta: InstalledEntriesDelta,
-    ) -> InstalledEntriesDelta:
-        if delta == "reset":
-            return delta
-        return copy.deepcopy(delta)
+    def _start_append_unlock_work(self: ConversationStore) -> None:
+        self._append_unlock_local.flock_held = True
 
-    def _deliver_entries_installed(
-        self: ConversationStore, delta: InstalledEntriesDelta
-    ) -> None:
-        assert not getattr(self._installed_callback_local, "flock_held", False)
-        callback = self.on_entries_installed
-        if not delta or callback is None:
-            return
-        try:
-            callback(delta)
-        except Exception:
-            _LOGGER.exception("installed-row callback failed")
-
-    def _start_entries_installed(self: ConversationStore) -> None:
-        self._installed_callback_local.defer = True
-        self._installed_callback_local.flock_held = True
-
-    def _finish_entries_installed(self: ConversationStore) -> None:
-        self._installed_callback_local.defer = False
-        self._installed_callback_local.flock_held = False
-        if getattr(self._installed_callback_local, "drain_after_unlock", False):
-            del self._installed_callback_local.drain_after_unlock
-            self._drain_entries_installed()
-
-    def _drain_entries_installed(self: ConversationStore) -> None:
-        failure: BaseException | None = None
-        while True:
-            with self._installed_callback_lock:
-                if not self._installed_callback_pending:
-                    self._installed_callback_draining = False
-                    break
-                delta = self._installed_callback_pending.popleft()
-            try:
-                self._deliver_entries_installed(delta)
-            except BaseException as exc:  # noqa: BLE001 - propagate after FIFO cleanup
-                if failure is None:
-                    failure = exc
-        if failure is not None:
-            raise failure
-
-    def _publish_prepared_entries_installed(
-        self: ConversationStore, delta: InstalledEntriesDelta
-    ) -> None:
-        """Enqueue one owned delta and let one store-wide drainer deliver it."""
-        if not delta or self.on_entries_installed is None:
-            return
-        should_drain = False
-        with self._installed_callback_lock:
-            self._installed_callback_pending.append(delta)
-            if not self._installed_callback_draining:
-                self._installed_callback_draining = True
-                should_drain = True
-        if not should_drain:
-            return
-        if getattr(self._installed_callback_local, "defer", False):
-            self._installed_callback_local.drain_after_unlock = True
+    def _after_append_unlock(self: ConversationStore, work: Callable[[], object]) -> None:
+        """Run derived work once this thread's append lock is released (ZETA-270)."""
+        local = self._append_unlock_local
+        if getattr(local, "flock_held", False):
+            local.after_unlock = [*getattr(local, "after_unlock", ()), work]
         else:
-            self._drain_entries_installed()
+            work()
 
-    def _publish_entries_installed(
-        self: ConversationStore, delta: InstalledEntriesDelta
-    ) -> None:
-        """Copy and publish only newly installed rows."""
-        if not delta or self.on_entries_installed is None:
-            return
-        self._publish_prepared_entries_installed(self._owned_installed_delta(delta))
+    def _finish_append_unlock_work(self: ConversationStore) -> None:
+        local = self._append_unlock_local
+        local.flock_held = False
+        work = getattr(local, "after_unlock", ())
+        local.after_unlock = []
+        for item in work:
+            item()
 
     def _install_log_state(
         self: ConversationStore, state: _DetachedLogState
@@ -629,8 +613,19 @@ class ConversationLogMixin:
         self._persisted_appends.clear()
         return receipts
 
-    def _log_metadata_matches(self: ConversationStore) -> bool:
-        """Return whether the durable log still matches the resident indexes."""
+    def _log_sync_point(self: ConversationStore) -> tuple[object, ...]:
+        """Return the log metadata the resident indexes were synchronized to."""
+        return (
+            getattr(self, "_log_identity", None),
+            getattr(self, "_log_offset", None),
+            getattr(self, "_log_mtime_ns", None),
+        )
+
+    def _log_metadata_matches(
+        self: ConversationStore, sync_point: tuple[object, ...] | None = None
+    ) -> bool:
+        """Return whether the durable log still matches ``sync_point``
+        (default: the resident indexes)."""
         try:
             fd = open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
         except FileNotFoundError:
@@ -639,13 +634,32 @@ class ConversationLogMixin:
             stat = os.fstat(fd)
         finally:
             os.close(fd)
-
-        known_identity = getattr(self, "_log_identity", None)
-        return (
-            known_identity == (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
-            and getattr(self, "_log_offset", None) == stat.st_size
-            and getattr(self, "_log_mtime_ns", None) == stat.st_mtime_ns
+        return (sync_point or self._log_sync_point()) == (
+            (stat.st_dev, stat.st_ino, stat.st_ctime_ns),
+            stat.st_size,
+            stat.st_mtime_ns,
         )
+
+    def _resync_after_failed_append(
+        self: ConversationStore, sync_point: tuple[object, ...]
+    ) -> None:
+        """Reload the log after a failed append-lock scope changed it.
+
+        A write can fail after none, some, or all of its bytes landed, and a
+        failure after the write leaves the rows uninstalled while the offset
+        moved. A full reload reads what a reopen would (a torn tail is
+        repaired, not counted), so the next seq never reuses one on disk.
+        The caller's error propagates; this only repairs memory.
+        """
+        if self._read_only:
+            return
+        with suppress(OSError):  # an unknown check counts as changed
+            if self._log_metadata_matches(sync_point):
+                return
+        # A forgotten identity makes this and, if it fails, the next load reparse the log.
+        self._log_identity = None
+        with suppress(Exception):  # the caller's error wins; the next lock reparses
+            self._load()
 
     def _sync_log_without_waiting(self: ConversationStore) -> None:
         """Synchronize changed log metadata unless another writer owns it."""
@@ -691,9 +705,7 @@ class ConversationLogMixin:
                 "cwd": self.cwd,
                 "created_at": _now(),
             }
-            self._write_line({"type": "header", "data": header})
-            if had_entries:
-                self._publish_entries_installed("reset")
+            self._write_line(encode_json({"type": "header", "data": header}) + b"\n")
             return
 
         try:
@@ -767,7 +779,6 @@ class ConversationLogMixin:
             self._write_bytes(b"\n")
         else:
             self._set_log_stat(stat)
-        self._publish_entries_installed(tuple(entries))
 
     def _transcript_error(
         self: ConversationStore,
@@ -831,7 +842,10 @@ class ConversationLogMixin:
             if raw_row.row_number > 1 and (raw_row.row_number - 1) % 64 == 0:
                 time.sleep(0.0001)
             try:
-                value = load_session_json(raw_row.data)
+                value = (
+                    source.decode(raw_row) if isinstance(source, TranscriptObservation)
+                    else load_session_json(raw_row.data)
+                )
             except ConversationIntegrityError as exc:
                 torn = (
                     raw_row.final
@@ -920,7 +934,7 @@ class ConversationLogMixin:
         )
 
     def _repair_explicit_load_error(
-        self: ConversationStore, error: TranscriptLoadError, since: tuple[int, int]
+        self: ConversationStore, error: TranscriptLoadError
     ) -> bool:
         if not self._repair_explicit or error._source_facts is None:
             return False
@@ -935,7 +949,7 @@ class ConversationLogMixin:
             tail_evidence=self._tail_evidence_enabled,
         )
         self._repair_explicit = False
-        self._load_full(since)
+        self._load_full()
         return True
 
     def _repair_torn_row(
@@ -943,7 +957,6 @@ class ConversationLogMixin:
         torn_row: _PhysicalRow | None,
         validator: _FullLoadValidator,
         source: TranscriptStream,
-        since: tuple[int, int],
     ) -> bool:
         if torn_row is None:
             return False
@@ -951,7 +964,6 @@ class ConversationLogMixin:
         if not self._repair_enabled:
             self._repair_torn_tail_legacy(torn_offset)
             self._log_offset = torn_offset
-            self._publish_reload(since)
             self._append_torn_warning_legacy()
             return True
         prefix = validator.validated_prefix(torn_offset)
@@ -979,27 +991,13 @@ class ConversationLogMixin:
             RuntimeWarning,
             stacklevel=2,
         )
-        self._load_full(since)
+        self._load_full()
         return True
 
-    def _publish_reload(self: ConversationStore, since: tuple[int, int]) -> None:
-        """Publish one reload: a reset if any install in it bumped the generation."""
-        if self.on_entries_installed is None:
-            return
-        generation, count = since
-        self._publish_entries_installed(
-            "reset"
-            if self._reset_generation != generation
-            else tuple(self._resident_rows.stream_rows(self._resident_rows.rows[count:]))
-        )
-
     def _load_full(
-        self: ConversationStore, since: tuple[int, int] | None = None
+        self: ConversationStore,
+        *, on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
     ) -> None:
-        # Nested reloads (repairs) receive the outer reload's start, so the
-        # whole operation publishes once against the rows resident before it.
-        if since is None:
-            since = (self._reset_generation, len(self._resident_rows.rows))
         self._full_reload_count += 1
         if not self._read_only and self._repair_enabled:
             reconcile_pending(
@@ -1007,10 +1005,15 @@ class ConversationLogMixin:
                 self._repair_target,
                 strict_reopen=self._strict_reopen_repaired_transcript,
             )
-        fd = open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
+        observation = self._transcript_observation
+        fd = (
+            open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
+            if observation is None else observation.fd
+        )
         try:
-            stat = os.fstat(fd)
-            if self._history_index is not None:
+            stat = os.fstat(fd) if observation is None else observation.stat
+            # An observation must stream every row: status reads its entries and store_validated.
+            if observation is None and self._history_index is not None and on_validated_delivery is None:
                 snapshot = self._history_index.warm_snapshot(stat)
                 if snapshot is not None:
                     raw_rows, raw_payloads, facts = snapshot
@@ -1048,9 +1051,8 @@ class ConversationLogMixin:
                         self._set_log_stat(
                             stat, bytes.fromhex(str(facts["prefix_fingerprint"]))
                         )
-                        self._publish_reload(since)
                         return
-            source = TranscriptStream(fd, stat)
+            source = observation if observation is not None else TranscriptStream(fd, stat)
             validator = _FullLoadValidator(
                 self,
                 source,
@@ -1070,23 +1072,29 @@ class ConversationLogMixin:
                     if physical_row.torn:
                         torn_row = physical_row
                         break
-                    validator.accept(physical_row)
+                    entry = validator.accept(physical_row)
+                    if on_validated_delivery is not None and entry is not None and entry.type == "client_delivery":
+                        on_validated_delivery(entry)
                 validator.finish()
             except TranscriptLoadError as error:
-                if self._repair_explicit_load_error(error, since):
+                if self._repair_explicit_load_error(error):
                     return
                 raise
 
-            if self._repair_torn_row(torn_row, validator, source, since):
+            if self._repair_torn_row(torn_row, validator, source):
                 return
             source.finish_digest()
-            if not self._read_only and last_row is not None and not last_row.terminated:
+            if observation is not None:
+                # The pathname may already point to a newer generation.
+                self._set_log_stat(stat, self._prefix_fingerprint(fd, stat.st_size))
+                observation.store_validated = True
+            elif not self._read_only and last_row is not None and not last_row.terminated:
                 self._write_bytes(b"\n")
             else:
                 self._set_log_stat(stat)
-            self._publish_reload(since)
         finally:
-            os.close(fd)
+            if observation is None:
+                os.close(fd)
 
     def _validate_header(self: ConversationStore, header: dict[str, Any]) -> None:
         header_data = header.get("data")
@@ -1217,13 +1225,12 @@ class ConversationLogMixin:
             stacklevel=2,
         )
 
-    def _write_line(self: ConversationStore, row: dict[str, Any]) -> None:
-        encoded = encode_json(row) + b"\n"
+    def _write_line(self: ConversationStore, encoded: bytes) -> None:
         if (
             self._write_deadline is not None
             and time.monotonic() >= self._write_deadline
         ):
-            from ._store import PendingPromptCommitTimeoutError
+            from ._pending_prompts import PendingPromptCommitTimeoutError
 
             raise PendingPromptCommitTimeoutError(
                 "pending prompt commit deadline exceeded"

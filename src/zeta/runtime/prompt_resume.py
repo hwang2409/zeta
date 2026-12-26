@@ -29,6 +29,17 @@ from ..project_context.projection import (
 from ..project_registry import Project, ProjectRegistry
 from ..skills import SkillCatalog, discover_session_skills
 from ..skills.agent_catalog import AgentCatalog, discover_session_agents
+from ..telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    Operation,
+    OperationOutcome,
+    Result,
+    ResumeBranch,
+    ResumeNotice,
+)
+from ..telemetry.recorder import ObservationRecorder
 from .project_registry_state import ProjectRegistryState
 from .prompt import PromptFragment, RuntimePrompt, replace_owned_fragment
 
@@ -309,13 +320,14 @@ def _resume_composition(
     project_features_enabled: bool,
     registry: ProjectRegistry | ProjectRegistryState,
     projection: ProjectContextProjection | None,
-) -> PromptComposition:
-    rebuild = (
-        current.prompt_recipe == "default"
-        or (current.prompt_recipe is None and not current.system_prompt)
-        or explicit_custom
-    )
-    if rebuild:
+) -> tuple[PromptComposition, ResumeBranch]:
+    if explicit_custom:
+        branch = ResumeBranch.EXPLICIT
+    elif current.prompt_recipe == "default" or (current.prompt_recipe is None and not current.system_prompt):
+        branch = ResumeBranch.DEFAULT
+    else:
+        branch = ResumeBranch.CONSERVATIVE
+    if branch is not ResumeBranch.CONSERVATIVE:
         context = context_loader(
             cwd=Path(current.cwd),
             repo_root=repo_root,
@@ -360,7 +372,29 @@ def _resume_composition(
         project_memory_length=context.memory_length,
         project_memory_digest=context.memory_digest,
         notices=context.notices,
-    )
+        home_instruction_revision=(
+            context.home_instruction_revision
+            if branch is ResumeBranch.DEFAULT and context.prompt_recipe == "default"
+            else None
+        ),
+    ), branch
+
+
+def _notice_kind(value: str) -> ResumeNotice:
+    if value == REPO_AGENTS_IGNORED_NOTICE:
+        return ResumeNotice.REPO_INSTRUCTIONS_IGNORED
+    for prefix, kind in (
+        ("project instructions changed", ResumeNotice.PROJECT_INSTRUCTIONS_CHANGED),
+        ("project instructions removed", ResumeNotice.PROJECT_INSTRUCTIONS_REMOVED),
+        ("skills changed, but this session's prompt predates", ResumeNotice.LEGACY_SKILL_INDEX),
+        ("context · could not", ResumeNotice.IDENTITY_SEED_FAILED),
+        ("context · walked instructions exceeded", ResumeNotice.INSTRUCTION_BUDGET),
+        ("context · project memory exceeded", ResumeNotice.MEMORY_BUDGET),
+        ("context · project memory unavailable", ResumeNotice.MEMORY_UNAVAILABLE),
+    ):
+        if value.startswith(prefix):
+            return kind
+    return ResumeNotice.OTHER
 
 
 def resume_prompt(
@@ -379,6 +413,7 @@ def resume_prompt(
     project_features_enabled: bool = True,
     registry: ProjectRegistry | ProjectRegistryState,
     project_projection: ProjectContextProjection | None = None,
+    capture_home: Path | None = None,
 ) -> ResumedPrompt:
     """Classify, safely recompose, persist, and adopt one resumed prompt.
 
@@ -412,9 +447,11 @@ def resume_prompt(
     projection = project_projection
     capture = manager.project_registry if projection is not None else None
 
+    branch = ResumeBranch.ADOPTED
+
     def compose(current: SessionMetadata) -> PromptComposition:
-        nonlocal projection
-        composition, projection = compose_with_stable_projection(
+        nonlocal projection, branch
+        (composition, branch), projection = compose_with_stable_projection(
             capture,
             current.project_id,
             projection,
@@ -429,10 +466,22 @@ def resume_prompt(
     context = replace(
         _adopted_context(metadata, composition.notices),
         health=(projection.health if projection is not None else None),
+        home_instruction_revision=(
+            composition.home_instruction_revision
+            if metadata.prompt_recipe == "default"
+            else None
+        ),
     )
     if owns_skill_index:
         context = _replace_context_skill_index(context, skills)
-    return ResumedPrompt(context, skills, agents)
+    resumed = ResumedPrompt(context, skills, agents)
+    if capture_home is not None and (recorder := ObservationRecorder.capture(capture_home, metadata.session_id)) is not None:
+        operation = recorder.begin_operation(Operation(Kind.SESSION))
+        operation.decision(DecisionFact(Decision.RESUME, resume_branch=branch))
+        for notice in dict.fromkeys(map(_notice_kind, resumed.context.notices)):
+            operation.decision(DecisionFact(Decision.RESUME, resume_branch=branch, resume_notice=notice))
+        operation.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
+    return resumed
 
 
 __all__ = ["ResumedPrompt", "resume_prompt"]

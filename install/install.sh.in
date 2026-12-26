@@ -1,0 +1,128 @@
+#!/bin/sh
+# The generated script, not a remote manifest fetched at runtime, is the trust root.
+set -eu
+@RELEASE_TRUST_ROOT@
+
+fail() { printf 'zeta installer: %s\n' "$2" >&2; exit "$1"; }
+case $#:$* in
+    0:) operation=install ;;
+    1:install|1:repair|1:uninstall) operation=$1 ;;
+    *) fail 2 'usage: install.sh [install|repair|uninstall]' ;;
+esac
+export LC_ALL=C
+unset CDPATH
+for tool in /usr/bin/uname /usr/bin/curl /usr/bin/tar /usr/bin/mktemp /usr/bin/head \
+    /usr/bin/wc /usr/bin/stat /usr/bin/id /usr/bin/env /bin/chmod /bin/rm /bin/mkdir; do
+    [ -x "$tool" ] || fail 3 "missing host tool: $tool"
+done
+arch=$(/usr/bin/uname -m) || fail 3 'cannot identify architecture'
+case $arch in arm64|aarch64) arch=aarch64 ;; x86_64) ;; *) fail 3 'unsupported architecture' ;; esac
+at_least() {
+    major=${1%%.*}; rest=${1#*.}; minor=${rest%%.*}
+    case $major:$minor in *[!0-9:]*|:|:*|*:) return 1 ;; esac
+    [ "$major" -gt "$2" ] || { [ "$major" -eq "$2" ] && [ "$minor" -ge "$3" ]; }
+}
+case $(/usr/bin/uname -s) in
+    Darwin)
+        [ -x /usr/bin/sw_vers ] && [ -x /usr/bin/shasum ] || fail 3 'missing macOS host tool'
+        at_least "$(/usr/bin/sw_vers -productVersion)" 11 0 || fail 3 'requires macOS 11.0 or later'
+        tuple=macos-$arch; python_key=macos-$arch-none; triple=$arch-apple-darwin; V=/private/tmp
+        mode_format='%u:%p'; file_format='%u:%p:%l'; identity_format='%u:%p:%d:%i'
+        sticky=41777; private=40700; regular=100600
+        metadata() { /usr/bin/stat -f "$1" "$2"; }
+        digest() { /usr/bin/shasum -a 256 < "$1"; }
+        ;;
+    Linux)
+        [ -x /usr/bin/getconf ] && [ -x /usr/bin/sha256sum ] || fail 3 'missing Linux host tool'
+        libc=$(/usr/bin/getconf GNU_LIBC_VERSION 2>/dev/null) || fail 3 'requires glibc'
+        case $libc in glibc\ *) ;; *) fail 3 'requires glibc' ;; esac
+        at_least "${libc#glibc }" 2 28 || fail 3 'requires glibc 2.28 or later'
+        tuple=linux-$arch-gnu; python_key=linux-$arch-gnu; triple=$arch-unknown-linux-gnu; V=/tmp
+        mode_format='%u:%a'; file_format='%u:%a:%h'; identity_format='%u:%a:%d:%i'
+        sticky=1777; private=700; regular=600
+        metadata() { /usr/bin/stat -c "$1" "$2"; }
+        digest() { /usr/bin/sha256sum < "$1"; }
+        ;;
+    *) fail 3 'unsupported operating system' ;;
+esac
+select_release || fail 3 'unsupported tuple'
+[ ! -L "$V" ] && [ -d "$V" ] && [ "$(metadata "$mode_format" "$V")" = "0:$sticky" ] ||
+    fail 3 "unsafe bootstrap parent: $V"
+uid=$(/usr/bin/id -u) || fail 3 'cannot identify uid'
+umask 077
+E=$(/usr/bin/mktemp -d "$V/zeta-install.XXXXXXXXXX") || fail 7 'cannot create bootstrap directory'
+identity=$(metadata "$identity_format" "$E") || fail 7 'cannot identify bootstrap directory'
+case $identity in "$uid:$private:"*) ;; *) fail 7 'unsafe bootstrap directory' ;; esac
+[ -d "$E" ] && [ ! -L "$E" ] || fail 7 'unsafe bootstrap directory'
+cleanup() {
+    if [ ! -L "$E" ] && [ -d "$E" ] && [ "$(metadata "$identity_format" "$E")" = "$identity" ]; then
+        /bin/rm -rf -- "$E" || printf 'zeta installer: could not remove %s\n' "$E" >&2
+    else
+        printf 'zeta installer: bootstrap directory changed; left %s untouched\n' "$E" >&2
+    fi
+}
+worker=
+interrupt() {
+    trap '' HUP INT TERM
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    exit 7
+}
+run_wait() {
+    "$@" &
+    worker=$!
+    result=0
+    wait "$worker" || result=$?
+    worker=
+    return "$result"
+}
+trap cleanup EXIT
+trap interrupt HUP INT TERM
+set -C
+file_ok() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(metadata "$file_format" "$1")" = "$uid:$regular:1" ]
+}
+count() { n=$(/usr/bin/wc -c < "$1") && printf '%s' "$((n + 0))"; }
+hash_ok() { sum=$(digest "$1") && [ "${sum%% *}" = "$2" ]; }
+index=$E/release-index.json
+write_release_index > "$index" && file_ok "$index" && [ "$(count "$index")" -le 1048576 ] &&
+    hash_ok "$index" "$index_sha256" || fail 5 'embedded release index verification failed'
+
+archive=$E/archive.tar.gz
+# Disable curl configuration files. Production never downgrades HTTPS; the
+# alternate builder config is restricted to a literal loopback HTTP origin.
+case $public_base_url in
+    https://*) set -- --proto '=https' ;;
+    *) set -- --proto '=http' --noproxy '*' ;;
+esac
+run_wait /usr/bin/curl -q --fail --silent --show-error "$@" \
+    "$public_base_url/releases/$release_id/$archive_path" > "$archive" || fail 4 'release download failed'
+file_ok "$archive" && [ "$(count "$archive")" = "$archive_size" ] &&
+    hash_ok "$archive" "$archive_sha256" || fail 5 'release archive verification failed'
+
+pbs_name=cpython-$python_version+$pbs_release-$triple-install_only_stripped.tar.gz
+/bin/mkdir -p "$E/pbs-mirror/$pbs_release" "$E/home" "$E/python" "$E/cache" || fail 7 'bootstrap mkdir failed'
+member() {
+    [ "$1" = "$6" ] && [ "$2" = file ] || fail 5 'unexpected fixed-member descriptor'
+    case $3 in ''|0*|*[!0-9]*) fail 5 'invalid fixed-member size' ;; esac
+    [ "${#3}" -le 9 ] && [ "$3" -le "$5" ] || fail 5 'fixed member exceeds byte cap'
+    /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/tar -xOf "$archive" -- "$1" |
+        /usr/bin/head -c "$(($3 + 1))" > "$7" || fail 5 'fixed-member stream failed'
+    file_ok "$7" && [ "$(count "$7")" = "$3" ] && hash_ok "$7" "$4" ||
+        fail 5 "fixed-member verification failed: $1"
+}
+member "$uv_path" "$uv_type" "$uv_size" "$uv_sha256" 268435456 bootstrap/uv "$E/uv"
+member "$engine_path" "$engine_type" "$engine_size" "$engine_sha256" 1048576 bootstrap/zeta_install.py "$E/zeta_install.py"
+member "$pbs_path" "$pbs_type" "$pbs_size" "$pbs_sha256" 536870912 "bootstrap/$pbs_release/$pbs_name" "$E/pbs-mirror/$pbs_release/$pbs_name"
+/bin/chmod 500 "$E/uv" && /bin/chmod 400 "$E/zeta_install.py" "$E/pbs-mirror/$pbs_release/$pbs_name" ||
+    fail 7 'bootstrap chmod failed'
+run_wait /usr/bin/env -i HOME="$E/home" PATH=/usr/bin:/bin LANG=C \
+    HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
+    UV_PYTHON_INSTALL_DIR="$E/python" UV_CACHE_DIR="$E/cache" \
+    "$E/uv" python install --no-config --no-bin --mirror "file://$E/pbs-mirror" "$python_version" ||
+    fail 7 'bootstrap Python installation failed'
+python=$E/python/cpython-$python_version-$python_key/bin/python3.14
+[ -x "$python" ] || fail 7 'expected bootstrap Python not found'
+run_wait "$python" -I -S "$E/zeta_install.py" --archive "$archive" --index "$index" --index-sha256 "$index_sha256" "$operation"

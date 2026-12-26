@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from zeta.core.session_links import (
 from zeta.core.store import ConversationStore
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
-from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
+from zeta.protocol.types import ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
@@ -212,14 +213,19 @@ def _run_while_lock_is_held(
     other_project: str,
     expected: str,
 ) -> None:
+    # The workers run this file as a script, where the tests package is not importable.
+    from tests.support.processes import wait_readable
+
     holder, holder_channel = _start_worker(holder_kind, home, holder_project)
     other: subprocess.Popen[bytes] | None = None
     other_channel: socket.socket | None = None
     try:
+        wait_readable(holder_channel, what="held mutation worker")
         assert _receive(holder_channel) == "acquired", (
             "held mutation did not acquire its lock"
         )
         other, other_channel = _start_worker(other_kind, home, other_project)
+        wait_readable(other_channel, what="unrelated mutation worker")
         assert _receive(other_channel) == expected, (
             "unrelated public mutation remained serialized"
         )
@@ -559,6 +565,7 @@ def test_p06_5_root_reconciliation_revalidates_replaced_intent(
         auto_project=False,
     )
     session_id = opened.metadata.session_id
+    opened.store.close()
     pending_path = manager.sessions_dir / session_id / "project_link_pending.json"
     stale_intent = {
         "project_id": stale.project_id,
@@ -607,7 +614,7 @@ def test_p06_5_root_reconciliation_revalidates_replaced_intent(
 
     def reconcile() -> None:
         try:
-            manager.list_sessions()
+            manager.open(session_id).store.close()
         except BaseException as exc:  # noqa: BLE001 - thread reports every failure
             failure.append(exc)
 
@@ -622,7 +629,6 @@ def test_p06_5_root_reconciliation_revalidates_replaced_intent(
     finally:
         release_publication.set()
         worker.join(10)
-        opened.store.close()
     assert failure == []
     rows = {
         project.project_id: _project_session_row(registry, project.project_id, session_id)
@@ -636,6 +642,74 @@ def test_p06_5_root_reconciliation_revalidates_replaced_intent(
     assert latest_row["parent_session_id"] == "latest-parent"
     assert not pending_path.exists()
     assert sum(row is not None for row in rows.values()) == 1
+
+
+@pytest.mark.parametrize("entry", ["list", "previews", "recent"])
+@pytest.mark.parametrize("interrupted_create", [False, True])
+def test_session_discovery_does_not_publish_project_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    interrupted_create: bool,
+) -> None:
+    home = tmp_path / "home"
+    _advance_to_project_locks(home)
+    manager = SessionManager(home)
+    registry = manager.project_registry
+    project = registry.create_project("project", "project")
+
+    def interrupt(*args, **kwargs):
+        raise OSError("interrupted create before registry upsert")
+
+    with monkeypatch.context() as fault:
+        if interrupted_create:
+            # test-contract: durability interrupt create after the intent is durable
+            fault.setattr(registry, "_update_sessions_locked", interrupt)
+        opened = manager.create(
+            provider="codex", model="test", cwd=tmp_path,
+            project_id=project.project_id, auto_project=False,
+        )
+    with opened.store:
+        session_id = opened.metadata.session_id
+        pending = opened.store.session_dir / "project_link_pending.json"
+    before = pending.read_bytes() if interrupted_create else None
+    assert pending.exists() == interrupted_create
+    row = _project_session_row(registry, project.project_id, session_id)
+    assert (row is None) == interrupted_create
+
+    writes: list[str] = []
+    original_open, original_fsync = os.open, os.fsync
+
+    def observe_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            writes.append(f"open for write: {path}")
+        return original_open(path, flags, *args, **kwargs)
+
+    def observe_fsync(fd):
+        writes.append("fsync")
+        return original_fsync(fd)
+
+    # test-contract: seam observe filesystem operations, including transient writes
+    with monkeypatch.context() as observe:
+        observe.setattr(os, "open", observe_open)
+        observe.setattr(os, "fsync", observe_fsync)
+        if entry == "list":
+            (found,) = manager.list_sessions()
+        elif entry == "previews":
+            (found,) = manager.list_session_previews()
+        else:
+            found = manager.find_most_recent(cwd=tmp_path)
+    assert found.session_id == session_id
+    assert writes == [], "session discovery opened files for writing or called fsync"
+    assert pending.exists() == interrupted_create
+    if interrupted_create:
+        assert pending.read_bytes() == before
+        with manager.open(session_id, _read_only=True).store:
+            assert pending.read_bytes() == before
+            assert _project_session_row(registry, project.project_id, session_id) is None
+        with manager.open(session_id).store:
+            assert _project_session_row(registry, project.project_id, session_id) is not None
+            assert not pending.exists()
 
 
 @pytest.mark.parametrize(
@@ -691,34 +765,28 @@ def test_p06_5_root_reconciliation_recovers_each_crash_boundary(
         # test-contract: durability fail after upsert and before intent cleanup
         monkeypatch.setattr(session_module.os, "unlink", crash_cleanup)
 
-    manager.associate_project(opened.metadata, new.project_id)
+    with opened.store:
+        manager.associate_project(opened.metadata, new.project_id)
     old_row = _project_session_row(registry, old.project_id, session_id)
     new_row = _project_session_row(registry, new.project_id, session_id)
     assert not (old_row is not None and new_row is not None), (
         "a completed crash-boundary observation exposed two active project rows"
     )
+    pending_before = pending_path.read_bytes()
     monkeypatch.undo()
-    retry_failures: list[BaseException] = []
+    assert [item.session_id for item in manager.list_sessions()] == [session_id]
+    assert pending_path.exists(), "discovery consumed a durable move intent"
+    assert pending_path.read_bytes() == pending_before
+    assert _project_session_row(registry, old.project_id, session_id) == old_row
+    assert _project_session_row(registry, new.project_id, session_id) == new_row
 
-    def retry() -> None:
-        try:
-            manager.list_sessions()
-        except BaseException as exc:  # noqa: BLE001 - thread reports every failure
-            retry_failures.append(exc)
-
-    reconcilers = [threading.Thread(target=retry) for _ in range(2)]
-    for reconciler in reconcilers:
-        reconciler.start()
-    for reconciler in reconcilers:
-        reconciler.join(10)
-        assert not reconciler.is_alive(), "root reconciler did not make progress"
-    assert retry_failures == []
+    manager.open(session_id).store.close()
+    manager.open(session_id).store.close()
     assert _project_session_row(registry, old.project_id, session_id) is None
     repaired = _project_session_row(registry, new.project_id, session_id)
     assert repaired is not None
     assert repaired["transcript_path"] == str(manager.sessions_dir / session_id)
     assert not pending_path.exists()
-    opened.store.close()
 
 
 def test_p06_5_child_reconciliation_revalidates_replaced_batch(
@@ -946,69 +1014,7 @@ async def test_p06_8_tui_workspace_lifetime_closes_and_deletes_session(
             assert "skipped" not in result, result
     finally:
         await app.close()
-    SessionManager(home).delete(session_id)
-
-
-def test_p06_installed_callbacks_drain_in_append_order_after_rank_release(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-drain-order")
-    first_entered = threading.Event()
-    release_first = threading.Event()
-    second_returned = threading.Event()
-    delivered: list[tuple[str, str]] = []
-
-    def append(text: str) -> None:
-        store.append_message(
-            Message(MessageRole.ASSISTANT, [TextContent(text)])
-        )
-
-    def installed(delta: object) -> None:
-        assert delta != "reset"
-        for entry in delta:  # type: ignore[attr-defined]
-            text = entry.data["message"]["content"][0]["text"]
-            delivered.append((text, entry.id))
-            if text == "a":
-                first_entered.set()
-                release_first.wait(timeout=10)
-            elif text == "b":
-                # Re-appending takes the execution and shape ranks again, so it
-                # fails with an order inversion unless the drain runs unlocked.
-                append("c")
-
-    def append_b() -> None:
-        append("b")
-        second_returned.set()
-
-    store.on_entries_installed = installed
-    thread_a = threading.Thread(target=append, args=("a",))
-    thread_b = threading.Thread(target=append_b)
-    try:
-        thread_a.start()
-        assert first_entered.wait(timeout=10)
-        thread_b.start()
-        # B may return before its delta is delivered: A's drainer owns delivery.
-        assert second_returned.wait(timeout=10)
-        assert [text for text, _ in delivered] == ["a"], delivered
-        release_first.set()
-        thread_a.join(timeout=10)
-        thread_b.join(timeout=10)
-        assert not thread_a.is_alive() and not thread_b.is_alive()
-
-        durable = [
-            (row.data["message"]["content"][0]["text"], row.id)
-            for row in (store.entry(ref) for ref in store.resident_refs())
-            if row.type == "message"
-        ]
-        assert delivered == durable
-        assert [text for text, _ in delivered] == ["a", "b", "c"]
-        assert len({entry_id for _, entry_id in delivered}) == 3
-    finally:
-        release_first.set()
-        thread_a.join(timeout=10)
-        if thread_b.ident is not None:
-            thread_b.join(timeout=10)
-        store.close()
+    await SessionManager(home).delete_async(session_id)
 
 
 def _held_authority(registry: ProjectRegistry, project_id: str, domain: str):

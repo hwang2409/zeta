@@ -15,6 +15,7 @@ from rich.console import Console
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.tui import theme
 from zeta.tui.cards.agent import AgentCard
+from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 SNAPSHOT_WIDTH = 80
@@ -44,9 +45,12 @@ def _completed(call: ToolCall, result: ToolResult) -> StreamEvent:
     )
 
 
-def _render(call: ToolCall, result: ToolResult) -> str:
+def _render(call: ToolCall, result: ToolResult, *, opened: bool = True) -> str:
+    """An opened card must match main's card; a folded line must match main's receipt."""
     rendered = render_event(_completed(call, result))
     assert rendered is not None
+    if isinstance(rendered, Fold):
+        rendered = rendered.full if opened else rendered.summary
     return _ansi(rendered)
 
 
@@ -99,7 +103,7 @@ def representative_cards() -> OrderedDict[str, str]:
             "c-web",
             "1 matches\nresult line\n",
         )
-        cards["websearch"] = _render(websearch_call, websearch_result)
+        cards["websearch"] = _render(websearch_call, websearch_result, opened=False)
 
         fetch_call = ToolCall("c-fetch", "fetch", {"url": "https://example.com"})
         fetch_result = ToolResult("c-fetch", "fetched 10 lines of text\n")

@@ -227,15 +227,17 @@ async def test_armed_owner_continue_stop_or_yield_table(
             assert deleted() == set(roots) - kept, f"{len(deleted())} of {len(roots) - len(kept)} eligible roots deleted"
             assert left == sorted(kept)
             # the armed set is done: the chain ends on a fresh complete preview, then waits
-            assert published[-1]["mode"] == "preview" and published[-1]["preview_id"] is not None
+            final = (await asyncio.to_thread(read_retention_history, home))[-1]
+            assert final["mode"] == "preview" and final["preview_id"] is not None
             if row == "final-walk-budget":
                 from zeta.session_retention import FINAL_WALK_BUDGET_REASON
 
                 assert errors == [FINAL_WALK_BUDGET_REASON], errors
                 # the kept root is old and closed, so the next preview lists it again
-                assert published[-1]["root_ids"] == [head]
+                assert published[-1] == final and final["root_ids"] == [head]
             else:
-                assert published[-1]["root_ids"] == []
+                # an empty clean preview is recorded but shows no card
+                assert final["root_ids"] == [] and published[-1]["mode"] == "deleted"
         elif row == "repeated-outcome":
             # quarantine, then the republished id blocks the root: once a step, once a repeat
             assert armed_passes == 3, f"{armed_passes} passes"
@@ -471,11 +473,13 @@ async def test_serve_retention_text_before_arming_and_after_a_completed_chain(
         assert _RESTART in unarmed and _KEEPS in unarmed
         assert _KEEPS in await slash(4, "/retention arm")
         await _retention_events_until(reader, lambda data: data["mode"] == "deleted")
-        # the chain ends on a fresh complete preview while the arm file still stands
-        events = await _retention_events_until(
-            reader, lambda data: data["mode"] == "preview" and data["preview_id"] is not None
-        )
-        assert events[-1]["root_ids"] == [] and not (home / "sessions" / root).exists()
+        # the chain ends on a fresh complete preview while the arm file still stands;
+        # it is empty, so it is recorded but sends no event
+        async with asyncio.timeout(30):
+            while (final := (await asyncio.to_thread(read_retention_history, home))[-1])["mode"] != "preview":
+                # test-contract: latency the owner writes the closing preview after the deleted event
+                await asyncio.sleep(0.05)
+        assert final["root_ids"] == [] and not (home / "sessions" / root).exists()
         armed = await slash(5, "/retention")
         assert "before arming" not in armed and _KEEPS not in armed
     finally:

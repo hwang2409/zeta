@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import json
 import multiprocessing
@@ -19,6 +20,8 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
+from tests.support.processes import wait_ready
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
@@ -28,7 +31,12 @@ from zeta.mcp import (
     load_mcp_config,
     oauth_store,
 )
-from zeta.mcp.client import MCPHTTPError, MCPResource, MCPResourceContent
+from zeta.mcp.client import (
+    MCPAuthRequiredError,
+    MCPHTTPError,
+    MCPResource,
+    MCPResourceContent,
+)
 from zeta.mcp.commands import parse_add_command
 from zeta.mcp.http import MAX_RESPONSE_BYTES
 from zeta.mcp.management import MCPManagementService
@@ -46,7 +54,9 @@ from zeta.mcp.oauth import (
 )
 from zeta.mcp.oauth_store import (
     CredentialSnapshot,
+    CredentialStoreErrorReason,
     MCPCredentialStore,
+    MCPCredentialStoreError,
     MCPOAuthToken,
     SaveIfCurrentResult,
     redact_token,
@@ -185,7 +195,7 @@ class _FakeAuthServer:
 
 def _monkey_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     return home
 
@@ -206,7 +216,7 @@ def _write_token(name: str, home: Path, **overrides: object) -> MCPOAuthToken:
         client_id=overrides.get("client_id", "fake-client"),
         client_secret=overrides.get("client_secret"),
         redirect_uri=overrides.get("redirect_uri", "http://127.0.0.1:0/callback"),
-        resource=overrides.get("resource", "https://mcp.test/resource"),
+        resource=overrides.get("resource", "https://mcp.test"),
         refresh_error=overrides.get("refresh_error"),
     )
     path = token_store_path(name, home)
@@ -273,6 +283,24 @@ async def test_new_token_bundle_does_not_persist_client_secret(tmp_path: Path) -
     loaded = await store.load("srv")
     assert loaded.token is not None
     assert loaded.token.client_secret is None
+
+
+@pytest.mark.asyncio
+async def test_symlinked_token_directory_is_unsafe_for_load_and_save(
+    tmp_path: Path,
+) -> None:
+    home = initialize_storage_home(tmp_path / "home")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    token_store_path("srv", home).parent.symlink_to(outside)
+    token = _write_token("other", tmp_path / "token-home")
+    store = MCPCredentialStore(home=home)
+
+    for operation in (lambda: store.load("srv"), lambda: store.save_login("srv", token)):
+        with pytest.raises(MCPCredentialStoreError) as caught:
+            await asyncio.wait_for(operation(), 10)
+        assert caught.value.reason is CredentialStoreErrorReason.UNSAFE_FILE
+    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -363,6 +391,48 @@ async def test_full_browser_flow_round_trip(
     )
     assert auth.token_requests[1]["grant_type"] == "refresh_token"
     assert auth.token_requests[1]["resource"] == auth.resource
+
+
+@pytest.mark.asyncio
+async def test_authorize_finishes_while_an_idle_socket_holds_the_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _monkey_home(monkeypatch, tmp_path)
+    auth = _FakeAuthServer()
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(auth.handle))
+    idle: list[asyncio.StreamWriter] = []
+
+    async def _do_redirect(url: str) -> None:
+        params = parse_qs(urlparse(url).query)
+        redirect_uri = params["redirect_uri"][0]
+        parsed = urlparse(redirect_uri)
+        # A browser preconnect: open a socket and never send a request.
+        _reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
+        idle.append(writer)
+        await _fire_redirect(f"{redirect_uri}?code=auth-code&state={params['state'][0]}")
+
+    loop = asyncio.get_running_loop()
+
+    def open_browser(url: str) -> None:
+        asyncio.run_coroutine_threadsafe(_do_redirect(url), loop)
+
+    flow = asyncio.create_task(
+        authorize(
+            server_name="live",
+            server_url=auth.server_url,
+            http_client=http_client,
+            browser_opener=open_browser,
+        )
+    )
+    try:
+        await asyncio.wait({flow}, timeout=8)
+        assert flow.done(), "authorize hung while an idle socket stayed open"
+        assert flow.result().access_token == "access-token-1"
+    finally:
+        for writer in idle:
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(flow, return_exceptions=True), 10)
+        await http_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -1000,33 +1070,42 @@ def test_authorization_url_defensively_rejects_reserved_params(
 
 
 @pytest.mark.asyncio
-async def test_authorize_rejects_mismatched_state(
+async def test_authorize_keeps_waiting_after_a_mismatched_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = _monkey_home(monkeypatch, tmp_path)
+    _monkey_home(monkeypatch, tmp_path)
     auth = _FakeAuthServer()
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(auth.handle))
+    replies: list[bytes] = []
 
     async def _do_redirect(url: str) -> None:
-        parsed = urlparse(url)
-        params = parse_qs(parsed.query)
+        params = parse_qs(urlparse(url).query)
         redirect_uri = params["redirect_uri"][0]
-        await _fire_redirect(f"{redirect_uri}?code=auth-code&state=WRONG")
+        state = params["state"][0]
+        replies.append(await _fire_redirect(f"{redirect_uri}?code=forged&state=WRONG"))
+        replies.append(await _fire_redirect(f"{redirect_uri}?code=auth-code&state={state}"))
 
     loop = asyncio.get_running_loop()
+    browser: list[concurrent.futures.Future[None]] = []
 
     def open_browser(url: str) -> None:
-        asyncio.run_coroutine_threadsafe(_do_redirect(url), loop)
+        browser.append(asyncio.run_coroutine_threadsafe(_do_redirect(url), loop))
 
-    with pytest.raises(MCPOAuthStateError):
-        await authorize(
+    try:
+        token = await await_or_fail(authorize(
             server_name="live",
             server_url=auth.server_url,
             http_client=http_client,
             browser_opener=open_browser,
-        )
-    assert not token_store_path("live", home).exists()
-    await http_client.aclose()
+        ), what="OAuth flow after a rejected callback")
+        await await_or_fail(asyncio.wrap_future(browser[0]), what="browser redirects")
+    finally:
+        await http_client.aclose()
+    assert replies[0].startswith(b"HTTP/1.1 400 ")
+    assert replies[1].startswith(b"HTTP/1.1 200 ")
+    [token_request] = auth.token_requests
+    assert token_request["code"] == "auth-code"
+    assert token.access_token == "access-token-1"
 
 
 @pytest.mark.asyncio
@@ -1250,6 +1329,75 @@ async def test_http_client_refreshes_on_401_and_retries(
     assert persisted is not None and persisted.access_token == "fresh-token"
     assert persisted.refresh_token == "refresh-token-2"
     assert persisted.refresh_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "url", "covered"),
+    [
+        ("https://good.test/mcp", "https://evil.test/steal", False),
+        # no RFC 9728 metadata: login stores the exact url, query included
+        ("https://mcp.test/mcp?profile=work", "https://mcp.test/mcp?profile=work", True),
+    ],
+)
+async def test_stored_token_is_sent_only_to_a_url_its_resource_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resource: str, url: str, covered: bool
+) -> None:
+    home = _monkey_home(monkeypatch, tmp_path)
+    _write_token("srv", home, access_token="oauth-secret", resource=resource)
+    sent: list[str | None] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("authorization"))
+        return httpx.Response(401, text="no", request=request)
+
+    config = MCPServerConfig("srv", "streamable-http", url=url, auth_type="oauth")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
+        try:
+            with pytest.raises(MCPAuthRequiredError) as raised:
+                await client.connect()
+        finally:
+            await client.close()
+    if covered:
+        assert sent[:1] == ["Bearer oauth-secret"], "an exact-url login must be usable"
+    else:
+        assert sent == [], "no request may reach a URL outside the token resource"
+        assert raised.value.reauthorize
+    assert "oauth-secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_http_error_text_redacts_resolved_header_and_oauth_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _monkey_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("MCP_TEST_KEY", "env-secret-999")
+    _write_token("srv", home, access_token="oauth-secret-AAA")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["x-api-key"].removeprefix("Bearer ")
+        echoed = f"{key} {request.headers['authorization']}"
+        return httpx.Response(403, text=f"bad credentials: {echoed}", request=request)
+
+    config = MCPServerConfig(
+        "srv",
+        "streamable-http",
+        url="https://mcp.test/rpc",
+        headers={"x-api-key": "Bearer ${MCP_TEST_KEY}"},
+        auth_type="oauth",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
+        try:
+            with pytest.raises(MCPHTTPError) as raised:
+                await client.connect()
+        finally:
+            await client.close()
+    message = str(raised.value)
+    assert "bad credentials" in message
+    assert "env-secret-999" not in message
+    assert "oauth-secret-AAA" not in message
 
 
 @pytest.mark.asyncio
@@ -1482,13 +1630,13 @@ async def test_resources_list_and_attach_round_trip(
     from tests.test_mcp import _FakeClient
 
     class _ResourceClient(_FakeClient):
-        async def list_resources(self) -> list[MCPResource]:
+        async def list_resources(self, abort_signal=None) -> list[MCPResource]:
             return [
                 MCPResource(uri="mcp://doc/1", name="doc1", mime_type="text/plain"),
                 MCPResource(uri="mcp://doc/2", name="doc2"),
             ]
 
-        async def read_resource(self, uri: str) -> str:
+        async def read_resource(self, uri: str, abort_signal=None) -> str:
             return f"payload for {uri}"
 
     home = tmp_path / "home"
@@ -2981,9 +3129,10 @@ class _CredentialRaceProcess:
         self.headers: list[str | None] = []
 
     async def receive(self) -> tuple[Any, ...]:
-        message = await asyncio.wait_for(
-            asyncio.to_thread(self.connection.recv), timeout=10
+        await asyncio.to_thread(
+            wait_ready, self.connection, what="credential race child message"
         )
+        message = self.connection.recv()
         assert isinstance(message, tuple)
         return message
 

@@ -27,27 +27,38 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "zeta"
 _DEADLINE_SECONDS = 10
 
 
+def _where(path: Path, node: ast.AST) -> str:
+    # Called only on a hit: the scan visits every node of src/.
+    return f"{path.relative_to(SRC.parent)}:{getattr(node, 'lineno', 0)}"
+
+
 def _finalizer_violations() -> list[str]:
     violations = []
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
-            where = f"{path.relative_to(SRC.parent)}:{getattr(node, 'lineno', 0)}"
             if isinstance(node, ast.FunctionDef) and node.name == "__del__":
-                violations.append(f"{where} defines __del__")
+                violations.append(f"{_where(path, node)} defines __del__")
             if (
                 isinstance(node, ast.ImportFrom)
                 and node.module == "weakref"
                 and any(alias.name == "finalize" for alias in node.names)
             ):
-                violations.append(f"{where} imports finalize unqualified")
-            if not isinstance(node, ast.Call) or ast.unparse(node.func) != (
-                "weakref.finalize"
+                violations.append(f"{_where(path, node)} imports finalize unqualified")
+            if not isinstance(node, ast.Call):
+                continue
+            # The only AST shape whose unparse is "weakref.finalize".
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "finalize"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "weakref"
             ):
                 continue
             callback = ast.unparse(node.args[1]) if len(node.args) > 1 else ""
             if callback not in {"os.close", "release_later"}:
-                violations.append(f"{where} finalizes with {callback or '?'}")
+                violations.append(f"{_where(path, node)} finalizes with {callback or '?'}")
     return violations
 
 

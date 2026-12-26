@@ -106,6 +106,27 @@ def repair_tool_batches[T](
     return result
 
 
+def validate_tool_batches(messages: Sequence[Message]) -> bool:
+    """Require complete tool batches for input that must not be repaired."""
+    seen: set[str] = set()
+    pending: set[str] = set()
+    for message in messages:
+        if message.role is MessageRole.TOOL_RESULT:
+            result = message.tool_result
+            if result is None or result.tool_call_id not in pending:
+                return False
+            pending.remove(result.tool_call_id)
+            continue
+        if pending:
+            return False
+        for call_id in _call_ids(message):
+            if call_id in seen:
+                return False
+            seen.add(call_id)
+            pending.add(call_id)
+    return not pending
+
+
 def _call_ids(message: Message) -> list[str]:
     return [
         block.tool_call.id

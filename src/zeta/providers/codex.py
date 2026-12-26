@@ -49,20 +49,24 @@ from .codex_payload import (
 )
 from .stream_diagnostics import StreamDiagnostics
 from .stream_errors import decode_stream_error
+from ..telemetry.attempt_output import AttemptOutput
 from .transport import (
+    CodexResponsesTransport,
     HTTPClientLease,
     SSEEventAccumulator,
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
     close_transport_resources,
+    http_error_detail,
     is_control_exception,
     request_error,
     retry_after_seconds,
     sse_lines,
 )
-from .usage import normalize_usage
+from ..protocol.usage import normalize_usage
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,
     ContentBlock,
     Message,
@@ -131,7 +135,7 @@ def _codex_stream_failure(
 class _BlockState:
     kind: str
     state: str = "active"
-    text: str = ""
+    text_parts: list[str] = field(default_factory=list)
     text_done: bool = False
 
 
@@ -152,7 +156,7 @@ class _ItemState:
     name: str = ""
     call_id: str = ""
     text: str = ""
-    arguments: str = ""
+    argument_parts: list[str] = field(default_factory=list)
     summary_text: str = ""
     raw_text: str = ""
     encrypted_content: str | None = None
@@ -281,7 +285,12 @@ class CodexBackend(CompletionBackend):
         stream_context: Any = None
         entered = False
         completed = False
+        observation: AttemptOutput | None = None
         primary_exception: BaseException | None = None
+        def bind_observation(value: AttemptOutput | None) -> None:
+            nonlocal observation
+            observation = value
+
         try:
             if token is None:
                 if probe:
@@ -308,9 +317,19 @@ class CodexBackend(CompletionBackend):
             if not self.model.startswith("gpt-5.6-"):
                 payload["prompt_cache_key"] = cache_key
             headers = self.token_store.auth_headers(access_token)
-            headers["session-id"] = cache_key
-            stream_context = client.stream(
-                "POST", self.base_url, headers=headers, json=payload
+            body = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            stream_context = CodexResponsesTransport.stream(
+                client,
+                self.base_url,
+                headers,
+                cache_key,
+                body,
+                endpoint_class="probe" if probe else "responses",
+                serializer_version="codex-responses-v1",
+                model=self.model,
+                observe_attempt=bind_observation,
             )
             response = await stream_context.__aenter__()
             entered = True
@@ -326,8 +345,11 @@ class CodexBackend(CompletionBackend):
                 async for event in _decode_response(
                     response,
                     diagnostics_path=self.diagnostics_path,
+                    observation=observation,
                 ):
                     completed = is_completion_sentinel(event)
+                    if observation is not None:
+                        observation.event(event)
                     yield event
             except CodexBackendError as exc:
                 primary_exception = exc
@@ -352,8 +374,11 @@ class CodexBackend(CompletionBackend):
             if (
                 primary_exception is not None
                 and self.diagnostics_path is not None
-                and getattr(primary_exception, "code", None)
-                in {"server_error", "invalid_request_error"}
+                and (
+                    isinstance(primary_exception, CodexStreamError)
+                    or getattr(primary_exception, "code", None)
+                    in {"server_error", "invalid_request_error"}
+                )
             ):
                 primary_exception.stream_diagnostic = (
                     self.diagnostics_path,
@@ -361,16 +386,23 @@ class CodexBackend(CompletionBackend):
                     getattr(primary_exception, "diagnostic_context", {}),
                     1,
                 )
-            primary_exception = await cleanup_transport(
-                stream_context=stream_context,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=CodexHTTPError,
-                diagnostics_path=self.diagnostics_path,
-                provider="codex",
-            )
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream_context,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=CodexHTTPError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="codex",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                if observation is not None:
+                    observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 raise primary_exception
 
@@ -412,18 +444,13 @@ def _http_error(
         if limit is not None:
             error.subscription_limit = limit
     if status_code == 400:
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, TypeError):
-            payload = None
-        if isinstance(payload, Mapping):
-            detail = payload.get("error")
-            if (
-                isinstance(detail, Mapping)
-                and detail.get("code") == "context_length_exceeded"
-            ):
-                error.code = "context_length_exceeded"
-                error.provider_prompt_tokens = _provider_prompt_tokens(detail)
+        error_detail = http_error_detail(body)
+        if (
+            error_detail is not None
+            and error_detail.get("code") == "context_length_exceeded"
+        ):
+            error.code = "context_length_exceeded"
+            error.provider_prompt_tokens = _provider_prompt_tokens(error_detail)
     return error
 
 
@@ -431,8 +458,9 @@ async def _decode_response(
     response: httpx.Response,
     *,
     diagnostics_path: Path | None = None,
+    observation: AttemptOutput | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    decoder = SSEEventAccumulator("Codex", CodexStreamError)
+    decoder = SSEEventAccumulator("Codex", CodexStreamError, observation)
     response_state = "not-started"
     items: dict[int, _ItemState] = {}
     blocks: dict[BlockKey, _BlockState] = {}
@@ -449,6 +477,14 @@ async def _decode_response(
                 diagnostics_path, provider="codex", count=reassembly.mismatches
             )
 
+    def translate(event: str, payload: dict[str, Any]) -> tuple[StreamEvent | None, str]:
+        try:
+            return _translate_event(event, payload, response_state, items, blocks, usage, response_data, reassembly)
+        except CodexStreamError:
+            if observation is not None:
+                observation.observe("rejected", {"event": event, "payload": payload})
+            raise
+
     async for line in sse_lines(response):
         record = decoder.feed(line)
         if record is None:
@@ -458,36 +494,18 @@ async def _decode_response(
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
         event, payload = record
         response_data["event_count"] = response_data.get("event_count", 0) + 1
-        translated, response_state = _translate_event(
-            event,
-            payload,
-            response_state,
-            items,
-            blocks,
-            usage,
-            response_data,
-            reassembly,
-        )
+        translated, response_state = translate(event, payload)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 record_mismatches()
             yield translated
-    record = decoder.finish()
+    record = decoder.finish(eof=True)
     if record is not None:
         report_provider_record(record[1].get("type", record[0]))
         progress.observe(record)
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
         response_data["event_count"] = response_data.get("event_count", 0) + 1
-        translated, response_state = _translate_event(
-            record[0],
-            record[1],
-            response_state,
-            items,
-            blocks,
-            usage,
-            response_data,
-            reassembly,
-        )
+        translated, response_state = translate(*record)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 record_mismatches()
@@ -757,7 +775,7 @@ def _translate_delta(
         delta = payload.get("delta")
         if type(delta) is not str:
             raise CodexStreamError("Codex tool delta is invalid")
-        item.arguments += delta
+        item.argument_parts.append(delta)
         return StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             tool_call=ToolCall(item.call_id, item.name, {}),
@@ -786,8 +804,7 @@ def _translate_delta(
             delta = payload.get("delta")
             if type(delta) is not str:
                 raise CodexStreamError("Codex reasoning delta is invalid")
-            block.text += delta
-            item.raw_text += delta
+            block.text_parts.append(delta)
             # Keep raw reasoning in provider state for Codex replay. Do not
             # attach it to the shared stream because it is never display-safe.
             return StreamEvent(
@@ -809,8 +826,7 @@ def _translate_delta(
         delta = payload.get("delta")
         if type(delta) is not str:
             raise CodexStreamError("Codex reasoning delta is invalid")
-        block.text += delta
-        item.summary_text += delta
+        block.text_parts.append(delta)
         return StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             content=ThinkingContent(delta),
@@ -832,8 +848,7 @@ def _translate_delta(
     delta = payload.get("delta")
     if type(delta) is not str:
         raise CodexStreamError("Codex text delta is invalid")
-    block.text += delta
-    item.text += delta
+    block.text_parts.append(delta)
     return StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=delta)
 
 
@@ -909,14 +924,14 @@ def _finish_block(
             "thinking_raw",
         }:
             _reconcile_completed_text(block, complete_text, reassembly)
-            _rebuild_item_text(item, blocks)
         complete_args = payload.get("arguments")
         if type(complete_args) is str and block.kind == "tool_call":
-            if item.arguments and complete_args != item.arguments:
+            streamed_args = "".join(item.argument_parts)
+            if streamed_args and complete_args != streamed_args:
                 raise _stream_inconsistent(
                     "Codex completed arguments do not match deltas"
                 )
-            item.arguments = complete_args
+            item.argument_parts = [complete_args]
     if event_type == "response.reasoning_summary_text.done":
         if block.text_done:
             raise CodexStreamError("Codex reasoning text stop is duplicated")
@@ -937,24 +952,10 @@ def _reconcile_completed_text(
     complete_text: str,
     reassembly: _ReassemblyState,
 ) -> None:
-    if block.text:
-        reassembly.reconcile(complete_text, block.text)
-    block.text = complete_text
-
-
-def _rebuild_item_text(
-    item: _ItemState, blocks: Mapping[BlockKey, _BlockState]
-) -> None:
-    def joined(kind: str) -> str:
-        return "".join(
-            blocks[key].text for key in sorted(item.blocks) if key[1] == kind
-        )
-
-    if item.kind == "message":
-        item.text = joined("message")
-    elif item.kind == "reasoning":
-        item.summary_text = joined("thinking")
-        item.raw_text = joined("thinking_raw")
+    streamed = "".join(block.text_parts)
+    if streamed:
+        reassembly.reconcile(complete_text, streamed)
+    block.text_parts = [complete_text]
 
 
 def _require_tool_match(actual: Any, streamed: Any, error: str) -> None:
@@ -1093,7 +1094,7 @@ def _decode_terminal_response(
         message=Message(
             MessageRole.ASSISTANT,
             content,
-            metadata={"codex_output_items": output_items},
+            metadata={CODEX_OUTPUT_ITEMS_METADATA: output_items},
         ),
         data={
             "usage": normalize_usage(usage),
@@ -1137,7 +1138,6 @@ def _finish_reasoning_summary_part(
         raise CodexStreamError("Codex reasoning summary text is invalid")
     if isinstance(complete_text, str):
         _reconcile_completed_text(block, complete_text, reassembly)
-        _rebuild_item_text(item, blocks)
     block.state = "stopped"
 
 
@@ -1171,7 +1171,7 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed message part is invalid")
             completed_parts.append((part_type, part[text_key]))
         streamed_parts = [
-            (blocks[key].kind, blocks[key].text)
+            (blocks[key].kind, "".join(blocks[key].text_parts))
             for key in sorted(item.blocks)
             if key[1] == "message"
         ]
@@ -1191,7 +1191,9 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed reasoning summary is invalid")
             completed_summary.append(part["text"])
         streamed_summary = [
-            blocks[key].text for key in sorted(item.blocks) if key[1] == "thinking"
+            "".join(blocks[key].text_parts)
+            for key in sorted(item.blocks)
+            if key[1] == "thinking"
         ]
         reassembly.reconcile(completed_summary, streamed_summary)
         item.summary_text = "".join(completed_summary)
@@ -1212,7 +1214,9 @@ def _merge_completed_item(
                     )
                 completed_raw.append(part["text"])
         streamed_raw = [
-            blocks[key].text for key in sorted(item.blocks) if key[1] == "thinking_raw"
+            "".join(blocks[key].text_parts)
+            for key in sorted(item.blocks)
+            if key[1] == "thinking_raw"
         ]
         reassembly.reconcile(completed_raw, streamed_raw)
         item.raw_text = "".join(completed_raw)
@@ -1235,10 +1239,10 @@ def _merge_completed_item(
             raise CodexStreamError("Codex completed tool arguments are invalid")
         _require_tool_match(
             arguments,
-            item.arguments,
+            "".join(item.argument_parts),
             "Codex completed tool does not match its deltas",
         )
-        item.arguments = arguments
+        item.argument_parts = [arguments]
     item.completed_item = dict(complete)
 
 
@@ -1249,6 +1253,6 @@ def _complete_item(item: _ItemState) -> list[ContentBlock]:
         if not item.summary_text and not item.encrypted_content and not item.raw_text:
             return []
         return [ThinkingContent(item.summary_text, item.encrypted_content)]
-    arguments = _parse_complete_object(item.arguments)
+    arguments = _parse_complete_object("".join(item.argument_parts))
     return [ToolUseContent(ToolCall(item.call_id, item.name, arguments))]
 

@@ -3,7 +3,6 @@ import gc
 import json
 import os
 import random
-import select
 import subprocess
 import sys
 import threading
@@ -19,7 +18,9 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_readable
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
+from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.agent.receipt import encode_json
 from zeta.agent.tool_results import validated_tool_result
@@ -36,7 +37,7 @@ from zeta.core.agent_state import (
 )
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -96,6 +97,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
             "prompt": "inspect",
             "description": "background",
             "background": True,
+            "pin_provider": True,
         },
     )
     backend = PerActorFakeBackend(
@@ -131,6 +133,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
     foreground_child = foreground_status["structuredContent"]["children"][0]
     assert foreground_child["handle"] == foreground_handle
     assert foreground_child["state"] == "completed"
+    assert "terminal_error" not in foreground_child
     assert foreground_child["final_result"] == foreground_result.content
     assert foreground_child["final_result"].startswith("foreground done")
     assert foreground_child["turns_used"] == 1
@@ -157,6 +160,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
         (Path(child_path) / "agent_lifecycle.json").read_text(encoding="utf-8")
     )
     assert durable_lifecycle["current_step"] == "starting"
+    assert durable_lifecycle["provider_switch"] == {"state": "pinned"}
 
     try:
         await await_or_fail(
@@ -309,14 +313,14 @@ async def test_parent_ownership_survives_lifecycle_start_crash(
     )
     store = ConversationStore(tmp_path)
 
-    def crash_before_lifecycle(*args: object, **kwargs: object) -> None:
+    def crash_recording_lifecycle(*args: object, **kwargs: object) -> None:
         del args, kwargs
         raise RuntimeError("lifecycle start crashed")
 
     monkeypatch.setattr(
         ConversationStore,
-        "start_agent_lifecycle",
-        crash_before_lifecycle,
+        "record_agent_lifecycle_start",
+        crash_recording_lifecycle,
     )
     loop = AgentLoop(
         FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()
@@ -378,11 +382,7 @@ store.close()
     )
     try:
         assert process.stdout is not None
-        readable, _, _ = select.select([process.stdout], [], [], 10)
-        state = (
-            "running" if process.poll() is None else f"exit code {process.returncode}"
-        )
-        assert readable, f"timed out waiting for child owner readiness; process {state}"
+        wait_readable(process.stdout, what="child owner readiness")
         assert process.stdout.readline() == "ready\n"
         return process
     except BaseException:
@@ -441,7 +441,7 @@ def _new_finished_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -466,7 +466,7 @@ def _new_live_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at=f"2026-09-04T10:00:{index:02d}+00:00",
         depth=1,
         agent_type="general",
@@ -478,6 +478,60 @@ def _new_live_child(
     child.agent_lifecycle_path.write_text(json.dumps(lifecycle), encoding="utf-8")
     remove_live_agent_lifecycle(child.agent_lifecycle_path)
     return child, handle
+
+
+@pytest.mark.asyncio
+async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+
+    with ConversationStore(tmp_path) as store:
+        with _new_live_child(store, 1)[0] as child:
+            handle = f"{store.session_id}:1"
+            _persist_finished_receipt(store, child, "agent", handle)
+            loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+            try:
+                assert "latest_update" not in (await _status(loop, handle))["structuredContent"]["children"][0]
+                data = {**notification_payloads()["child_idle"], "child_instance_id": handle,
+                        "child_session_path": str(child.session_dir)}
+                old = store._append_row("notification", {
+                    **data, "text": f"child {handle} notes (no reply needed; it keeps working): legacy note",
+                })
+                snapshot = store.agent_latest_updates()
+                newest = store._append_row("notification", {**data, "text": "latest update", "display_only": True})
+                assert snapshot[handle] == old.data["text"]
+                with pytest.raises(TypeError):
+                    snapshot[handle] = "mutation"
+                flow = StepDeliveryFlow(store)
+                # An old ordinary note stays model-visible, even beside a new display-only row.
+                assert (await flow.prepare_request("idle_start", [])).notification_ids == (old.id,)
+                await flow.acknowledge_active()
+                assert not flow.pending_ids()
+                result = await _status(loop, handle)
+                assert result["structuredContent"]["children"][0]["latest_update"] == newest.data["text"]
+                assert result["content"][0]["text"].endswith(f"Ordinary child updates:\n{handle} · worker: latest update")
+                assert newest.id in store.delivery_fold.active_notifications
+            finally:
+                await loop.close()
+        session_id = store.session_id
+
+    with ConversationStore(tmp_path, session_id=session_id) as reopened:
+        backend = FakeBackend([ScriptedTurn([TextContent("ack")])])
+        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty())
+        try:
+            flow = await loop._ensure_step_delivery()
+            assert not flow.has_pending_edge
+            assert not loop.schedule_notification_turn()
+            assert not (await flow.admit_terminal("idle_wake")).pending
+            rows = (await _status(loop, handle))["structuredContent"]["children"]
+            assert rows[0]["latest_update"] == newest.data["text"]
+            await _collect(loop.run_turn("user turn", origin=MessageOrigin.USER))
+            (request,) = backend.request_bytes
+            assert b"Ordinary child updates" in request and b"latest update" in request
+            result = await _status(loop, handle)
+            assert result["structuredContent"]["children"][0]["latest_update"] == newest.data["text"]
+            assert "Ordinary child updates" not in result["content"][0]["text"]
+        finally:
+            await loop.close()
 
 
 def test_agent_lifecycle_read_distinguishes_loaded_broken_and_missing(
@@ -691,9 +745,9 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
     events = [
         event
         async for event in dispatch_tool_calls(
-            render_loop,
-            [ToolCall("agent-1", "agent", {})],
-            validated_tool_result,
+            ToolBatchOutcome(
+                render_loop, [ToolCall("agent-1", "agent", {})], validated_tool_result
+            )
         )
     ]
     event = next(
@@ -710,10 +764,122 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
     await render_loop.close()
 
 
+_SWITCHED = {
+    "state": "switched", "reason": "subscription_limit", "from_model": "gpt-5.6-sol",
+    "from_account": "codex:work1", "to_model": "claude-opus-5-5", "to_account": None, "detail": None,
+}
+
+
+def _seed_provider_switch(child: ConversationStore, record: object) -> dict[str, object]:
+    lifecycle = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))
+    lifecycle["provider_switch"] = record
+    child.agent_lifecycle_path.write_text(json.dumps(lifecycle), encoding="utf-8")
+    return lifecycle
+
+
+@pytest.mark.parametrize(
+    ("record", "loads"),
+    [
+        ({"state": "pinned"}, True),
+        (_SWITCHED, True),
+        ({"state": "a-later-state", "reason": "a-later-reason"}, True),
+        ({"state": "not_switched", "detail": "x" * 160}, True),
+        ({"state": "not_switched", "detail": "x" * 161}, False),
+        ({"state": "switched", "to_model": "m" * 257}, False),
+        ({"state": "switched", "to_model": 7}, False),
+        ({"reason": "pinned"}, False),
+        ({"state": ""}, False),
+        ("pinned", False),
+    ],
+)
+def test_lifecycle_provider_switch_validates_types_and_bounds(
+    tmp_path: Path, record: object, loads: bool
+) -> None:
+    store = ConversationStore(tmp_path)
+    child, _ = _new_live_child(store, 1)
+    try:
+        _seed_provider_switch(child, record)
+        read = read_agent_lifecycle_state(child.directory_fd, child.agent_lifecycle_path)
+        if loads:
+            assert isinstance(read, LoadedAgentLifecycle), read
+            assert read.value["provider_switch"] == record
+        else:
+            assert read == BrokenAgentLifecycle(child.agent_lifecycle_path, "invalid provider switch")
+    finally:
+        child.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_status_row_shows_current_model_and_provider_switch(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    switched, switched_handle = _new_live_child(store, 1)
+    plain, plain_handle = _new_live_child(store, 2)
+    _persist_finished_receipt(store, switched, "agent-1", switched_handle)
+    _persist_finished_receipt(store, plain, "agent-2", plain_handle)
+    _seed_provider_switch(switched, _SWITCHED)
+    loop = AgentLoop(FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        status = await _status(loop)
+        rows = {row["handle"]: row for row in status["structuredContent"]["children"]}
+        assert rows[switched_handle]["model"] == "offline"
+        assert rows[switched_handle]["provider_switch"] == _SWITCHED
+        assert rows[plain_handle]["model"] == "offline"
+        assert "provider_switch" not in rows[plain_handle]
+        lines = status["content"][0]["text"].splitlines()
+        [switched_line] = [line for line in lines if line.startswith(f"child {switched_handle}:")]
+        assert switched_line.endswith("; model: offline; provider_switch: switched from gpt-5.6-sol")
+        [plain_line] = [line for line in lines if line.startswith(f"child {plain_handle}:")]
+        assert plain_line.endswith("; model: offline")
+    finally:
+        await loop.close()
+        switched.close()
+        plain.close()
+        store.close()
+
+
+def test_child_card_shows_switched_from_model_for_live_and_receipt(tmp_path: Path) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    store = ConversationStore(tmp_path)
+    child, handle = _new_live_child(store, 1)
+    path = str(child.session_dir)
+    call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "child 1", "background": True})
+    card = AgentCard(call)
+    try:
+        # seeded: slice 3 writes this record when the switch lands
+        publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, _SWITCHED))
+        card.set_child_session_path(path)
+        live = StringIO()
+        Console(file=live, force_terminal=False, width=200).print(card.current())
+        assert "offline · switched from gpt-5.6-sol · running" in live.getvalue()
+        event = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "started", structured_content={
+                "turns_used": 0, "child_session_path": path, "child_instance_id": handle,
+            }),
+        )
+        receipt = AgentCard.render_receipt(event)
+        assert receipt is not None
+        assert "0 tool calls · switched from gpt-5.6-sol" in receipt.plain
+        publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, {"state": "pinned"}))
+        unswitched = AgentCard.render_receipt(event)
+        assert unswitched is not None
+        assert "switched from" not in unswitched.plain
+    finally:
+        card.release_transcript_source()
+        remove_live_agent_lifecycle(child.agent_lifecycle_path)
+        child.close()
+        store.close()
+
+
 def test_terminal_lifecycle_write_is_immutable_after_resume(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -835,10 +1001,102 @@ async def test_list_status_all_finished_reports_omission_summary(
     )
     assert status["structuredContent"]["children"] == []
     assert status["structuredContent"]["finished_omitted"] == 3
-    assert status["content"][0]["text"] == (
+    assert status["content"][0]["text"].startswith(
         "agent status: 0 children\n"
-        "3 finished children omitted (query by handle for results)"
+        "3 finished children omitted (query by handle for results)\n"
+        "recent finished children (newest first):"
     )
+
+
+def _settled_child(
+    store: ConversationStore, index: int, state: str, finished_at: str
+) -> tuple[ConversationStore, str]:
+    child = ConversationStore(store.session_dir / "agents", session_id=str(index))
+    handle = f"{store.session_id}:{index}"
+    child.start_agent_lifecycle(
+        model="offline", handle=handle,
+        started_at="2026-09-04T10:00:00+00:00",
+        depth=1,
+        agent_type="general",
+        description=f"child {index}",
+    )
+    child.finish_agent_lifecycle(
+        state, final_result="done", turns_used=1, finished_at=finished_at
+    )
+    return child, handle
+
+
+@pytest.mark.asyncio
+async def test_list_status_names_recent_terminal_children_newest_first(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    children: list[ConversationStore] = []
+    try:
+        live, live_handle = _new_live_child(store, 1)
+        damaged, damaged_handle = _new_live_child(store, 2)
+        children += [live, damaged]
+        damaged.agent_lifecycle_path.unlink()
+        _persist_finished_receipt(store, live, "agent-1", live_handle)
+        _persist_finished_receipt(store, damaged, "agent-2", damaged_handle)
+        # Twelve settled children; settlement order is the reverse of start order.
+        settled: dict[str, str] = {}
+        for index in range(3, 15):
+            state = ("completed", "failed", "canceled")[index % 3]
+            child, handle = _settled_child(
+                store, index, state, f"2026-09-04T11:00:{60 - index:02d}+00:00"
+            )
+            children.append(child)
+            settled[handle] = state
+            _persist_finished_receipt(store, child, f"agent-{index}", handle)
+        # A mirrored completion: the same child receipt reaches the parent twice.
+        _persist_finished_receipt(store, children[2], "agent-mirror", f"{store.session_id}:3")
+
+        def expect(status: dict[str, object]) -> None:
+            structured = status["structuredContent"]
+            assert [child["handle"] for child in structured["children"]] == [
+                live_handle, damaged_handle,
+            ]
+            assert structured["total"] == 2
+            assert structured["finished_omitted"] == 12
+            newest = [f"{store.session_id}:{index}" for index in range(3, 13)]
+            assert structured["recent_terminal"] == [
+                {
+                    "handle": handle,
+                    "state": settled[handle],
+                    "finished_at": f"2026-09-04T11:00:{60 - int(handle.rsplit(':', 1)[1]):02d}+00:00",
+                    "description": f"child {handle.rsplit(':', 1)[1]}",
+                }
+                for handle in newest
+            ]
+            text = status["content"][0]["text"]
+            assert "recent finished children (newest first):" in text
+            assert f"finished {store.session_id}:3: state: completed" in text
+            assert f"{store.session_id}:14" not in text
+
+        loop = AgentLoop(
+            FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(loop))
+        finally:
+            await loop.close()
+            store.close()
+
+        reopened = ConversationStore(tmp_path, session_id=store.session_id)
+        reopened_loop = AgentLoop(
+            FakeBackend([]), reopened, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(reopened_loop))
+            explicit = await _status(reopened_loop, f"{store.session_id}:3")
+            assert "recent_terminal" not in explicit["structuredContent"]
+        finally:
+            await reopened_loop.close()
+            reopened.close()
+    finally:
+        for child in children:
+            child.close()
 
 
 @pytest.mark.asyncio
@@ -1584,3 +1842,219 @@ async def test_seeded_garbage_keeps_all_children_accounted_for(tmp_path: Path) -
     )
     assert first_finished_omitted == len(expected["finished"])
     assert len(seen) + (first_finished_omitted or 0) == len(all_handles)
+
+
+@pytest.mark.asyncio
+async def test_last_progress_moves_on_progress_round_trips_and_old_records_report_unknown(
+    tmp_path: Path,
+) -> None:
+    with ConversationStore(tmp_path) as store:
+        child, handle = _new_live_child(store, 1)
+        old_child, old_handle = _new_live_child(store, 2)
+        with child, old_child:
+            _persist_finished_receipt(store, child, "agent-1", handle)
+            _persist_finished_receipt(store, old_child, "agent-2", old_handle)
+            started = "2026-09-04T10:00:01+00:00"
+            assert child.agent_lifecycle()["last_progress_at"] == started
+            child.update_agent_lifecycle(current_step="turn 1: rate-limited until 10:05")
+            assert child.agent_lifecycle()["last_progress_at"] == started, "step text alone is not progress"
+            child.persist_child_activity(state=None, turns=1)
+            turn_end = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))["last_progress_at"]
+            assert datetime.fromisoformat(turn_end) > datetime.fromisoformat(started)
+            remove_live_agent_lifecycle(child.agent_lifecycle_path)
+            with ConversationStore(store.session_dir / "agents", session_id="1") as reopened:
+                assert reopened.agent_lifecycle()["last_progress_at"] == turn_end
+            child.transition_agent_suspension(reason="normal_exit")
+            stamp = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))["last_progress_at"]
+
+            old_child.transition_agent_suspension(reason="normal_exit")
+            record = json.loads(old_child.agent_lifecycle_path.read_text(encoding="utf-8"))
+            del record["last_progress_at"]
+            old_child.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        try:
+            result = await _status(loop)
+            items = {item["handle"]: item for item in result["structuredContent"]["children"]}
+            text = result["content"][0]["text"]
+            assert items[handle]["last_progress_at"] == stamp
+            assert isinstance(items[handle]["seconds_since_progress"], float)
+            assert items[handle]["seconds_since_progress"] >= 0
+            assert items[old_handle]["last_progress_at"] is None
+            assert items[old_handle]["seconds_since_progress"] is None, "an old record is unknown, not zero"
+            assert f"child {old_handle}: state: suspended" in text
+            assert "last_progress: unknown; " in text
+            assert f"last_progress: {items[handle]['seconds_since_progress']:.1f}s ago; " in text
+        finally:
+            await loop.close()
+
+
+class _FollowUpRig:
+    """A parent loop and one live background child that takes follow-ups."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.prompt_ids: list[str] = []
+        self.parent = ConversationStore(tmp_path, session_id="root")
+        child, self.handle = _new_live_child(self.parent, 1)
+        child.close()
+        _persist_finished_receipt(self.parent, child, "agent-1", self.handle)
+        call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "agent-1"})
+        self.parent.register_agent_child(
+            call,
+            child_session_path=str(child.session_dir),
+            description="agent-1",
+            agent_type="worker",
+            background=True,
+            accepts_follow_ups=True,
+            child_instance_id=self.handle,
+        )
+        self._start()
+
+    def _start(self) -> None:
+        self.child = ConversationStore(self.parent.session_dir / "agents", session_id="1")
+        self.loop = AgentLoop(FakeBackend([]), self.parent, skill_catalog=SkillCatalog.empty())
+        owner = self.loop._background_owner
+        channel = owner.conversation_channel
+        channel.register_loop(self.handle)
+        self.flow = StepDeliveryFlow(
+            self.child, wake_sink=lambda _source: channel.wake(self.handle)
+        )
+        channel.register_delivery_flow(self.handle, self.flow)
+        # test-contract: seam placeholder task models a live child watcher
+        self.watcher = asyncio.create_task(asyncio.Event().wait())
+        owner.register(
+            self.handle, self.watcher.cancel, self.watcher,
+            parent_store=self.parent, active_store=self.child,
+        )
+
+    async def step(self, action: str) -> None:
+        if action == "send":
+            result = await self.loop.tool_registry.execute(
+                ToolCall(
+                    f"send-{len(self.prompt_ids)}",
+                    "agent_send",
+                    {"child_instance_id": self.handle, "message": "same follow-up"},
+                )
+            )
+            assert result["isError"] is False, result
+            prompt_id = result["structuredContent"]["prompt_id"]
+            assert f"queued follow-up {prompt_id} for {self.handle}" in result["content"][0]["text"]
+            self.prompt_ids.append(prompt_id)
+        elif action == "admit":
+            await self.flow.prepare_request("idle_start", [])
+        elif action == "settle":
+            await self.flow.acknowledge_active()
+        elif action == "cancel":
+            assert await self.child.cancel_explicit_child() is True
+            self.child.finish_agent_lifecycle("canceled", final_result="canceled")
+        elif action == "finish":
+            self.child.finish_agent_lifecycle("completed", final_result="done")
+        else:
+            assert action == "restart"
+            await self.close()
+            self.parent = ConversationStore(self.tmp_path, session_id="root", _must_exist=True)
+            self._start()
+
+    async def close(self) -> None:
+        self.watcher.cancel()
+        await await_or_fail(
+            asyncio.gather(self.watcher, return_exceptions=True), what="watcher drain"
+        )
+        await self.loop.close()
+        self.child.close()
+        self.parent.close()
+
+
+@pytest.mark.parametrize(
+    ("actions", "expected"),
+    [
+        pytest.param(["send"], ["queued"], id="enqueue"),
+        pytest.param(["send", "admit"], ["admitted"], id="admit"),
+        pytest.param(["send", "admit", "settle"], ["settled"], id="settle"),
+        pytest.param(["send", "cancel"], ["terminal_unread"], id="cancel"),
+        pytest.param(
+            ["send", "admit", "settle", "send", "restart"],
+            ["settled", "queued"],
+            id="restart",
+        ),
+        pytest.param(
+            ["send", "send", "admit", "settle"], ["settled", "queued"], id="duplicate"
+        ),
+        pytest.param(["send", "finish"], ["terminal_unread"], id="terminal-unread"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_status_reports_follow_up_transport_state(
+    tmp_path: Path, actions: list[str], expected: list[str]
+) -> None:
+    rig = _FollowUpRig(tmp_path)
+    try:
+        for action in actions:
+            await rig.step(action)
+        assert len(set(rig.prompt_ids)) == len(rig.prompt_ids) == len(expected)
+        recent = [
+            {"prompt_id": prompt_id, "state": state}
+            for prompt_id, state in zip(rig.prompt_ids, expected, strict=True)
+        ]
+        counts: dict[str, int] = {}
+        for state in expected:
+            counts[state] = counts.get(state, 0) + 1
+
+        status = await _status(rig.loop, rig.handle)
+        child = status["structuredContent"]["children"][0]
+        assert child["follow_ups"] == {"counts": counts, "recent": recent}
+        assert f"; follow_ups: {', '.join(f'{n} {s}' for s, n in counts.items())}" in (
+            status["content"][0]["text"]
+        )
+        listed = (await _status(rig.loop))["structuredContent"]["children"]
+        if child["state"] == "running":
+            assert listed[0]["follow_ups"] == child["follow_ups"]
+        else:
+            assert listed == []
+    finally:
+        await rig.close()
+
+
+@pytest.mark.asyncio
+async def test_status_digest_is_bounded_to_the_viewed_page(tmp_path: Path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+
+    with ConversationStore(tmp_path) as store:
+        backend = FakeBackend([])
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        notes = {}
+        try:
+            for index in (4, 3, 2, 1):
+                child, handle = _new_live_child(store, index)
+                with child:
+                    _persist_finished_receipt(store, child, "agent", handle)
+                    exact = f"progress {index}\u2028" + "x" * 220
+                    notes[handle] = store._append_row("notification", {
+                        **notification_payloads()["child_idle"], "display_only": True,
+                        "child_instance_id": handle, "child_session_path": str(child.session_dir),
+                        "text": exact,
+                    })
+            result = await _status(loop)
+            children = result["structuredContent"]["children"]
+            assert "update_digest" not in result["structuredContent"]
+            assert {row["handle"]: row["latest_update"] for row in children} == {
+                handle: row.data["text"] for handle, row in notes.items()
+            }
+
+            def digest(result):
+                return result["content"][0]["text"].split("\nOrdinary child updates:\n", 1)[1].splitlines()
+
+            lines = digest(result)
+            assert len(lines) == 3 and all(len(line) == 200 for line in lines)
+            assert [line.split(" · ", 1)[0] for line in lines] == list(notes)[:3]
+            page = await _status(loop, offset=2, limit=2)
+            assert {line.split(" · ", 1)[0] for line in digest(page)} == {
+                row["handle"] for row in page["structuredContent"]["children"]
+            }
+            handle = f"{store.session_id}:1"
+            (line,) = digest(await _status(loop, handle))
+            assert line.startswith(f"{handle} · ")
+            assert set(store.delivery_fold.active_ordinary_updates) == {row.id for row in notes.values()}
+            assert not backend.request_bytes
+        finally:
+            await loop.close()

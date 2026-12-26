@@ -13,6 +13,8 @@ from rich.panel import Panel
 
 from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from ..tools._shared.shell import trusted_macro_display
+from .cards.approval_card import approval_child_identity
+from .cards.base import TallFallback
 from .render import render_approval_card
 
 
@@ -45,7 +47,7 @@ class ForkHost(Protocol):
     async def resolve_local_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None: ...
@@ -79,6 +81,8 @@ class ForkRuntimeMixin:
     def _init_fork_runtime(self) -> None:
         self._fork_controller: ForkStackController | None = None
         self._approval_units: dict[str, tuple[object, bool]] = {}
+        self._approval_handles_seen: frozenset[str] = frozenset()
+        self._approval_labels: dict[str, str] = {}
         self._approval_label_tasks: set[asyncio.Task[None]] = set()
         self._run_result = RuntimeResult.EXIT
 
@@ -97,18 +101,44 @@ class ForkRuntimeMixin:
             approval.request for approval in self._fork_controller.pending_approvals
         )
 
+    def _owned_pending_approvals(self) -> tuple[OwnedApproval, ...]:
+        if self._fork_controller is not None:
+            return self._fork_controller.pending_approvals
+        return tuple(
+            OwnedApproval(self, request) for request in self.local_pending_approvals
+        )
+
     @property
     def first_pending_approval_key(self) -> str | None:
-        if self._fork_controller is not None:
-            approvals = self._fork_controller.pending_approvals
-            return approvals[0].handle if approvals else None
-        approvals = self.local_pending_approvals
-        return str(approvals[0].key) if approvals else None
+        """The request y/n answer: the one whose card shows the y/n hint on the screen."""
+
+        approvals = self.approvals_in_view
+        if not approvals:
+            return None
+        return approvals[0].handle or str(approvals[0].request.key)
+
+    def child_approval_cards(
+        self, child_instance_id: str | None
+    ) -> tuple[tuple[str, Panel | TallFallback], ...]:
+        """The same cards as the root's, for one child's own requests, by tool call id."""
+
+        return tuple(
+            (item.request.tool_call.id, _approval_card(
+                item,
+                index == 0,
+                item.request.label
+                or self._approval_labels.get(item.handle or str(item.request.key)),
+                self.loop.store.cwd,
+            ))
+            for index, item in enumerate(
+                own_approvals(self._owned_pending_approvals(), child_instance_id)
+            )
+        )
 
     async def resolve_local_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -134,6 +164,7 @@ class ForkRuntimeMixin:
                 continue
             self._approval_units.pop(handle)
             self._transcript.remove(unit, leading_blank=True)
+        arrived = False
         for index, item in enumerate(approvals):
             request = item.request
             handle = item.handle or str(request.key)
@@ -141,10 +172,11 @@ class ForkRuntimeMixin:
             if handle in self._approval_units:
                 continue
             unit = self._presenter.print_unit(
-                _approval_card(item, shortcut, request.label)
+                _approval_card(item, shortcut, request.label, self.loop.store.cwd)
             )
             if unit is not None:
                 self._approval_units[handle] = (unit, shortcut)
+                arrived = arrived or handle not in self._approval_handles_seen
                 if request.label is None and self._approval_policy is not None:
                     task = asyncio.create_task(
                         self._fill_approval_label(
@@ -153,6 +185,16 @@ class ForkRuntimeMixin:
                     )
                     self._approval_label_tasks.add(task)
                     task.add_done_callback(self._approval_label_tasks.discard)
+        # A repaint or a moved y/n shortcut reprints a card; only a new request moves the view.
+        self._approval_handles_seen = frozenset(current)
+        self._approval_labels = {
+            handle: label
+            for handle, label in self._approval_labels.items()
+            if handle in current
+        }
+        self._approval_cards_changed()
+        if arrived:
+            self._show_arrived_approval()
         self._invalidate_prompt()
 
     async def _fill_approval_label(
@@ -163,7 +205,10 @@ class ForkRuntimeMixin:
         handle = item.handle or str(item.request.key)
         if label is None or self._approval_units.get(handle, (None,))[0] is not unit:
             return
-        self._transcript.replace(unit, _approval_card(item, shortcut, label))
+        self._approval_labels[handle] = label
+        card = _approval_card(item, shortcut, label, self.loop.store.cwd)
+        self._transcript.replace(unit, card)
+        self._approval_cards_changed()
         self._invalidate_prompt()
 
     async def _close_approval_labels(self) -> None:
@@ -173,20 +218,42 @@ class ForkRuntimeMixin:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Panel:
-    request = item.request
-    return render_approval_card(
-        request.tool_call.name,
-        request.tool_call.arguments,
-        label=label,
-        key=item.handle or str(request.key),
-        shortcut=shortcut,
-        trusted_display=trusted_macro_display(request.tool_call.id),
-        execution_display=(request.effective_cwd, request.resolved_path)
-        if request.effective_cwd is not None
-        or request.resolved_path is not None
-        else None,
+def own_approvals(
+    approvals: tuple[OwnedApproval, ...], child_instance_id: str | None
+) -> tuple[OwnedApproval, ...]:
+    """The requests one child asked for itself; none when the child is unknown."""
+
+    return tuple(
+        item for item in approvals
+        if child_instance_id is not None
+        and item.request.child_instance_id == child_instance_id
     )
+
+
+def _approval_card(
+    item: OwnedApproval, shortcut: bool, label: str | None, session_cwd: str
+) -> Panel | TallFallback:
+    request = item.request
+    if request.child_instance_id and request.harness:
+        identity = approval_child_identity(request.child_instance_id, request.harness)
+        label = f"{identity} · {label}" if label else identity
+
+    def card(shortcut: bool) -> Panel:
+        return render_approval_card(
+            request.tool_call.name,
+            request.tool_call.arguments,
+            label=label,
+            key=item.handle or str(request.key),
+            shortcut=shortcut,
+            trusted_display=trusted_macro_display(request.tool_call.id),
+            can_remember=request.capability_resolved,
+            remember_subject=request.subject,
+            execution_display=(request.effective_cwd, request.resolved_path),
+            session_cwd=session_cwd,
+        )
+
+    # y/n answer only a card wholly on the screen: a taller card names its key instead.
+    return TallFallback(card(True), card(False)) if shortcut else card(False)
 
 
 class ForkStackController:
@@ -308,7 +375,7 @@ class ForkStackController:
     async def resolve_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -390,14 +457,12 @@ class ForkStackController:
         self._owner_tokens[identity] = (owner, token)
         return token
 
-    def _find_approval(self, requested_key: str | None) -> OwnedApproval | None:
+    def _find_approval(self, requested_key: str) -> OwnedApproval | None:
         approvals = self.pending_approvals
-        if requested_key is None:
-            return approvals[0] if approvals else None
         for approval in approvals:
             if approval.handle == requested_key:
                 return approval
-        if requested_key is not None and requested_key.startswith("approval-"):
+        if requested_key.startswith("approval-"):
             number = requested_key.removeprefix("approval-")
             if (
                 number.isdecimal()

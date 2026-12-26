@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
+import zeta.core.process.shell as tool_spawn_module
 import zeta.tools._shared.sandbox as sandbox_module
-import zeta.tools._shared.tool_spawn as tool_spawn_module
 import zeta.tools.bash as bash_module
 import zeta.tools.read as read_module
 import zeta.tools.write as write_module
@@ -27,7 +27,10 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import build_agent_receipt, receipt_message_size
-from zeta.core.process_env import CREDENTIAL_ENV_NAMES, subprocess_env
+from zeta.core.process_env import (
+    CREDENTIAL_ENV_NAMES,
+    subprocess_env,
+)
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MessageOrigin,
@@ -468,14 +471,21 @@ async def test_bash_persists_cwd_across_calls(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_bash_persistent_cwd_isolated_between_sessions(tmp_path: Path) -> None:
     first_store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
-    first = ToolRegistry(tmp_path, session_store=first_store, skill_catalog=SkillCatalog.empty())
-    await first.execute(ToolCall("first-cd", "bash", {"cmd": "cd /tmp"}))
-
+    first_store.bind_owner_thread()
     second_store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    second_store.bind_owner_thread()
+    first = ToolRegistry(tmp_path, session_store=first_store, skill_catalog=SkillCatalog.empty())
     second = ToolRegistry(tmp_path, session_store=second_store, skill_catalog=SkillCatalog.empty())
-    result = await second.execute(ToolCall("second-pwd", "bash", {"cmd": "pwd"}))
+    try:
+        await first.execute(ToolCall("first-cd", "bash", {"cmd": "cd /tmp"}))
+        result = await second.execute(ToolCall("second-pwd", "bash", {"cmd": "pwd"}))
 
-    assert result["structuredContent"]["stdout"].strip() == str(tmp_path)
+        assert result["structuredContent"]["stdout"].strip() == str(tmp_path)
+    finally:
+        await first.close()
+        await second.close()
+        first_store.close()
+        second_store.close()
 
 
 @pytest.mark.asyncio
@@ -612,7 +622,7 @@ async def test_bash_task_cancellation_kills_process_group(
     child_pid = tmp_path / "cancel-child.pid"
     spawned = asyncio.Event()
     release_spawn = asyncio.Event()
-    spawned_process: asyncio.subprocess.Process | None = None
+    spawned_process: tool_spawn_module.ToolProcess | None = None
     create_subprocess_shell = bash_module.create_tool_subprocess_shell
 
     async def hold_spawn(*args, **kwargs):
@@ -647,23 +657,24 @@ async def test_bash_task_cancellation_kills_process_group(
 
 @pytest.mark.asyncio
 async def test_terminate_unregistered_drains_stdout_and_stderr() -> None:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import os,time; os.write(1, b'ready\\n'); os.write(2, b'ready\\n'); os.write(2, b'x' * 262144); os.write(1, b'x' * 262144); time.sleep(30)",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    process = await tool_spawn_module.create_tool_subprocess_shell(
+        "exec " + _python_command(
+            "import os,time; os.write(1, b'ready\\n'); os.write(2, b'ready\\n'); "
+            "os.write(2, b'x' * 262144); os.write(1, b'x' * 262144); time.sleep(30)"
+        )
     )
-
-    assert await process.stdout.readexactly(6) == b"ready\n"
-    assert await process.stderr.readexactly(6) == b"ready\n"
-    await asyncio.wait_for(
-        background_spawn._terminate_unregistered(process, 0.01, 2), timeout=10
-    )
-    assert process.returncode is not None
-    assert await process.stdout.read() == b""
-    assert await process.stderr.read() == b""
+    try:
+        assert process.stdout is not None and process.stderr is not None
+        assert await await_or_fail(process.stdout.readexactly(6), what="stdout ready") == b"ready\n"
+        assert await await_or_fail(process.stderr.readexactly(6), what="stderr ready") == b"ready\n"
+        await asyncio.wait_for(
+            background_spawn._terminate_unregistered(process, 0.01, 2), timeout=10
+        )
+        assert process.returncode is not None
+        assert await await_or_fail(process.stdout.read(), what="stdout drained") == b""
+        assert await await_or_fail(process.stderr.read(), what="stderr drained") == b""
+    finally:
+        await await_or_fail(process.stop(0), what="reap the test process")
 
 
 @pytest.mark.asyncio
@@ -689,6 +700,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
     persisted_cwd.mkdir()
     root = tmp_path / "sessions"
     store = ConversationStore(root, cwd=session_cwd)
+    store.bind_owner_thread()  # production stores are bound to the loop thread
     registry = ToolRegistry(
         session_cwd, session_store=store, skill_catalog=SkillCatalog.empty()
     )
@@ -708,6 +720,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
 
     persisted_cwd.rmdir()
     reopened = ConversationStore(root, session_id=session_id)
+    reopened.bind_owner_thread()
     restarted = ToolRegistry(
         session_cwd,
         session_store=reopened,
@@ -848,7 +861,7 @@ async def test_write_reports_overwrite(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_edit_replaces_unique_string_with_structured_result(tmp_path: Path) -> None:
     file_path = tmp_path / "note.txt"
-    file_path.write_text("before: old\n", encoding="utf-8")
+    file_path.write_text("head\nbefore: old\n", encoding="utf-8")
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
     result = await registry.execute(
@@ -859,16 +872,17 @@ async def test_edit_replaces_unique_string_with_structured_result(tmp_path: Path
         )
     )
 
-    updated = b"before: new\n"
+    updated = b"head\nbefore: new\n"
     assert result["isError"] is False
     assert result["content"][0]["text"] == (
-        f"edited {file_path}: 12 bytes → 12 bytes"
+        f"edited {file_path}: 17 bytes → 17 bytes"
     )
     assert result["structuredContent"] == {
         "path": str(file_path),
-        "bytes_before": 12,
-        "bytes_after": 12,
+        "bytes_before": 17,
+        "bytes_after": 17,
         "sha256_after": hashlib.sha256(updated).hexdigest(),
+        "start_line": 2,
     }
     assert file_path.read_bytes() == updated
 
@@ -1034,6 +1048,7 @@ async def test_edit_preserves_utf8_and_reports_byte_lengths(tmp_path: Path) -> N
         "bytes_before": len("café: 世界\n".encode()),
         "bytes_after": len(updated),
         "sha256_after": hashlib.sha256(updated).hexdigest(),
+        "start_line": 1,
     }
     assert file_path.read_bytes() == updated
 
@@ -1518,8 +1533,8 @@ async def test_bash_accepts_host_cap_without_preallocating_it(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1553,8 +1568,8 @@ async def test_bash_rejects_max_output_above_host_cap_before_spawn_or_capture(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1603,8 +1618,8 @@ async def test_repeated_rejected_bash_output_limits_retain_no_captures(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1650,8 +1665,8 @@ async def test_bash_retains_only_bounded_output_from_large_command(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1731,7 +1746,7 @@ async def test_registry_preserves_terminal_agent_receipt_floor(tmp_path: Path) -
 
     text = result["content"][0]["text"]
     assert text.endswith(
-        "1 turns · 0.5s · 0 tool calls · error=false · canceled=false"
+        "1 turn · 0.5s · 0 tool calls · error=false · canceled=false"
     )
     assert receipt_message_size(result, "agent-small-limit") <= 1_000
 
@@ -2692,6 +2707,7 @@ async def test_bash_tool_isolates_tmux_env_from_host_server(
 ) -> None:
     zeta_home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(zeta_home))
+    monkeypatch.delenv("TMUX_TMPDIR")
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-501/default,123,0")
     monkeypatch.setenv("TMUX_PANE", "%1")
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
@@ -2820,6 +2836,7 @@ def test_tmux_tmpdir_falls_back_when_home_dir_cannot_be_made(
     # still drop TMUX/TMUX_PANE and hand out a usable private TMUX_TMPDIR.
     blocker = tmp_path / "home-is-a-file"
     blocker.write_text("")
+    monkeypatch.delenv("TMUX_TMPDIR")
     monkeypatch.setenv("ZETA_HOME", str(blocker))
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-501/default,1,0")
     monkeypatch.setenv("TMUX_PANE", "%1")
@@ -2828,6 +2845,21 @@ def test_tmux_tmpdir_falls_back_when_home_dir_cannot_be_made(
 
     assert "TMUX" not in env
     assert "TMUX_PANE" not in env
+    assert os.path.isdir(env["TMUX_TMPDIR"])
+
+
+def test_tmux_tmpdir_refuses_a_symlinked_home_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "elsewhere"; target.mkdir()
+    home = tmp_path / "home"; (home / "run").mkdir(parents=True)
+    (home / "run" / "tmux").symlink_to(target)
+    monkeypatch.delenv("TMUX_TMPDIR")
+    monkeypatch.setenv("ZETA_HOME", str(home))
+
+    env = subprocess_env()
+
+    assert env["TMUX_TMPDIR"] != str(home / "run" / "tmux"), "a planted symlink must not pick the tmux socket dir"
     assert os.path.isdir(env["TMUX_TMPDIR"])
 
 
@@ -2862,38 +2894,65 @@ async def test_user_shell_macro_keeps_tmux_but_model_tool_isolates(
     assert "TMUX=/private/tmp/tmux-501/default,7,0" in macro.structured_content["stdout"]
 
 
+@pytest.mark.parametrize("escaped", [False, True], ids=["same-group", "escaped"])
 @pytest.mark.asyncio
-async def test_task_kill_terminates_descendant_in_new_process_group(
-    tmp_path: Path,
+async def test_task_kill_after_leader_exit_targets_only_owned_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escaped: bool,
 ) -> None:
-    escaped_pid = tmp_path / "escaped.pid"
+    observed = asyncio.Event()
+    observe_exit = tool_spawn_module._SpawnedProcess._observed_exit
+
+    def observe(process):
+        observe_exit(process)
+        observed.set()
+
+    # test-contract: seam wait for the owner's direct-child exit observation before task_kill.
+    monkeypatch.setattr(tool_spawn_module._SpawnedProcess, "_observed_exit", observe)
+    pid_file = tmp_path / "child.pid"
+    release = tmp_path / "release"
+    released = tmp_path / "released"
     child = (
-        "import os,pathlib,time; os.setsid(); "
-        f"pathlib.Path({str(escaped_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        "import os,pathlib,time; "
+        + ("os.setsid(); " if escaped else "")
+        + f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        + "deadline = time.monotonic() + 30\n"
+        + f"while not pathlib.Path({str(release)!r}).exists():\n"
+        + "    if time.monotonic() >= deadline: raise SystemExit(1)\n"
+        + "    time.sleep(0.01)\n"
+        + f"pathlib.Path({str(released)!r}).touch()"
     )
-    command = _python_command(
-        "import subprocess,sys,time; "
-        f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
+    command = "exec " + _python_command(
+        f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}])"
     )
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    pid = None
     try:
         started = await registry.execute(
-            ToolCall("bg-escaped", "run_background", {"command": command})
+            ToolCall("bg-orphan", "run_background", {"command": command})
         )
         task_id = started["structuredContent"]["task_id"]
-        escaped = await read_pid_file(escaped_pid)
+        pid = await read_pid_file(pid_file)
+        await await_or_fail(observed.wait(), what="observe the leader exit")
 
-        result = await asyncio.wait_for(
-            registry.execute(
-                ToolCall("kill-escaped", "task_kill", {"task_id": task_id})
-            ),
-            timeout=10,
+        result = await await_or_fail(
+            registry.execute(ToolCall("kill-orphan", "task_kill", {"task_id": task_id})),
+            what="settle task kill with inherited output still open",
         )
-
-        assert result["structuredContent"]["running"] is False
-        await wait_pid_exited(escaped)
+        status = result["structuredContent"]
+        assert status["running"] is False
+        assert status["exit_code"] == 0
+        if escaped:
+            assert "background output was cut off" in status["note"]
+            release.touch()
+        await wait_pid_exited(pid)
+        assert released.exists() is escaped
     finally:
-        await registry.close()
+        release.touch()
+        try:
+            await registry.close()
+        finally:
+            if pid is not None:
+                await wait_pid_exited(pid)
 
 
 @pytest.mark.asyncio
@@ -3050,6 +3109,24 @@ async def test_session_host_commands_reach_approved_cwd_bash_spawn(
         await registry.close()
 
 
+def test_external_environment_does_not_read_denied_names(monkeypatch):
+    from zeta.core import process_env
+
+    denied = {"LC_SECRET", "LC_API_TOKEN", "LC_SIGNING_KEY", "SSH_AUTH_SOCK", "ZETA_HOME"}
+
+    class Sentinel(dict):
+        def __getitem__(self, name):
+            assert name not in denied, f"read denied value: {name}"
+            return super().__getitem__(name)
+
+    keep = {"PATH": "/usr/bin:/bin", "LC_CTYPE": "C", "HOME": "/users/fake"}
+    environ = Sentinel(keep | dict.fromkeys(denied | {"LC_NONSTANDARD", "UNRELATED"}, "sentinel"))
+    monkeypatch.setattr(process_env, "os", type("Env", (), {"environ": environ}))
+    # test-contract: seam simulate an accidentally widened allowlist
+    monkeypatch.setattr(process_env, "_EXTERNAL_ENV_NAMES", process_env._EXTERNAL_ENV_NAMES | denied)
+    assert process_env.external_subprocess_env() == keep
+
+
 def test_subprocess_env_passthrough_matches_exact_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3065,3 +3142,18 @@ def test_subprocess_env_passthrough_matches_exact_names(
     assert "gh_token" not in names, "pass-through must match the exact case"
     assert env["GH_TOKEN"] == "approved-fake-token"
     assert "ANTHROPIC_API_KEY" not in names
+
+
+def test_subprocess_env_scrubs_password_names_unless_passed_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    for name in ("DB_PASSWORD", "LDAP_PASSWD", "FOO_APIKEY", "MYSQL_PWD", "PGPASSWORD"):
+        monkeypatch.setenv(name, "fake-secret")
+    (tmp_path / "settings.toml").write_text('env_passthrough = ["PGPASSWORD"]\n', encoding="utf-8")
+
+    env = subprocess_env()
+
+    leaked = {"DB_PASSWORD", "LDAP_PASSWD", "FOO_APIKEY", "MYSQL_PWD"} & set(env)
+    assert not leaked, f"password-style names reached the tool env: {sorted(leaked)}"
+    assert env["PGPASSWORD"] == "fake-secret", "env_passthrough still lets a named password through"

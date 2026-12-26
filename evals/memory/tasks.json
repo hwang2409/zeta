@@ -359,8 +359,7 @@
     "memory_file": "decisions.md",
     "expected_propositions": [
       "SCALE-AMBER-8D3P"
-    ],
-    "auto_trigger": "before-eviction"
+    ]
   },
   {
     "id": "retrieval-noise-violet",
@@ -384,8 +383,7 @@
     "memory_file": "decisions.md",
     "expected_propositions": [
       "SCALE-VIOLET-4N6R"
-    ],
-    "auto_trigger": "before-eviction"
+    ]
   },
   {
     "id": "cross-project-global",

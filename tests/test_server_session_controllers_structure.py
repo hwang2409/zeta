@@ -40,8 +40,9 @@ RETIRE_CALLERS = {
 CLOSE_STATE = {"closing", "close_task", "closing_session_id", "_closing", "_close_pair", "closing_tasks"}
 RESOLVERS = {"owned", "selected", "observer_view"}
 # the only places a request use is handed to an existing completion: the worker
-# read and the approval settlement; delivery and setup tasks use `SessionUse.run`
+# read, abort, and approval settlement; delivery and setup tasks use `SessionUse.run`
 TRANSFER_ENTRIES = {
+    "abort_scope.py:TurnAbort.abort",
     "connections.py:ConnectionRegistry.run_read",
     "control.py:ServeControl.resolve_approval",
 }

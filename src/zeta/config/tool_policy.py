@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
 
+MCP_TOOL_SEPARATOR = "__"
 _GLOB_CHARACTERS = frozenset("*?[")
 
 
@@ -77,7 +78,7 @@ def validate_tool_patterns(
         return None
     if isinstance(value, (str, bytes)):
         raise TypeError(f"{field} must be a list of patterns")
-    patterns: list[str] = []
+    patterns: dict[str, None] = {}
     for item in value:
         if type(item) is not str or not item.strip():
             raise ValueError(f"{field} must contain nonempty strings")
@@ -85,8 +86,7 @@ def validate_tool_patterns(
         if "," in pattern:
             raise ValueError(f"{field} patterns must not contain commas")
         normalized = str(parse_tool_selector(pattern))
-        if normalized not in patterns:
-            patterns.append(normalized)
+        patterns[normalized] = None
     return tuple(patterns)
 
 
@@ -168,38 +168,12 @@ class ToolPolicy:
     def filter_schema(self, schema: Mapping[str, Any]) -> dict[str, Any] | None:
         """Copy a schema and narrow its root ``action.enum`` when present."""
 
-        name = schema.get("name")
-        if not isinstance(name, str):
-            return None
-        parameters = schema.get("parameters")
-        action_values: list[str] | None = None
-        if isinstance(parameters, Mapping):
-            properties = parameters.get("properties")
-            if isinstance(properties, Mapping):
-                action_schema = properties.get("action")
-                if isinstance(action_schema, Mapping):
-                    enum = action_schema.get("enum")
-                    if isinstance(enum, list) and all(
-                        isinstance(value, str) for value in enum
-                    ):
-                        action_values = enum
-        if action_values is None:
-            return copy.deepcopy(schema) if self.allows_tool(name) else None
-        allowed = [
-            action
-            for action in action_values
-            if self._allows_capability(name, action)
-        ]
-        if not allowed:
-            return None
-        filtered = copy.deepcopy(schema)
-        filtered["parameters"]["properties"]["action"]["enum"] = allowed
-        return filtered
+        return filter_tool_schema(schema, self._allows_capability)
 
     def allows_mcp_server(self, server: str) -> bool:
         """Return whether a server namespace can contain an allowed tool."""
 
-        prefix = f"{server}__"
+        prefix = f"{server}{MCP_TOOL_SEPARATOR}"
         layers = tuple(tuple(_selectors(layer)) for layer in self.allow_layers)
         if not all(
             any(
@@ -276,6 +250,36 @@ def _pattern_may_match_namespace(pattern: str, prefix: str) -> bool:
     if first_glob < 0:
         return pattern.startswith(prefix)
     fixed_prefix = pattern[:first_glob]
-    if "__" not in fixed_prefix:
-        return True
     return prefix.startswith(fixed_prefix) or fixed_prefix.startswith(prefix)
+
+
+def filter_tool_schema(
+    schema: Mapping[str, Any], allows: Callable[[str, str | None], bool],
+) -> dict[str, Any] | None:
+    name = schema.get("name")
+    if not isinstance(name, str):
+        return None
+    parameters = schema.get("parameters")
+    action_values: list[str] | None = None
+    if isinstance(parameters, Mapping):
+        properties = parameters.get("properties")
+        if isinstance(properties, Mapping):
+            action_schema = properties.get("action")
+            if isinstance(action_schema, Mapping):
+                enum = action_schema.get("enum")
+                if isinstance(enum, list) and all(
+                    isinstance(value, str) for value in enum
+                ):
+                    action_values = enum
+    if action_values is None:
+        return copy.deepcopy(schema) if allows(name, None) else None
+    allowed = [
+        action
+        for action in action_values
+        if allows(name, action)
+    ]
+    if not allowed:
+        return None
+    filtered = copy.deepcopy(schema)
+    filtered["parameters"]["properties"]["action"]["enum"] = allowed
+    return filtered

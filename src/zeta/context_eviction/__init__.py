@@ -19,6 +19,7 @@ from ..protocol.types import (
     ToolCall,
     ToolResult,
     ToolUseContent,
+    message_prompt_dict,
 )
 from ._fact_floor import validate_fact_floor
 from .receipt_constructors import (
@@ -26,12 +27,13 @@ from .receipt_constructors import (
     _assistant_receipt,
     _collapsed_assistant_receipt,
     _generic_result_receipt,
-    _notification_receipt_from_fields,
+    _is_plain_assistant_text,
     _one_line,
     _semantic_result_receipt,
     _structured_result_receipt,
     _tool_call_receipt,
     reasoning_marker,
+    receipt_metadata,
 )
 from .receipt_constructors import (
     RECEIPT_KIND_METADATA as RECEIPT_KIND_METADATA,
@@ -44,10 +46,9 @@ TARGET_RATIO = 0.55
 HYSTERESIS_RATIO = 0.15
 WORKFLOW_MESSAGE_LIMIT = 4
 BASH_CALL_TAIL = 20
-NOTIFICATION_TAIL = 3
 RECALL_DEFAULT_MAX_CHARS = 8_000
 RECALL_HARD_MAX_CHARS = 20_000
-RECALL_NO_RANGE_MATCH = "No compacted messages in that range on the active branch."
+RECALL_NO_RANGE_MATCH = "No messages in that range on the active branch."
 RECALL_NO_QUERY_MATCH = "No matching compacted messages on the active branch."
 _REDERIVABLE_TOOLS = frozenset(
     {
@@ -82,15 +83,21 @@ class EvictionResult:
     source_seqs: tuple[int, ...] = field(default=(), compare=False)
 
 
-def normalize_evicted_tool_result(message: Message) -> Message:
-    """Drop legacy display-only copies from a persisted eviction receipt."""
-    result = message.tool_result
-    if (
-        result is None
-        or not message.metadata.get("context_evicted")
-        or "eviction_content_digest" not in message.metadata
-    ):
+def normalize_evicted_receipt(message: Message) -> Message:
+    """Drop provider replay data and legacy display-only copies from a persisted receipt."""
+    if not message.metadata.get("context_evicted"):
         return message
+    metadata = receipt_metadata(message.metadata)
+    result = message.tool_result
+    if result is None or "eviction_content_digest" not in metadata:
+        if len(metadata) == len(message.metadata):
+            return message
+        return Message(
+            message.role,
+            list(message.content),
+            tool_result=result,
+            metadata=metadata,
+        )
     return Message(
         message.role,
         tool_result=ToolResult(
@@ -100,7 +107,7 @@ def normalize_evicted_tool_result(message: Message) -> Message:
             content_blocks=result.content_blocks,
             is_canceled=result.is_canceled,
         ),
-        metadata=message.metadata,
+        metadata=metadata,
     )
 
 
@@ -130,6 +137,9 @@ def evict_messages(
         token_counter=token_counter or estimated_tokens,
         unconsumed_source_seqs=unconsumed_source_seqs,
         source_messages=source_messages,
+        source_calls=(
+            None if source_messages is None else _tool_calls(source_messages.values())
+        ),
     )
 
 
@@ -141,13 +151,15 @@ def _evict_deterministic(
     token_counter: Callable[[Message], int] = estimated_tokens,
     unconsumed_source_seqs: Collection[int] = (),
     source_messages: Mapping[int, Message] | None = None,
+    source_calls: Mapping[str, ToolCall] | None = None,
 ) -> EvictionResult:
     """Replace old re-derivable results with bounded semantic digests.
 
     ``unconsumed_source_seqs`` identifies tool results and notifications stored
     after the latest persisted assistant response. The module protects their
     required call records and adds its other workflow protections once, before
-    any transformation.
+    any transformation. Result digests name the active-branch source call, not a
+    persisted call receipt (``source_calls``, built from ``source_messages``).
     """
 
     messages = [message for _, message in records]
@@ -156,7 +168,7 @@ def _evict_deterministic(
     eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
     if source_messages is not None:
         records, regenerated = _evict_persisted_records(
-            records, source_messages, token_counter, eligibility
+            records, source_messages, source_calls or {}, token_counter, eligibility
         )
         messages = [message for _, message in records]
         changed.update(regenerated)
@@ -176,7 +188,7 @@ def _evict_deterministic(
         changed.update(range_candidate.coalesced_source_seqs)
         eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
 
-    calls = _tool_calls(messages)
+    calls = _tool_calls(messages) | dict(source_calls or {})
     call_indexes = _call_indexes(messages)
     message_tokens = [token_counter(message) for message in messages]
     running_total = fixed_tokens + sum(message_tokens)
@@ -286,13 +298,7 @@ def _evict_deterministic(
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
-        if (
-            not eligibility.allows(seq)
-            or message.role is not MessageRole.ASSISTANT
-            or message.tool_result is not None
-            or any(isinstance(block, ToolUseContent) for block in message.content)
-            or message.metadata.get("context_evicted")
-        ):
+        if not eligibility.allows(seq) or not _is_plain_assistant_text(message):
             continue
         replace(index, _assistant_receipt(seq, "assistant text"))
         if target_reached():
@@ -301,14 +307,6 @@ def _evict_deterministic(
     reached = digest_results(failed=True)
     if reached is not None:
         return reached
-
-    for index, (seq, _) in enumerate(records):
-        message = messages[index]
-        if not eligibility.allows(seq) or not _is_notification_message(message):
-            continue
-        replace(index, _notification_receipt(message, seq))
-        if target_reached():
-            return finish(True)
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
@@ -417,14 +415,16 @@ def _evict_deterministic(
 def _evict_persisted_records(
     records: Sequence[tuple[int, Message]],
     source_messages: Mapping[int, Message],
+    source_calls: Mapping[str, ToolCall],
     token_counter: Callable[[Message], int],
     eligibility: _EvictionEligibility,
 ) -> tuple[list[tuple[int, Message]], set[int]]:
-    """Evict eligible persisted rows again from their active-branch sources."""
+    """Rebuild stale persisted receipts from their active-branch sources.
+
+    Raw rows stay for the ordinary ladder, which stops at the target.
+    """
     from . import receipt_constructors as rc
     from .range_receipts import _is_receipt_kind
-
-    source_calls = _tool_calls(source_messages.values())
 
     def current_receipt(seq: int, message: Message) -> bool:
         marker = message.metadata.get(rc.RECEIPT_KIND_METADATA)
@@ -446,12 +446,13 @@ def _evict_persisted_records(
     if not source_records:
         return list(records), set()
     protected = {seq for seq, _ in records if not eligibility.allows(seq)}
-    generated = evict_messages(
+    generated = _evict_deterministic(
         source_records,
         fixed_tokens=0,
         target_tokens=0,
         token_counter=token_counter,
         unconsumed_source_seqs=protected,
+        source_calls=source_calls,
     )
     generated_by_seq = dict(zip(generated.source_seqs, generated.messages, strict=True))
     output = list(records)
@@ -474,6 +475,7 @@ def _evict_persisted_records(
         replacement = generated_by_seq.get(seq)
         return (
             eligibility.allows(seq)
+            and message.metadata.get("context_evicted")
             and not message.metadata.get("eviction_view_invalid")
             and not is_current(index)
             and replacement is not None
@@ -632,7 +634,7 @@ def recall_history(
     offset: int = 0,
     max_chars: int = RECALL_DEFAULT_MAX_CHARS,
 ) -> str:
-    """Read exact hidden messages from the active branch without mutation."""
+    """Read exact branch messages by seq range, or search hidden ones, without mutation."""
 
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("max_chars must be a positive integer")
@@ -641,17 +643,31 @@ def recall_history(
     max_chars = min(max_chars, RECALL_HARD_MAX_CHARS)
     branch = tuple(store.stream_rows(store.branch_refs()))
     ranges = active_compacted_ranges(branch)
+    # A later eviction can receipt a summary marker's record at the marker's
+    # own seq, so a covered summary marker is recallable like a message row.
     hidden = [
         entry
         for entry in branch
-        if entry.type == "message" and _covered(entry.seq, ranges)
+        if (
+            entry.type == "message"
+            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
+        )
+        and _covered(entry.seq, ranges)
     ]
     if seq_start is not None or seq_end is not None:
         if type(seq_start) is not int or type(seq_end) is not int:
             raise ValueError("seq_start and seq_end must be provided together")
         if seq_start < 1 or seq_end < seq_start:
             raise ValueError("invalid sequence range")
-        selected = [entry for entry in hidden if seq_start <= entry.seq <= seq_end]
+        # An exact range is a read, not a search: truncation notes name seqs
+        # that are still visible, so every message row on the branch counts.
+        hidden_seqs = {entry.seq for entry in hidden}
+        selected = [
+            entry
+            for entry in branch
+            if seq_start <= entry.seq <= seq_end
+            and (entry.type == "message" or entry.seq in hidden_seqs)
+        ]
         if not selected:
             return RECALL_NO_RANGE_MATCH
         return _render_range(
@@ -704,11 +720,8 @@ def _eviction_eligibility(
         for _, message in records
         if (result := message.tool_result) is not None
     }
-    notification_seqs: list[int] = []
     bash_call_seqs: list[int] = []
     for seq, message in records:
-        if _is_notification_message(message):
-            notification_seqs.append(seq)
         for block in _tool_uses(message):
             call = block.tool_call
             if call.id in unconsumed_result_ids:
@@ -717,7 +730,6 @@ def _eviction_eligibility(
                 protected.add(seq)
             if call.name == "bash":
                 bash_call_seqs.append(seq)
-    protected.update(notification_seqs[-NOTIFICATION_TAIL:])
     protected.update(bash_call_seqs[-BASH_CALL_TAIL:])
     return _EvictionEligibility(
         frozenset(seq for seq, _ in records if seq not in protected)
@@ -1024,59 +1036,6 @@ def _background_receipt_payload(
     return payload
 
 
-def _is_notification_message(message: Message) -> bool:
-    return message.metadata.get("zeta_event") == "agent_notifications" and isinstance(
-        message.metadata.get("notifications"), list
-    )
-
-
-def _notification_receipt(message: Message, seq: int) -> Message:
-    notifications = message.metadata["notifications"]
-    summaries: list[dict[str, object]] = []
-    for raw in notifications:
-        if not isinstance(raw, Mapping):
-            continue
-        summary: dict[str, object] = {
-            "kind": _one_line(raw.get("kind", "agent_completion"))
-        }
-        for key in (
-            "child_instance_id",
-            "task_id",
-            "status",
-            "report_status",
-            "head_sha",
-            "verdict",
-        ):
-            if compact := _one_line(raw.get(key)):
-                summary[key] = compact
-        finish_summary = raw.get("summary")
-        if isinstance(finish_summary, str):
-            compact_summary = " ".join(finish_summary.split())
-            if len(compact_summary) <= 160:
-                summary["summary"] = compact_summary
-            else:
-                summary["summary_sha256"] = _content_digest(finish_summary)[:16]
-        exit_code = raw.get("exit_code")
-        if type(exit_code) is int:
-            summary["exit_code"] = exit_code
-        description = raw.get("description", raw.get("headline", raw.get("command")))
-        if compact_description := _one_line(description):
-            summary["description"] = compact_description
-        summaries.append(summary)
-    encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
-    payload = {
-        "notifications": summaries,
-        "original_chars": len(encoded),
-        "sha256": _content_digest(encoded)[:16],
-    }
-    return _notification_receipt_from_fields(
-        role=message.role,
-        seq=seq,
-        payload=payload,
-        content_digest=_content_digest(encoded),
-    )
-
-
 def _read_digest(call: ToolCall, content: str, read_count: int) -> str:
     path = _read_path(call) or "unknown path"
     lines = content.splitlines()
@@ -1180,16 +1139,30 @@ def _covered(seq: int, ranges: Iterable[tuple[int, int]]) -> bool:
     return any(start <= seq <= end for start, end in ranges)
 
 
+def summary_marker_header(source_start: int, source_end: int) -> str:
+    return f"[compaction marker: entries {source_start}–{source_end}]"
+
+
+def _entry_message(entry: ConversationEntry) -> Message:
+    if entry.type == "message":
+        return Message.from_dict(entry.data["message"])
+    start, end = entry.data["source_seq_start"], entry.data["source_seq_end"]
+    return Message(
+        MessageRole.ASSISTANT,
+        [TextContent(summary_marker_header(start, end)), TextContent(entry.data["summary"])],
+    )
+
+
 def _render_entry(entry: ConversationEntry) -> str:
-    message = Message.from_dict(entry.data["message"])
-    encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
+    message = _entry_message(entry)
+    encoded = json.dumps(message_prompt_dict(message), sort_keys=True, separators=(",", ":"))
     return f"seq {entry.seq}: {encoded}"
 
 
 def _searchable_entry(entry: ConversationEntry) -> str:
-    message = Message.from_dict(entry.data["message"])
+    message = _entry_message(entry)
     return json.dumps(
-        message.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        message_prompt_dict(message), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
 

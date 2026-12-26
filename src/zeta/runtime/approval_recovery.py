@@ -19,7 +19,7 @@ one observed home epoch.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 from ..core.store import ConversationStore
 from ..storage_format import restart_abort_reason
@@ -61,6 +61,16 @@ def repair_delegated_child(
     ``allow`` or ``deny`` is never rewritten to a restart abort.
     """
     recover_store_approvals(child_store, home_epoch)
+    for payload in delegated_approval_ends(history_store, child_store, child_instance_id):
+        history_store.append_approval_history_end_if_absent(payload)
+
+
+def delegated_approval_ends(
+    history_store: ConversationStore,
+    child_store: ConversationStore,
+    child_instance_id: str,
+) -> Iterator[dict[str, object]]:
+    """Project missing ends from the child's authoritative resolutions."""
     for wire_id, tool_call in history_store.delegated_unmatched_requests(
         child_instance_id
     ):
@@ -72,9 +82,7 @@ def repair_delegated_child(
         resolution = child_store.approval_resolution_now(store_request_id)
         if resolution is None:
             continue
-        history_store.append_approval_history_end_if_absent(
-            _end_payload(wire_id, tool_call, resolution)
-        )
+        yield _end_payload(wire_id, tool_call, resolution)
 
 
 def _end_payload(
@@ -93,4 +101,4 @@ def _end_payload(
     return payload
 
 
-__all__ = ["recover_store_approvals", "repair_delegated_child"]
+__all__ = ["delegated_approval_ends", "recover_store_approvals", "repair_delegated_child"]

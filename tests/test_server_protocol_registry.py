@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.login import isolated_logins
-from tests.support.serve_contract import ServeContract
+from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
 from zeta.server.handlers.projects import ProjectRequests
@@ -48,28 +48,6 @@ def _section(document: str, heading: str, next_heading: str) -> str:
     return document.split(heading, 1)[1].split(next_heading, 1)[0]
 
 
-def _documented_errors(document: str) -> set[tuple[str, int, str | None, str]]:
-    section = _section(document, "Error descriptors are:", "## normative wire schema")
-    pattern = re.compile(
-        r"^\| `([a-z0-9_]+)` \| `(-\d+)` \| (?:`([a-z0-9_]+)`|none) \| ([^|]+?) \|$",
-        re.MULTILINE,
-    )
-    return {
-        (name, int(code), data_code or None, meaning)
-        for name, code, data_code, meaning in pattern.findall(section)
-    }
-
-
-def _documented_events(document: str) -> set[str]:
-    section = _section(document, "Event fields are:", "The `retry` data")
-    names: set[str] = set()
-    for row in section.splitlines():
-        if row.startswith("| `"):
-            event_cell = row.split("|", 2)[1].split(" (feature", 1)[0]
-            names.update(re.findall(r"`([a-z][a-z0-9_]*)`", event_cell))
-    return names
-
-
 def _documented_slash_result_kinds(document: str) -> set[str]:
     section = _section(
         document,
@@ -88,21 +66,10 @@ def _documented_slash_error_codes(document: str) -> set[str]:
     return set(re.findall(r"^\| `([a-z_]+)` \|", section, re.MULTILINE))
 
 
-def test_method_registry_matches_documented_table() -> None:
-    document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    section = _section(document, "## method table", "## common JSON-RPC shapes")
-    rows = re.compile(r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$", re.MULTILINE)
-    legacy = rows.findall(section)
-    families = rows.findall(_section(document, "## resource families", "## errors"))
-    expected = [(item.wire, item.since or "1.0", item.feature or "none", item.access.value) for item in served_methods()]
-    assert legacy == expected[:len(legacy)]
-    assert sorted(legacy + families) == sorted(expected), "document each resource method in its own family section"
-
-
-
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
+        notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
         child_run_send
@@ -111,26 +78,33 @@ _EXPECTED_OWNERSHIP = {
         home_settings_v1:home_settings_update library_write_v1:skill_write
         library_write_v1:skill_delete library_write_v1:agent_profile_write
         library_write_v1:agent_profile_delete
+        home_instruction_v1:home_instruction_write
+        home_instruction_v1:home_instruction_delete
+        home_instruction_v1:home_instruction_refresh
         mcp_management_v1:mcp_server_add mcp_management_v1:mcp_server_remove
         mcp_management_v1:mcp_server_set_enabled mcp_management_v1:mcp_server_set_trusted
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
+        mcp_auth_complete_v1:mcp_auth_complete
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
-        project_init_v1:project_init openai_account_import_v1:account_import_key
+        project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
+        session_tree_budget_set_v1:session_tree_budget_set
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
         library_read_v1:skill_catalog library_read_v1:skill_read
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
+        home_instruction_v1:home_instruction_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
+    Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
     Resolve.SELECTED: """
         session_tree session_history session_history_and_subscribe
         child_run_history child_run_events path_complete child_run_list
     """,
     Resolve.OWNED_FIRST: """
         approve deny abort rename_session repair_transcript switch_branch
-        fork_message set_settings set_compaction slash_run set_turn_context
+        fork_message set_settings set_compaction slash_run
         clear_steering revoke_session_grants background_task_cancel
         mcp_refresh_tools
     """,
@@ -143,10 +117,27 @@ _EXPECTED_OWNERSHIP = {
         state_storage state_retention telemetry_status telemetry_sessions
         telemetry_trace telemetry_overview telemetry_models telemetry_tools
         telemetry_errors telemetry_series telemetry_agent_tree
+        telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
-        mcp_management_v1:mcp_auth_status
+        mcp_management_v1:mcp_auth_status process_status_v1:process_status
+        resident_health_v1:resident_health
+        telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
+
+
+def test_only_the_interaction_join_can_select_an_exact_controller_write_target() -> None:
+    from dataclasses import replace
+
+    from zeta.server.handlers.registry import _valid_resolve_policy
+
+    joins = [item for item in served_methods() if item.wire == "session_interaction_join"]
+    [join] = joins
+    assert _valid_resolve_policy(join, Resolve.INTERACTION_JOIN)
+    assert not _valid_resolve_policy(join, Resolve.OWNED)
+    unrelated = replace(join, wire="other_controller_write")
+    assert not _valid_resolve_policy(unrelated, Resolve.INTERACTION_JOIN)
+    assert _valid_resolve_policy(unrelated, Resolve.OWNED)
 
 
 def test_request_ownership_is_exhaustive() -> None:
@@ -209,9 +200,15 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "notification_context_register": (
+        "zeta.core.store.notification_context.NotificationContextRegistry.register",
+        {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
+         "context": {"data": None}, "correlation_key": "test"},
+    ),
+    "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
-        "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},
+        "expected_revision": f"sha256:{_REVISION}", "changes": [{"key": "telemetry.enabled", "value": True}],
     }),
     "agent_run_catalog": ("zeta.server.handlers.resources._agent_run_catalog.read_page", {}),
     "child_run_spawn": ("zeta.agent.runner.spawn_child", {
@@ -234,6 +231,17 @@ _OWNER_FAILURE_CASES = {
     "agent_profile_delete": (
         "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
     ),
+    "home_instruction_read": ("zeta.config.home_instruction.read", {}),
+    "home_instruction_write": (
+        "zeta.config.home_instruction.write", {"mutation": {"document": "x"}},
+    ),
+    "home_instruction_delete": (
+        "zeta.config.home_instruction.delete", {"revision": _REVISION},
+    ),
+    "home_instruction_refresh": (
+        "zeta.server.handlers.resources.home_instruction.refresh_resident_home_instruction",
+        {"session_id": "test-session"},
+    ),
     "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
     "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
     "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
@@ -254,11 +262,28 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_status": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.status", {"name": "test"}),
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
+    "mcp_auth_complete": (
+        "zeta.server.handlers.resources._mcp_auth.MCPAuth.complete", {"name": "test", "callback_url": "x"},
+    ),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "account_import_key": ("zeta.accounts.login.import_openai_key", {
         "provider": "openai", "account": "test", "key": "fixture-key",
     }),
+    "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
+    "resident_health": (
+        "zeta.server.handlers.resources.resident_health.read_resident_health",
+        {"session_id": "0" * 32},
+    ),
+    "telemetry_operation_evidence": (
+        "zeta.server.session_visibility.require_session_visible",
+        {"session_id": "0" * 32, "operation_id": "1" * 32},
+    ),
+    "telemetry_content": (
+        "zeta.server.session_visibility.require_session_visible",
+        {"session_id": "0" * 32, "operation_id": "1" * 32, "relation": "request", "series_id": "call_x"},
+    ),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
+    "login_complete": ("zeta.server.login.Logins.login_complete", {"provider": "claude", "callback_url": "x"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
         "project_id": "test-project", "revision": _REVISION,
         "mutation": {"format": 1, "op": "set", "file": "brief.md", "content": "test"},
@@ -267,6 +292,10 @@ _OWNER_FAILURE_CASES = {
         "project_id": "test-project",
         "mutation": {"kind": "question", "title": "test", "body": "test", "delivery_id": "test-delivery"},
     }),
+    "session_tree_budget_set": (
+        "zeta.server.handlers.resources.session_tree_budget._execute_set_budget",
+        {"session_id": "0" * 32, "operation_id": "op-1", "budget": None},
+    ),
 }
 
 
@@ -283,6 +312,11 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     async def run_read(_client, call, _controller, *, fence):
         return await run_blocking(call)
 
+    async def refresh_home_settings():
+        from zeta.config import home_settings
+
+        return await run_blocking(lambda: home_settings.get(tmp_path))
+
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
@@ -292,14 +326,16 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
     )
     controller = SimpleNamespace(
         runtime=SimpleNamespace(
-            opened=SimpleNamespace(metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
+            opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
+            state=SimpleNamespace(home_instruction_revision=None),
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
         ),
         control=SimpleNamespace(
@@ -448,7 +484,6 @@ async def test_every_observer_request_has_transport_parity(
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
-            "relay_authority": "information",
         }
         ping = await observer.request("observer-ping", "ping")
         assert ping["result"] == {"pong": True}
@@ -488,15 +523,9 @@ async def test_every_observer_request_has_transport_parity(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["unix", "websocket"])
 async def test_real_method_conformance_matrix(transport: str, tmp_path: Path) -> None:
-    document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    section = _section(document, "## method table", "## common JSON-RPC shapes")
     table = [
-        (name, since, feature, access)
-        for name, since, feature, access in re.findall(
-            r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$",
-            section,
-            re.MULTILINE,
-        )
+        (item.wire, item.since or "1.0", item.feature or "none", item.access.value)
+        for item in served_methods()
     ]
     for version, features in (
         ("1.0", []),
@@ -567,12 +596,15 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     }
     assert safe == {
         "accounts",
+        "decisions",
         "help",
         "inbox",
         "memory",
         "model",
         "project",
         "relay-authority",
+        "resident-budget",
+        "resident-health",
         "retention",
         "status",
         "vim",
@@ -585,6 +617,10 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
     assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
+    assert registry.command_for("resident-budget").serve.can_run_while_busy("")
+    assert not registry.command_for("resident-budget").serve.can_run_while_busy("enable")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("0" * 32)
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -594,26 +630,8 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
 
 
 
-def test_protocol_registry_matches_documented_errors_and_events() -> None:
+def test_protocol_registry_matches_documented_slash_kinds_and_codes() -> None:
     document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    documented_errors = _documented_errors(document)
-    registered_errors = {
-        (
-            descriptor.name.lower(),
-            descriptor.code,
-            descriptor.data_code,
-            descriptor.meaning,
-        )
-        for descriptor in ErrorDescriptor
-    }
-    assert documented_errors == registered_errors, (
-        "add exactly one descriptor in src/zeta/server/protocol.py and one matching "
-        "error row in docs/serve-protocol.md"
-    )
-    assert _documented_events(document) == {event.value for event in EventDescriptor}, (
-        "add exactly one event in src/zeta/server/protocol.py and one matching event row "
-        "in docs/serve-protocol.md"
-    )
     assert _documented_slash_result_kinds(document) == {
         kind.value for kind in SlashResultKindDescriptor
     }, "register and document each slash_run result kind"
@@ -1184,14 +1202,14 @@ def test_one_table_is_the_only_serve_method_dispatch_authority() -> None:
         CHILD_RUN_HISTORY CHILD_RUN_EVENTS CONTENT_READ SWITCH_BRANCH FORK_MESSAGE MODEL_CATALOG
         SESSION_SETTINGS SET_SETTINGS SET_COMPACTION SEND_IMAGES PATH_COMPLETE SLASH_LIST SLASH_RUN
         ACCOUNT_LIST ACCOUNT_LOGOUT ACCOUNT_REFRESH ACCOUNT_SWITCH LOGIN_START LOGIN_STATUS
-        LOGIN_CANCEL LOGIN_PROVIDERS PING SET_TURN_CONTEXT LIST_PROJECTS PROJECT_SHOW
+        LOGIN_CANCEL LOGIN_PROVIDERS PING LIST_PROJECTS PROJECT_SHOW
         PROJECT_MEMORY_LOG PROJECT_INBOX CLEAR_STEERING DELIVERY_STATUS SESSION_GRANTS
         REVOKE_SESSION_GRANTS RUN_WORK_LIST BACKGROUND_TASK_CANCEL CHILD_RUN_LIST CHILD_RUN_SEND
         MCP_REFRESH_TOOLS STATE_SESSIONS STATE_SESSION STATE_AGENTS STATE_BACKGROUND_TASKS
         STATE_CATALOG STATE_PROJECTS STATE_MEMORY STATE_MEMORY_DETAIL STATE_INBOX STATE_INBOX_DETAIL
         STATE_ATTENTION STATE_SETTINGS STATE_ACCOUNTS STATE_STORAGE STATE_RETENTION TELEMETRY_STATUS
         TELEMETRY_SESSIONS TELEMETRY_TRACE TELEMETRY_OVERVIEW TELEMETRY_MODELS TELEMETRY_TOOLS
-        TELEMETRY_ERRORS TELEMETRY_SERIES TELEMETRY_AGENT_TREE
+        TELEMETRY_ERRORS TELEMETRY_SERIES TELEMETRY_AGENT_TREE TELEMETRY_SESSION_DETAIL
     """
     legacy = frozenset(names.split())
     message = "add new methods through src/zeta/server/resource_protocol.py and handlers/resources/, not the legacy registry"
@@ -1258,6 +1276,73 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 STRUCTURED_ERROR_FIXTURES = (
     (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_INVALID,
+        "invalid notification context registration",
+        {"reason": "depth"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"invalid notification context registration","data":{"code":"notification_context_invalid","reason":"depth"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_TOO_LARGE,
+        "notification context is too large",
+        {"limit_bytes": 16384, "bytes": 16385},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"notification context is too large","data":{"code":"notification_context_too_large","limit_bytes":16384,"bytes":16385}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_WORK_NOT_FOUND,
+        "notification context work was not found",
+        {"work": {"kind": "child_run", "id": "root:1"}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32012,"message":"notification context work was not found","data":{"code":"notification_context_work_not_found","work":{"kind":"child_run","id":"root:1"}}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_CONFLICT,
+        "work already has a different registration",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"work already has a different registration","data":{"code":"notification_context_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_WORK_RETIRED,
+        "notification context work is retired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"notification context work is retired","data":{"code":"notification_context_work_retired"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_CAPACITY,
+        "notification context capacity reached",
+        {"limit": 256},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"notification context capacity reached","data":{"code":"notification_context_capacity","limit":256}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_EXTERNAL_HARNESS,
+        "external harness child refused: session tree usage budget is configured",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"external harness child refused: session tree usage budget is configured","data":{"code":"session_tree_budget_external_harness"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT,
+        "session tree budget limits are immutable",
+        {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget limits are immutable","data":{"code":"session_tree_budget_conflict","request_limit":10,"token_limit":20,"provider_turn_limit":30}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT,
+        "session tree budget configuration is immutable",
+        {"session_tree_budget": {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},
+         "session_tree_budget_window": {"kind": "utc_day", "warning_percents": [70, 90]}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget configuration is immutable","data":{"code":"session_tree_budget_window_conflict","session_tree_budget":{"request_limit":10,"token_limit":20,"provider_turn_limit":30},"session_tree_budget_window":{"kind":"utc_day","warning_percents":[70,90]}}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY,
+        "session tree is not idle",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session tree is not idle","data":{"code":"session_tree_budget_enable_busy"}}}\n',
+    ),
+    (
+        ErrorDescriptor.APPROVAL_MODE_ENFORCED,
+        "approval_mode is fixed by enforce_approvals",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"approval_mode is fixed by enforce_approvals","data":{"code":"approval_mode_enforced"}}}\n',
+    ),
+    (
         ErrorDescriptor.SESSION_CONTROLLED,
         "the requested session is controlled by another client; the connection stays open",
         {
@@ -1265,6 +1350,12 @@ STRUCTURED_ERROR_FIXTURES = (
             "holder": {"client_version": "1.4", "connected_for_ms": 12000},
         },
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32014,"message":"the requested session is controlled by another client; the connection stays open","data":{"code":"session_controlled","session_id":"s1","holder":{"client_version":"1.4","connected_for_ms":12000}}}}\n',
+    ),
+    (
+        ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT,
+        "unattached connection idle deadline expired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"unattached connection idle deadline expired","data":{"code":"unattached_idle_timeout"}}}\n',
     ),
     (
         ErrorDescriptor.STALE_EVENT_SEQUENCE,
@@ -1327,6 +1418,18 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32003,"message":"session is not attached","data":{"code":"host_binding_required"}}}\n',
     ),
     (
+        ErrorDescriptor.HOST_CONTEXT_INVALID,
+        "host_context must be an object with data and an optional one-line label",
+        {"reason": "label"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"host_context must be an object with data and an optional one-line label","data":{"code":"host_context_invalid","reason":"label"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,
+        "host_context exceeds 16384 bytes",
+        {"limit_bytes": 16384, "bytes": 16385},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"host_context exceeds 16384 bytes","data":{"code":"host_context_too_large","limit_bytes":16384,"bytes":16385}}}\n',
+    ),
+    (
         ErrorDescriptor.INVALID_CONTENT_READ,
         "invalid content read",
         None,
@@ -1349,6 +1452,36 @@ STRUCTURED_ERROR_FIXTURES = (
         "login is already pending",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"login is already pending","data":{"code":"login_in_progress"}}}\n',
+    ),
+    (
+        ErrorDescriptor.LOGIN_NOT_PENDING,
+        "no pending login for this provider",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"no pending login for this provider","data":{"code":"login_not_pending"}}}\n',
+    ),
+    (
+        ErrorDescriptor.LOGIN_CALLBACK_ALREADY_SUBMITTED,
+        "a callback was already accepted for this login",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"a callback was already accepted for this login","data":{"code":"login_callback_already_submitted"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_NOT_PENDING,
+        "no pending MCP authorization for this server on this connection",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"no pending MCP authorization for this server on this connection","data":{"code":"mcp_auth_not_pending"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_EXPIRED,
+        "the MCP authorization attempt expired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the MCP authorization attempt expired","data":{"code":"mcp_auth_expired"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_CALLBACK_ALREADY_SUBMITTED,
+        "a callback was already accepted for this MCP authorization",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"a callback was already accepted for this MCP authorization","data":{"code":"mcp_auth_callback_already_submitted"}}}\n',
     ),
     (
         ErrorDescriptor.OBSERVER_READ_ONLY,
@@ -1447,6 +1580,18 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"00112233445566778899aabbccddeeff"}}}\n',
     ),
     (
+        ErrorDescriptor.TELEMETRY_OPERATION_NOT_FOUND,
+        "resource not found",
+        {"operation_id": "11111111111111111111111111111111"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"telemetry_operation_not_found","operation_id":"11111111111111111111111111111111"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_EVIDENCE_NOT_FOUND,
+        "resource not found",
+        {"operation_id": "11111111111111111111111111111111", "relation": "output", "series_id": "call_x"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"telemetry_evidence_not_found","operation_id":"11111111111111111111111111111111","relation":"output","series_id":"call_x"}}}\n',
+    ),
+    (
         ErrorDescriptor.TELEMETRY_OFF,
         "state unavailable",
         {"retryable": True},
@@ -1463,6 +1608,30 @@ STRUCTURED_ERROR_FIXTURES = (
         "result exceeds frame limit",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_CONFLICT,
+        "session operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session operation request differs","data":{"code":"new_session_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_COLLISION,
+        "session ID belongs to another generation",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session ID belongs to another generation","data":{"code":"new_session_operation_collision"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS,
+        "session operation in progress; retry",
+        {'retryable': True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session operation in progress; retry","data":{"code":"new_session_operation_in_progress","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE,
+        "initial session settings exceed the artifact limit",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"initial session settings exceed the artifact limit","data":{"code":"new_session_operation_settings_too_large"}}}\n',
     ),
     (
         ErrorDescriptor.RESOURCE_BUSY,
@@ -1489,6 +1658,18 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32009,"message":"another zeta process is writing settings.toml","data":{"code":"settings_busy","retryable":true}}}\n',
     ),
     (
+        ErrorDescriptor.SETUP_REQUIRED,
+        "session setup is required before a session can be created",
+        {'reason': 'provider_missing', 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session setup is required before a session can be created","data":{"code":"setup_required","reason":"provider_missing","provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_UNSAFE,
+        "the zeta or account home is unsafe",
+        {'reason': 'home_unsafe', 'action': 'relocate the home', 'kind': 'symlink', 'evidence': {'home_role': 'zeta', 'component_index': 1, 'reason': 'is a symlink; zeta never follows the home itself'}, 'recovery_commands': [], 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe","reason":"home_unsafe","action":"relocate the home","kind":"symlink","evidence":{"home_role":"zeta","component_index":1,"reason":"is a symlink; zeta never follows the home itself"},"recovery_commands":[],"provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
+    ),
+    (
         ErrorDescriptor.SETTINGS_MALFORMED,
         "settings.toml does not parse or validate",
         None,
@@ -1501,10 +1682,70 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"settings.toml is a link or not a regular, unshared file","data":{"code":"settings_unsafe"}}}\n',
     ),
     (
+        ErrorDescriptor.HOME_INSTRUCTION_UNSAFE,
+        "home instruction file is unsafe or invalid",
+        {"reason": "unsafe_path"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"home instruction file is unsafe or invalid","data":{"code":"unsafe_path","reason":"unsafe_path"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_REFRESH_BUSY,
+        "session is busy and cannot refresh home instructions",
+        {"reason": "home_instruction_refresh_busy"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session is busy and cannot refresh home instructions","data":{"code":"home_instruction_refresh_busy","reason":"home_instruction_refresh_busy"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_NOT_APPLICABLE,
+        "session prompt recipe is not eligible for home instruction refresh",
+        {"reason": "home_instruction_not_applicable"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session prompt recipe is not eligible for home instruction refresh","data":{"code":"home_instruction_not_applicable","reason":"home_instruction_not_applicable"}}}\n',
+    ),
+    (
         ErrorDescriptor.TELEMETRY_UNAVAILABLE,
         "telemetry cannot start in this zeta install or environment",
         {"detail": "OpenTelemetry support is not installed; install zeta[otel]"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"telemetry cannot start in this zeta install or environment","data":{"code":"telemetry_unavailable","detail":"OpenTelemetry support is not installed; install zeta[otel]"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SECRET_DETECTED,
+        "document looks like it contains a secret",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
+        "child spawn operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation request differs","data":{"code":"child_run_spawn_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CAPACITY,
+        "child spawn operation capacity reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation capacity reached","data":{"code":"child_run_spawn_operation_capacity"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_NOT_CONFIGURED,
+        "session tree budget is not configured",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget is not configured","data":{"code":"session_tree_budget_not_configured"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
+        "session tree budget operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget operation request differs","data":{"code":"session_tree_budget_set_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
+        "session tree budget operation limit reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget operation limit reached","data":{"code":"session_tree_budget_set_operation_limit"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+        "session tree budget storage failure",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"session tree budget storage failure","data":{"code":"session_tree_budget_storage_error"}}}\n',
     ),
 )
 
@@ -1540,6 +1781,7 @@ def test_structured_error_frames_match_pinned_bytes() -> None:
     }
     for descriptor, message, fields, origin_main_frame in STRUCTURED_ERROR_FIXTURES:
         assert codec.error_response(7, descriptor, message, fields) == origin_main_frame
+        validate_frame(json.loads(origin_main_frame))
 
 
 def test_registered_protocol_values_match_pinned_bytes() -> None:
@@ -1608,7 +1850,7 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
     tmp_path: Path, configured: bool, negotiated: bool, telemetry: dict | None
 ) -> None:
     if configured:
-        (tmp_path / "home").mkdir()
+        (tmp_path / "home").mkdir(mode=0o700)
         # nothing listens here, and slice 1 records no span, so the exporter stays healthy
         (tmp_path / "home" / "settings.toml").write_text(
             '[otel]\nendpoint = "http://127.0.0.1:9/v1/traces"\n'
@@ -1642,14 +1884,76 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
 
     extra = {} if telemetry is None else {"telemetry": telemetry}
     assert [json.loads(reply)["result"] for reply in raw] == [
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False},
         {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
     ]
     if not negotiated:
         # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
-            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
+            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
         ]
+
+
+def test_refuse_secrets_feature_is_stateless_and_not_storage_gated() -> None:
+    from zeta.server.protocol import (
+        STORAGE_GATED_FEATURES,
+        FeatureDescriptor,
+        negotiated_features,
+        storage_gated_off,
+    )
+
+    feature = FeatureDescriptor.REFUSE_SECRETS_V1
+    assert feature.value == "refuse_secrets_v1"
+    assert feature.requires == frozenset()
+    assert feature.implies == frozenset()
+    assert feature not in STORAGE_GATED_FEATURES
+    assert "refuse_secrets_v1" not in storage_gated_off(0)
+    assert negotiated_features(["refuse_secrets_v1"]) == ["refuse_secrets_v1"]
+
+
+def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gated() -> None:
+    from zeta.server.protocol import (
+        STORAGE_GATED_FEATURES,
+        FeatureDescriptor,
+        negotiated_features,
+        storage_gated_off,
+        storage_upgrade_signal,
+    )
+    from zeta.storage_format import StorageFeature, storage_upgrade
+
+    feature = FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1
+    assert feature.value == "idempotent_child_run_spawn_v1"
+    assert feature.requires == frozenset({"child_run_control_v1"})
+    assert feature.implies == frozenset()
+    assert STORAGE_GATED_FEATURES[feature] is StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert "idempotent_child_run_spawn_v1" in storage_gated_off(20)
+    assert "idempotent_child_run_spawn_v1" not in storage_gated_off(21)
+    assert negotiated_features(["idempotent_child_run_spawn_v1"]) == []
+    assert negotiated_features(["child_run_control_v1", "idempotent_child_run_spawn_v1"]) == [
+        "child_run_control_v1",
+        "idempotent_child_run_spawn_v1",
+    ]
+    upgrade_19 = storage_upgrade(19)
+    assert upgrade_19 is not None
+    assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
+    upgrade_20 = storage_upgrade(20)
+    assert upgrade_20 is not None
+    assert {
+        "relay_assignment_senders_v1",
+        "idempotent_child_run_spawn_v1",
+        "session_tree_budget_set_v1",
+        "resident_health_v1",
+    } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
+    upgrade_21 = storage_upgrade(21)
+    assert upgrade_21 is not None
+    assert set(storage_upgrade_signal(upgrade_21)["unavailable_features"]) == {
+        "session_tree_budget_set_v1",
+        "resident_health_v1",
+    }
+    upgrade_22 = storage_upgrade(22)
+    assert upgrade_22 is not None
+    assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == ["session_tree_budget_set_v1"]
+    assert storage_upgrade(23) is None

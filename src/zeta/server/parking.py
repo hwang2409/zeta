@@ -14,6 +14,15 @@ if TYPE_CHECKING:
     from .control import ServeControl
     from .session_controllers import SessionController, SessionControllers
 
+def keeps_resident(control: ServeControl) -> bool:
+    """Parking only: work, or a notification waiting for a held account that this
+    pair can run at release."""
+    loop = control.runtime.loop
+    return control.holds_work() or (
+        loop is not None and loop.notification_gated and control.wake_can_start()
+    )
+
+
 class ParkedPairs:
     """The parking policy: park or close a pair the client left, report its
     row, and close it once it holds no work. ``SessionControllers`` owns the
@@ -38,8 +47,8 @@ class ParkedPairs:
         return [record.control.parked_row() for record in self._controllers.parked_records(connection)]
 
     def leave(self, outgoing: SessionController, connection: object) -> None:
-        """The client left ``outgoing``: park it while it holds work, else close it."""
-        if outgoing.control.holds_work():
+        """The client left ``outgoing``: park it while it keeps resident, else close it."""
+        if keeps_resident(outgoing.control):
             self._controllers.park(outgoing, connection)
             self.changed(outgoing.control)
         else:
@@ -67,7 +76,7 @@ class ParkedPairs:
         if control not in self._controllers.parked_controls():
             return
         self._publish(control, control.parked_row())
-        if not control.holds_work() and not self._controllers.parked_in_grace(control):
+        if not keeps_resident(control) and self._controllers.parked_can_retire(control):
             self.close(control)
 
     def _publish(

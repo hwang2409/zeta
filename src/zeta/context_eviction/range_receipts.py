@@ -13,6 +13,7 @@ from .receipt_constructors import (
     RANGE_RECEIPT_SUFFIX,
     RECEIPT_FIELDS_METADATA,
     RECEIPT_KIND_METADATA,
+    _is_plain_assistant_text,
     reasoning_marker,
 )
 
@@ -157,13 +158,21 @@ def _coarse_receipt_unit(
         return _ReceiptUnit((records[index],), "user"), index + 1
     if message.metadata.get("eviction_range"):
         return _ReceiptUnit((records[index],), "range"), index + 1
-    return _receipt_unit(records, index, allows)
+    # A short assistant text never gets a smaller per-item receipt; fold it raw
+    # like a user message so it cannot accumulate across evictions.
+    if _is_plain_assistant_text(message) and not message.metadata.get(
+        "compaction_summary"
+    ):
+        return _ReceiptUnit((records[index],), "assistant"), index + 1
+    return _receipt_unit(records, index, allows, coarse=True)
 
 
 def _receipt_unit(
     records: Sequence[tuple[int, Message]],
     index: int,
     allows: Callable[[int], bool],
+    *,
+    coarse: bool = False,
 ) -> tuple[_ReceiptUnit | None, int]:
     seq, message = records[index]
     if (
@@ -181,10 +190,13 @@ def _receipt_unit(
         if isinstance(block, ToolUseContent)
     ]
     if calls:
-        if any(not isinstance(block, ToolUseContent) for block in message.content):
-            if not _is_compacted_tool_call_receipt(message, seq):
-                return None, index + 1
-        elif not _is_receipt_kind(message, seq, "tool_call"):
+        mixed = any(not isinstance(block, ToolUseContent) for block in message.content)
+        if not _is_compacted_tool_call_receipt(message, seq) and (
+            not _is_receipt_kind(message, seq, "tool_call")
+            # A call receipt keeps the turn's text and thinking; only the
+            # coarse fallback may fold them, like plain assistant text.
+            or (mixed and not coarse)
+        ):
             return None, index + 1
         expected = {call.id: call.name for call in calls}
         grouped = [records[index]]
@@ -209,9 +221,8 @@ def _receipt_unit(
             return None, index + 1
         return _ReceiptUnit(tuple(grouped), "tool", tuple(names)), cursor
 
-    for kind in ("assistant", "notification"):
-        if _is_receipt_kind(message, seq, kind):
-            return _ReceiptUnit((records[index],), kind), index + 1
+    if _is_receipt_kind(message, seq, "assistant"):
+        return _ReceiptUnit((records[index],), "assistant"), index + 1
     return None, index + 1
 
 
@@ -250,8 +261,6 @@ def _is_receipt_kind(
         return False
     if kind == "assistant":
         rendered = _round_trip_assistant(message, seq)
-    elif kind == "notification":
-        rendered = _round_trip_notification(message, seq)
     elif kind == "tool_call":
         rendered = _round_trip_tool_call(message, seq)
     else:
@@ -278,19 +287,6 @@ def _round_trip_assistant(message: Message, seq: int) -> Message | None:
     if type(collapsed_into) is not int or type(older_read) is not bool:
         return None
     return _collapsed_assistant_receipt(seq, collapsed_into, older_read=older_read)
-
-
-def _round_trip_notification(message: Message, seq: int) -> Message | None:
-    from .receipt_constructors import _notification_receipt_from_fields
-
-    fields = message.metadata.get(RECEIPT_FIELDS_METADATA)
-    payload = fields.get("payload") if isinstance(fields, Mapping) else None
-    digest = message.metadata.get("eviction_content_digest")
-    if not isinstance(payload, Mapping) or not isinstance(digest, str):
-        return None
-    return _notification_receipt_from_fields(
-        role=message.role, seq=seq, payload=payload, content_digest=digest
-    )
 
 
 def _round_trip_tool_call(message: Message, seq: int) -> Message | None:
@@ -385,9 +381,6 @@ def _range_receipt(
         parts.append(
             f"{count} tool {'result' if count == 1 else 'results'} ({breakdown})"
         )
-    if kinds["notification"]:
-        count = kinds["notification"]
-        parts.append(f"{count} {'notification' if count == 1 else 'notifications'}")
     if kinds["assistant"]:
         count = kinds["assistant"]
         parts.append(f"{count} assistant {'note' if count == 1 else 'notes'}")

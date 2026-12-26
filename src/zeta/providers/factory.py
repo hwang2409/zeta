@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 
 from ..accounts import (
-    AccountCredentialLockTimeoutError,
     AccountCredentials,
     AccountId,
     AccountStore,
@@ -34,9 +33,9 @@ from .codex import DEFAULT_CODEX_MODEL, CodexBackend
 from .completion import MAX_STALL_RETRIES, TRANSPORT_IDLE_SECONDS
 from .ollama import (
     DEFAULT_OLLAMA_MODEL,
-    OLLAMA_API_URL,
     OllamaBackend,
     model_context_window,
+    ollama_endpoint,
 )
 from .openai_compat import OpenAICompatBackend
 
@@ -96,13 +95,14 @@ def child_credential_error(
 ) -> str | None:
     if store is None:
         return None
-    try:
-        tokens = store.read() or store.bootstrap()
-    except AccountCredentialLockTimeoutError:
-        return None
+    tokens = store.read() or store.bootstrap()
     if tokens is None:
         return f"agent error: not logged in to {provider}; run zeta login --provider {provider}"
     return None
+
+
+def load_anthropic_oauth_compat(home: Path) -> bool:
+    return load_settings(home=home).settings.anthropic_oauth_compat is True
 
 
 def build_backend(
@@ -117,9 +117,20 @@ def build_backend(
     token_budget: int | None = None,
     account: AccountId | None = None,
     account_runtime: AccountHome | None = None,
+    max_output_tokens: int | None = None,
+    thinking_budget: int | None = None,
+    registered_account_only: bool = False,
+    oauth_compat_setting: bool | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
+    if provider != "claude" and (
+        max_output_tokens is not None or thinking_budget is not None or registered_account_only
+        or oauth_compat_setting is not None
+    ):
+        raise ValueError("Claude-only backend options")
+    if registered_account_only and (account is None or account_runtime is None or require_credentials):
+        raise ValueError("an explicit registered account runtime is required")
     runtime_home = Path(home) if home is not None else env_home()
     stall_kwargs = {
         "stall_seconds": (
@@ -130,15 +141,22 @@ def build_backend(
         ),
     }
     if provider == "claude":
-        credential = _anthropic_credential(runtime_home, account, account_runtime)
+        credential = (
+            credential_store("claude", account=account, account_runtime=account_runtime)
+            if registered_account_only
+            else _anthropic_credential(runtime_home, account, account_runtime)
+        )
+        assert credential is not None
         selected_model = model or DEFAULT_CLAUDE_MODEL
         if require_credentials:
             _require_credentials(credential)
-        oauth_compat_setting = (
-            load_settings(home=runtime_home).settings.anthropic_oauth_compat is True
-        )
+        if oauth_compat_setting is None:
+            oauth_compat_setting = load_anthropic_oauth_compat(runtime_home)
         return AnthropicBackend(
             model=selected_model,
+            max_tokens=max_output_tokens,
+            thinking_budget=thinking_budget,
+            registered_account_only=registered_account_only,
             token_store=credential,
             diagnostics_path=runtime_home / "logs" / "stream-diagnostics.jsonl",
             oauth_compat_setting=oauth_compat_setting,
@@ -181,8 +199,7 @@ def build_backend(
         base_url = (
             ollama_base_url
             or os.environ.get("ZETA_OLLAMA_BASE_URL")
-            or configured_url
-            or OLLAMA_API_URL
+            or ollama_endpoint(configured_url)
         )
         window = context_window("ollama", selected_model)
         if window is None:

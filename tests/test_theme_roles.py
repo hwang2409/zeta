@@ -107,7 +107,7 @@ def test_todo_in_progress_glyph_uses_main_agent_role() -> None:
 
 def test_approval_card_border_is_warning_not_accent() -> None:
     theme.set_active_palette(theme.GRUVBOX_DARK)
-    card = render_approval_card("bash", {"command": "ls"})
+    card = render_approval_card("bash", {"command": "ls"}, execution_display=(None, None))
     assert isinstance(card, Panel)
     assert card.border_style == theme.WARNING
     assert card.border_style != theme.ACCENT

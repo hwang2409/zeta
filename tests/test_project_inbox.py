@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import io
 import json
 import multiprocessing
@@ -20,16 +21,17 @@ from rich.console import Console
 
 import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.project_inbox as project_inbox_module
+import zeta.project_inbox_sent as sent_ledger
 import zeta.storage_format as storage_format_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_ready
 from zeta.cli.inbox import run as run_inbox_cli
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from zeta.project_inbox import (
-    SENT_PAGE_LIMIT,
     InboxError,
     ProjectInbox,
     ProjectInboxScanner,
@@ -292,6 +294,84 @@ def test_send_is_idempotent_and_large_body_spills(tmp_path: Path) -> None:
     assert listed["new"][0]["body"] == body
 
 
+def test_send_retry_delivers_after_spilled_body_write_failed_midway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    body = "large body\n" * 10_000
+    real_fdopen = os.fdopen
+    # the sender spill is the first large write; the recipient body is the second.
+    large_writes: list[int] = []
+
+    class ShortWrite:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.stream.close()
+
+        def write(self, data):
+            if len(data) == len(body.encode()):
+                large_writes.append(len(data))
+            if len(large_writes) == 2 and len(data) == len(body.encode()):
+                self.stream.write(data[: len(data) // 2])
+                self.stream.flush()
+                raise OSError(errno.ENOSPC, "disk full")
+            return self.stream.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    def fdopen(fd, mode="r", *args, **kwargs):
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        return ShortWrite(stream) if mode == "wb" else stream
+
+    def send():
+        return inbox.send_user(
+            from_project=project_a.project_id,
+            from_session="a" * 32,
+            to_project="beta",
+            kind="bug_report",
+            title="A bug",
+            body=body,
+            message_id="b" * 32,
+        )
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    with pytest.raises(Exception):  # noqa: B017 - only the retry below is asserted
+        send()
+    assert len(large_writes) == 2
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+
+    try:
+        delivered = send()
+    except InboxError as exc:
+        pytest.fail(f"retry after a partial spilled-body write did not deliver: {exc}")
+    assert delivered == "b" * 32
+    assert inbox.list(project_b.project_id)["new"][0]["body"] == body
+
+
+def test_corrupt_delegations_file_is_an_inbox_error(tmp_path: Path) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    inbox.send(
+        from_project=project_a.project_id,
+        from_session="a" * 32,
+        to_project=project_b.project_id,
+        kind="question",
+        title="title",
+        body="body",
+    )
+    (registry.root / project_b.project_id / "inbox" / "delegations.json").write_text("{not json")
+
+    with pytest.raises(InboxError, match="invalid inbox delegations"):
+        inbox.list(project_b.project_id)
+
+
 def test_resend_below_delegation_epoch_is_idempotent(tmp_path: Path) -> None:
     below = storage_format_module.FEATURE_EPOCHS[
         storage_format_module.StorageFeature.INBOX_DELEGATION
@@ -524,6 +604,7 @@ def _notice_loop(home, registry, project_id, session_id, wakes):
         agent_depth=0,
         _turn_active=False,
         _inbox_message_ids=(),
+        _inbox_delivery_in_flight=None,
         _inbox_scanner=ProjectInboxScanner(
             registry, project_id, sessions_root=home / "sessions"
         ),
@@ -975,7 +1056,7 @@ def test_generation_gates_scan_and_each_mutation_advances_it(
     # test-contract: seam count message/body opens behind the scanner interface
     with mock.patch.object(scanner.inbox, "_read_record", counted_read):
         results = [scanner.poll() for _ in range(10)]
-    assert results == [(None, ())] * 10
+    assert results == [(None, (), ())] * 10
     assert reads == 0
 
 
@@ -1430,6 +1511,7 @@ async def test_session_notices_new_message_at_idle_or_tool_boundary(tmp_path: Pa
         agent_depth=0,
         _turn_active=False,
         _inbox_message_ids=(),
+        _inbox_delivery_in_flight=None,
         _inbox_scanner=ProjectInboxScanner(
             registry, project_b.project_id, sessions_root=home / "sessions"
         ),
@@ -2404,77 +2486,49 @@ def test_broken_projection_keeps_identity_when_spilled_body_is_undecodable(
 
 
 def test_broken_sent_projection_prunes_completed_row_with_both_receipts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     session_id = "a" * 32
-    session_dir = home / "sessions" / session_id
-    session_dir.mkdir(parents=True)
-    ledger = session_dir / "project-inbox-sent.json"
-    completed_id = f"{0:032x}"
-    tracker = SentMessageTracker(home / "sessions", session_id, observed_epoch=0)
+    sessions = home / "sessions"
+    ledger = sessions / session_id / "project-inbox-sent.json"
+    retained_id, completed_id = "0" * 32, "1" * 32
+    tracker = SentMessageTracker(sessions, session_id, observed_epoch=0)
+    inbox = ProjectInbox(registry, sessions_root=sessions, sent_tracker=tracker)
+    # test-contract: seam put the completed row last so fallback cannot hide the defect
+    monkeypatch.setattr(project_inbox_module, "_now", lambda: "2026-01-01T00:00:00Z")
+    for message_id in (retained_id, completed_id):
+        inbox.send_user(
+            from_project=project_a.project_id,
+            from_session=session_id,
+            to_project=project_b.project_id,
+            kind="info",
+            title="message",
+            body="body",
+            message_id=message_id,
+        )
+
+    ledger.write_bytes(b"{")
     inbox = ProjectInbox(
         registry,
-        sessions_root=home / "sessions",
-        sent_tracker=tracker,
+        sessions_root=sessions,
+        sent_tracker=SentMessageTracker(sessions, session_id, observed_epoch=0),
+        receipts=((completed_id, "claimed"), (completed_id, "done")),
     )
-    expected_ids = []
-    send_error = None
-    for index in range(513):
-        message_id = f"{index:032x}"
-        try:
-            inbox.send_user(
-                from_project=project_a.project_id,
-                from_session=session_id,
-                to_project=project_b.project_id,
-                kind="info",
-                title=f"message {index}",
-                body="body",
-                message_id=message_id,
-            )
-        except InboxError as exc:
-            send_error = exc
-            break
-        if message_id == completed_id:
-            tracker.mark_reported(
-                ((completed_id, "claimed"), (completed_id, "done"))
-            )
-        else:
-            expected_ids.append(message_id)
+    before = inbox.sent(project_a.project_id, session_id=session_id)
+    assert [(row["id"], row["reported"]) for row in before["messages"]] == [
+        (completed_id, ["claimed", "done"]),
+        (retained_id, []),
+    ]
+    monkeypatch.setattr(sent_ledger, "SENT_HISTORY_LIMIT", 1)
+    assert before["total"] > sent_ledger.SENT_HISTORY_LIMIT
 
-    assert send_error is None
-    ledger.write_bytes(b"{")
-    projection_error = None
-    try:
-        broken_tracker = SentMessageTracker(home / "sessions", session_id, observed_epoch=0)
-        broken_tracker.mark_reported(
-            ((completed_id, "claimed"), (completed_id, "done"))
-        )
-        inbox = ProjectInbox(
-            registry,
-            sessions_root=home / "sessions",
-            sent_tracker=broken_tracker,
-        )
-    except InboxError as exc:
-        projection_error = exc
-    assert projection_error is None
-    actual_ids = []
-    offset = 0
-    while True:
-        page = inbox.sent(
-            project_a.project_id,
-            session_id=session_id,
-            offset=offset,
-            limit=SENT_PAGE_LIMIT,
-        )
-        actual_ids.extend(item["id"] for item in page["messages"])
-        if page["next_offset"] is None:
-            break
-        offset = page["next_offset"]
+    page = inbox.sent(project_a.project_id, session_id=session_id)
 
-    assert page["total"] == 512
-    assert set(actual_ids) == set(expected_ids)
-    assert completed_id not in actual_ids
+    assert page["state"] == "broken"
+    assert page["history_complete"] is False
+    assert page["total"] == sent_ledger.SENT_HISTORY_LIMIT
+    assert [row["id"] for row in page["messages"]] == [retained_id]
     assert ledger.read_bytes() == b"{"
 
 
@@ -2543,7 +2597,7 @@ def test_stale_loaded_process_adopts_broken_ledger_without_republishing(
     child.close()
     corrupt = b'{"schema_version":1,"records":"broken"}'
     try:
-        assert parent.poll(10), "stale writer did not load the healthy ledger"
+        wait_ready(parent, what="stale writer loads the healthy ledger")
         assert parent.recv() == "loaded"
         ledger.write_bytes(corrupt)
         parent.send("write")
@@ -3102,7 +3156,7 @@ async def test_p03a_runtime_health_event_reaches_tui_and_serve(tmp_path, monkeyp
 
     # the serve wire goes through the real notification presentation: the
     # runtime event's own kind drives notification_wire_event, and a 1.2
-    # controller receives the frame only because EVENT_FEATURES names the
+    # controller receives the frame only because EventDescriptor routes the
     # descriptor. this is the runtime-event -> wire-event -> admission chain.
     class _HealthController:
         def __init__(self) -> None:

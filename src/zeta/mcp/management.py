@@ -21,7 +21,9 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from . import connection as mcp_connection
+from .client import safe_close
 from .config import (
+    _ENV_PATTERN,
     MCPConfig,
     MCPServerConfig,
     home_config_path,
@@ -44,6 +46,7 @@ from .oauth_store import (
 
 if TYPE_CHECKING:
     from ..tools.registry import ToolRegistry
+    from .oauth import CallbackOffer
 
 Scope = Literal["user", "project", "effective"]
 _ConfigScope = Literal["user", "project"]
@@ -205,7 +208,7 @@ class MCPManagementService:
         if isinstance(value, list):
             return [cls._safe(item, key=key) for item in value]
         if isinstance(value, str):
-            if value.startswith("${") and value.endswith("}"):
+            if _ENV_PATTERN.fullmatch(value):
                 return value
             if lowered == "url":
                 return cls._redacted_url(value)
@@ -270,6 +273,10 @@ class MCPManagementService:
                 "client",
             )
         }
+        # Tool filters join the hash only when set, so older trust records stay valid.
+        security.update(
+            {key: raw[key] for key in ("allowed_tools", "disallowed_tools") if key in raw}
+        )
         payload = json.dumps(security, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -427,8 +434,10 @@ class MCPManagementService:
         return home_path, project_path, trust_path
 
     def _acquire_locks(
-        self, paths: tuple[Path, ...]
+        self, paths: tuple[Path, ...], *, write: bool
     ) -> tuple[list[object], set[Path]]:
+        # A read never creates the project `.zeta/` or its lock: writers lock
+        # the home and trust files too, so those locks alone exclude them.
         handles: list[object] = []
         unavailable: set[Path] = set()
         deadline = time.monotonic() + self._lock_timeout
@@ -441,7 +450,8 @@ class MCPManagementService:
                         if not project_root.is_dir():
                             unavailable.add(path)
                             continue
-                        path.parent.mkdir(parents=False, exist_ok=True)
+                        if write:
+                            path.parent.mkdir(parents=False, exist_ok=True)
                     except FileNotFoundError:
                         unavailable.add(path)
                         continue
@@ -450,11 +460,12 @@ class MCPManagementService:
                 lock_path = path.with_name(f".{path.name}.lock")
                 self._ensure_open()
                 try:
-                    handle = lock_path.open("a+")
+                    handle = lock_path.open("a+" if write or project_root is None else "r")
                 except FileNotFoundError:
                     if project_root is None:
                         raise
-                    unavailable.add(path)
+                    if write or not project_root.is_dir():
+                        unavailable.add(path)
                     continue
                 try:
                     while True:
@@ -666,11 +677,11 @@ class MCPManagementService:
         return candidate.revision, candidate.entries
 
     @contextmanager
-    def _locked_paths(self):
+    def _locked_paths(self, *, write: bool):
         self._ensure_open()
         home_path, project_path, trust_path = self._canonical_paths()
         paths = tuple(path for path in (home_path, project_path, trust_path) if path is not None)
-        handles, unavailable = self._acquire_locks(paths)
+        handles, unavailable = self._acquire_locks(paths, write=write)
         try:
             yield home_path, None if project_path in unavailable else project_path, trust_path, project_path
         finally:
@@ -684,7 +695,9 @@ class MCPManagementService:
         snapshot: bool = False,
         require_project: bool = False,
     ) -> _ManagementCandidate:
-        with self._locked_paths() as (home_path, usable_project, trust_path, project_path):
+        with self._locked_paths(write=mutation is not None) as (
+            home_path, usable_project, trust_path, project_path
+        ):
             if require_project and usable_project is None:
                 raise self._no_project_error()
             revision_paths = (home_path, usable_project, trust_path)
@@ -1038,7 +1051,7 @@ class MCPManagementService:
         self, name: str, scope: Scope, revision: str | None,
     ) -> tuple[ManagedServer, MCPServerConfig | None]:
         # The writer locks cannot stop external edits; validate and parse the same bytes.
-        with self._locked_paths() as (home, project, trust_path, _):
+        with self._locked_paths(write=False) as (home, project, trust_path, _):
             paths = (home, project, trust_path)
             files = self._read_snapshot(paths)
             self._check_revision(revision, paths, files)
@@ -1078,6 +1091,15 @@ class MCPManagementService:
             return {"name": name, "tools": [], "status": "untrusted", "detail": str(exc)}
         if config is None:
             raise MCPManagementError("server cannot be tested")
+        if config.malformed_reason is not None:
+            return {"name": name, "tools": [], "status": "malformed", "detail": config.malformed_reason}
+        if config.missing_env:
+            return {
+                "name": name,
+                "tools": [],
+                "status": "skipped-missing-env",
+                "detail": f"missing environment variable(s): {', '.join(config.missing_env)}",
+            }
         client = mcp_connection.build_mcp_client(
             config,
             registry=registry,
@@ -1101,7 +1123,7 @@ class MCPManagementService:
         except TimeoutError:
             return {"name": name, "tools": [], "status": "failed", "detail": "MCP probe timed out"}
         finally:
-            await client.close()
+            await safe_close(client)
 
     async def login(
         self, name: str, *, scope: Scope = "effective", no_browser: bool = False,
@@ -1109,6 +1131,9 @@ class MCPManagementService:
         before_commit: Callable[[], None] | None = None,
         registry: ToolRegistry | None = None,
         target: tuple[ManagedServer, MCPServerConfig | None] | None = None,
+        submit_ready: Callable[[CallbackOffer], None] | None = None,
+        on_accept: Callable[[], None] | None = None,
+        remote: bool = False,
     ) -> None:
         from .oauth import authorize
 
@@ -1128,14 +1153,15 @@ class MCPManagementService:
             scopes=config.scopes,
             authorization_server_url=config.authorization_server_url,
             resource_metadata_url=config.resource_metadata_url,
+            authorization_params=config.authorization_params,
         )
         if launch_ready is not None:
-            token = await self._login_headless(
-                name, partial(flow, launch_ready=launch_ready), before_commit,
-            )
+            token = await self._login_headless(name, partial(
+                flow, launch_ready=launch_ready, submit_ready=submit_ready, on_accept=on_accept, remote=remote,
+            ), before_commit)
         else:
             await self._credential_store.load(name)
-            candidate = await flow(authorization_params=config.authorization_params, no_browser=no_browser)
+            candidate = await flow(no_browser=no_browser)
             if before_commit is not None:
                 before_commit()
             token = (await self._credential_store.save_login(name, candidate)).token

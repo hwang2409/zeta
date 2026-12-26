@@ -1,4 +1,4 @@
-"""A bash call left running by a killed parent is stopped before its child resumes."""
+"""A bash call left running by a killed parent blocks its child from resuming."""
 
 from __future__ import annotations
 
@@ -185,44 +185,28 @@ def _records() -> list[Path]:
 
 
 @pytest.mark.asyncio
-async def test_running_orphan_is_stopped_before_child_resumes(tmp_path, monkeypatch):
-    session_id, pids = await _crash_with_running_bash(tmp_path, "exec sleep 120", pid_files=("pid",))
-    with _owned_groups(pids):
-        assert _alive(pids[0]), "the orphan must outlive the killed parent"
-        recovered, _ = await _resume(tmp_path, monkeypatch, session_id, pids)
-        assert recovered.alive_at_first_call == [], "the orphan still ran when the child resumed"
-        (result,) = _call_results(recovered)
-        assert result.startswith("tool execution canceled"), result
-        assert "stopped its leftover processes" in result, result
-        assert not _records(), "recovery left a record behind"
-
-
-@pytest.mark.asyncio
-async def test_orphan_of_a_crash_right_after_spawn_is_stopped(tmp_path, monkeypatch):
-    session_id, pids = await _crash_with_running_bash(
-        tmp_path, "exec sleep 120", pid_files=("pid",), stall_after_spawn=True,
-    )
-    with _owned_groups(pids):
-        assert _alive(pids[0]), "the orphan must outlive the killed parent"
-        _, lifecycle = await _resume(tmp_path, monkeypatch, session_id, pids, expect_call=False)
-        assert "recovery_blocked" not in lifecycle, lifecycle["recovery_blocked"]
-        assert not _alive(pids[0]), "recovery did not stop the orphan"
-
-
-@pytest.mark.asyncio
-async def test_orphan_descendant_after_leader_exit_is_stopped(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ["running", "after_spawn", "leader_exited"])
+async def test_unproven_orphan_blocks_child_resume(tmp_path, monkeypatch, scenario):
     bgpid = shlex.quote(str(tmp_path / "bgpid"))
-    session_id, (leader, background) = await _crash_with_running_bash(
-        tmp_path, f"sleep 120 & echo $! > {bgpid}; wait", pid_files=("pid", "bgpid"),
+    leader_exited = scenario == "leader_exited"
+    session_id, pids = await _crash_with_running_bash(
+        tmp_path, f"sleep 120 & echo $! > {bgpid}; wait" if leader_exited else "exec sleep 120",
+        pid_files=("pid", "bgpid") if leader_exited else ("pid",),
+        stall_after_spawn=scenario == "after_spawn",
     )
-    with _owned_groups([leader, background]):
-        os.kill(leader, signal.SIGKILL)
-        await wait_pid_exited(leader)
-        assert _alive(background), "only the background descendant should hold the lock now"
-        recovered, _ = await _resume(tmp_path, monkeypatch, session_id, [background])
-        assert recovered.alive_at_first_call == [], "the descendant still ran when the child resumed"
-        (result,) = _call_results(recovered)
-        assert "stopped its leftover processes" in result, result
+    with _owned_groups(pids):
+        if leader_exited:
+            os.kill(pids[0], signal.SIGKILL)
+            await wait_pid_exited(pids[0])
+        assert _alive(pids[-1]), "a holder must outlive the killed parent"
+        (record,) = _records()
+        before = record.read_bytes()
+        recovered, lifecycle = await _resume(tmp_path, monkeypatch, session_id, pids, expect_call=False)
+        assert lifecycle["state"] == "suspended"
+        assert "process identity is unproven" in lifecycle.get("recovery_blocked", ""), lifecycle
+        assert recovered.calls == []
+        assert _alive(pids[-1]), "recovery touched a process it did not own"
+        assert record.read_bytes() == before
 
 
 async def _open_record_elsewhere(record: Path) -> asyncio.subprocess.Process:
@@ -242,13 +226,12 @@ async def test_exited_orphan_is_not_killed_and_child_is_told(tmp_path, monkeypat
     await wait_pid_exited(pid)
     (record,) = _records()
     unrelated = await asyncio.create_subprocess_exec("sleep", "120", start_new_session=True)
-    opener = await _open_record_elsewhere(record)
     try:
         # A stale pgid in the record must never be signalled; only the lock and its holders count.
         record.write_text(json.dumps({"call_id": CALL_ID, "pgid": unrelated.pid, "stopping": False}))
         signalled = []
         # test-contract: seam record any signal the stop step sends.
-        _seam(monkeypatch, "_signal_groups", lambda groups, signum: signalled.append(groups))
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: signalled.append((pgid, sig)))
         recovered, _ = await _resume(tmp_path, monkeypatch, session_id, [])
         (result,) = _call_results(recovered)
         assert result.startswith("tool execution canceled"), result
@@ -257,9 +240,9 @@ async def test_exited_orphan_is_not_killed_and_child_is_told(tmp_path, monkeypat
         assert _alive(unrelated.pid), "an unrelated process group was signalled"
         assert not _records()
     finally:
-        for process in (unrelated, opener):
-            kill_group_if_present(process.pid)
-            await await_or_fail(process.wait(), what="reap unrelated process")
+        monkeypatch.undo()
+        kill_group_if_present(unrelated.pid)
+        await await_or_fail(unrelated.wait(), what="reap unrelated process")
 
 
 @pytest.mark.asyncio
@@ -269,9 +252,10 @@ async def test_unrelated_holder_of_a_busy_record_is_not_signalled(tmp_path, monk
     unrelated = await _open_record_elsewhere(record)
     try:
         with _owned_groups(pids):
-            recovered, _ = await _resume(tmp_path, monkeypatch, session_id, pids)
-            assert recovered.alive_at_first_call == [], "the orphan still ran when the child resumed"
-            assert "stopped its leftover processes" in _call_results(recovered)[0]
+            recovered, lifecycle = await _resume(tmp_path, monkeypatch, session_id, pids, expect_call=False)
+            assert "process identity is unproven" in lifecycle.get("recovery_blocked", "")
+            assert not recovered.calls
+            assert _alive(pids[0])
             assert _alive(unrelated.pid), "a process outside the tool tree that holds the record was signalled"
     finally:
         kill_group_if_present(unrelated.pid)
@@ -279,26 +263,27 @@ async def test_unrelated_holder_of_a_busy_record_is_not_signalled(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_restart_during_stop_resumes_once_without_a_second_copy(tmp_path, monkeypatch):
+async def test_retry_after_failed_interruption_repair_resumes_once(tmp_path, monkeypatch):
     session_id, pids = await _crash_with_running_bash(tmp_path, "trap '' TERM; exec sleep 120", pid_files=("pid",))
     with _owned_groups(pids):
+        kill_group_if_present(os.getpgid(pids[0]))
+        await wait_pid_exited(pids[0])
         original = ConversationStore._commit_storage_command
 
-        async def crash_after_kill(store, command):
+        async def crash_before_repair(store, command):
             if isinstance(command, _RepairChildInterruptionCommand):
-                raise InterruptedError("crashed after the kill")
+                raise InterruptedError("crashed before repair")
             return await original(store, command)
 
         with monkeypatch.context() as crash:
-            # test-contract: seam crash between the kill and the durable canceled result.
-            crash.setattr(ConversationStore, "_commit_storage_command", crash_after_kill)
+            # test-contract: seam crash before committing the canceled result.
+            crash.setattr(ConversationStore, "_commit_storage_command", crash_before_repair)
             with contextlib.suppress(InterruptedError):
                 await _resume(tmp_path, monkeypatch, session_id, pids, expect_call=False)
-        assert not _alive(pids[0]), "the first recovery did not stop the orphan"
         recovered, _ = await _resume(tmp_path, monkeypatch, session_id, pids)
         assert recovered.alive_at_first_call == []
         (result,) = _call_results(recovered)
-        assert "stopped its leftover processes" in result, result
+        assert "ended before recovery" in result, result
         assert not _records()
 
 
@@ -310,8 +295,7 @@ async def test_unstoppable_orphan_blocks_recovery(tmp_path, monkeypatch):
         _seam(monkeypatch, "_holders", lambda fd, path: [])
         recovered, lifecycle = await _resume(tmp_path, monkeypatch, session_id, pids, expect_call=False)
         assert lifecycle["state"] == "suspended"
-        # On Linux /bin/sh forks bash instead of exec-ing it, so the group leader is the shell, not $$.
-        assert f"process group {os.getpgid(pids[0])}" in lifecycle.get("recovery_blocked", ""), lifecycle
+        assert "process identity is unproven" in lifecycle.get("recovery_blocked", ""), lifecycle
         assert recovered.calls == []
         assert _alive(pids[0])
         assert _records(), "the record must stay so the next resume tries again"
@@ -356,7 +340,7 @@ async def test_normal_quit_with_unstoppable_record_blocks_recovery(tmp_path, mon
         raise module.OrphanedToolProcessError("could not be stopped (process group 4242)")
 
     # test-contract: seam a record survives the in-process cancel and its holder cannot be stopped.
-    monkeypatch.setattr(module, "stop_orphaned_tool_processes", unstoppable)
+    monkeypatch.setattr(module, "check_interrupted_tool_processes", unstoppable)
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         loop = AgentLoop(_backend([]), store, skill_catalog=SkillCatalog.empty())
         pid = None
@@ -461,8 +445,7 @@ def test_holder_that_exits_between_lock_probe_and_scan_is_not_unstoppable(tmp_pa
     try:
         # test-contract: seam the last holder exits between the lock probe and the holder scan.
         monkeypatch.setattr(module, "_holders", holder_exits_then_scan)
-        outcome = module._stop_orphan(session_dir, CALL_ID)
-        assert outcome.kind == "exited", outcome
+        assert module._check_record(record.path)
     finally:
         if holder.poll() is None:
             holder.kill()

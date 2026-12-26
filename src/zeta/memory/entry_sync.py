@@ -406,11 +406,9 @@ def select_resolution_choices(
     conflict_keys: tuple[str, ...],
     explicit: ConflictChoice | None = None,
 ) -> dict[str, ConflictChoice]:
-    """Select safe stored choices, or safely supersede them with an explicit choice."""
+    """Apply an explicit choice to every conflict, or recover safe stored choices."""
 
-    if explicit is not None and (
-        not stored or any(choice != explicit for choice in stored.values())
-    ):
+    if explicit is not None:
         return {key: explicit for key in conflict_keys}
     return recoverable_resolutions(
         local, remote, candidates=candidates, resolutions=stored

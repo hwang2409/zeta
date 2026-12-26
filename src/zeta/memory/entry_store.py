@@ -149,6 +149,7 @@ class AddOperation:
     expires_at: OptionalTimestamp = UNSET
     valid_from: str | None = None
     valid_until: OptionalTimestamp = UNSET
+    representation: Literal["entry", "legacy_document"] = "entry"
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +172,7 @@ class SupersedeOperation:
     expires_at: OptionalTimestamp = UNSET
     valid_from: str | None = None
     valid_until: OptionalTimestamp = UNSET
+    representation: Literal["entry", "legacy_document"] = "entry"
 
 
 @dataclass(frozen=True, slots=True)
@@ -794,12 +796,13 @@ def _new_entry(
     automatic: bool, now: str, operation_id: str, entry_id: str,
     expires_at: str | None, expiry_is_default: bool,
     valid_from: str | None, valid_until: str | None,
+    representation: Literal["entry", "legacy_document"],
     supersedes: tuple[str, ...] = (),
 ) -> MemoryEntry:
     seen_at = max((source.observed_at for source in sources), default=now)
     return MemoryEntry(
         id=entry_id, project_id=project_id, kind=kind, text=text,
-        representation="entry", status="active", created_at=now, updated_at=now,
+        representation=representation, status="active", created_at=now, updated_at=now,
         seen_at=seen_at, expires_at=expires_at,
         expiry_is_default=expiry_is_default, valid_from=valid_from or now,
         valid_until=valid_until, supersedes=supersedes, superseded_by=(),
@@ -863,6 +866,7 @@ def apply_operations(
                     None if isinstance(operation.valid_until, _Unset)
                     else operation.valid_until
                 ),
+                representation=operation.representation,
             )
             entries[entry_id] = entry
             results = (entry_id,)
@@ -941,6 +945,7 @@ def apply_operations(
                     None if isinstance(operation.valid_until, _Unset)
                     else operation.valid_until
                 ),
+                representation=operation.representation,
                 supersedes=operation.entry_ids,
             )
             entries[entry_id] = replacement

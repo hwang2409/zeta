@@ -13,7 +13,9 @@ from markdown_it import MarkdownIt
 
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
+from ..protocol.terminal_error import provider_terminal_error
 from ..protocol.types import (
+    ErrorInfo,
     Message,
     MessageRole,
     StructuredToolResult,
@@ -127,6 +129,8 @@ MAX_AGENT_RESULT_BYTES = 10_000
 # text and metadata are empty. Receipt call sites clamp configured tool-output
 # limits to this floor; direct callers are clamped here as a final safeguard.
 MIN_AGENT_RECEIPT_BYTES = 1_000
+# A UTC timestamp as long as every stored tool timing value.
+_TIMING_PLACEHOLDER = "2000-01-01T00:00:00.000000+00:00"
 _TRUNCATION_NOTE = "\n[truncated]"
 # A run that delivers a follow-up after the child's final response joins the
 # report (produced before the follow-up) and the reply (after it) with this
@@ -139,29 +143,41 @@ _REPORT_TRUNCATION_NOTE = "[earlier report truncated]\n"
 _PERSISTED_ENTRY_ID = "0" * 32
 _PERSISTED_ENTRY_SEQ = 10**100
 _SUFFIX_RE = re.compile(
-    r" · (?P<turns>\d+) turns · (?P<elapsed>\d+\.\d+)s"
-    r" · (?P<tool_calls>\d+) tool calls"
+    # Receipts written before the singular nouns say "1 turns" and "1 tool calls".
+    r" · (?P<turns>\d+) turns? · (?P<elapsed>\d+\.\d+)s"
+    r" · (?P<tool_calls>\d+) tool calls?"
     r" · error=(?P<error>true|false) · canceled=(?P<canceled>true|false)$"
 )
 
 
-def recoverable_error_result(
+def child_failure_result(
     terminal_result: Callable[..., dict[str, object]],
+    clean_no_output: Callable[[str], dict[str, object]],
     failure_message: str,
-    code: str,
-    message: str,
+    error: ErrorInfo | None,
+    *,
+    pending_edge: bool,
 ) -> dict[str, object]:
-    """Keep the child running after an error it can recover from."""
-    result = terminal_result(
-        state="idle",
-        text=f"agent error: {failure_message}",
-        error=False,
-        status="running",
-    )
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        structured["recoverable_error"] = {"code": code, "message": message}
-    return result
+    """Assemble a receipt for recoverable, empty, or terminal child failures."""
+    text = f"agent error: {failure_message}"
+    if error is not None:
+        if error.code in {"account_lock_timeout", "no_progress_loop"} or (
+            error.code == "pre_dispatch_timeout" and pending_edge
+        ):
+            result = terminal_result(state="idle", text=text, error=False, status="running")
+            structured = result.get("structuredContent")
+            if isinstance(structured, dict):
+                structured["recoverable_error"] = {"code": error.code, "message": error.message}
+            return result
+        if error.code == "empty_turn":
+            return clean_no_output(text)
+        if error.provider_error and not error.local_connection_failure:
+            terminal_error = provider_terminal_error(error.code, retryable=error.retryable)
+            return terminal_result(
+                state="failed", text=f"agent error: {terminal_error['message']}",
+                terminal_error=terminal_error,
+            )
+    return terminal_result(state="failed", text=text)
 
 
 def encode_json(value: object) -> bytes:
@@ -227,8 +243,10 @@ def format_agent_stats(stats: object, *, state: TerminalState | None = None) -> 
         canceled = stats_state == "canceled"
     elif type(error) is not bool or type(canceled) is not bool:
         return ""
+    turns_noun = "turn" if turns == 1 else "turns"
+    calls_noun = "tool call" if tool_calls == 1 else "tool calls"
     return (
-        f" · {turns} turns · {elapsed:.1f}s · {tool_calls} tool calls"
+        f" · {turns} {turns_noun} · {elapsed:.1f}s · {tool_calls} {calls_noun}"
         f" · error={str(error).lower()} · canceled={str(canceled).lower()}"
     )
 
@@ -314,6 +332,9 @@ def _serialized_sizes(
         content_blocks=measured["content"],
         structured_content=measured["structuredContent"],
         is_canceled=measured.get("isCanceled", False),
+        # Reserve room for the tool timing the stored row may carry.
+        started_at=_TIMING_PLACEHOLDER,
+        ended_at=_TIMING_PLACEHOLDER,
     )
     message = Message(
         MessageRole.TOOL_RESULT,
@@ -448,6 +469,7 @@ def _compact_structured_content(
     # descriptive fields. Values that are themselves oversized are skipped.
     compact: dict[str, Any] = {}
     for key in (
+        "terminal_error",
         "child_instance_id",
         "report_status",
         "summary",
@@ -627,7 +649,7 @@ def build_agent_receipt(
 
 
 def agent_output_pointer(handle: str) -> str:
-    return f"agent action=output handle={handle}"
+    return f"agent_output handle={handle}"
 
 
 def finish_report_truncation_note(handle: str) -> str:
@@ -816,6 +838,7 @@ def finalize_agent_results(
 ) -> list[ToolResult]:
     results: list[ToolResult] = []
     new_results: list[tuple[ToolCall, ToolResult]] = []
+    registry = getattr(owner, "tool_registry", None)
     for call, slot in zip(calls, slots, strict=True):
         result = owner._existing_tool_result(call.id)
         stored_result = result
@@ -923,6 +946,11 @@ def finalize_agent_results(
                     is_error=True,
                     is_canceled=True,
                 )
+        if registry is not None:
+            # Stamp the new result, then drop the start: every call ends here or in nested settle.
+            if stored_result is None:
+                result = registry.stamp_timing(call.id, result)
+            registry.drop_timing(call.id)
         if stored_result is None:
             new_results.append((call, result))
         results.append(result)
@@ -967,8 +995,6 @@ def finalize_agent_results(
                 prefix = owner.agent_instance_id or owner.store.session_id
                 owner.store.finish_agent_child(f"{prefix}:{child_store.session_id}")
                 owner._background_owner.mark_store_finished(child_store)
-            else:
-                owner.store.finish_agent_child(call.id)
             owner._agent_child_turns.pop(call.id, None)
             owner._agent_child_types.pop(call.id, None)
     owner._background_owner.release_unused_stores()

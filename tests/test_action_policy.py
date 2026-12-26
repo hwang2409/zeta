@@ -236,13 +236,17 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "agent": (
             (
                 "agent_type=string background=boolean cwd=string description=string "
-                "max_turns=integer model=string preset=string prompt=string"
+                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string worktree=object "
+                "worktree.base=string worktree.branch=string worktree.name=string"
             ),
-            "description prompt",
+            "description prompt worktree.base worktree.name",
             {
                 "agent_type.enum": ["general", "explore", "plan", "run"],
+                "worktree.additionalProperties": False,
                 "preset.enum": ["general", "explore", "plan", "run"],
                 "max_turns.minimum": 1,
+                "model.minLength": 1,
+                "model.maxLength": 256,
             },
         ),
         "agent_cancel": ("handle=string", "handle", {"handle.minLength": 1}),
@@ -312,9 +316,9 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"action.enum": ["search", "activate", "resources", "read_resource"]},
         ),
         "project": (
-            "action=string",
+            "action=string kind=string offset=integer",
             "",
-            {"action.enum": ["inspect", "sessions"]},
+            {"action.enum": ["inspect", "sessions"], "offset.minimum": 0},
         ),
         "read": (
             "limit=integer offset=integer path=string",

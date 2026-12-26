@@ -26,6 +26,10 @@ _BASH_BUILTINS_AND_KEYWORDS = frozenset({
 })
 _BASH_PURE_BUILTINS = frozenset({":", "true", "false", "echo", "pwd"})
 _BASH_EXTERNAL_WRAPPERS = {"sudo", "env", "nohup", "xargs", "find"}
+# Words that run the command after them; deny and ask rules also see that command.
+BASH_WRAPPERS = frozenset({
+    "builtin", "command", "env", "exec", "nice", "nohup", "sudo", "time", "xargs",
+})
 _SHELL_NAMES = {
     "ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "ksh93", "mksh", "nu",
     "powershell", "pwsh", "rbash", "rksh", "sh", "tcsh", "yash", "zsh",
@@ -56,7 +60,13 @@ def _bash_argv_supports_allow(argv: list[str]) -> bool:
         name in _BASH_BUILTINS_AND_KEYWORDS and name not in _BASH_PURE_BUILTINS
     ):
         return False
-    return name not in _SHELL_NAMES or not any(
+    return not _bash_argv_runs_text(argv)
+
+
+def _bash_argv_runs_text(argv: list[str]) -> bool:
+    """Report whether argv runs a command given as text (`eval`, `bash -c`)."""
+    name = argv[0].rsplit("/", 1)[-1]
+    return name == "eval" or name in _SHELL_NAMES and any(
         arg.startswith("--command=") or arg == "--command"
         or (arg.startswith("-") and not arg.startswith("--") and "c" in arg)
         for arg in argv[1:]
@@ -90,8 +100,14 @@ def _parse_bash_commands(command: str) -> list[list[str]] | None:
     return commands
 
 
-def _bash_subjects(command: str, *, restrictive: bool) -> tuple[set[str], list[str]]:
-    """Return veto subjects and the subset eligible for scoped allow coverage."""
+def _bash_subjects(command: str, *, restrictive: bool) -> tuple[set[str], list[str], bool]:
+    """Return veto subjects, the subset eligible for scoped allow coverage, and opacity.
+
+    Deny and ask rules match command text, so they are best-effort: a restrictive
+    call reports the command opaque when it cannot be parsed or runs text (`eval`,
+    `bash -c`), and the caller then treats a non-matching veto as unknown, not clear.
+    Variables and other indirection are not interpreted.
+    """
     vetoes: set[str] = set()
     if restrictive:
         vetoes.add(command)
@@ -102,19 +118,25 @@ def _bash_subjects(command: str, *, restrictive: bool) -> tuple[set[str], list[s
                 continue
             vetoes.add(segment)
             argv0 = re.split(r"[ \t]", segment, maxsplit=1)[0]
-            _, slash, name = argv0.rpartition("/")
-            if slash and name:
-                vetoes.add(name + segment[len(argv0):])
+            rest = segment[len(argv0):]
+            # A leading backslash only skips aliases; `\rm` still runs rm.
+            for spelling in (argv0.lstrip("\\"), argv0.rpartition("/")[2].lstrip("\\")):
+                if spelling:
+                    vetoes.add(spelling + rest)
     if len(command) > _BASH_PARSE_LIMIT:
-        return vetoes, []
+        return vetoes, [], restrictive
 
     trimmed = command.strip(" \t\n")
     shell_syntax = bool(_BASH_SCOPED_ALLOW_BLOCKERS.search(trimmed))
     argvs = _parse_bash_commands(command) if shell_syntax or restrictive else None
+    opaque = restrictive and argvs is None
     parsed: list[str] = []
     for argv in argvs or ():
         _, slash, name = argv[0].rpartition("/")
-        spellings = (argv, [name, *argv[1:]]) if restrictive and slash else (argv,)
+        spellings = [argv, [name, *argv[1:]]] if restrictive and slash else [argv]
+        if restrictive and name in BASH_WRAPPERS:
+            # shortcut: wrapper options are not parsed, so every later word may start the command.
+            spellings += [argv[i:] for i in range(1, len(argv))]
         for i, words in enumerate(spellings):
             subject = " ".join(
                 word if word and not re.search(r"[\s'\"\\]", word) else shlex.quote(word)
@@ -124,10 +146,11 @@ def _bash_subjects(command: str, *, restrictive: bool) -> tuple[set[str], list[s
                 parsed.append(subject)
             if restrictive:
                 vetoes.update((subject, shlex.join(words)))
+                opaque = opaque or _bash_argv_runs_text(words)
 
     allows = [trimmed] if trimmed and not shell_syntax else []
     if shell_syntax and argvs and all(_bash_argv_supports_allow(argv) for argv in argvs):
         allows = parsed
     if restrictive:
         vetoes.update(allows)
-    return vetoes, allows
+    return vetoes, allows, opaque

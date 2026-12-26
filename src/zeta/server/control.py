@@ -7,22 +7,16 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import aclosing, contextmanager
+from contextlib import ExitStack, aclosing, contextmanager
 from typing import TYPE_CHECKING, Any
 
 from ..core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
-    PermissionSnapshot,
     SessionGrantChange,
-    SessionGrantNotFound,
 )
 from ..core.commands.slash_registry import SlashLock
-from ..core.permission_grants import (
-    permission_snapshot,
-    revoke_session_grants,
-    session_grant_change,
-)
+from ..core.permission_grants import session_grant_change
 from ..core.store import ConversationStore
 from ..protocol.types import (
     ErrorInfo,
@@ -52,6 +46,7 @@ from .approval_lifecycle import (
     Terminate,
 )
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
+from .handlers.resources.session_grants import event_data
 from .host_commands import SessionHostCommands
 from .protocol import (
     ApprovalDecision,
@@ -62,10 +57,12 @@ from .protocol import (
     bounded,
 )
 from .session_replay.in_flight import InFlightReply
-from .session_replay.rows import RowFacts
+from .session_replay.rows import RowFacts, notification_row_facts
 
 if TYPE_CHECKING:
+    from ..core.tool_dispatch import ToolBatchOutcome
     from ..mcp import MCPServerConfig
+    from .connections import Admission
     from .runtime import ServerRuntime
     from .server import ZetaServer
     from .session_controllers import SessionUse
@@ -90,12 +87,18 @@ class ServeControl:
         # this control's unfinished reply; a join reads the attached control's
         self.in_flight = InFlightReply()
         self.foreground_event_publisher = foreground_event_publisher
+        self._turn_generation = 0
+        self._turn_deliveries: frozenset[str] = frozenset()
         self._turn_task: asyncio.Task[None] | None = None
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
+        self._background_wake_pending: str | None = None
         self._turn_handoff_task: asyncio.Task[None] | None = None
         self._turn_end_published = False
         self._notification_turn_started = False
+        self._wake_start: tuple[StreamEvent, str, str] | None = None
+        self._wake_start_peer: object | None = None
+        self._wake_attach_done: asyncio.Event | None = None
         # a wake past this gate may be in setup before its turn_start; state
         # changes then count it as busy, and a running state change holds the gate.
         self._wake_admitted = False
@@ -103,6 +106,7 @@ class ServeControl:
         self._no_state_change = asyncio.Event()
         self._no_state_change.set()
         self._session_swap_active = False
+        self._announced_associations: set[tuple[str, str]] = set()
         self._binding_transitions = 0
         self._binding_clear_task: asyncio.Task[None] | None = None
         self._session_swap_id: str | None = None
@@ -139,6 +143,21 @@ class ServeControl:
             is_closing=lambda: self.server.controllers.is_closing(self),
             grant_published=self._publish_session_grant,
         )
+        self._turn_abort = abort_scope.TurnAbort(
+            session_id=lambda: self.runtime.session_id,
+            loop=lambda: self.runtime.loop,
+            terminate_approvals=lambda **kwargs: self._terminate_pending_approvals(
+                reason="turn_canceled", **kwargs
+            ),
+            mark_canceled=self._mark_turn_canceled,
+            # a wake still at the start gate has nothing to keep; cancel it, as
+            # waiting for it would hold this request's gate forever.
+            cancel_task=lambda task: not any(
+                isinstance(key, str) for key in self._approvals.active_keys()
+            )
+            or (task is self._notification_task and not self._wake_admitted),
+            notify=lambda *args: self._notify(*args),
+        )
 
     def start_turn(
         self,
@@ -148,6 +167,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
+        deliveries: frozenset[str] = frozenset(),
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -160,6 +180,7 @@ class ServeControl:
             loop.cancel_scheduled_notification_turn()
             if notification_task is not None and not notification_task.done():
                 notification_task.cancel()
+        self._begin_generation(deliveries)
         self._turn_task = asyncio.create_task(
             self._run_turn(
                 text,
@@ -176,6 +197,12 @@ class ServeControl:
         session_id = self.runtime.session_id
         if connections is not None and session_id is not None:
             connections.close_deferred_replay_when_done(session_id, self._turn_task)
+
+    def _begin_generation(self, deliveries: frozenset[str] = frozenset()) -> None:
+        # The only increment per turn start: delivery.py predicts generation + 1.
+        self._turn_generation += 1
+        self._turn_abort.reset()
+        self._turn_deliveries = deliveries
 
     def unhealthy(self) -> bool:
         return self._approvals.state.health is not None
@@ -220,9 +247,16 @@ class ServeControl:
             or loop.tool_registry.background_tasks.exit_delivery_pending
         )
 
+    def wake_can_start(self) -> bool:
+        """A wake turn needs the host commands its binding requires."""
+        return not (self._host_binding_required and self._active_host_commands is None)
+
     def _turn_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (exc := task.exception()) is not None:
             logger.error("serve turn task failed", exc_info=exc)
+        if (session_id := self._background_wake_pending) is not None:
+            self._background_wake_pending = None
+            self._schedule_background_wake(session_id)
         self._maybe_idle()
 
     def _maybe_idle(self) -> None:
@@ -327,12 +361,15 @@ class ServeControl:
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
 
+    def idle_state_change(self, *, busy_error: Callable[[], ProtocolError]):
+        return self.deliveries.idle_state_change(busy_error=busy_error)
+
     @contextmanager
-    def reserve_session_swap(self) -> Iterator[None]:
-        if self.state_change_busy() or (
+    def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
+        if check_busy and (self.state_change_busy() or (
             self._turn_handoff_task is not None
             and not self._turn_handoff_task.done()
-        ):
+        )):
             raise ProtocolError(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
@@ -547,10 +584,13 @@ class ServeControl:
         async def disconnect() -> None:
             if clear_task is not None:
                 await asyncio.shield(clear_task)
-            await self._terminate_pending_approvals(suppress_write_errors=True)
-            await self._disconnect_turn()
+            await self._disconnect_controller_work()
 
         return disconnect()
+
+    async def _disconnect_controller_work(self) -> None:
+        await self._terminate_pending_approvals(suppress_write_errors=True)
+        await self._disconnect_turn()
 
     def _grace_protected(
         self, wake: asyncio.Task[None] | None = None
@@ -626,7 +666,13 @@ class ServeControl:
             await asyncio.gather(task, return_exceptions=True)
             self._grace_task = None
         self._end_grace_deadline()
-        await self.controller_released()
+        release = self._controller_release_task
+        if (not self._controller_attached and release is not None and release.done()
+                and not release.cancelled() and release.exception() is None):
+            # Grace or a later background wake can still have work to terminate.
+            await self._disconnect_controller_work()
+        else:
+            await self.controller_released()
         await self._finish_turn_handoff()
 
     async def _finish_turn_handoff(self) -> None:
@@ -646,6 +692,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         *,
         attachment_row: tuple[int, str] | None = None,
+        host_context: dict[str, Any] | None = None,
     ) -> None:
         """Echo an accepted user message so observers can rebuild the transcript."""
         fields: dict[str, object] = {
@@ -655,6 +702,8 @@ class ServeControl:
         }
         if delivery_id is not None:
             fields["delivery_id"] = delivery_id
+        if host_context is not None:
+            fields["host_context"] = host_context  # the host_context.wire() row shape
         if attachment_row is not None:
             seq, row_id = attachment_row
             fields["_attachment_row_id"] = row_id
@@ -682,7 +731,7 @@ class ServeControl:
         """
         self.in_flight.end_run()
         connections = self.server.connections
-        if connections is not None and session_id is not None and self.attached:
+        if connections is not None and session_id is not None:
             connections.release_deferred_replay(session_id, close=True)
 
     async def _run_blocking(self, job: Callable[[], object]) -> object:
@@ -725,14 +774,16 @@ class ServeControl:
             (self._turn_task is None or self._turn_task.done())
             and state is not None
             and state[1] in ("allow", "deny")
-            and loop.prepare_resume_pending_tool(state[0])
+            and (batch := loop.prepare_resume_pending_tool(state[0])) is not None
         ):
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
                 self.runtime.state.tool_started()
+            self._begin_generation()
             self._turn_task = asyncio.create_task(
-                self._resume_tool(core_key, host_commands, turn_id=uuid.uuid4().hex)
+                self._resume_tool(batch, host_commands, turn_id=uuid.uuid4().hex)
             )
+            self._turn_task.add_done_callback(batch.settle_if_stopped)
             self._turn_task.add_done_callback(self._turn_done)
         return result
 
@@ -766,56 +817,34 @@ class ServeControl:
         )
 
     def request_approval_abort_gate(
-        self,
-        request_id: str,
-        *,
-        child_instance_id: str | None = None,
-        reason: str = "turn_canceled",
+        self, request_id: str, *, child_instance_id: str | None = None, reason: str = "turn_canceled",
     ) -> Awaitable[object]:
         return self._approvals.request_approval_abort(
-            request_id,
-            child_instance_id=child_instance_id,
-            reason=reason,
+            request_id, child_instance_id=child_instance_id, reason=reason,
         )
+
+    def request_rule_allow(self, request_id: str) -> Awaitable[dict[str, str] | None]:
+        return self._approvals.settle_rule_allow(request_id)
 
     async def abort(
-        self, scope: abort_scope.AbortScope = "session"
+        self,
+        scope: abort_scope.AbortScope = "session",
+        *,
+        expected_delivery_id: str | None = None,
+        use: SessionUse | None = None,
     ) -> dict[str, object]:
-        session_id = self.runtime.session_id
-        outcome = (
-            TurnOutcome.FOREGROUND_CANCELED
-            if scope == "foreground"
-            else TurnOutcome.SESSION_CANCELED
+        return await self._turn_abort.abort(
+            self._turn_generation,
+            self._turn_task,
+            scope,
+            owned=None
+            if expected_delivery_id is None
+            else expected_delivery_id in self._turn_deliveries,
+            use=use,
         )
-        turn_task = self._turn_task
 
-        def mark_canceled() -> None:
-            if turn_task is not None and not turn_task.done():
-                self._turn_cancel_outcome = outcome
-
-        aborted = await abort_scope.abort_active_turn(
-            turn_task,
-            scope=scope,
-            loop=self.runtime.loop,
-            terminate_approvals=functools.partial(
-                self._terminate_pending_approvals, reason="turn_canceled"
-            ),
-            before_cancel=mark_canceled,
-            # a wake still at the start gate has nothing to keep; cancel it, as
-            # waiting for it would hold this request's gate forever.
-            cancel_task=not any(
-                isinstance(key, str) for key in self._approvals.active_keys()
-            )
-            or (turn_task is self._notification_task and not self._wake_admitted),
-        )
-        if aborted:
-            await self._notify(
-                event_contract.AUXILIARY_WIRE_EVENTS[
-                    event_contract.AuxiliaryEvent.TURN_ABORTED
-                ],
-                session_id,
-            )
-        return {"aborted": aborted}
+    def _mark_turn_canceled(self, outcome: TurnOutcome) -> None:
+        self._turn_cancel_outcome = outcome
 
     async def _run_turn(
         self,
@@ -840,58 +869,53 @@ class ServeControl:
         pending_turn_end: ServeEvent | None = None
         terminal_error: dict[str, object] | None = None
         agent_end: ServeEvent | None = None
-        try:
-            async with aclosing(
-                self.foreground_event_publisher.serve_events(
-                    source,
-                    loop.run_turn(
-                        text,
-                        origin=origin,
-                        user_message=user_message,
-                        persist_user_message=persist_user_message,
-                        host_environment=None
-                        if host_commands is None
-                        else host_commands.environment,
-                        host_instruction=""
-                        if host_commands is None
-                        else host_commands.instruction,
-                        allow_assistant_reset=allow_assistant_reset,
-                    )
+        with loop.inbox_turn_delivery() as inbox_delivery:
+            try:
+                events = loop.run_turn(
+                    text,
+                    origin=origin,
+                    user_message=user_message,
+                    persist_user_message=persist_user_message,
+                    host_environment=host_commands.environment if host_commands is not None else None,
+                    host_instruction=host_commands.instruction if host_commands is not None else "",
+                    allow_assistant_reset=allow_assistant_reset,
+                    inbox_delivery=inbox_delivery,
                 )
-            ) as event_stream:
-                async for envelope in event_stream:
-                    event = envelope.event
-                    if pending_turn_end is not None:
-                        if event.type is StreamEventType.AGENT_END:
-                            terminal_events.append(pending_turn_end)
+                async with aclosing(self.foreground_event_publisher.serve_events(source, events)) as event_stream:
+                    async for envelope in event_stream:
+                        event = envelope.event
+                        if pending_turn_end is not None:
+                            if event.type is StreamEventType.AGENT_END:
+                                terminal_events.append(pending_turn_end)
+                            else:
+                                await self.server.route_serve_event(pending_turn_end, turn_id=turn_id)
+                            pending_turn_end = None
+                        if event.type is StreamEventType.TURN_END:
+                            pending_turn_end = envelope
+                        elif event.type is StreamEventType.ERROR:
+                            outcome = TurnOutcome.FAILED
+                            terminal_events.append(envelope)
+                        elif event.type is StreamEventType.AGENT_END:
+                            agent_end = envelope
                         else:
-                            await self.server.route_serve_event(pending_turn_end, turn_id=turn_id)
-                        pending_turn_end = None
-                    if event.type is StreamEventType.TURN_END:
-                        pending_turn_end = envelope
-                    elif event.type is StreamEventType.ERROR:
-                        outcome = TurnOutcome.FAILED
-                        terminal_events.append(envelope)
-                    elif event.type is StreamEventType.AGENT_END:
-                        agent_end = envelope
-                    else:
-                        await self.server.route_serve_event(envelope, turn_id=turn_id)
-        except asyncio.CancelledError:
-            outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
-            raise
-        except Exception as exc:  # noqa: BLE001 - serialize all turn failures
-            outcome = TurnOutcome.FAILED
-            terminal_error = {"code": "server_error", "message": str(exc)}
-        finally:
-            if self._turn_cancel_outcome is not None:
-                outcome = self._turn_cancel_outcome
-                terminal_events.clear()
-                terminal_error = None
-                agent_end = None
-            self._close_deferred_replay(session_id)
-            outcome = await self.deliveries.finalize_or_fail(
-                session_id, state, turn_id, outcome
-            )
+                            await self.server.route_serve_event(envelope, turn_id=turn_id)
+            except asyncio.CancelledError:
+                outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
+                raise
+            except Exception as exc:  # noqa: BLE001 - serialize all turn failures
+                outcome = TurnOutcome.FAILED
+                terminal_error = {"code": "server_error", "message": str(exc)}
+            finally:
+                if self._turn_cancel_outcome is not None:
+                    outcome = self._turn_cancel_outcome
+                    terminal_events.clear()
+                    terminal_error = None
+                    agent_end = None
+                self._close_deferred_replay(session_id)
+                outcome = await self.deliveries.finalize_or_fail(
+                    session_id, state, turn_id, outcome,
+                    agent_end=None if agent_end is None else agent_end.event,
+                )
         if terminal_error is not None:
             await self._notify(
                 event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
@@ -915,18 +939,45 @@ class ServeControl:
         state = self.runtime.state
         if loop is None or state is None or state.session_id != session_id:
             return
+        if self._turn_task is not None and not self._turn_task.done():
+            # Stream cleanup can signal a wake while this slot is still finalizing.
+            self._background_wake_pending = session_id
+            return
+        self._background_wake_pending = None
         host_commands = self._active_host_commands
-        if (
-            self._host_binding_required and host_commands is None
-        ) or not loop.schedule_notification_turn():
+        if not self.wake_can_start() or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
+        self._begin_generation()
+        self._turn_cancel_outcome = None
         self._turn_task = self._notification_task = asyncio.create_task(
             self._run_notification_turn(
                 session_id, host_commands, turn_id=uuid.uuid4().hex
             )
         )
         self._turn_task.add_done_callback(self._turn_done)
+
+    @contextmanager
+    def hold_wake_attach(self, peer: object) -> Iterator[None]:
+        """Keep an attaching peer's wake boundary ahead of subsequent live events."""
+        if not self._wake_admitted or self._wake_start_peer is peer:
+            yield
+            return
+        done = asyncio.Event()
+        self._wake_attach_done = done
+        try:
+            yield
+        finally:
+            self._wake_attach_done = None
+            done.set()
+
+    def replay_wake_start(self, peer: object) -> None:
+        """Offer the current durable start only to the owner that just attached."""
+        if self._wake_start is None or self._wake_start_peer is peer:
+            return
+        event, session_id, turn_id = self._wake_start
+        if self.server.controllers.event_owner(self.event_source(session_id)) is peer:
+            self._publish_turn_start(event, session_id, turn_id, attach_replay=True)
 
     async def _run_notification_turn(
         self,
@@ -956,6 +1007,10 @@ class ServeControl:
             if event.type in {StreamEventType.TURN_END, StreamEventType.ERROR}:
                 terminal_events.append(event)
             else:
+                while (attach_done := self._wake_attach_done) is not None:
+                    await attach_done.wait()
+                if event.type is StreamEventType.TURN_START and event.row_seq is not None:
+                    self._wake_start = (event, state.session_id, turn_id)
                 await self._event(
                     event,
                     session_id=session_id,
@@ -968,51 +1023,62 @@ class ServeControl:
                     started = True
                     state.turn_started()
 
-        try:
-            # a second change can take the hold before this wake resumes
-            while self._state_changes:
-                await self._no_state_change.wait()
-            if self.runtime.loop is not loop:
-                return  # a session change ran while this wake waited
-            self._wake_admitted = True
-            success, agent_end = await self.server.turn_contexts.run_notification_turn(
-                session_id,
-                loop,
-                publish,
-                host_environment=None
-                if host_commands is None
-                else host_commands.environment,
-                host_instruction=""
-                if host_commands is None
-                else host_commands.instruction,
-            )
-            outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
-        except asyncio.CancelledError:
-            outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
-            raise
-        except Exception as exc:  # noqa: BLE001 - serialize all turn failures
-            outcome = TurnOutcome.FAILED
-            terminal_events.append(
-                StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("server_error", str(exc)),
+        with ExitStack() as turn_scope:
+            try:
+                # a second change can take the hold before this wake resumes
+                while self._state_changes:
+                    await self._no_state_change.wait()
+                if self.runtime.loop is not loop:
+                    return  # a session change ran while this wake waited
+                self._wake_admitted = True
+                inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
+                success = True
+                async with aclosing(loop.run_notification_turn(
+                    inbox_delivery=inbox_delivery,
+                    host_environment=None
+                    if host_commands is None
+                    else host_commands.environment,
+                    host_instruction=""
+                    if host_commands is None
+                    else host_commands.instruction,
+                )) as events:
+                    async for event in events:
+                        if event.type is StreamEventType.ERROR:
+                            success = False
+                        if event.type is StreamEventType.AGENT_END:
+                            agent_end = event
+                        else:
+                            await publish(event, session_id=session_id)
+                outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
+            except asyncio.CancelledError:
+                outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
+                raise
+            except Exception as exc:  # noqa: BLE001 - serialize all turn failures
+                outcome = TurnOutcome.FAILED
+                terminal_events.append(
+                    StreamEvent(
+                        StreamEventType.ERROR,
+                        error=ErrorInfo("server_error", str(exc)),
+                    )
                 )
-            )
-        finally:
-            if not started and loop.notification_turn_state == "scheduled":
-                loop.cancel_scheduled_notification_turn()
-            if (
-                outcome is TurnOutcome.FOREGROUND_CANCELED
-                and loop.notification_system_message() is not None
-            ):
-                self._schedule_background_wake(session_id)
-            self._notification_turn_started = False
-            self._wake_admitted = False
-            if started:
-                self._close_deferred_replay(session_id)
-                outcome = await self.deliveries.finalize_or_fail(
-                    session_id, state, turn_id, outcome
-                )
+            finally:
+                if not started and loop.notification_turn_state == "scheduled":
+                    loop.cancel_scheduled_notification_turn()
+                if (
+                    outcome is TurnOutcome.FOREGROUND_CANCELED
+                    and loop.notification_system_message() is not None
+                ):
+                    self._schedule_background_wake(session_id)
+                self._notification_turn_started = False
+                self._wake_start = None
+                self._wake_start_peer = None
+                self._wake_admitted = False
+                if started:
+                    self._close_deferred_replay(session_id)
+                    outcome = await self.deliveries.finalize_or_fail(
+                        session_id, state, turn_id, outcome,
+                        agent_end=agent_end,
+                    )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:
@@ -1030,7 +1096,7 @@ class ServeControl:
 
     async def _resume_tool(
         self,
-        request_id: str,
+        batch: ToolBatchOutcome,
         host_commands: SessionHostCommands | None = None,
         *,
         turn_id: str,
@@ -1057,8 +1123,7 @@ class ServeControl:
         outcome = TurnOutcome.COMPLETED
         try:
             await loop.resume_pending_tool(
-                request_id,
-                prepared=True,
+                batch,
                 event_sink=emit,
                 host_environment=None
                 if host_commands is None
@@ -1112,6 +1177,27 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
+        if kind is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+            if session_id is not None and (data := self._new_associations(session_id, event.data)):
+                from ..core.store.notification_context import claim_projection
+
+                row = RowFacts(seq=event.row_seq)
+                # Admit both projections before waiting for either writer.
+                claim = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
+                    data=claim_projection(data), replay_row=row,
+                )
+                association = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                    data=data, replay_row=row,
+                )
+                await claim.delivered()
+                await association.delivered()
+            return
+        if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+            return  # Delivery admission owns publication with the committed row sequence.
+        if await event_contract.publish_budget_event(event, session_id, state.session_id if state else None, self._notify):
+            return
         if kind is StreamEventType.CONFIG_CHANGED:
             await self._publish_config_changed(event, session_id)
             return
@@ -1173,14 +1259,7 @@ class ServeControl:
                 )
             return
         if kind is StreamEventType.TURN_START:
-            data = dict(event.data)
-            data.pop("turn_id", None)
-            data.setdefault("cause", None)
-            overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
-            await self._notify(
-                wire_event, session_id, data=data, feature_fields=overrides,
-                replay_row=RowFacts(seq=event.row_seq),
-            )
+            await self._publish_turn_start(event, session_id, turn_id).delivered()
             return
         if kind is StreamEventType.TOOL_EXECUTION_UPDATE:
             fields = event_contract.tool_output(event)
@@ -1228,11 +1307,12 @@ class ServeControl:
             notification_event = event_contract.notification_wire_event(
                 event.data.get("kind", "agent_completion"), self._protocol_version()
             )
+            opened = getattr(self.runtime, "opened", None)
             await self._notify(
                 notification_event,
                 session_id,
                 data=event_contract.notification_payload(event.data),
-                replay_row=RowFacts(seq=event.row_seq),
+                replay_row=notification_row_facts(event, opened.store if opened else None),
             )
             return
         if kind is StreamEventType.ERROR:
@@ -1330,20 +1410,59 @@ class ServeControl:
             }, **fields,
         )
 
+    def _publish_turn_start(
+        self, event: StreamEvent, session_id: str | None, turn_id: str | None,
+        *, attach_replay: bool = False,
+    ) -> Admission:
+        data = dict(event.data)
+        data.pop("turn_id", None)
+        data.setdefault("cause", None)
+        overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
+        admission = self._admit_event(
+            EventDescriptor.TURN_START, session_id,
+            data=data, feature_fields=overrides, replay_row=RowFacts(seq=event.row_seq),
+            wait_for_write=not attach_replay, owner_only=attach_replay,
+        )
+        if self._wake_start is not None and self._wake_start[0] is event and admission.kind == "admitted":
+            self._wake_start_peer = admission.connection
+        return admission
+
     async def _notify(
         self, event: EventDescriptor, session_id: str | None = None, *, admitted: bool = False,
         feature_fields: event_contract.FeatureFields | None = None, **fields: object,
     ) -> bool:
         if admitted:
             return True
+        return await self._admit_event(event, session_id, feature_fields=feature_fields, **fields).delivered()
+
+    def _new_associations(self, session_id: str, data: dict) -> dict | None:
+        items = []
+        for item in data["items"]:
+            key = (session_id, item["source"]["notification_id"])
+            if key not in self._announced_associations:
+                self._announced_associations.add(key)
+                items.append(item)
+        return {"items": items} if items else None
+
+    def publish_terminal_association(self, session_id: str, data: dict, seq: int) -> None:
+        if fresh := self._new_associations(session_id, data):
+            self._admit_event(
+                EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                wait_for_write=False, data=fresh, replay_row=RowFacts(seq=seq),
+            )
+
+    def _admit_event(
+        self, event: EventDescriptor, session_id: str | None, *, wait_for_write: bool = True,
+        feature_fields: event_contract.FeatureFields | None = None, **fields: object,
+    ) -> Admission:
         if session_id is None and self.runtime.opened is not None:
             session_id = self.runtime.session_id
         if not self.attached:
             self._maybe_idle()
-        return await self.server.publish_session_event(
-            self.event_source(session_id), event, wait_for_write=True, feature_fields=feature_fields,
+        return self.server.publish_session_event(
+            self.event_source(session_id), event, wait_for_write=wait_for_write, feature_fields=feature_fields,
             keep_admitted=self.server.controllers.is_publisher(self), **fields,
-        ).delivered()
+        )
 
     async def _end_approval(
         self,
@@ -1378,87 +1497,3 @@ def _approval_key(event: StreamEvent) -> ApprovalKey:
     if isinstance(child_id, str) and raw_request_id:
         return child_id, raw_request_id
     return raw_request_id
-
-
-FEATURE = "session_grants"
-READ = "session_grants"
-REVOKE = "revoke_session_grants"
-
-
-def require_feature(features: frozenset[str]) -> None:
-    if FEATURE not in features:
-        raise ProtocolError(
-            ErrorDescriptor.METHOD_NOT_FOUND,
-            "session grants require the negotiated session_grants feature",
-        )
-
-
-def read(
-    policy: ApprovalPolicy | None, session_id: str | None, params: dict[str, Any]
-) -> dict[str, object]:
-    if params:
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_PARAMS,
-            "session_grants takes no params",
-        )
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    return snapshot_result(permission_snapshot(policy), session_id)
-
-
-def revoke(
-    policy: ApprovalPolicy | None,
-    session_id: str | None,
-    params: dict[str, Any],
-) -> tuple[dict[str, object], SessionGrantChange]:
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    valid_grant = (
-        set(params) == {"grant"}
-        and isinstance(params.get("grant"), str)
-        and bool(params["grant"])
-    )
-    valid_clear = set(params) == {"clear"} and params.get("clear") is True
-    if not (valid_grant or valid_clear):
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_REVOKE,
-            "invalid revoke_session_grants params",
-        )
-    try:
-        change = (
-            revoke_session_grants(policy, exact=params["grant"])
-            if valid_grant
-            else revoke_session_grants(policy, clear=True)
-        )
-    except SessionGrantNotFound as exc:
-        raise ProtocolError(
-            ErrorDescriptor.SESSION_GRANT_NOT_FOUND,
-            "session grant not found",
-            {"grant": exc.grant},
-        ) from exc
-    return {
-        "removed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }, change
-
-
-def event_data(change: SessionGrantChange, session_id: str) -> dict[str, object]:
-    return {
-        "change": change.change,
-        "changed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }
-
-
-def snapshot_result(snapshot: PermissionSnapshot, session_id: str) -> dict[str, object]:
-    return {
-        "session_id": session_id,
-        "default": snapshot.default.value,
-        "precedence": list(snapshot.precedence),
-        "rules": {
-            "deny": list(snapshot.deny),
-            "ask": list(snapshot.ask),
-            "allow": list(snapshot.allow),
-        },
-        "session_grants": list(snapshot.session_grants),
-    }

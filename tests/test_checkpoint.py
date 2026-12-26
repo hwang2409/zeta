@@ -10,6 +10,7 @@ from rich.text import Text
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail, close_owned_app
 from zeta.core.checkpoints import CheckpointForkMixin
 from zeta.core.context import ContextAssembler
@@ -57,6 +58,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         tool_calls={},
         include_thoughts=True,
         provider=provider,
+        entry_id="a1",
     )
 
     assert len(rendered) == 1
@@ -66,7 +68,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         f"✱ thought\n{expected}"
     )
@@ -106,6 +108,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
             tool_calls={},
             include_thoughts=True,
             provider=session_replay_provider(opened.store.session_dir),
+            entry_id="a1",
         )
 
     output = StringIO()
@@ -116,7 +119,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
         theme=RICH_THEME,
     )
     for unit in rendered:
-        console.print(unit)
+        console.print(unit.full)
     plain = Text.from_ansi(output.getvalue()).plain
     assert "**claude thought**" in plain
     assert "**codex thought**" not in plain
@@ -140,6 +143,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         tool_calls={},
         include_thoughts=True,
         provider=session_replay_provider(opened.store.session_dir),
+        entry_id="a1",
     )
 
     output = StringIO()
@@ -148,7 +152,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         "✱ thought\nstored thought"
     )
@@ -165,7 +169,6 @@ def test_checkpoint_method_type_hints_resolve_conversation_entry() -> None:
         CheckpointForkMixin.list_user_message_forkpoints,
         CheckpointForkMixin.list_branches,
         CheckpointForkMixin.has_outstanding_tool_calls,
-        CheckpointForkMixin.is_turn_boundary,
         CheckpointForkMixin.list_checkpoints,
         CheckpointForkMixin._default_checkpoint_label,
         CheckpointForkMixin._message_fork_label,
@@ -313,12 +316,20 @@ def test_numeric_checkpoint_labels_are_reserved_for_sequence_selectors(
     assert fork.parent_id == target.id
 
 
-def test_checkpoint_and_fork_require_a_turn_boundary(tmp_path: Path) -> None:
+def test_checkpoint_and_fork_refuse_an_open_tool_call(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(message(MessageRole.USER, "in flight"), MessageOrigin.USER))
+    try:
+        store.append_message(with_message_origin(message(MessageRole.USER, "read it"), MessageOrigin.USER))
+        store.append_checkpoint("prompt")
+        call = ToolCall("open-1", "read", {"path": "README.md"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
 
-    with pytest.raises(ConversationIntegrityError, match="turn is in flight"):
-        store.append_checkpoint("blocked")
+        with pytest.raises(ConversationIntegrityError, match="tool call is pending"):
+            store.append_checkpoint("blocked")
+        with pytest.raises(ConversationIntegrityError, match="tool call is pending"):
+            store.append_fork("prompt")
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -492,8 +503,10 @@ async def test_parallel_group_replays_in_the_order_it_rendered_live(
         await await_or_fail(replay._rebuild_transcript_async(), what="replay")
 
         def order(text: str) -> list[str]:
+            # Each finished card folds to its one line, which names its tool.
             return sorted(
-                ("alpha result", "beta result"), key=lambda result: text.index(result)
+                ("alpha result", "beta result"),
+                key=lambda result: text.index(f"⏺ {result.split()[0]}_tool"),
             )
 
         live_text = Text.from_ansi(live_output.getvalue()).plain
@@ -592,7 +605,7 @@ def test_live_and_replay_agent_notification_bytes_match(
     tmp_path: Path, notification: dict[str, object]
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description=notification["description"],
@@ -647,13 +660,13 @@ def test_tui_replay_neutralizes_legacy_inbox_wake_text(tmp_path: Path) -> None:
     try:
         app._active_session = app._make_session()
         presented: list[dict] = []
-        render_event = app._presenter.render_event
+        project_notification = app._presenter.project_agent_notification
 
         def capture(event):
             presented.append(dict(event.data))
-            return render_event(event)
+            return project_notification(event)
 
-        app._presenter.render_event = capture
+        app._presenter.project_agent_notification = capture
         app._rebuild_transcript()
         rendered = app._transcript.render(120)
         assert "Requests are work to do" not in rendered
@@ -664,32 +677,103 @@ def test_tui_replay_neutralizes_legacy_inbox_wake_text(tmp_path: Path) -> None:
         asyncio.run(app.close())
 
 
-def test_display_only_agent_notification_remains_visible_in_tui_replay(
-    tmp_path: Path,
+@pytest.mark.parametrize("delivery", ["replay", "live"])
+async def test_display_only_notice_settles_without_scrollback_across_restart(
+    tmp_path: Path, delivery: str,
 ) -> None:
-    store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
-        "root:1:1",
-        child_session_path="/tmp/grandchild-session",
-        description="grandchild work",
-        status="completed",
-        text="grandchild complete",
-        display_only=True,
-    )
-    app = TUIApp(
-        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-        provider="codex",
-        model="offline",
-        console=Console(file=StringIO(), force_terminal=True, color_system="truecolor"),
-    )
-    app._active_session = app._make_session()
+    def make_app(store):
+        app = TUIApp(
+            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+            provider="codex",
+            model="offline",
+            console=Console(file=StringIO(), force_terminal=False),
+        )
+        app._active_session = app._make_session()
+        return app
 
-    app._rebuild_transcript()
+    def tui_pending_ids(store):
+        return [
+            row.id for row in store.agent_notifications(pending_only=False)
+            if store.is_agent_notification_active(row.id)
+            and not store.is_agent_notification_presented_to_tui(row.id)
+        ]
 
-    assert "grandchild work" in app._transcript.render(120)
-    assert store.is_agent_notification_presented_to_tui(entry.id)
-    assert store.agent_notifications() == []
-    asyncio.run(app.close())
+    def settlement_rows(store):
+        return [
+            (row.type, row.data["notification_id"])
+            for row in branch_entries(store)
+            if row.type in {"notification_tui_presented", "notification_ack"}
+        ]
+
+    with ConversationStore(tmp_path, session_id="root") as store:
+        app = make_app(store)
+        try:
+            entries = [
+                seed_completion(
+                    store, handle, child_session_path=f"/tmp/{handle}", description=description,
+                    status="completed", text=description, display_only=display_only,
+                )
+                for handle, description, display_only in (
+                    ("root:1", "first waking child", False),
+                    ("root:1:1", "hidden grandchild work", True),
+                    ("root:2", "last waking child", False),
+                )
+            ]
+            first, hidden, last = entries
+            ids = [row.id for row in entries]
+            assert tui_pending_ids(store) == ids
+            assert settlement_rows(store) == []
+            assert [row.id for row in store.agent_notifications()] == [first.id, last.id]
+
+            if delivery == "live":
+                for row in entries:
+                    app._handle_background_event_now(StreamEvent(
+                        StreamEventType.AGENT_NOTIFICATION,
+                        data={"notification_id": row.id, **row.data},
+                    ))
+                await await_or_fail(app._close_history_markers(), what="settle live notices")
+            else:
+                assert await app._rebuild_transcript_async()
+
+            rendered = app._transcript.render(120)
+            assert "hidden grandchild work" not in rendered, "display-only notice added a scrollback card"
+            assert rendered.index("first waking child") < rendered.index("last waking child")
+            assert tui_pending_ids(store) == [], "handled notices must leave the TUI-pending set"
+            assert settlement_rows(store) == [("notification_tui_presented", row_id) for row_id in ids]
+            assert [row.id for row in store.agent_notifications()] == [first.id, last.id]
+            assert store.is_agent_notification_presented_to_tui(hidden.id)
+        finally:
+            await close_owned_app(app)
+
+    with ConversationStore(tmp_path, session_id="root") as store:
+        app = make_app(store)
+        try:
+            assert tui_pending_ids(store) == []
+            assert await app._rebuild_transcript_async()
+            # Each waking card shows once at its presentation marker, as it did
+            # before the restart; the display-only card never reaches scrollback.
+            restarted = app._transcript.render(120)
+            presented = {
+                row.data["notification_id"]: row.id
+                for row in branch_entries(store) if row.type == "notification_tui_presented"
+            }
+            card_entry_ids = [
+                unit.history_identity[0] for unit in app._transcript._units
+                if unit is not None and unit.history_identity is not None
+            ]
+            assert card_entry_ids == [presented[first.id], presented[last.id]], restarted
+            assert "hidden grandchild work" not in restarted
+            pages = app._agent_navigation.transcript_control.history_pager.pages
+            assert not {
+                unit.value.id for page in pages for unit in page.units
+                if getattr(unit.value, "type", None) == "notification"
+            }.intersection(ids), "settled receipts must not be queued for replay again"
+            assert tui_pending_ids(store) == []
+            assert settlement_rows(store) == [("notification_tui_presented", row_id) for row_id in ids]
+            assert [row.id for row in store.agent_notifications(pending_only=False)] == ids
+            assert [row.id for row in store.agent_notifications()] == [first.id, last.id]
+        finally:
+            await close_owned_app(app)
 
 
 def test_padded_agent_notification_keeps_live_and_replay_bytes_equal(
@@ -697,7 +781,7 @@ def test_padded_agent_notification_keeps_live_and_replay_bytes_equal(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.append_message(message(MessageRole.ASSISTANT, "pr link"))
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description="inspect repository",

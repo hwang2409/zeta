@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext
-from ..accounts.home import AccountHomes
+from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -31,12 +32,17 @@ from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
 from ..protocol.types import CompletionBackend, StreamEvent
 from ..providers.completion import CompletionRetryBudget
+from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
-from ..storage_format import open_writer
+from ..storage_format import open_writer, writer_epoch
 from ..telemetry import Telemetry
+from ..telemetry.fact_versions import artifact, instruction_versions, versions
+from ..telemetry.facts import Dimension, Kind, VersionFact
+from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
+from ..tools.code._guest import missing_runtime_notice
 from ..tools.registry import ToolRegistry
 from ..tools.relay import register_relay
 from .backend_state import prepare_session_budget
@@ -66,6 +72,17 @@ def _runtime_prompt(context: ProjectContext) -> RuntimePrompt:
     return RuntimePrompt(context.system_prompt, components)
 
 
+def _memory_off_reason(*, attention_fork: bool, memory_auto: bool, has_project: bool) -> str | None:
+    """Return the /status automatic_memory text when no reconciler runs, or None when one does."""
+    if attention_fork:
+        return "unavailable: attention forks do not reconcile memory"
+    if not memory_auto:
+        return "off"
+    if not has_project:
+        return "unavailable: session has no project"
+    return None
+
+
 @dataclass(slots=True)
 class RuntimeComposition:
     """The shared state that both native frontends need."""
@@ -81,6 +98,9 @@ class RuntimeComposition:
     account_homes: AccountHomes
     memory_reconciler: AutoMemoryReconciler | None = None
     project_registry_busy: bool = False
+    home_instruction_revision: str | None = None
+    project_discovery: ProjectDiscovery | None = None
+    inbox_enabled: bool = True
 
 
 def compose_runtime(
@@ -108,12 +128,15 @@ def compose_runtime(
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
     durable_relay: bool = False,
+    backend: CompletionBackend | None = None,
+    account_context: SessionAccountContext | None = None,
+    defer_account_context: bool = False,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
-        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.check_interrupted_tool_processes(opened.store)
         tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None
@@ -167,16 +190,31 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
+        capture_home = telemetry.capture_home() if telemetry is not None else None
+        capture_recorder = (
+            ObservationRecorder.capture(capture_home, metadata.session_id)
+            if capture_home is not None
+            else None
+        )
         homes = account_homes if account_homes is not None else AccountHomes()
-        account_context = SessionAccountContext.load(
-            home, manager, metadata, account_runtime=homes.open(account_home(home))
-        )
-        if require_selected_account:
-            account_context.require_active_available(provider, selected_model)
-        backend_kwargs.update(account_context.backend_kwargs(provider, selected_model))
-        backend, selected_model = backend_builder(
-            provider, session_model, **backend_kwargs
-        )
+        if backend is not None:
+            if account_context is None and not defer_account_context:
+                account_context = SessionAccountContext.load(
+                    home, manager, metadata, account_runtime=homes.open(account_home(home))
+                )
+        else:
+            if account_context is None:
+                account_context = SessionAccountContext.load(
+                    home, manager, metadata, account_runtime=homes.open(account_home(home))
+                )
+            if require_selected_account:
+                account_context.require_active_available(provider, selected_model, recorder=capture_recorder)
+            backend_kwargs.update(account_context.backend_kwargs(
+                provider, selected_model, recorder=capture_recorder if not require_selected_account else None,
+            ))
+            backend, selected_model = backend_builder(
+                provider, session_model, **backend_kwargs
+            )
         model_window = getattr(backend, "model_context_window", None)
         if provider == "ollama" and type(model_window) is int and model_window > 0:
             requested_budget = effective_budget if budget_pinned else model_window
@@ -212,10 +250,16 @@ def compose_runtime(
                 opened.store.execution_lease,
             )
         )
+        default = ApprovalDecision.ASK
+        if not config.enforce_approvals:
+            default = metadata.approval_mode or (
+                ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK
+            )
         policy = ApprovalPolicy(
             store=opened.store,
-            default=metadata.approval_mode
-            or (ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK),
+            sessions_dir=manager.sessions_dir,
+            default=default,
+            persistent_grants_allowed=not config.enforce_approvals,
             always_allow=config.approval_allow,
             always_deny=config.approval_deny,
             always_ask=config.approval_ask,
@@ -234,18 +278,17 @@ def compose_runtime(
             tool_policy = tool_policy.narrowed_by(ATTENTION_FORK_POLICY)
         hooks_restricted = tool_policy.restricted
         project_registry = manager.project_registry
-        memory_enabled = (
-            attention_fork is None
-            and config.memory_auto
-            and metadata.project_id is not None
-            and project_registry is not None
+        memory_off = _memory_off_reason(
+            attention_fork=attention_fork is not None,
+            memory_auto=config.memory_auto,
+            has_project=metadata.project_id is not None and project_registry is not None,
         )
+        memory_enabled = memory_off is None
         memory_account = None
-        if memory_enabled:
+        if memory_enabled and account_context is not None:
             memory_provider = provider_for_model(config.memory_model)
             memory_account = account_context.backend_kwargs(memory_provider, config.memory_model).get("account")
         loop_kwargs: dict[str, Any] = {
-            "approval_policy": policy,
             "configured_model": config.configured_model,
             "hooks": (
                 load_hooks_for_provider(home, provider)
@@ -264,20 +307,23 @@ def compose_runtime(
                 else cwd
             ),
         }
-        if project_context.prompt_recipe is None:
+        runtime_prompt = None if project_context.prompt_recipe is None else _runtime_prompt(project_context)
+        if runtime_prompt is None:
             loop_kwargs["system_prompt"] = project_context.system_prompt
         else:
-            loop_kwargs["runtime_prompt"] = _runtime_prompt(project_context)
+            loop_kwargs["runtime_prompt"] = runtime_prompt
         if max_turns is not None and max_turns > 0:
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
             opened.store.cwd,
+            approval_policy=policy,
+            enforce_approvals=config.enforce_approvals,
             skill_catalog=skill_catalog,
             agent_catalog=agent_catalog,
             project_id=metadata.project_id,
             project_registry=project_registry,
             inbox_enabled=config.inbox_enabled and project_registry is not None,
-            code_mode_enabled=config.code_mode_enabled,
+            code_mode_enabled=config.code_mode_enabled and missing_runtime_notice() is None,
             command_niceness=config.command_niceness,
             tool_allow=tool_policy.allow,
             tool_deny=tool_policy.deny,
@@ -308,6 +354,7 @@ def compose_runtime(
             registry.unregister("request_attention")
             register_fork(registry)
         cleanup.callback(registry.background_tasks.release_directory)
+        policy.capture_recorder = capture_recorder
         loop = AgentLoop(
             backend,
             opened.store,
@@ -315,9 +362,11 @@ def compose_runtime(
             skill_catalog=skill_catalog,
             root_project_id=metadata.project_id,
             parent_session_id=metadata.parent_session_id,
+            budget_home=manager.home,
             project_registry=project_registry,
             max_agent_depth=config.agents_max_depth,
             telemetry=telemetry,
+            capture_recorder=capture_recorder,
             **loop_kwargs,
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
@@ -326,6 +375,7 @@ def compose_runtime(
             loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.openai_metadata = openai_metadata
         loop.explicit_finish = config.agents_explicit_finish
+        loop.stall_notice_minutes = config.agents_stall_notice_minutes
 
         def prepare_project_context(projection: Any) -> ProjectContext:
             cwd_project = (
@@ -382,6 +432,8 @@ def compose_runtime(
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
         memory_reconciler = None
+        if memory_off is not None:
+            loop.automatic_memory_off = memory_off
         if memory_enabled:
             memory_backend: CompletionBackend | None = None
             memory_backend_lock = asyncio.Lock()
@@ -409,7 +461,15 @@ def compose_runtime(
                                 token_budget=effective_budget,
                             )
                             loop.register_backend_owner(memory_backend)
-                return await complete_reconciliation(memory_backend, prompt, budget)
+                await loop.prepare_session_tree_budget()
+                return await complete_reconciliation(
+                    memory_backend,
+                    prompt,
+                    budget,
+                    admission=loop.context_assembler.request_admission,
+                    project_id=metadata.project_id,
+                    capture_home=capture_home,
+                )
 
             assert project_registry is not None
             memory_storage_lease = open_writer(home)
@@ -427,6 +487,14 @@ def compose_runtime(
                 ),
                 notice=memory_notice,
                 storage_lease=memory_storage_lease,
+                credential_generation=(
+                    functools.partial(
+                        credential_fingerprint,
+                        AccountHome(account_context.store).credentials(memory_provider, memory_account),
+                    )
+                    if memory_account is not None and account_context is not None
+                    else lambda: None
+                ),
             )
             loop.memory_reconciler = memory_reconciler
             loop.context_assembler.on_before_eviction = (
@@ -485,8 +553,40 @@ def compose_runtime(
                 if project_discovery is not None
                 else False
             ),
+            home_instruction_revision=(
+                project_context.home_instruction_revision
+                if project_context.prompt_recipe == "default"
+                else None
+            ),
+            project_discovery=project_discovery,
+            inbox_enabled=config.inbox_enabled,
         )
         cleanup.pop_all()
+        if capture_recorder is not None:
+            account = backend_kwargs.get('account')
+            values = [
+                VersionFact(Dimension.SESSION_EPOCH, writer_epoch()),
+                VersionFact(Dimension.PROVIDER, provider),
+                artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                VersionFact(Dimension.ACCOUNT, reason='not_observable'),
+                VersionFact(Dimension.MODEL, selected_model) if selected_model else
+                VersionFact(Dimension.MODEL, reason='unavailable'),
+                artifact(Dimension.BEHAVIOR, {
+                    'token_budget': effective_budget, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                artifact(Dimension.TOOL_SCHEMA, loop.tool_schemas),
+                artifact(Dimension.TOOL_REGISTRY, tuple(schema.get('name') for schema in loop.tool_schemas)),
+                artifact(Dimension.SKILL_CATALOG, skill_catalog.to_snapshot()),
+                *instruction_versions(project_context.system_prompt, runtime_prompt.prompt_components if runtime_prompt else {}),
+            ]
+            # Composition owns the selected profile, not a fresh catalog lookup.
+            profile = next((entry for entry in agent_catalog.to_snapshot()
+                            if entry.get('name') == loop.agent_profile), None)
+            values.append(artifact(Dimension.PROFILE, profile) if profile is not None else
+                          VersionFact(Dimension.PROFILE, reason='profile_unavailable'))
+            versions(capture_recorder, Kind.RESTART if resuming else Kind.SESSION, values)
         return composition
 
 

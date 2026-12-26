@@ -10,6 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+# The worker already caps complete-image fallback reads at this size.
+MAX_WORKER_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_NORMALIZABLE_PIXELS = 1_000_000_000
+
 
 class WireLimitUnit(Enum):
     RAW_BYTES = "raw_bytes"
@@ -45,6 +49,10 @@ class ImagePolicy:
             prefix_length = len(f"data:{media_type};base64,")
         encoded_budget = self.max_wire_size - prefix_length
         return max(0, 3 * (encoded_budget // 4))
+
+    def max_worker_raw_bytes(self, media_type: str) -> int:
+        limit = self.max_raw_bytes(media_type)
+        return MAX_WORKER_IMAGE_BYTES if limit is None else min(limit, MAX_WORKER_IMAGE_BYTES)
 
     def encoded_size(self, raw_size: int, media_type: str) -> int:
         prefix_length = (

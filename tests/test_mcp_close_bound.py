@@ -102,6 +102,50 @@ async def test_suspend_and_close_are_bounded_across_close_behaviors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["prompt", "reconnect"])
+async def test_caller_cancel_during_terminal_client_close_settles(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 30.0)
+
+    class CancellingCloseClient(_UncancellableCloseClient):
+        async def close(self) -> None:
+            # Cancel before the caller resumes with the drained request's result.
+            if caller is not None:
+                caller.cancel()
+            await super().close()
+
+    client = CancellingCloseClient(CONFIG)
+    actor = _actor(client, tmp_path)
+    caller = None
+    close = None
+    actor.start()
+    try:
+        await await_or_fail(actor.wait_started(), what="mount")
+        # Close enters the mailbox first; the caller queues behind it before it runs.
+        close = asyncio.create_task(actor.close())
+        caller = asyncio.create_task(
+            actor.get_prompt("prompt", {}, generation=actor.generation)
+            if kind == "prompt"
+            else actor.reconnect()
+        )
+        await await_or_fail(client.close_started.wait(), what="terminal client close")
+        client.gate.set()
+        await await_or_fail(close, what="actor shutdown")
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(caller, what=f"cancelled {kind} caller after shutdown")
+    finally:
+        client.gate.set()
+        if caller is not None and close is not None:
+            caller.cancel()
+            await await_or_fail(
+                asyncio.gather(close, caller, return_exceptions=True),
+                what="close and caller cleanup",
+            )
+        await await_or_fail(actor.close(), what="final close")
+
+
+@pytest.mark.asyncio
 async def test_suspend_caller_cancel_at_the_close_wait_keeps_actor_consistent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

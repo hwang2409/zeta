@@ -26,6 +26,7 @@ class AgentPreset:
     selection_guidance: str
     model: str | None = None
     prompt_suffix: str = ""
+    fallback_model: str | None = None
     source: str = "packaged"
     path: Path | None = field(default=None, compare=False)
     agents_root: Path | None = field(default=None, compare=False)
@@ -35,6 +36,7 @@ class AgentPreset:
     max_child_depth: int | None = None
     max_turns: int | None = None
     requires_cwd: bool = False
+    harness: str | None = None
 
     @property
     def description(self) -> str:
@@ -56,7 +58,9 @@ def resolve_child_profile_tools(
     runtime_tool_names: frozenset[str],
 ) -> tuple[set[str], frozenset[str] | None]:
     """Resolve hard exclusions and one child's profile tool layer."""
-    excluded_names = {"inbox", "list_attention", "relay", "request_attention", "resolve_attention"}
+    excluded_names = {
+        "inbox", "list_attention", "relay", "request_attention", "resolve_attention",
+    }
     if not preset.allow_delegation:
         excluded_names.add("agent")
     resolvable_names = (

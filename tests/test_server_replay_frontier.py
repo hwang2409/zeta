@@ -19,6 +19,12 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_child_question,
+    seed_completion,
+)
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -27,6 +33,7 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.test_notification_context_registry import TASK, _params, _task_catalog
 from zeta.core.store import ConversationStore, _row_history
 from zeta.model_input import ModelInputEnvelope
 from zeta.protocol.types import (
@@ -41,15 +48,20 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.providers.completion import owned_completion
-from zeta.server import ZetaServer
+from zeta.server import ZetaServer, session_replay
+from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
+from zeta.server.server import _Client
 from zeta.server.session_replay import DeferredFrame, rows
+from zeta.storage_format import advance
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
 CONTROLLER_FEATURES = (
     "delivery_id",
+    "delivery_tool_policy_v1",
+    "notification_context_v1",
     "user_message_event",
     "user_message_delivery_id",
     "model_input_ids",
@@ -59,6 +71,7 @@ CONTROLLER_FEATURES = (
     "child_run_events",
     "child_recovery",
 )
+WINDOW_FEATURES = ("session_tree_budget_v1", "session_tree_budget_windows_v1")
 Route = tuple[EventDescriptor, str]
 
 
@@ -84,10 +97,10 @@ class Serve:
     def store(self) -> Any:
         return self.server.controllers.attached().runtime.opened.store
 
-    async def client(self) -> ReplayClient:
+    async def client(self, *, extra: tuple[str, ...] = ()) -> ReplayClient:
         client = await connect_replay(self.server, self.transport)
         self.clients.append(client)
-        await negotiate(client, observer=True, extra=CONTROLLER_FEATURES, protocol_version="1.2")
+        await negotiate(client, observer=True, extra=CONTROLLER_FEATURES + extra, protocol_version="1.2")
         return client
 
     async def join(self, client: ReplayClient) -> dict[str, Any]:
@@ -124,25 +137,32 @@ class Serve:
 
 async def _serve(
     tmp_path: Path, transport: Transport, backend: Any, *, controller_extra: tuple[str, ...] = (),
+    observer_extra: tuple[str, ...] = (), create_params: dict[str, Any] | None = None,
 ) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
     observer = await connect_replay(server, transport)
     await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
-    created = await controller.request(2, "new_session", {"provider": "codex"})
-    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery", "content_read"), protocol_version="1.2")
+    created = await controller.request(2, "new_session", {"provider": "codex", **(create_params or {})})
+    await negotiate(
+        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1", "notification_context_v1", *observer_extra), protocol_version="1.2",
+    )
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers
+    deferred_facts: dict[DeferredFrame, rows.RowFacts] = {}
 
     def recorded(
         event: EventDescriptor, session_id: str | None, fields: dict[str, Any], replay_row: Any, *rest: Any
     ) -> Any:
         covers = original(event, session_id, fields, replay_row, *rest)
         # a publish-first frame is recorded when its deferred copy is admitted
-        if not isinstance(covers, DeferredFrame):
-            serve.published.append((event, dict(fields), replay_row or rows.RowFacts(), covers))
+        facts = replay_row or rows.RowFacts()
+        if isinstance(covers, DeferredFrame):
+            deferred_facts[covers] = facts
+        else:
+            serve.published.append((event, dict(fields), facts, covers))
         return covers
 
     publish_session = server.connections.publish_session
@@ -155,9 +175,9 @@ async def _serve(
 
     admit_deferred = server.connections._admit_deferred
 
-    def recorded_deferred(record: DeferredFrame, covers: Any) -> None:
-        serve.published.append((record.event, dict(record.fields), record.facts, covers))
-        admit_deferred(record, covers)
+    def recorded_deferred(record: DeferredFrame, scope: Any, covers: Any) -> None:
+        serve.published.append((record.event, dict(record.fields), deferred_facts.pop(record), covers))
+        admit_deferred(record, scope, covers)
 
     # test-contract: seam observe each publication's internal covers before the wire strips it
     server.connections._replay_covers = recorded  # type: ignore[method-assign]
@@ -201,6 +221,13 @@ def _history_rows_for(
             for row in history
             if row.get("event") == event.value and row.get("request_id") == fields["request_id"]
         ]
+    if event in {
+        EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+        EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+        EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED,
+        EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,
+    }:
+        return [row for row in history if row.get("event") == event.value and row.get("data") == data]
     if event is EventDescriptor.DELIVERY_STATUS:
         return [
             row
@@ -289,7 +316,12 @@ class BlockingBackend:
 
 
 async def _delivery(serve: Serve) -> None:
-    await serve.controller.request(serve.request_id(), "send", {"text": "delivery-marker", "delivery_id": "d-1"})
+    sent = await serve.controller.request(serve.request_id(), "send", {
+        "text": "delivery-marker", "delivery_id": "d-1", "delivery_tool_policy": {"tools": []},
+    })
+    assert "result" in sent, sent
+    change = await _wait_event(serve.observer, "delivery_tool_policy_changed")
+    assert change["data"] == sent["result"]["delivery_tool_policy"]
     await _wait_event(serve.observer, "user_message", text="delivery-marker")
     await _wait_event(serve.observer, "agent_end")
 
@@ -297,6 +329,16 @@ async def _delivery(serve: Serve) -> None:
 async def _send_plain(serve: Serve) -> None:
     await serve.controller.request(serve.request_id(), "send", {"text": "plain-marker"})
     await _wait_event(serve.observer, "user_message", text="plain-marker")
+    await _wait_event(serve.observer, "agent_end")
+
+
+async def _window_budget_warning(serve: Serve, _backend: Any) -> None:
+    sent = await serve.controller.request(serve.request_id(), "send", {"text": "budget-marker"})
+    assert "error" not in sent, sent
+    live = await _wait_event(serve.observer, "session_tree_budget_window_changed")
+    assert live["data"]["transition"] == "warning"
+    assert live["data"]["metric"] == "tokens"
+    assert live["data"]["threshold_percent"] == 70
     await _wait_event(serve.observer, "agent_end")
 
 
@@ -445,11 +487,17 @@ async def _background(
 
 
 NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
-    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: store.append_agent_notification(
+    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: seed_completion(store,
         "child-done", child_session_path="/tmp/child", description="child", status="completed", text="done"
     ),
-    EventDescriptor.CHILD_IDLE: lambda store: store.append_child_idle_notification(
+    EventDescriptor.CHILD_IDLE: lambda store: seed_child_idle(store,
         "child-idle", child_session_path="/tmp/child", description="child", text="idle"
+    ),
+    EventDescriptor.CHILD_HOLD: lambda store: store._append_row(
+        "notification", {**notification_payloads()["child_hold"], "child_instance_id": "child-hold"}
+    ),
+    EventDescriptor.CHILD_STALL: lambda store: store._append_row(
+        "notification", {**notification_payloads()["child_stall"], "child_instance_id": "child-stall"}
     ),
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
         task_id="task-1", command="true", exit_code=0
@@ -457,11 +505,11 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.PROJECT_INBOX_NOTIFICATION: lambda store: store.append_inbox_notification_if_absent(
         "project-1", ["message-1"]
     ),
-    EventDescriptor.CHILD_QUESTION: lambda store: store.append_child_question(
+    EventDescriptor.CHILD_QUESTION: lambda store: seed_child_question(store,
         child_instance_id="child-q", question_id="question-1", question="which?"
     ),
     EventDescriptor.CHILD_QUESTION_WITHDRAWN: lambda store: (
-        store.append_child_question(
+        seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
         ),
         store.close_child_questions("child-w", reason="finished"),
@@ -474,11 +522,10 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
         if event in {EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED}:
             # Recovery publishes immediately, not as part of the next model turn.
             store = serve.store
-            notice, _ = store.append_child_recovered(
-                f"{store.session_id}:1", 1, path="/tmp/child", description="child",
-                suspension={"code": "server_error", "text": "suspended: provider unavailable"}
-                if event is EventDescriptor.CHILD_SUSPENDED else None
-            )
+            kind = "child_suspended" if event is EventDescriptor.CHILD_SUSPENDED else "child_recovered"
+            data = {**notification_payloads()[kind], "child_instance_id": f"{store.session_id}:1",
+                    "logical_id": f"{kind.replace('_', '-')}:{store.session_id}:1:1"}
+            notice, _ = store.append_child_recovered(data)
             await serve.server.controllers.attached().control._event(
                 StreamEvent(StreamEventType.AGENT_NOTIFICATION,
                             data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq),
@@ -495,6 +542,17 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
 
 async def _notification_wake(serve: Serve, _backend: Any) -> None:
     NOTIFICATIONS[EventDescriptor.TASK_EXIT_NOTIFICATION](serve.store)
+    serve.server.controllers.attached().runtime.loop.notify_background_persisted()
+    await _wait_event(serve.observer, "agent_end")
+
+
+async def _context_claim(serve: Serve, _backend: Any) -> None:
+    await asyncio.to_thread(_task_catalog, serve.store, [TASK])
+    reply = await serve.controller.request(
+        serve.request_id(), "notification_context_register", _params(serve.session_id),
+    )
+    assert reply["result"]["accepted"] is True
+    serve.store.append_task_notification(task_id=TASK, command="true", exit_code=0)
     serve.server.controllers.attached().runtime.loop.notify_background_persisted()
     await _wait_event(serve.observer, "agent_end")
 
@@ -560,6 +618,13 @@ SCENARIOS = {
     "background_child_idle": Scenario(
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
+    "window_budget_warning": Scenario(
+        "window_budget_warning",
+        lambda tmp: FakeBackend([ScriptedTurn([TextContent("ok")], usage={"input_tokens": 7, "output_tokens": 1})]),
+        _window_budget_warning,
+    ),
+    "context_claim": Scenario("context_claim", lambda tmp: _text_backend("ok"), _context_claim),
+    "context_association": Scenario("context_association", lambda tmp: _text_backend("ok"), _context_claim),
     "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
     "dropped_steer": Scenario("dropped_steer", lambda tmp: BlockingBackend(), _dropped_steer),
     "synthetic_abort": Scenario("synthetic_abort", lambda tmp: FakeBackend([]), lambda s, b: _synthetic_abort(s)),
@@ -587,6 +652,10 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.APPROVAL_END, "foreground"): ("foreground_tool",),
     (EventDescriptor.APPROVAL_END, "delegated"): ("background_child_idle",),
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
+    (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): ("delivery_idle",),
+    (EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, ""): ("window_budget_warning",),
+    (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): ("context_claim",),
+    (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): ("context_association",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
     (EventDescriptor.CHILD_ENDED, ""): ("background_child",),
     **{(event, "durable"): (f"notification_{event.value}",)
@@ -616,11 +685,28 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
     controller_extra = ("content_read",) if name == "send_images_content_read" else ()
-    serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
+    join_extra = observer_extra = ()
+    create_params = None
+    if name == "context_claim":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=16)
+    elif name == "context_association":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
+        controller_extra = join_extra = ("notification_context_terminal_association_v1",)
+    elif name == "window_budget_warning":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
+        controller_extra = observer_extra = join_extra = WINDOW_FEATURES
+        create_params = {
+            "session_tree_budget": {"request_limit": 10, "token_limit": 10, "provider_turn_limit": 10},
+            "session_tree_budget_window": {"kind": "utc_day", "warning_percents": [70, 90]},
+        }
+    serve = await _serve(
+        tmp_path, transport, backend, controller_extra=controller_extra,
+        observer_extra=observer_extra, create_params=create_params,
+    )
     try:
         await serve.join(serve.observer)
         await scenario.run(serve, backend)
-        later = await serve.client()
+        later = await serve.client(extra=join_extra)
         reply = await later.request(
             serve.request_id(), "session_history_and_subscribe", {"session_id": serve.session_id}
         )
@@ -692,7 +778,12 @@ async def test_premise_row_backed_frame_covers_its_history_row(
         for fields, facts, covers in records:
             matched = _history_rows_for(route[0], fields, facts, history)
             assert len({row["id"] for row in matched}) == 1, (route, fields, matched)
-            covered_seq = matched[0].get("sequence", seqs.get(matched[0]["id"]))
+            row_id = matched[0]["id"]
+            if route[0] in {EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED}:
+                suffix = f":{route[0].value}"
+                assert row_id.endswith(suffix)
+                row_id = row_id.removesuffix(suffix)
+            covered_seq = matched[0].get("sequence", seqs.get(row_id))
             assert covers == covered_seq, (route, covers, matched[0])
     finally:
         await _close(serve)
@@ -730,6 +821,126 @@ def test_every_serve_event_kind_has_a_route_or_is_never_published() -> None:
     routed = {event for event, _variant in rows.ROUTES}
     assert set(EventDescriptor) - routed - rows.NOT_PUBLISHED == set()
     assert routed & rows.NOT_PUBLISHED == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_every_notification_kind_reaches_every_replay_stream(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    assert serve.server.connections is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+    run_read = serve.server.connections.run_read
+
+    async def held_read(*args: Any, **kwargs: Any) -> Any:
+        if not entered.is_set():
+            entered.set()
+            await await_or_fail(release.wait(), what="release the observer's join read")
+        return await run_read(*args, **kwargs)
+
+    try:
+        controller_stream = (await serve.join(serve.controller))["replay"]["stream_id"]
+        # test-contract: seam hold the observer's join mid-read, so its stream is still pending
+        monkeypatch.setattr(serve.server.connections, "run_read", held_read)
+        join_id = serve.request_id()
+        await serve.observer.send(join_id, "session_history_and_subscribe", {"session_id": serve.session_id})
+        await await_or_fail(entered.wait(), what="observer join pending")
+        payloads = {
+            **notification_payloads(),
+            "project_inbox_health": {"kind": "project_inbox_health", "state": "degraded", "session_id": serve.session_id},
+        }
+        control = serve.server.controllers.attached().control
+        for kind in NOTIFICATION_WIRE_EVENTS:
+            await control._event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payloads[kind]), session_id=serve.session_id)
+        release.set()
+        joined = await serve.observer.response(join_id)
+        assert "error" not in joined, f"a notification kind ended the pending join: {joined}"
+        observer_stream = joined["result"]["replay"]["stream_id"]
+        for client, stream_id in ((serve.controller, controller_stream), (serve.observer, observer_stream)):
+            frames = await serve.live(client)
+            assert [(frame["event"], frame.get("stream_id")) for frame in frames] == [
+                (event.value, stream_id) for event in NOTIFICATION_WIRE_EVENTS.values()
+            ], "a notification kind ended or skipped a replay stream"
+    finally:
+        release.set()
+        await _close(serve)
+
+
+async def _delta_burst(serve: Serve, count: int) -> None:
+    control = serve.server.controllers.attached().control
+
+    async def publish() -> None:
+        await control._event(StreamEvent(StreamEventType.AGENT_START), session_id=serve.session_id)
+        await control._event(StreamEvent(StreamEventType.MESSAGE_START), session_id=serve.session_id)
+        for index in range(count):
+            text = f"delta-{index}"
+            await control._event(
+                StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent(text), delta=text),
+                session_id=serve.session_id,
+            )
+
+    await await_or_fail(publish(), what=f"publish {count} deltas")
+
+
+def _stream_frames(frames: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    return [
+        (frame["event"], frame.get("stream_id"))
+        for frame in frames
+        if frame["event"] in {"assistant_delta", "replay_stream_ended"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_delta_burst_keeps_every_observer_stream(tmp_path: Path, transport: Transport) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    try:
+        clients = [serve.controller, serve.observer, *[await serve.client() for _ in range(6)]]
+        streams = [(await serve.join(client))["replay"]["stream_id"] for client in clients]
+        await _delta_burst(serve, 8)
+        for client, stream_id in zip(clients, streams, strict=True):
+            assert _stream_frames(await serve.live(client)) == [("assistant_delta", stream_id)] * 8, (
+                "an 8-delta burst ended a stream of the controller or one of 7 observers"
+            )
+    finally:
+        await _close(serve)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_stalled_observer_is_evicted_alone(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_write = _Client._write_physical
+
+    async def stall_observer(owner: _Client, payload: bytes) -> bool:
+        if owner.role == "observer" and b"assistant_delta" in payload and not entered.is_set():
+            entered.set()
+            await await_or_fail(release.wait(), what="release stalled observer")
+        return await original_write(owner, payload)
+
+    try:
+        controller_stream = (await serve.join(serve.controller))["replay"]["stream_id"]
+        observer_stream = (await serve.join(serve.observer))["replay"]["stream_id"]
+        # test-contract: seam one observer's socket stops draining after its first delta
+        monkeypatch.setattr(_Client, "_write_physical", stall_observer)
+        count = 72  # past one stream's record cap, checked below
+        await _delta_burst(serve, count)
+        assert _stream_frames(await serve.live(serve.controller)) == [("assistant_delta", controller_stream)] * count, (
+            "a stalled observer ended the controller's stream"
+        )
+        assert entered.is_set()
+        release.set()
+        assert _stream_frames(await serve.live(serve.observer)) == [
+            ("assistant_delta", observer_stream), ("replay_stream_ended", observer_stream)
+        ], "the stalled observer was not evicted alone after its in-flight frame"
+        assert count > session_replay.REPLAY_STREAM_MAX_RECORDS
+    finally:
+        release.set()
+        await _close(serve)
 
 
 async def _turn_start(serve: Serve) -> None:

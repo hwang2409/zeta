@@ -1,9 +1,29 @@
 name: Run pytest suite
-description: Install the pinned test environment and run the full suite
+description: Install the pinned test environment and run pytest
 
 inputs:
   python-version:
     description: Python version used by uv
+    required: false
+    default: ""
+
+  shard:
+    description: CI shard index (1..shard-count); unset runs the full suite
+    required: false
+    default: ""
+
+  shard-count:
+    description: Number of CI shards; required with shard
+    required: false
+    default: ""
+
+  platform-subset:
+    description: '"true" runs only the platform subset (tests/support/platform_marks.py); unset runs the full suite'
+    required: false
+    default: ""
+
+  platform-include:
+    description: With platform-subset, test files to run in full as well, one per line
     required: false
     default: ""
 
@@ -37,14 +57,37 @@ runs:
       shell: bash
       env:
         ZETA_OWNER_COUNTS: ${{ runner.temp }}/owner-counts.txt
-      run: uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25
+        CI_SHARD: ${{ inputs.shard }}
+        CI_SHARD_COUNT: ${{ inputs.shard-count }}
+        PLATFORM_SUBSET: ${{ inputs.platform-subset }}
+        PLATFORM_INCLUDE: ${{ inputs.platform-include }}
+      run: |
+        args=()
+        if [[ -n "$CI_SHARD" ]]; then args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
+        if [[ "$PLATFORM_SUBSET" == true ]]; then
+          args+=(--platform-subset)
+          while IFS= read -r path; do
+            if [[ -n "$path" ]]; then
+              echo "platform-include: $path"
+              args+=(--platform-include "$path")
+            fi
+          done <<< "$PLATFORM_INCLUDE"
+        fi
+        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel pytest -q -n 4 --dist worksteal --durations=25 "${args[@]}"
+
+    # An xdist "worker crashed" with no Python stack (SIGKILL, native fault)
+    # leaves its cause only in the kernel log.
+    - name: Kernel log on failure
+      if: failure() && runner.os == 'Linux'
+      shell: bash
+      run: sudo dmesg -T | grep -iE 'out of memory|oom|killed process|segfault|traps:|invalid opcode' || true
 
     # Observed unclosed-owner counts; feed to scripts/refresh_owner_leak_baseline.py.
     - name: Archive owner counts
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: owner-counts-${{ runner.os }}-py${{ inputs.python-version || 'default' }}-${{ github.run_attempt }}
+        name: owner-counts-${{ runner.os }}-py${{ inputs.python-version || 'default' }}${{ inputs.shard != '' && format('-shard{0}', inputs.shard) || '' }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/owner-counts.txt
         if-no-files-found: ignore
         retention-days: 7

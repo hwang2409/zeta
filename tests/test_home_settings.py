@@ -36,7 +36,7 @@ def _revision(raw: bytes) -> str:
 
 def _home(tmp_path: Path, body: bytes | None = None) -> Path:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     if body is not None:
         (home / "settings.toml").write_bytes(body)
     return home
@@ -86,13 +86,14 @@ def test_missing_file_projects_defaults_and_update_creates_it(tmp_path: Path) ->
 
     assert got == {
         "revision": _revision(b""),
-        "settings": {"telemetry": {"enabled": False, "source": "off", "editable": True}},
+        "settings": {"telemetry": {"enabled": False, "source": "off", "editable": True}, "approval": {"default": "ask"}},
         "settings_malformed": False,
+        "home_yolo": None,
     }
     written = (home / "settings.toml").read_bytes()
     assert written == f'otel.endpoint = "{BUILTIN}"\n'.encode()
     assert updated["revision"] == _revision(written)
-    assert updated["settings"] == {"telemetry": {"enabled": True, "source": "builtin", "editable": True}}
+    assert updated["settings"] == {"telemetry": {"enabled": True, "source": "builtin", "editable": True}, "approval": {"default": "ask"}}
 
 
 @pytest.mark.parametrize("body", [b"model = [\n", b"model = \"\xff\"\n", b"[otel]\nendpoint = 5\n"])
@@ -104,7 +105,7 @@ def test_malformed_file_reads_as_unknown_and_is_never_written(tmp_path: Path, bo
 
     assert got == {
         "revision": _revision(body),
-        "settings": {"telemetry": {"source": "unknown", "editable": False}},
+        "settings": {"telemetry": {"source": "unknown", "editable": False}, "approval": {"default": "unknown"}},
         "settings_malformed": True,
     }
     assert (home / "settings.toml").read_bytes() == body
@@ -280,7 +281,7 @@ def test_custom_endpoint_is_read_only_and_byte_identical(tmp_path: Path) -> None
         assert (home / "settings.toml").read_bytes() == original
 
     assert refusals == ["custom_home_setting", "custom_home_setting"]
-    assert got["settings"] == {"telemetry": {"enabled": True, "source": "custom", "editable": False}}
+    assert got["settings"] == {"telemetry": {"enabled": True, "source": "custom", "editable": False}, "approval": {"default": "ask"}}
 
 
 @pytest.mark.parametrize(
@@ -296,6 +297,9 @@ def test_custom_endpoint_is_read_only_and_byte_identical(tmp_path: Path) -> None
         ("REV", [{"key": "telemetry.enabled", "value": "true"}]),
         ("REV", [{"key": "telemetry.enabled", "value": True, "path": "/tmp"}]),
         ("REV", ON + ON),
+        ("REV", [{"key": "approval.default", "value": True}]),
+        ("REV", [{"key": "approval.default", "value": "deny"}]),
+        ("REV", [{"key": "approval.default", "value": "Allow"}]),
         ("REV", []),
         ("REV", {"telemetry.enabled": True}),
     ],
@@ -453,3 +457,60 @@ def test_restart_scan_with_an_unreadable_lease_is_incomplete(tmp_path: Path) -> 
     result = resource_protocol.restart_report(home, serve=True, changed=True)
 
     assert result == {"serve": True, "sessions": [], "complete": False}
+
+
+@pytest.mark.parametrize(("raw", "written"), [
+    (b'# keep\r\n[approval]\r\ndeny = ["todo"]', b'# keep\r\nyolo = true\r\n[approval]\r\ndeny = ["todo"]'),
+    (b'  yolo\t= false # keep\n', b'  yolo\t= true # keep\n'),
+])
+def test_approval_cas_preserves_bytes(tmp_path, raw, written):
+    home = _home(tmp_path, raw)
+    path = home / "settings.toml"
+    changes = [{"key": "approval.default", "value": "allow"}]
+    try:
+        applied = home_settings.update(home, _revision(raw), changes)
+    except HomeSettingsError as exc:
+        pytest.fail(f"valid approval CAS refused: {exc.code}")
+    assert path.read_bytes() == written
+    assert applied["settings"]["approval"] == {"default": "allow"}
+    assert _refused("stale_revision", lambda: home_settings.update(home, _revision(raw), changes)).data == {
+        "current_revision": _revision(written)
+    }
+    no_op = home_settings.update(home, applied["revision"], changes)
+    assert no_op["revision"] == applied["revision"] and not no_op["changed"]
+
+
+@pytest.mark.parametrize("raw", [
+    b'"yolo" = false\n',
+    b'model = """\nyolo = false\n"""\nyolo = false\n',
+    b'yolo = false\nyolo = true\n',
+])
+def test_approval_cas_refuses_custom_layout(tmp_path, raw):
+    home = _home(tmp_path, raw)
+    _refused("custom_home_setting", lambda: home_settings.update(
+        home, _revision(raw), [{"key": "approval.default", "value": "allow"}],
+    ))
+    assert (home / "settings.toml").read_bytes() == raw
+
+
+def test_provider_cas_fills_once_and_preserves_the_file(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    initial = home_settings.get(home)
+    assert not home.exists()
+    assert initial["revision"] == _revision(b"")
+    home.mkdir(mode=0o700)
+    settings = home / "settings.toml"
+    raw = b'# retain this comment\r\n[otel]\r\n'
+    settings.write_bytes(raw)
+    changes = [{"key": "provider", "value": "claude"}]
+    _refused("stale_revision", lambda: home_settings.update(home, initial["revision"], changes))
+    assert settings.read_bytes() == raw
+    result = home_settings.update(home, _revision(raw), changes)
+    assert result["changed"] is True and result["provider"] == "claude"
+    candidate = b'provider = "claude"\r\n' + raw
+    assert settings.read_bytes() == candidate
+    for value in ("claude", "codex"):
+        result = home_settings.update(home, _revision(candidate), [{"key": "provider", "value": value}])
+        assert result["changed"] is False and result["provider"] == "claude"
+        assert settings.read_bytes() == candidate
+    _refused("invalid_params", lambda: home_settings.parse_changes(_revision(candidate), changes))

@@ -152,7 +152,8 @@ async def test_project_init_ignores_custom_homes_and_refuses_zeta_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # ZETA_HOME is `tmp_path/home` and $HOME is `tmp_path/user-home`; neither is the account home.
-    (tmp_path / "home" / "sub").mkdir(parents=True)
+    (tmp_path / "home").mkdir(mode=0o700)
+    (tmp_path / "home" / "sub").mkdir()
     contract = await _start(tmp_path, monkeypatch)
     try:
         controller = await _client(contract, FEATURES)
@@ -176,7 +177,7 @@ def _case_insensitive(directory: Path) -> bool:
 
 
 async def _in_process_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path):
-    home.mkdir(parents=True)
+    home.mkdir(mode=0o700, parents=True)
     # test-contract: seam the account home comes from the password database, not the environment
     monkeypatch.setattr(project_init, "login_home", lambda: home, raising=False)
     server = _server(tmp_path)
@@ -291,7 +292,8 @@ async def test_project_init_refuses_zeta_home_spelled_in_another_case(
 ) -> None:
     if not _case_insensitive(tmp_path):
         pytest.skip("filesystem is case-sensitive")
-    (tmp_path / "ZetaHome" / "sub").mkdir(parents=True)
+    (tmp_path / "ZetaHome").mkdir(mode=0o700)
+    (tmp_path / "ZetaHome" / "sub").mkdir()
     (tmp_path / "launch").mkdir()
     # test-contract: seam the account home comes from the password database, not the environment
     monkeypatch.setattr(project_init, "login_home", lambda: tmp_path / "me", raising=False)

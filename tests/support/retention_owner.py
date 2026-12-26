@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -87,3 +88,12 @@ def _opened_lease(home):
         yield lease
     finally:
         lease.close()
+
+
+@contextmanager
+def _stopped_owner(owner):
+    """Stop a sync test's activation owner so the home lease it retains closes."""
+    try:
+        yield owner
+    finally:
+        asyncio.run(owner.stop())

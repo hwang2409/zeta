@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..accounts.pins import account_pin_key
 from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
-from ..core.agent_progress import publish_child_ended
+from ..core.agent_progress import (
+    live_agent_lifecycle,
+    live_subtree_progress,
+    publish_child_ended,
+)
 from ..core.checkpoints import ConversationEntry
 from ..core.child_questions import reply_prefix
+from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
 from ..core.store._step_delivery import TerminalTargetSealedError
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.rate_limit_hold import caller_outwaited
 from ..runtime.offload import await_joined_offload
@@ -25,46 +33,9 @@ from ..runtime.offload import await_joined_offload
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner
+    from .child_run_owner import ChildRunTransitionOwner
     from .pending_delivery import DeliveryInput, ProducerResult, StepDeliveryFlow
-
-
-def _append_recovery_notification(
-    store: ConversationStore,
-    data: dict[str, object],
-    *,
-    display_only: bool,
-) -> tuple[ConversationEntry, bool]:
-    report = (
-        {"status": data["report_status"]}
-        | {
-            key: data[key]
-            for key in ("summary", "head_sha", "verdict")
-            if key in data
-        }
-        if "report_status" in data
-        else None
-    )
-    return store.append_agent_notification_if_absent(
-        str(data["child_instance_id"]),
-        child_session_path=str(data["child_session_path"]),
-        description=str(data["description"]),
-        status=str(data["status"]),
-        text=str(data["text"]),
-        stats=data.get("stats") if isinstance(data.get("stats"), dict) else None,
-        killed_task_ids=(
-            data.get("killed_task_ids")
-            if isinstance(data.get("killed_task_ids"), list)
-            else None
-        ),
-        killed_task_count=(
-            data.get("killed_task_count")
-            if isinstance(data.get("killed_task_count"), int)
-            else None
-        ),
-        killed_task_ids_truncated=data.get("killed_task_ids_truncated") is True,
-        display_only=display_only,
-        report=report,
-    )
+    from .provider_failover import ChildFailover, SwitchOutcome
 
 
 def recover_completion_mirrors(
@@ -72,7 +43,7 @@ def recover_completion_mirrors(
     parent_store: ConversationStore,
     child_instance_id: str,
     fallback_data: dict[str, object] | None = None,
-    child_lifecycle: object = None,
+    child_lifecycle: Mapping[str, object] | None = None,
 ) -> ConversationEntry | None:
     """Durably restore each intended completion recipient before cleanup.
 
@@ -93,20 +64,15 @@ def recover_completion_mirrors(
         return None
     data = dict(source.data) if source is not None else fallback_data
     assert data is not None
+    receipt = {key: value for key, value in data.items() if key != "display_only"}
     if root_notification is None:
-        root_notification, created = _append_recovery_notification(
-            root_store,
-            data,
-            display_only=parent_store is not root_store,
+        root_notification, created = root_store.append_agent_notification_if_absent(
+            {**receipt, "display_only": True} if parent_store is not root_store else receipt,
         )
         if created and parent_store is root_store:
             publish_child_ended(child_instance_id, root_notification.seq, child_lifecycle)
     if parent_notification is None:
-        parent_notification, created = _append_recovery_notification(
-            parent_store,
-            data,
-            display_only=False,
-        )
+        parent_notification, created = parent_store.append_agent_notification_if_absent(receipt)
         if created:
             publish_child_ended(
                 child_instance_id, parent_notification.seq, child_lifecycle
@@ -114,10 +80,28 @@ def recover_completion_mirrors(
     return root_notification
 
 
-def child_note_prefix(child_instance_id: str) -> str:
+ChildNoteKind = Literal["note", "decision", "blocker"]
+CHILD_NOTE_KINDS: tuple[ChildNoteKind, ...] = ("note", "decision", "blocker")
+
+
+def child_note_prefix(child_instance_id: str, note_kind: ChildNoteKind) -> str:
     """Start of a note's ``child_idle`` text; the TUI reads it to label the card."""
 
-    return f"child {child_instance_id} notes (no reply needed; it keeps working): "
+    action = {
+        "note": "notes (no reply needed; it keeps working)",
+        "decision": "needs a decision (it keeps working)",
+        "blocker": "reports a blocker (it keeps working)",
+    }[note_kind]
+    return f"child {child_instance_id} {action}: "
+
+
+def child_stalled_prefix(child_instance_id: str) -> str:
+    """Start of a stalled ``child_idle`` text; the TUI reads it to label the card."""
+
+    return (
+        f"child {child_instance_id} is idle and owns no running child, task, question, "
+        "or pending delivery. it will not wake by itself. its last message: "
+    )
 
 
 @dataclass(slots=True)
@@ -155,16 +139,13 @@ def recover_orphaned_questions(
     )
 
 
-class _AccountPins(Protocol):
-    def snapshot(self) -> Mapping[str, object]: ...
-
-
 class HoldWake:
     """Wake the parent once per long provider hold of one background child.
 
     A long hold is a stall with a known end. Re-probes that re-enter the hold
     are the same hold; a response, turn end, or error ends it. Foreground children
-    record their status but do not wake their blocked parent.
+    record their status but do not wake their blocked parent. With ``failover``,
+    the first subscription hold of an episode tries the provider switch once.
     """
 
     def __init__(
@@ -173,18 +154,23 @@ class HoldWake:
         child_instance_id: str = "",
         child_session_path: str = "",
         description: str = "",
-        accounts: _AccountPins | None = None,
+        accounts: Mapping[str, object] | SessionAccountContext | None = None,
         child_store: ConversationStore | None = None,
+        failover: ChildFailover | None = None,
         *,
         model: str | None = None,
     ) -> None:
         self._channel = channel
         self._child = (child_instance_id, child_session_path, description)
-        self._accounts = accounts
+        self._accounts = accounts or {}
+        # The OpenAI pin key names the endpoint profile, so a hold needs the child's model.
         self._model = model
         self._woken = False
         self._store = child_store
         self._status: AccountStatus | None = None
+        self._failover = failover
+        self._attempted_this_hold = False
+        self._switched_from: object = None
 
     async def start(self) -> None:
         await self._update_status(held=False)
@@ -213,6 +199,8 @@ class HoldWake:
 
         if event.type in _HOLD_ENDS:
             self._woken = False
+            self._attempted_this_hold = False
+            self._switched_from = None
             if self._status is not None and self._status["held"]:
                 self._status = {**self._status, "held": False}
                 assert self._store is not None
@@ -225,15 +213,49 @@ class HoldWake:
         ):
             return False
         hold = event.data
+        if self._switched_from is not None and _held_on(hold) != self._switched_from:
+            # a hold on the switch or move target is a new hold, not a repeat of the one that left
+            self._woken = self._attempted_this_hold = False
+            self._switched_from = None
         if self._status is None or not self._status["held"]:
             await self._update_status(held=True)
+        switch = await self._try_switch(hold)
+        if switch is not None and switch.continues:
+            return False
         if self._channel is None or self._woken or not caller_outwaited(hold):
             return True
         self._woken = True
+        await self._publish(hold, switch)
+        return True
+
+    async def _try_switch(self, hold: Mapping[str, Any]) -> SwitchOutcome | None:
+        """Try an account move or provider switch once per subscription hold; either ends the hold."""
+        if self._failover is None or hold.get("limit") != "subscription" or self._attempted_this_hold:
+            return None
+        # inline on the only consumer task: the producer waits, so no event races the attempt
+        self._attempted_this_hold = True
+        switch = await self._failover.attempt(hold, self._status)
+        if switch.continues:
+            self._accounts, self._status = switch.accounts, None
+            self._model = switch.record.get("to_model") or self._model
+            await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
+            await self._failover.close_retired(switch.retired)  # S6
+            await self._update_status(held=False)
+            self._woken, self._switched_from = True, _held_on(hold)
+        return switch
+
+    async def _publish(self, hold: Mapping[str, Any], switch: SwitchOutcome | None) -> None:
+        if self._channel is None:
+            return
         # a subscription hold names its account; a rate limit uses the child's pin
+        accounts = (
+            self._accounts.snapshot()
+            if hasattr(self._accounts, "snapshot")
+            else self._accounts
+        )
         provider = str(hold["provider"])
         key = account_pin_key(provider, self._model) if provider != "openai" or self._model is not None else None
-        pinned = self._accounts.snapshot().get(key) if self._accounts is not None and key is not None else None
+        pinned = accounts.get(key) if key is not None else None
         child_instance_id, child_session_path, description = self._child
         # no live parent flow (the tree is closing) must not end the held child
         with suppress(LookupError):
@@ -244,14 +266,171 @@ class HoldWake:
                 hold=hold,
                 account=hold.get("account") or (None if pinned is None else str(pinned)),
                 status=self._status,
+                provider_switch=switch,
             )
-        return True
+
+
+def _held_on(hold: Mapping[str, Any]) -> tuple[object, object]:
+    """A hold's provider and account: a move keeps the provider, so both name the hold."""
+    return hold.get("provider"), hold.get("account")
+
+
+def _hold_text(
+    child_instance_id: str, hold: Mapping[str, Any], account: str | None,
+    status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
+) -> str:
+    """The parent's one hold notice: the move or switch it made, or why the child keeps waiting."""
+    # with no provider reset, `until` is only the next check, never a reset
+    reset = "no reset time from the provider" if hold.get("reset_known") is False else f"resets {until}"
+    if switch is not None and switch.record["state"] == "moved":
+        record = switch.record
+        return (
+            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
+            f"({reset}) and moved to {record['to_account']} on the same model {record['to_model']}. "
+            "It keeps its worktree and conversation and continues."
+        )
+    if switch is not None and switch.continues:
+        record = switch.record
+        return (
+            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
+            f"({reset}) and switched from {record['from_model']} to {record['to_model']} on "
+            f"{record['to_account']}. It keeps its worktree and conversation and continues. "
+            "It will not switch back."
+        )
+    if switch is not None:
+        outcome = f"{switch.note} "
+    elif account is not None:
+        outcome = (
+            "This child waits and retries on its pinned account. Switching the parent "
+            "account affects new children, not this hold. "
+        )
+    else:
+        outcome = "This child waits and retries. "
+    return (
+        f"child {child_instance_id} is held by a {cause} on "
+        f"{account or hold['provider']} until {until} (as of {observed_at}); "
+        + (f"{account_status_text(status)}. " if status is not None else "")
+        + outcome
+        + "A hold on one child does not mean the provider is exhausted."
+    )
 
 
 _HOLD_ENDS = frozenset(
     {StreamEventType.MESSAGE_START, StreamEventType.TURN_END, StreamEventType.ERROR}
 )
 NO_HOLD_WAKE = HoldWake()
+
+_MAX_STALL_CHECK_SECONDS = 60.0
+
+
+def _progress_stamp(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.timestamp() if parsed.tzinfo is not None else None
+
+
+class StallWake:
+    """One background child's stall notice: once per stall, re-armed by progress.
+
+    A child is stalled while its live state is ``running``, it is not in a
+    provider hold, and the newest ``last_progress_at`` of the child and every
+    live descendant is older than the threshold. Reads only live lifecycles.
+    """
+
+    def __init__(
+        self,
+        channel: ConversationChannel,
+        child_instance_id: str,
+        session_dir: Path,
+        description: str,
+        threshold_seconds: float,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        observe_stall: Callable[[], None] | None = None,
+    ) -> None:
+        self._channel = channel
+        self._child = child_instance_id
+        self._session_dir = session_dir
+        self._description = description
+        self._threshold = threshold_seconds
+        self._clock = clock
+        self._sleep = sleep
+        self._observe_stall = observe_stall
+        self._notified: float | None = None
+        # a provider hold is quiet time by design: its end restarts the stall clock
+        self._held_seen: float | None = None
+
+    async def run(self) -> None:
+        while True:
+            await self._sleep(await self.check())
+
+    async def check(self) -> float:
+        """Notify on a new stall; return the seconds until the next check."""
+
+        lifecycle = live_agent_lifecycle(self._session_dir / "agent_lifecycle.json")
+        if lifecycle is None or lifecycle.get("state") != "running":
+            return _MAX_STALL_CHECK_SECONDS
+        account = lifecycle.get("account_status")
+        if isinstance(account, dict) and account.get("held") is True:
+            self._held_seen = self._clock()
+            return _MAX_STALL_CHECK_SECONDS
+        descendants = live_subtree_progress(self._session_dir)
+        stamps = [
+            stamp
+            for value in (lifecycle.get("last_progress_at"), *descendants)
+            if (stamp := _progress_stamp(value)) is not None
+        ]
+        if self._held_seen is not None:
+            stamps.append(self._held_seen)
+        if not stamps:
+            return _MAX_STALL_CHECK_SECONDS
+        progress = max(stamps)
+        stalled = self._clock() - progress
+        if stalled < self._threshold:
+            return min(_MAX_STALL_CHECK_SECONDS, self._threshold - stalled)
+        if self._notified is not None and progress <= self._notified:
+            return _MAX_STALL_CHECK_SECONDS
+        self._notified = progress
+        if self._observe_stall is not None:
+            self._observe_stall()
+        await self._publish(lifecycle, progress, stalled, has_descendants=bool(descendants))
+        return _MAX_STALL_CHECK_SECONDS
+
+    async def _publish(
+        self, lifecycle: dict[str, Any], progress: float, stalled: float, *, has_descendants: bool
+    ) -> None:
+        step = lifecycle.get("current_step")
+        step = step if isinstance(step, str) and step else None
+        turns = lifecycle.get("turns_used")
+        last = datetime.fromtimestamp(progress, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        details = [f"last progress {last}"]
+        if step is not None:
+            details.append(f"step: {step}")
+        if type(turns) is int:
+            details.append(f"turns {turns}")
+        text = (
+            f"child {self._child} has made no progress for {int(stalled // 60)} min "
+            f"({'; '.join(details)}). It is still running and is not in a provider hold. "
+            + ("Its subtree made no progress either. " if has_descendants else "")
+            + "agent_status shows details; agent_send or agent_cancel act on it."
+        )
+        # no live parent flow (the tree is closing) must not end the child
+        with suppress(LookupError):
+            await self._channel.publish_stall(
+                child_instance_id=self._child,
+                child_session_path=str(self._session_dir),
+                description=self._description,
+                last_progress_at=last,
+                stalled_seconds=int(stalled),
+                current_step=step,
+                text=text,
+            )
+
 
 
 class ConversationChannel:
@@ -266,6 +445,8 @@ class ConversationChannel:
         self._root_store = root_store
         self._wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._delivery_targets: dict[str | None, _DeliveryTarget] = {}
+        self._released_deliveries: dict[ConversationStore, set[asyncio.Future[Any]]] = {}
+        self._legacy_question_targets: dict[tuple[str, str], ConversationStore] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
         self._root_wake: Callable[[], None] | None = None
 
@@ -275,8 +456,20 @@ class ConversationChannel:
     def register_loop(self, instance_id: str) -> None:
         self._wakes[instance_id] = (asyncio.get_running_loop(), asyncio.Event())
 
-    def unregister_loop(self, instance_id: str) -> None:
+    def release(self, instance_id: str) -> None:
+        """Drop a child's wake and delivery target together.
+
+        A sibling's ``close_questions`` can still be producing into the released
+        target; ``released_deliveries`` hands that work to the store's close.
+        """
         self._wakes.pop(instance_id, None)
+        target = self._delivery_targets.pop(instance_id, None)
+        if target is not None and target.accepted:
+            self._released_deliveries[target.flow.store] = target.accepted
+
+    def released_deliveries(self, store: ConversationStore) -> tuple[asyncio.Future[Any], ...]:
+        """Take the deliveries still producing into ``store``'s released target."""
+        return tuple(self._released_deliveries.pop(store, ()))
 
     def register_delivery_flow(
         self,
@@ -340,10 +533,20 @@ class ConversationChannel:
         payload can reflect the ancestor actually chosen.
         """
 
+        from .pending_delivery import NotificationInput
+
         for _ in range(len(self._delivery_targets) + 1):
             store, parent_id = self._live_parent(child_instance_id)
             try:
-                return await self.produce_to(parent_id, build(store)), store
+                item = build(store)
+                original_parent = self._owner.original_parent_instance_id(child_instance_id)
+                if (
+                    original_parent is not None and original_parent != parent_id
+                    and isinstance(item, NotificationInput)
+                    and item.kind in {"child_completion", "child_idle", "child_question", "child_hold", "child_stall"}
+                ):
+                    item = replace(item, data={**item.data, "orphaned_from": original_parent})
+                return await self.produce_to(parent_id, item), store
             except TerminalTargetSealedError:
                 continue
         raise TerminalTargetSealedError(child_instance_id)
@@ -367,11 +570,20 @@ class ConversationChannel:
             loop, event = target
             loop.call_soon_threadsafe(event.set)
 
+    def pending_legacy_for_view(self, store: ConversationStore) -> frozenset[tuple[str, str]]:
+        return frozenset(key for key, target in self._legacy_question_targets.items() if target is store)
+
     def has_pending_question(self, child_instance_id: str) -> bool:
         owner = self._owner.run_transition(child_instance_id)
         if owner is not None and owner.durable_questions:
             return bool(owner.pending_questions())
         return bool(self._legacy_pending_questions.get(child_instance_id))
+
+    def _run_owner(self, child_id: str) -> ChildRunTransitionOwner:
+        owner = self._owner.run_transition(child_id)
+        if owner is None:
+            raise LookupError(f"no transition owner for {child_id!r}")
+        return owner
 
     async def publish_idle(
         self,
@@ -380,27 +592,45 @@ class ConversationChannel:
         child_session_path: str,
         description: str,
         text: str,
+        prefix: str = "",
+        priority: bool = True,
     ) -> ConversationEntry | None:
-        """Persist one nonterminal idle notice through recipient flows."""
+        """Persist one nonterminal idle notice through recipient flows.
+
+        ``prefix`` is harness text kept whole; only ``text`` is cut to the bound.
+        """
 
         from .pending_delivery import NotificationInput
 
-        data: dict[str, Any] = {
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_idle",
             "child_instance_id": child_instance_id,
             "child_session_path": child_session_path,
             "description": description,
             "status": "child_idle",
-            "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
-        }
+            "text": prefix + text[len(prefix) - MAX_AGENT_NOTIFICATION_TEXT:],
+            **({} if priority else {"display_only": True}),
+        })
         result, _store = await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
-        return result.entries[0] if result.entries else None
+        entry = result.entries[0] if result.entries else None
+        if entry is not None and result.changed and not priority:
+            self._owner.publish_event(StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={"notification_id": entry.id, **public_notification_fields(entry.data)},
+                row_seq=entry.seq,
+            ))
+        return entry
 
     async def publish_note(
-        self, *, child_instance_id: str, child_session_path: str, note: str
+        self,
+        *,
+        child_instance_id: str,
+        child_session_path: str,
+        note: str,
+        note_kind: ChildNoteKind,
     ) -> None:
         """Send a no-reply child note as an idle notice; it never opens a question."""
 
@@ -408,7 +638,9 @@ class ConversationChannel:
             child_instance_id=child_instance_id,
             child_session_path=child_session_path,
             description=self._owner.description(child_instance_id),
-            text=child_note_prefix(child_instance_id) + note,
+            text=note,
+            prefix=child_note_prefix(child_instance_id, note_kind),
+            priority=note_kind != "note",
         )
 
     async def publish_hold(
@@ -420,6 +652,7 @@ class ConversationChannel:
         hold: Mapping[str, Any],
         account: str | None,
         status: AccountStatus | None = None,
+        provider_switch: SwitchOutcome | None = None,
     ) -> None:
         """Wake the parent once: a long provider hold is a stall with a known end."""
 
@@ -429,7 +662,11 @@ class ConversationChannel:
         until = datetime.fromtimestamp(hold["until"], UTC).isoformat()
         cause = "subscription limit" if subscription else "provider rate limit"
         observed_at = datetime.now(UTC).isoformat()
-        data: dict[str, Any] = {
+        text = _hold_text(
+            child_instance_id, hold, account, status, provider_switch,
+            until=until, cause=cause, observed_at=observed_at,
+        )
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_hold",
             "child_instance_id": child_instance_id,
@@ -441,20 +678,42 @@ class ConversationChannel:
             "provider": str(hold["provider"]),
             "account": account,
             "retry_after": float(hold["retry_after"]),
-            "text": (
-                f"child {child_instance_id} is held by a {cause} on "
-                f"{account or hold['provider']} until {until} (as of {observed_at}); "
-                + (f"{account_status_text(status)}. " if status is not None else "")
-                + (
-                    "This child waits and retries on its pinned account. Switching the parent "
-                    "account affects new children, not this hold. "
-                    if account is not None else "This child waits and retries. "
-                )
-                + "A hold on one child does not mean the provider is exhausted."
-            ),
-        }
+            "text": text,
+            **({"provider_switch": dict(provider_switch.record)} if provider_switch is not None else {}),
+        })
         await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_hold", data)
+        )
+
+    async def publish_stall(
+        self,
+        *,
+        child_instance_id: str,
+        child_session_path: str,
+        description: str,
+        last_progress_at: str,
+        stalled_seconds: int,
+        current_step: str | None,
+        text: str,
+    ) -> None:
+        """Wake the parent once per stall: a running child whose subtree made no progress."""
+
+        from .pending_delivery import NotificationInput
+
+        data = self._run_owner(child_instance_id).lifecycle_notice({
+            "origin": "notification",
+            "kind": "child_stall",
+            "child_instance_id": child_instance_id,
+            "child_session_path": child_session_path,
+            "description": description,
+            "status": "stalled",
+            "last_progress_at": last_progress_at,
+            "stalled_seconds": stalled_seconds,
+            "current_step": current_step,
+            "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
+        })
+        await self.produce_to_live_parent(
+            child_instance_id, lambda _s: NotificationInput("child_stall", data)
         )
 
     async def publish_not_delivered(self, child_loop: AgentLoop, text: str) -> None:
@@ -465,7 +724,7 @@ class ConversationChannel:
         store = child_loop.store
         child_instance_id = child_loop.agent_instance_id or ""
         lifecycle = store.agent_lifecycle() or {}
-        data: dict[str, Any] = {
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_idle",
             "child_instance_id": child_instance_id,
@@ -475,13 +734,13 @@ class ConversationChannel:
             "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
             # display-only: a waking notice would re-trigger the stop it reports.
             "display_only": True,
-        }
+        })
         result = await self.produce_to(None, NotificationInput("child_idle", data))
         for entry in result.entries:
             child_loop._publish_background_event(
                 StreamEvent(
                     StreamEventType.AGENT_NOTIFICATION,
-                    data={"notification_id": entry.id, **entry.data},
+                    data={"notification_id": entry.id, **public_notification_fields(entry.data)},
                 )
             )
 
@@ -499,7 +758,6 @@ class ConversationChannel:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         report: dict[str, object] | None = None,
-        child_lifecycle: object = None,
     ) -> ConversationEntry:
         """Persist a child completion through each resident recipient flow.
 
@@ -511,20 +769,24 @@ class ConversationChannel:
 
         parent_store, _parent_id = self._live_parent(child_instance_id)
 
-        def data_for(store: ConversationStore, *, display_only: bool) -> dict[str, Any]:
-            return store._agent_notification_data(
-                child_instance_id,
-                child_session_path=child_session_path,
-                description=description,
-                status=status,
-                text=text,
-                stats=stats,
-                killed_task_ids=killed_task_ids,
-                killed_task_count=killed_task_count,
-                killed_task_ids_truncated=killed_task_ids_truncated,
-                display_only=display_only,
-                report=report,
-            )
+        owner = self._run_owner(child_instance_id)
+        lifecycle = owner.lifecycle() or {}
+        data = owner.lifecycle_notice(ConversationStore._agent_notification_data(
+            child_instance_id,
+            child_session_path=child_session_path,
+            description=description,
+            status=status,
+            text=text,
+            stats=stats,
+            killed_task_ids=killed_task_ids,
+            killed_task_count=killed_task_count,
+            killed_task_ids_truncated=killed_task_ids_truncated,
+            report=report,
+            terminal_error=(
+                read_terminal_error(lifecycle.get("terminal_error"))
+                if status == "error" else None
+            ),
+        ))
 
         def build(store: ConversationStore) -> NotificationInput:
             def finish_parent_marker() -> bool:
@@ -533,7 +795,7 @@ class ConversationChannel:
 
             return NotificationInput(
                 "child_completion",
-                data_for(store, display_only=False),
+                data,
                 dedupe_key=child_instance_id,
                 after_commit=finish_parent_marker,
             )
@@ -548,7 +810,7 @@ class ConversationChannel:
                 None,
                 NotificationInput(
                     "child_completion",
-                    data_for(self._root_store, display_only=True),
+                    {**data, "display_only": True},
                     dedupe_key=child_instance_id,
                 ),
             )
@@ -562,7 +824,7 @@ class ConversationChannel:
         # never for the root display-only mirror.
         if result.changed:
             publish_child_ended(
-                child_instance_id, result.entries[0].seq, child_lifecycle
+                child_instance_id, result.entries[0].seq, owner.lifecycle()
             )
         notification = (
             result.entries[0] if self._root_store is final_store else root_mirror
@@ -584,50 +846,55 @@ class ConversationChannel:
     ) -> ConversationStore:
         from .pending_delivery import NotificationInput
 
-        def build(store: ConversationStore) -> NotificationInput:
-            parent_id = self._target_for_store(store)
-            routed = parent_id != self._owner.original_parent_instance_id(
-                child_instance_id
-            )
-            data: dict[str, Any] = {
-                "origin": "notification",
-                "kind": "child_question",
-                "child_instance_id": child_instance_id,
-                "question_id": question_id,
-                "question": question,
-                "description": "child question",
-                "agent_description": self._owner.description(child_instance_id),
-                "status": "pending",
-                "text": (
-                    f"child {child_instance_id} asks: {question}\n"
-                    f'Answer with agent_send to {child_instance_id}; start the message '
-                    f'with "{reply_prefix(question_id)}".'
-                ),
-            }
-            if options is not None:
-                data["options"] = list(options)
-            if routed:
-                data["routing_note"] = (
-                    "direct parent is no longer alive; routed to the next live ancestor"
-                )
-            return NotificationInput("child_question", data, dedupe_key=question_id)
+        owner = self._run_owner(child_instance_id)
+        prompt = f"child {child_instance_id} asks: "
+        reply = (
+            f"\nAnswer with agent_send to {child_instance_id}; start the message "
+            f'with "{reply_prefix(question_id)}".'
+        )
+        base = owner.lifecycle_notice({
+            "origin": "notification",
+            "kind": "child_question",
+            "child_instance_id": child_instance_id,
+            "question_id": question_id,
+            "question": question,
+            "description": "child question",
+            "agent_description": self._owner.description(child_instance_id),
+            "status": "pending",
+            "text": f"{prompt}{question}{reply}",
+            **({"options": list(options)} if options is not None else {}),
+        })
 
-        owner = self._owner.run_transition(child_instance_id)
-        if owner is not None and owner.durable_questions and existing is not None:
+        def build(_store: ConversationStore) -> NotificationInput:
+            return NotificationInput("child_question", base, dedupe_key=question_id)
+
+        if owner.durable_questions and existing is not None:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
             await self._record_question_target(owner, existing, parent_store)
-        elif owner is not None and owner.durable_questions:
+        elif owner.durable_questions:
             fact = {
                 "question_id": question_id, "question": question, "options": options or [],
                 "state": "pending", "held_at_turn_limit": False, "ancestor_target_ids": [],
             }
             async with owner._lock:
-                await owner.write_questions(fact)
+                previous = next((q for q in owner.questions() if q["question_id"] == question_id), None)
+                if previous is None:
+                    await owner.write_questions(fact)
+                elif previous["state"] != "pending":
+                    return self._live_parent(child_instance_id)[0]
+                else:
+                    fact = previous
+                    base.update(question=fact["question"], text=f"{prompt}{fact['question']}{reply}")
+                    base.pop("options", None)
+                    if fact["options"]:
+                        base["options"] = list(fact["options"])
                 _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
                 await self._record_question_target(owner, fact, parent_store)
         else:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
             self._legacy_pending_questions.setdefault(child_instance_id, set()).add(question_id)
+            self._legacy_question_targets[child_instance_id, question_id] = parent_store
+            self._owner.notification_lifecycle_changed()
         return parent_store
 
     async def drain_terminal(self, dead_parent: ConversationStore) -> int:
@@ -646,9 +913,6 @@ class ConversationChannel:
         from .pending_delivery import NotificationInput
 
         rerouted = await dead_parent.drain_step_delivery_terminal()
-        # Resident flag for _live_parent; the writer flag set in the command is
-        # the authority at commit time.
-        dead_parent.pending_prompt_queue._drained = True
         moved = 0
         dead_parent_id = self._target_for_store(dead_parent)
         settled_ids: list[str] = []
@@ -666,9 +930,7 @@ class ConversationChannel:
                 continue
             if kind == "child_question":
                 data = dict(entry.data)
-                data["routing_note"] = (
-                    "direct parent is no longer alive; routed to the next live ancestor"
-                )
+                data.pop("routing_note", None)  # Do not copy the legacy annotation.
                 def build(_store, data=data):
                     return NotificationInput("child_question", data, dedupe_key=str(data["question_id"]))
 
@@ -693,9 +955,7 @@ class ConversationChannel:
                     ),
                 )
             else:
-                # Re-publish the idle/hold with its payload unchanged: both
-                # validators are strict, so adding a routing note would be
-                # rejected. Then ack it in the dead store.
+                # Re-publish the notice, then ack it in the dead store.
                 await self.produce_to_live_parent(
                     child_id,
                     lambda _store, k=kind, e=entry: NotificationInput(k, dict(e.data)),
@@ -790,13 +1050,17 @@ class ConversationChannel:
         if questions is None:
             return
         questions.discard(question_id)
+        self._legacy_question_targets.pop((child_instance_id, question_id), None)
+        self._owner.notification_lifecycle_changed()
         if not questions:
             self._legacy_pending_questions.pop(child_instance_id, None)
 
     async def close_questions(self, child_instance_id: str, *, reason: str) -> int:
         from .pending_delivery import NotificationInput
 
-        self._legacy_pending_questions.pop(child_instance_id, None)
+        for question_id in self._legacy_pending_questions.pop(child_instance_id, ()):
+            self._legacy_question_targets.pop((child_instance_id, question_id), None)
+        self._owner.notification_lifecycle_changed()
         item = NotificationInput(
             "child_question_close",
             {"child_instance_id": child_instance_id, "reason": reason},
@@ -837,7 +1101,7 @@ class ConversationChannel:
         store, parent_id = self._owner.parent_edge(child_instance_id, self._root_store)
         visited = {child_instance_id}
         while parent_id is not None and (
-            parent_id not in self._wakes or store.pending_prompt_queue._drained
+            parent_id not in self._wakes or store.pending_prompt_queue.seal.drained
         ):
             if parent_id in visited:
                 return self._root_store, None

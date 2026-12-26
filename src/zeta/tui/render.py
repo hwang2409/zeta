@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Hashable, Sequence
+from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
@@ -13,17 +15,21 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
+from ..core.delivery_tool_policy import parse_policy_summary
+from ..core.session_tree_budget import (
+    BudgetError,
+    BudgetWindowSnapshot,
+    parse_config_changed,
+    parse_crossing,
+    parse_window_event,
+)
 from ..memory.safety import redact_secrets
 from ..models.catalog import model_display_name
 from ..protocol.types import (
     ErrorInfo,
-    RedactedThinkingContent,
     StreamEvent,
     StreamEventType,
-    TextContent,
-    ThinkingContent,
     ToolCall,
-    ToolUseContent,
 )
 from . import theme
 from .cards.agent import AgentCard
@@ -31,6 +37,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    agent_header,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -42,9 +49,16 @@ from .cards.agent_message import (
 from .cards.approval_card import render_approval_card as _render_approval_card
 from .cards.base import (
     MAX_TOOL_LINES,
+    Fold,
+    command,
+    memory_exclusion_label,
+    visible_response_label,
 )
 from .cards.base import (
     arguments as _arguments,
+)
+from .cards.base import (
+    call_detail as _call_detail,
 )
 from .cards.base import (
     render_tool_output as _render_tool_output,
@@ -83,20 +97,31 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .cards.tool import TOOL_CARD_REGISTRY
+from .cards.shared import tool_duration
+from .cards.tool import (
+    TOOL_CARD_REGISTRY,
+    code_label,
+    is_image_read,
+    read_content,
+    read_header,
+    todo_label,
+)
+from .hyperlinks import linkify
 
-MAX_RESULT = 180
+if TYPE_CHECKING:
+    from .transcript.transcript import _ToolUnit
+
 MAX_ERROR_REASON = 400
 MAX_AGENT_NOTIFICATION_NAME = 64
 MAX_AGENT_NOTIFICATION_REASON = 80
 MAX_AGENT_NOTIFICATION_LINE = 78
+MAX_APPROVAL_ROW_DETAIL = 60
 _NOTIFICATION_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
 SPINNER_FRAMES = ("·", "•", "●", "•")
 RECEIPT_TOOLS = frozenset(
     {"read", "glob", "grep", "search", "find", "list", "websearch"}
 )
 SUMMARY_TOOLS = frozenset({"glob", "grep", "search", "find", "websearch"})
-ToolRenderMode = Literal["card", "receipt"]
 
 
 def infer_language(path: str) -> str:
@@ -109,41 +134,25 @@ render_agent_receipt = AgentCard.render_receipt
 render_approval_card = _render_approval_card
 
 
-def tool_render_mode(
-    event: StreamEvent,
-    *,
-    scan: _BoundedToolOutput | None = None,
-) -> ToolRenderMode:
-    """Choose the one display mode for completed tool results."""
+def _websearch_summary(call: ToolCall, structured: object) -> str | None:
+    """Summarize a websearch result from its structured payload, not its text."""
 
-    if event.data.get("macro"):
-        return "receipt"
-    call = event.tool_call
-    result = event.tool_result
-    if call is None or result is None or call.name.lower() not in RECEIPT_TOOLS:
-        return "card"
-    if result.is_error or any(
-        block.get("type") != "text" for block in result.content_blocks or []
-    ):
-        return "card"
-    content = _tool_content(event)
-    scan = _scan_tool_output(content) if scan is None else scan
-    line_count = (
-        scan.total_lines if scan.total_lines is not None else MAX_TOOL_LINES + 1
-    )
-    if any(
-        cell_len(_strip_terminal_controls(line)) > MAX_RESULT for line in scan.lines
-    ):
-        return "card"
-    if line_count < 3 or call.name.lower() in SUMMARY_TOOLS:
-        return "receipt"
-    return "card"
+    if call.name.lower() != "websearch" or not isinstance(structured, dict):
+        return None
+    backend = structured.get("backend")
+    if not isinstance(backend, str) or not backend:
+        return None
+    items = structured.get("sources", structured.get("results"))
+    count = len(items) if isinstance(items, list) else 0
+    query = call.arguments.get("query", "")
+    return f'"{query}" · {backend} · {count} results'
 
 
 def _receipt_arguments(
     call: ToolCall,
     content: str,
     *,
+    structured: object = None,
     scan: _BoundedToolOutput | None = None,
 ) -> str:
     arguments = call.arguments
@@ -158,15 +167,9 @@ def _receipt_arguments(
         )
         if not content:
             return f'"{pattern}"'
-        if name == "websearch":
-            try:
-                payload = json.loads(content)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = None
-            if isinstance(payload, dict) and payload.get("backend"):
-                items = payload.get("sources", payload.get("results", []))
-                count = len(items) if isinstance(items, list) else 0
-                return f'"{pattern}" · {payload["backend"]} · {count} results'
+        summary = _websearch_summary(call, structured)
+        if summary is not None:
+            return summary
         matches = re.search(r"(\d+)\s+matches?", content, re.IGNORECASE)
         count = (
             matches.group(1)
@@ -183,7 +186,7 @@ def _receipt_arguments(
     return _arguments(arguments)
 
 
-def render_error_card(event: StreamEvent) -> Panel:
+def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
     """Render a bounded error with a retry affordance when supported."""
 
     error = event.error
@@ -209,6 +212,8 @@ def render_error_card(event: StreamEvent) -> Panel:
         title = "model loop stopped"
     elif code == "project_registry_busy":
         title = "project registry busy"
+    elif code == "secret_detected":
+        title = "write refused"
     elif code == "auth_error" or (error is not None and error.provider_auth_failure):
         title = "login required"
     else:
@@ -232,7 +237,7 @@ def render_error_card(event: StreamEvent) -> Panel:
         )
     elif reason:
         content.append(_safe_text(f"{label}: {reason}", style=theme.BODY, wrap=True))
-    if retryable:
+    if retryable and retry_hint:
         content.append(Text("retry: ctrl+y", style=theme.AFFORDANCE))
     return Panel(
         Group(*content),
@@ -294,7 +299,11 @@ def _tool_receipt(
     prefix = "⏺ "
     if result.is_error:
         prefix += "failed · "
-    suffix = _receipt_arguments(call, _tool_content(event), scan=scan)
+    suffix = _strip_terminal_controls(
+        _receipt_arguments(
+            call, _tool_content(event), structured=result.structured_content, scan=scan
+        )
+    )
     return Text(
         f"{prefix}{call.name}{f' {suffix}' if suffix else ''}",
         style=theme.RECEIPT,
@@ -320,11 +329,13 @@ def render_tool_progress(
     )
     if agent_render is not None:
         return agent_render
-    body = (
-        Text("running…", style=theme.DIM)
-        if not content
-        else _render_tool_output(content)
-    )
+    if not content:
+        return _tool_panel(call, Text("running…", style=theme.DIM))
+    # The transcript keeps a bounded tail, so the newest lines are the ones to show.
+    lines = content.splitlines()
+    body = _render_tool_output(_scan_tool_output("\n".join(lines[-MAX_TOOL_LINES:])))
+    if len(lines) > MAX_TOOL_LINES:
+        body = Text.assemble(("… earlier lines\n", theme.AFFORDANCE), body)
     return _tool_panel(call, body)
 
 
@@ -338,6 +349,8 @@ def format_thought(duration: float | None = None) -> Text:
 def _strip_thought_emphasis(value: str) -> str:
     """Remove paired emphasis markers while preserving backticked spans."""
 
+    if "**" not in value and "__" not in value:
+        return value
     marker_positions: dict[str, list[tuple[int, int]]] = {"**": [], "__": []}
     index = 0
     while index < len(value):
@@ -372,38 +385,44 @@ def _strip_thought_emphasis(value: str) -> str:
 
 
 def render_thought(
-    value: str, duration: float | None = None, *, provider: str | None = None
-) -> Text:
-    """Render a complete thinking block with its full trace."""
+    value: str,
+    duration: float | None = None,
+    *,
+    provider: str | None = None,
+    key: Hashable,
+) -> Fold | Text:
+    """Render a complete thinking block: one header line that opens to its trace."""
 
     if value == "redacted":
-        return Text(
-            f"✱ thought · redacted"
-            f"{f' · {duration:.1f}s' if duration is not None else ''}",
-            style=theme.THOUGHT,
-        )
-    trace_value = _strip_terminal_controls(value)
-    if provider == "codex":
-        trace_value = _strip_thought_emphasis(trace_value)
-    trace = Text(trace_value, style=theme.THOUGHT)
-    rendered = Text.assemble(format_thought(duration), "\n", trace)
-    return rendered
+        return _redacted_thought(duration)
+    header = format_thought(duration)
+    trace = render_thought_live(value, provider=provider)
+    return Fold(key, header, Text.assemble(header, "\n", trace), default_open=False)
+
+
+def _redacted_thought(duration: float | None = None) -> Text:
+    return Text(
+        f"✱ thought · redacted{f' · {duration:.1f}s' if duration is not None else ''}",
+        style=theme.THOUGHT,
+    )
 
 
 def render_thought_live(value: str, *, provider: str | None = None) -> Text:
     """Render the in-progress thinking trace without its completion header."""
 
     if value == "redacted":
-        return render_thought(value, provider=provider)
+        return _redacted_thought()
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    return Text(trace_value, style=theme.THOUGHT)
+    return linkify(Text(trace_value, style=theme.THOUGHT))
 
 
 def _incomplete_control_start(value: str) -> int | None:
     """Find a trailing terminal control that needs more streamed input."""
 
+    if "\x1b" not in value:
+        return None
     index = 0
     while index < len(value):
         if value[index] != "\x1b":
@@ -438,6 +457,8 @@ def _incomplete_control_start(value: str) -> int | None:
 def _incomplete_emphasis_start(value: str) -> int | None:
     """Find markup whose eventual pair would change Codex thought rendering."""
 
+    if "*" not in value and "_" not in value and "`" not in value:
+        return None
     positions: dict[str, list[int]] = {"**": [], "__": []}
     candidates: list[int] = []
     index = 0
@@ -485,18 +506,6 @@ def render_thought_live_delta(
     return render_thought_live(stable, provider=provider), pending
 
 
-def _duration(data: dict[str, Any]) -> float | None:
-    for key in ("duration", "elapsed_seconds", "thinking_duration"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value)
-    for key in ("duration_ms", "elapsed_ms", "thinking_duration_ms"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value) / 1000
-    return None
-
-
 def _compact_notification_text(value: str, limit: int) -> str:
     """Return one bounded, terminal-safe notification fragment."""
 
@@ -517,11 +526,21 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
-    StreamEventType.AGENT_NOTIFICATION,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
+    StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
+    StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
     StreamEventType.AGENT_NOTIFICATION,
@@ -550,17 +569,103 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
 STREAM_EVENTS_HIDDEN = frozenset()
 
 
-def render_agent_notification(
+class EventRow(Enum):
+    """Whether a reload repaints a live event row from the store."""
+
+    ECHO = "echo"  # history renders a stored twin of the row
+    NOTICE = "notice"  # the store holds no twin; the pager keeps the live row
+
+
+def _message_end_row(event: StreamEvent, stored: bool) -> EventRow:
+    # History renders the stored reply, never the truncation note.
+    return EventRow.NOTICE if event.data.get("truncated") else EventRow.ECHO
+
+
+def _turn_end_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Only a refusal or content-filter note renders; no stored row repeats it.
+    return EventRow.NOTICE if event.data.get("completion") in ("refusal", "content_filter") else EventRow.ECHO
+
+
+def _error_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Only some turn errors store a failed-turn row (not max_turns, output-limit
+    # or empty-turn stops); background and ui errors store none.
+    return EventRow.ECHO if stored else EventRow.NOTICE
+
+
+def _retry_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Output-limit recovery stores a visible `[zeta] output-limit recovery` row.
+    return EventRow.ECHO if event.data.get("kind") == "output_limit_recovery" else EventRow.NOTICE
+
+
+def _notification_row(event: StreamEvent, stored: bool) -> EventRow:
+    # A relay notice is a stored visible harness row. ``stored``: the card's
+    # presentation marker is the row just written, and history shows the card there.
+    return EventRow.ECHO if stored or event.data.get("kind") == "harness_notice" else EventRow.NOTICE
+
+
+# The one owner of echo versus notice for every event row render_event or the
+# notification projection prints. Keep it exhaustive over the rendered sets.
+EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], EventRow]] = {
+    StreamEventType.MESSAGE_END: _message_end_row,
+    StreamEventType.TURN_END: _turn_end_row,
+    StreamEventType.ERROR: _error_row,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventRow.ECHO,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventRow.NOTICE,
+    StreamEventType.RETRY: _retry_row,
+    StreamEventType.AGENT_NOTIFICATION: _notification_row,
+    # the deferred `[zeta] skill refresh` harness row
+    StreamEventType.CONFIG_CHANGED: EventRow.ECHO,
+    # Not read: the tool presenter prints tool rows, echoes of stored tool messages.
+    StreamEventType.TOOL_EXECUTION_START: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_UPDATE: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_END: EventRow.ECHO,
+    StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
+    StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
+    StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+}
+
+
+def event_row(event: StreamEvent, *, stored: bool = False) -> EventRow:
+    """``stored``: the caller found the event's twin in the store (a turn ERROR's failed-turn row)."""
+    row = EVENT_ROWS[event.type]
+    return row if isinstance(row, EventRow) else row(event, stored)
+
+
+class NotificationDisposition(Enum):
+    SUPPRESSED = auto()
+
+
+def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
-) -> RenderableType | None:
-    """Render durable notifications unless a tool card or prior TUI owns them."""
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
+) -> RenderableType | NotificationDisposition | None:
+    """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
+    projected = _project_notification(event, identity_index, cards_for=cards_for)
+    return linkify(projected) if isinstance(projected, Text) else projected
+
+
+def _project_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None,
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
+) -> RenderableType | NotificationDisposition | None:
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "project_registry_busy":
+        # the same startup notice a local session prints
+        text = event.data.get("text")
+        return Text(text, style=theme.DIM) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -593,7 +698,16 @@ def render_agent_notification(
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
     if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
-        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+        if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
+            return NotificationDisposition.SUPPRESSED
+        if event.data.get("display_only") is True and kind in (
+            "agent_completion", "child_question", "child_hold", "child_stall"
+        ):
+            return NotificationDisposition.SUPPRESSED
+        return (
+            render_agent_notification_message(event, identity_index, cards_for=cards_for)
+            or _unavailable_notification()
+        )
 
     description = event.data.get("description")
     if type(description) is not str or not description:
@@ -639,6 +753,128 @@ def render_agent_notification(
     )
 
 
+def approval_row_text(
+    decision: str, tool_name: str, tool_arguments: object = None
+) -> str | None:
+    """The settled approval row, live and from its stored resolution; None for an abort.
+
+    The row names the call's command or arguments, so two answers to calls of
+    one tool are told apart.
+    """
+    verb = {"allow": "approved", "deny": "denied"}.get(decision)
+    if verb is None:
+        return None
+    detail = (
+        _call_detail(tool_arguments, MAX_APPROVAL_ROW_DETAIL)
+        if isinstance(tool_arguments, dict)
+        else ""
+    )
+    return f"approval · {verb} {tool_name}" + (f" · {detail}" if detail else "")
+
+
+def system_row(output: str) -> Text:
+    return linkify(
+        Text(
+            f"system · {output}",
+            style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+        )
+    )
+
+
+def render_agent_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None = None,
+) -> RenderableType | None:
+    projected = project_agent_notification(event, identity_index)
+    return None if projected is NotificationDisposition.SUPPRESSED else projected
+
+
+# A session's final report is the result, not the work: it stays open.
+UNFOLDED_TOOLS = frozenset({"finish", "agent_handoff"})
+
+
+def tool_stays_open(event: StreamEvent) -> bool:
+    """Whether a finished tool card stays open and cannot fold: an error, denial,
+    cancel, non-zero exit, timeout, or a background start that is still running."""
+
+    result = event.tool_result
+    assert result is not None
+    structured = result.structured_content if isinstance(result.structured_content, dict) else {}
+    exit_code = structured.get("exit_code")
+    return (
+        result.is_error
+        or (type(exit_code) is int and exit_code != 0)
+        or structured.get("timed_out") is True
+        or structured.get("status") == "running"
+        or structured.get("running") is True
+    )
+
+
+def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> Text:
+    """The one line a folded tool card shows."""
+
+    call = event.tool_call
+    result = event.tool_result
+    assert result is not None
+    name = call.name.strip().lower() if call is not None else ""
+    if call is None:
+        line = "tool"
+    elif name == "read":
+        line = read_header(call, read_content(event)[0], result, is_image_read(result)).plain
+    elif name in {"bash", "exec"}:
+        lines = (command(call.arguments) or "").strip("\n").split("\n", 1)
+        line = f"{call.name} {_strip_terminal_controls(lines[0])}".rstrip() + (" …" if len(lines) > 1 else "")
+        structured = result.structured_content
+        if isinstance(structured, dict) and type(structured.get("exit_code")) is int:
+            line += f" · exit {structured['exit_code']}"
+    elif name == "code":
+        line = f"code · {code_label(event)}"
+    elif name == "todo" and (label := todo_label(result.structured_content)) is not None:
+        line = f"todo · {label}"
+    elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
+        line = f"skill {_strip_terminal_controls(skill)}"
+    else:
+        return _tool_receipt(event, scan)
+    return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
+
+
+def fold_tool_result(
+    event: StreamEvent, card: RenderableType, scan: _BoundedToolOutput | None = None
+) -> RenderableType:
+    """Fold a finished successful tool card to one line; failures stay open. A timed result shows its duration."""
+
+    assert event.tool_result is not None
+    name = event.tool_call.name.strip().lower() if event.tool_call is not None else ""
+    duration = tool_duration(event.tool_result)
+    if duration is not None and isinstance(card, Panel):
+        card.subtitle, card.subtitle_align = Text(duration, style=theme.DIM), "right"
+    if isinstance(card, Fold) or name in UNFOLDED_TOOLS or name in {"write", "edit"} or tool_stays_open(event):
+        return card
+    summary = tool_summary(event, scan)
+    exclusion = memory_exclusion_label(event.tool_result)
+    if exclusion is not None:
+        summary.append(f" · {exclusion}", style=theme.DIM)
+    visible = visible_response_label(event.tool_result)
+    if visible is not None:
+        summary.append(f" · {visible}", style=theme.DIM)
+    if duration is not None:
+        # Same line, same wrapping as the summary, so the outcome text is never cut for the duration.
+        summary.append(f" {duration}", style=theme.DIM)
+    # The result id is the key: replay has no call when its row was paged out.
+    return Fold(("tool", event.tool_result.tool_call_id), summary, card, default_open=False)
+
+
+def render_notification_context(data: dict, *, action: str) -> Text:
+    first, *rest = data["items"]
+    work = first["work"]
+    kind = "child" if work["kind"] == "child_run" else "task"
+    suffix = f" · {len(rest)} more" if rest else ""
+    return Text(
+        f"notification context {action} · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
+        style=theme.DIM,
+    )
+
+
 def render_event(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -648,6 +884,48 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+        return render_notification_context(event.data, action="associated")
+    if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+        label = delivery_policy_label(event.data)
+        return Text(label, style=theme.WARNING) if label else None
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+        try:
+            snapshot = parse_window_event(event.data)
+        except BudgetError:
+            return None
+        label = f"root budget {snapshot.window_id}"
+        transition = event.data["transition"]
+        if transition == "renewal":
+            return Text(f"{label} renewed")
+        metric = event.data["metric"]
+        used, limit = getattr(snapshot.used, metric), getattr(snapshot.limits, metric)
+        if transition == "warning":
+            threshold = event.data["threshold_percent"]
+            return Text(f"{label} warning: {metric} reached {threshold}% ({used:,}/{limit:,})", style=theme.WARNING)
+        return Text(f"{label} exhausted: {metric} ({used:,}/{limit:,})", style=theme.ERROR)
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+        try:
+            state, snapshot = parse_config_changed(event.data)
+        except BudgetError:
+            return None
+        if state == "cleared":
+            return Text("root budget cleared")
+        assert snapshot is not None
+        prefix = "root budget today replaced" if isinstance(snapshot, BudgetWindowSnapshot) else "root budget replaced"
+        return Text(
+            f"{prefix}: requests {snapshot.used.requests}/{snapshot.limits.requests}, "
+            f"tokens {snapshot.used.tokens}/{snapshot.limits.tokens}, "
+            f"provider turns {snapshot.used.provider_turns}/{snapshot.limits.provider_turns}"
+        )
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            crossing, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return None
+        if crossing.transition == "warning":
+            return Text(f"root budget warning: {crossing.metric} reached {snapshot.warning_percent}%", style=theme.WARNING)
+        return Text(f"root budget exhausted: {crossing.metric} ({crossing.source.session_id})", style=theme.ERROR)
     if event.type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
         dropped = event.data.get("dropped_tool_calls")
         if type(dropped) is int and dropped:
@@ -671,6 +949,11 @@ def render_event(
         return None
     if event.type is StreamEventType.AGENT_NOTIFICATION:
         return render_agent_notification(event, identity_index)
+    if event.type is StreamEventType.SESSION_SETTINGS_CHANGED:
+        mode = event.data.get("approval_mode")
+        if mode in ("ask", "allow", "deny"):
+            return Text(f"session settings changed · approval mode: {mode}", style=theme.NOTICE)
+        return None
     if event.type is StreamEventType.CONFIG_CHANGED:
         message = event.data.get("message")
         if not isinstance(message, str) or not message:
@@ -683,22 +966,27 @@ def render_event(
         )
     if event.type is StreamEventType.CHILD_MESSAGE_DELIVERED:
         preview = event.data.get("preview", "")
-        if not isinstance(preview, str):
+        handle = event.data.get("agent_instance_id")
+        if not isinstance(preview, str) or not isinstance(handle, str):
             return Text("delivered child message unavailable", style=theme.ERROR)
+        identity = (identity_index or AgentIdentityIndex()).resolve(handle)
         answer_to = short_answer_id(preview)
         if answer_to is None:
-            label = event.data.get("child_label", "child")
-            return Text(f"delivered to {label}: {preview}", style=theme.DIM)
-        header = Text("receive ← parent", style=theme.AGENT_MAIN)
-        header.append(f" · answer to {answer_to}", style=theme.NOTICE)
-        header.append(" · delivered", style=theme.SUCCESS)
-        return render_agent_message(header, body=preview)
+            return Text(f"delivered to {identity.label}: {preview}", style=theme.DIM)
+        return render_agent_message(
+            agent_header("send", "→", identity, state="delivered", answer_to=answer_to),
+            body=preview,
+        )
     if event.type is StreamEventType.ACCOUNT_LIMIT:
         account = event.data.get("account", "account")
-        reset = event.data.get("reset_local", event.data.get("resets_at", "unknown"))
+        if event.data.get("reset_known") is False:
+            detail = event.data.get("detail")
+            reset = "no reset time from the provider" + (f" · {detail}" if detail else "")
+        else:
+            reset = f"resets {event.data.get('reset_local', event.data.get('resets_at', 'unknown'))}"
         action = event.data.get("action")
         suffix = " · enter switches account" if action == "switch" else " · opening /accounts"
-        return Text(f"account limit · {account} · resets {reset}{suffix}", style=theme.WARNING)
+        return Text(f"account limit · {account} · {reset}{suffix}", style=theme.WARNING)
     if event.type is StreamEventType.ACCOUNT_STATE_UNKNOWN:
         return Text(
             "account state unknown · rechecking before provider call · use /accounts if it fails",
@@ -721,7 +1009,7 @@ def render_event(
         if card_renderer is not None:
             return card_renderer(event, True)
         if event.tool_call.name.lower() in RECEIPT_TOOLS:
-            suffix = _receipt_arguments(event.tool_call, "")
+            suffix = _strip_terminal_controls(_receipt_arguments(event.tool_call, ""))
             return Text(
                 f"⏺ {event.tool_call.name}{f' {suffix}' if suffix else ''} · running",
                 style=theme.RECEIPT,
@@ -745,12 +1033,9 @@ def render_event(
         if event.tool_call is not None:
             card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
             if card_renderer is not None:
-                return card_renderer(event, False)
-        content = _tool_content(event)
-        scan = _scan_tool_output(content)
-        if tool_render_mode(event, scan=scan) == "receipt":
-            return _tool_receipt(event, scan)
-        return _tool_card(event, scan=scan)
+                return fold_tool_result(event, card_renderer(event, False))
+        scan = _scan_tool_output(_tool_content(event))
+        return fold_tool_result(event, _tool_card(event, scan=scan), scan)
     if event.type is StreamEventType.ERROR:
         return render_error_card(event)
     if event.type in {
@@ -759,28 +1044,28 @@ def render_event(
         StreamEventType.COMPACTION_END,
     }:
         return None
-    if event.type is StreamEventType.TURN_START:
-        cause = event.data.get("cause")
-        if event.data.get("turn") != 1 or not cause:
-            return None
-        labels = []
-        for wake in cause:
-            if wake["kind"] == "project_inbox" and wake.get("messages"):
-                senders = dict.fromkeys(item["sender"]["project"] for item in wake["messages"])
-                labels.append("project inbox: " + ", ".join(senders))
-            else:
-                labels.append(wake["kind"].replace("_", " "))
-        return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
-    if event.type is StreamEventType.MESSAGE_UPDATE:
-        if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data))
-        if isinstance(event.content, RedactedThinkingContent):
-            return render_thought("redacted", _duration(event.data))
-        if isinstance(event.content, ToolUseContent):
-            return None
-        if isinstance(event.content, TextContent) or event.delta is not None:
-            return None
     return None
+
+
+def display_state(state: str) -> str:
+    """Name a root loop state as the status bar and agent list show it; other states (startup "loading") read as streaming."""
+
+    return (
+        state
+        if state
+        in {
+            "streaming", "tool-running", "approval", "idle", "interrupted", "compacting",
+            "restoring workspace", "saving snapshot",
+        }
+        else "streaming"
+    )
+
+
+def delivery_policy_label(value: object, *, prefix: str = "policy") -> str:
+    summary = parse_policy_summary(value)
+    if summary is None:
+        return ""
+    return f"{prefix}: tools {summary['tools']}, approval {summary['approval_mode']}"
 
 
 def format_status(
@@ -803,6 +1088,8 @@ def format_status(
     plan_state: str | None = None,
     background_count: int = 0,
     decisions_count: int = 0,
+    decisions_elsewhere: int = 0,
+    decisions_fyi: int = 0,
     decisions_error: str | None = None,
     decisions_staged: int = 0,
     main_active: bool = False,
@@ -812,58 +1099,75 @@ def format_status(
     transcript_position: str | None = None,
     approval_mode: str | None = None,
     cwd: str | Path | None = None,
+    parent_state: str | None = None,
+    budget_label: str = "",
+    worktree_label: str = "",
+    delivery_tool_policy: object = None,
 ) -> Text:
-    """Format the compact status bar shown below the composer."""
+    """Format the compact status bar shown below the composer.
+
+    ``parent_state`` marks a child view: ``loop_state`` is the child's own
+    lifecycle state, context is omitted (the child has no cheap estimate), and
+    a busy parent shows as ``parent: <state>``.
+    """
 
     show_spinner = streaming if spinner_active is None else spinner_active
     usage = usage or {}
     del partial, retained_tail
     context_tokens = token_count
     if context_tokens is None:
-        context_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+        context_tokens = usage.get("input_tokens")
     context_tokens = context_tokens or 0
     window = model_window or 200_000
     percent = round((context_tokens / window) * 100) if window else 0
     if context_tokens >= 1000:
-        value = f"{context_tokens / 1000:.1f}K".removesuffix(".0K")
+        value = f"{context_tokens / 1000:.1f}".removesuffix(".0") + "K"
     else:
         value = str(context_tokens)
-    context_text = f"{value} ({percent}%)"
-    decisions_marker = None
+    context_text = f"{value} ({percent}%)" if context_tokens else ""
+    attention = []
     if decisions_staged > 0:
-        open_count = decisions_count - decisions_staged
-        decisions_marker = f"● {open_count} open, {decisions_staged} staged"
+        attention.append(f"{decisions_count - decisions_staged} open, {decisions_staged} staged")
     elif decisions_count > 0:
-        noun = "attention item" if decisions_count == 1 else "attention items"
-        decisions_marker = f"● {decisions_count} {noun}"
+        attention.append(f"{decisions_count} decision{'s' * (decisions_count != 1)}")
+    if decisions_elsewhere > 0:
+        attention.append(
+            f"+{decisions_elsewhere} in other projects" if attention
+            else f"{decisions_elsewhere} decision{'s' * (decisions_elsewhere != 1)} in other projects"
+        )
+    if decisions_fyi > 0:
+        attention.append(f"{decisions_fyi} FYI")
+    decisions_marker = "● " + " · ".join(attention) if attention else None
 
-    state = (
-        loop_state
-        if loop_state
-        in {
-            "streaming",
-            "tool-running",
-            "approval",
-            "idle",
-            "interrupted",
-            "compacting",
-        }
-        else "streaming"
-    )
+    state = loop_state if parent_state is not None else display_state(loop_state)
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
-        state_text = state
-    state_segment = f"{state_text}  {context_text}"
+        state_text = "" if state == "idle" else state
+    state_segment = "  ".join(part for part in (state_text, context_text) if part)
+    if parent_state is not None:
+        state_segment = "  ".join(
+            part
+            for part in (
+                state_text,
+                parent_state != "idle" and f"parent: {display_state(parent_state)}",
+            )
+            if part
+        )
     if context_warning:
-        state_segment = f"{context_warning}  {state_segment}"
+        state_segment = "  ".join(part for part in (context_warning, state_segment) if part)
+    policy_prefix = "root policy" if parent_state is not None else "policy"
+    policy_label = delivery_policy_label(delivery_tool_policy, prefix=policy_prefix)
+    compact_policy = policy_prefix if policy_label else ""
     label = model_display_name(model)
     model_segment: str | None = label if label != model else None
-    approval_segment = approval_mode
+    # ask is the default mode; any other mode stays visible as a warning.
+    approval_segment = approval_mode if approval_mode != "ask" else None
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
         if model_segment is None:
-            model_segment = f"{provider}/{model}"
+            # claude model names are unambiguous; other providers keep their prefix.
+            model_segment = model if provider in {"", "claude"} else f"{provider}/{model}"
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -893,7 +1197,14 @@ def format_status(
             segments.append(approval_segment)
         if include_cwd and cwd_segment:
             segments.append(cwd_segment)
-        segments.append(state_segment)
+        if state_segment:
+            segments.append(state_segment)
+        if worktree_label:
+            segments.append(worktree_label)
+        if budget_label:
+            segments.append(budget_label)
+        if policy_label:
+            segments.append(policy_label)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:
@@ -916,7 +1227,7 @@ def format_status(
     if transcript_search is not None:
         current, total = transcript_match or (0, 0)
         left = f'find "{transcript_search}" {current}/{total}  {left}'
-    right_segments = ["/status"]
+    right_segments: list[str] = []
     if background_count > 0:
         right_segments.append("/tasks")
     if transcript_search is not None:
@@ -924,9 +1235,9 @@ def format_status(
     if undo_available:
         right_segments.append("ctrl+u undo")
     if session_id:
-        right_segments.append(session_id[:8])
+        right_segments.append(session_id)
     if width is None:
-        value = f"{left}  {' · '.join(right_segments)}"
+        value = "  ".join(part for part in (left, " · ".join(right_segments)) if part)
     else:
         value = left
         if transcript_search is not None:
@@ -962,15 +1273,15 @@ def format_status(
                 ("", ""),
             )
             for state, position in navigation_candidates:
-                fixed = cell_len(state) + cell_len(position)
-                gaps = 2 * (bool(state) + bool(position))
+                details = [part for part in (state, compact_policy, position) if part]
+                fixed = sum(map(cell_len, details))
+                gaps = 2 * len(details)
                 if fixed + gaps >= width:
                     continue
                 search = search_segment(width - fixed - gaps)
                 if not search:
                     continue
-                parts = [search, state, position]
-                candidate = "  ".join(part for part in parts if part)
+                candidate = "  ".join([search, *details])
                 if cell_len(candidate) <= width:
                     value = candidate
                     break
@@ -1026,6 +1337,15 @@ def format_status(
                     include_cwd=False,
                     include_vim=False,
                 )
+        if compact_policy and cell_len(value) > width:
+            # Drop context before shortening the active restriction indicator.
+            for state, label in (
+                (state_text, policy_label), ("", policy_label),
+                (state_segment, compact_policy), (state_text, compact_policy), ("", compact_policy),
+            ):
+                value = "  ".join(part for part in (state, label) if part)
+                if cell_len(value) <= width:
+                    break
         if cell_len(value) > width:
             fitted = Text(value, no_wrap=True, overflow="ellipsis")
             fitted.truncate(width, overflow="ellipsis")
@@ -1052,6 +1372,13 @@ def format_status(
         if marker_start >= 0:
             rendered.stylize(
                 theme.WARNING, marker_start, marker_start + len(marker)
+            )
+    if approval_segment and model_segment:
+        marker = f"{model_segment}  {approval_segment}"
+        marker_start = value.find(marker)
+        if marker_start >= 0:
+            rendered.stylize(
+                theme.WARNING, marker_start + len(model_segment) + 2, marker_start + len(marker)
             )
     if plan_state and value.startswith(plan_state):
         rendered.stylize(theme.PLAN_STATE, 0, len(plan_state))

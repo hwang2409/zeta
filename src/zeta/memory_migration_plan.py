@@ -129,7 +129,9 @@ def _bounded_text(text: str, maximum: int) -> list[str]:
         split = max(prefix.rfind("\n"), prefix.rfind(" "))
         if split <= 0:
             split = len(prefix)
-        pieces.append(remaining[:split].rstrip())
+        piece = remaining[:split].rstrip()
+        if piece:  # leading whitespace can be the only split point
+            pieces.append(piece)
         remaining = remaining[split:].lstrip()
     if remaining:
         pieces.append(remaining)

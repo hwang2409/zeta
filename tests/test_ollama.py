@@ -9,10 +9,12 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.support.account_homes import build_account_home
 from tests.support.branch_reads import branch_messages
 from tests.support.completion import ManualDeadlineClock, completion_control
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
+from zeta.accounts import AccountId
 from zeta.agent.durable import durable_message
 from zeta.config.settings import load_settings, resolve
 from zeta.core.project_context import ProjectContext
@@ -898,7 +900,7 @@ def _endpoint_sources(
     monkeypatch: pytest.MonkeyPatch,
     environment_wins: bool,
 ) -> str:
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     (home / "settings.toml").write_text(
         'ollama_base_url = "http://settings.example"\n', encoding="utf-8"
     )
@@ -1104,11 +1106,117 @@ async def test_server_provider_switch_resolves_ollama_endpoint_centrally(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frontend", ["tui", "serve"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_ollama_model_recovery_keeps_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tcp_http_server, frontend: str, cancel: bool
+) -> None:
+    from zeta.cli.main import build_parser
+    from zeta.tui.bootstrap import create_app
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ZETA_OLLAMA_BASE_URL", tcp_http_server.url)
+    start_model, target = "qwen3:4b", "local:recovery"
+    release_response = asyncio.Event()
+
+    async def stalled_response(writer, server):
+        await asyncio.wait_for(release_response.wait(), timeout=10)
+        await _show_response({"model_info": {"qwen2.context_length": 65_536}})(writer, server)
+
+    successful_probe = _show_response({"model_info": {"qwen2.context_length": 65_536}})
+    tcp_http_server.scripts = [successful_probe, stalled_response, successful_probe]
+
+    if frontend == "tui":
+        monkeypatch.setattr("zeta.tui.app.build_backend", build_interactive_backend)
+        args = build_parser().parse_args(["--provider", "ollama", "--model", start_model])
+        app = await asyncio.to_thread(create_app, args)
+        loop = app.loop
+        close = app.close
+    else:
+        # A serve model switch needs a fallback model from Claude or Codex.
+        start_model = "gpt-5.6-luna"
+        account = (AccountId("codex", "default"),)
+        await asyncio.to_thread(build_account_home, home, account, available=account, defaults=account)
+        runtime = ServerRuntime(home, cwd=tmp_path, provider="codex")
+        await runtime.create_session(provider="codex", model=start_model)
+        loop = runtime.loop
+        close = runtime.close
+    context = loop.account_context
+    manager = context.manager
+    original = loop.backend
+    original_budget = loop.context_assembler.token_budget
+    recovery = None
+    try:
+        real_read = manager._read
+        real_write = manager._write_unlocked
+        wrote_model = False
+
+        def write_and_lose_confirmation(metadata, *, directory_fd):
+            nonlocal wrote_model
+            real_write(metadata, directory_fd=directory_fd)
+            wrote_model = metadata.model == target
+
+        def fail_commit_reread(*args, **kwargs):
+            if wrote_model:
+                raise OSError("lost commit confirmation")
+            return real_read(*args, **kwargs)
+
+        with monkeypatch.context() as commit_fault:
+            # test-contract: seam lose the commit confirmation after a real metadata write
+            commit_fault.setattr(manager, "_write_unlocked", write_and_lose_confirmation)
+            # test-contract: seam fail only the authoritative reread in the switch
+            commit_fault.setattr(manager, "_read", fail_commit_reread)
+            if frontend == "tui":
+                assert (await app.slash_model(target)).startswith("model unchanged:")
+            else:
+                with pytest.raises(OSError, match="session settings were not persisted"):
+                    await model_selection.apply(runtime, target, "ask")
+
+        assert tcp_http_server.calls == 1
+        assert context.account_state_unknown
+        assert manager.read_metadata(context.metadata.session_id).model == target
+        assert loop.backend is original
+
+        recovery = asyncio.create_task(context.ensure_account_state(loop))
+        await asyncio.wait_for(tcp_http_server.second_request_received.wait(), timeout=10)
+        assert loop.backend is original, "recovery blocked the event loop until the Ollama timeout"
+        assert context.metadata.model == start_model
+        assert loop.context_assembler.token_budget == original_budget
+        assert [json.loads(body) for body in tcp_http_server.request_bodies] == [{"model": target}] * 2
+
+        if cancel:
+            recovery.cancel()
+            await asyncio.sleep(0)
+            release_response.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(recovery, timeout=10)
+            assert loop.backend is original
+            assert context.metadata.model == start_model
+            assert context.account_state_unknown
+            await asyncio.wait_for(context.ensure_account_state(loop), timeout=10)
+        else:
+            await asyncio.wait_for(recovery, timeout=10)
+
+        assert loop.backend is not original
+        assert loop.backend.model == context.metadata.model == target
+        expected = 65_536 if cancel else 8_192
+        assert loop.backend.token_budget == loop.context_assembler.token_budget == expected
+        assert not context.account_state_unknown
+    finally:
+        release_response.set()
+        if recovery is not None:
+            await asyncio.wait_for(asyncio.gather(recovery, return_exceptions=True), timeout=10)
+        await close()
+
+
+@pytest.mark.asyncio
 async def test_server_ollama_create_and_switch_budgets_match_everywhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'provider = "ollama"\nmodel = "qwen3:4b"\ntoken_budget = 100000\n',
         encoding="utf-8",
@@ -1174,7 +1282,7 @@ async def test_server_switch_to_ollama_caps_persisted_assembler_and_transport(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         'provider = "claude"\nmodel = "claude-sonnet-4-6"\ntoken_budget = 100000\n',
@@ -1190,6 +1298,8 @@ async def test_server_switch_to_ollama_caps_persisted_assembler_and_transport(
 
     monkeypatch.setattr(server_runtime, "default_backend", default_backend)
     monkeypatch.delenv("ZETA_OLLAMA_BASE_URL", raising=False)
+    account = (AccountId("anthropic", "default"),)
+    await asyncio.to_thread(build_account_home, home, account, available=account, defaults=account)
     runtime = ServerRuntime(home, cwd=project, provider="claude")
     try:
         await runtime.create_session(
@@ -1261,6 +1371,50 @@ def test_ollama_rejects_orphan_tool_result() -> None:
         _messages(
             [Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult("nope", "x"))]
         )
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_ollama_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+    from zeta.providers.ollama import _messages
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_OLLAMA_TEXT",
+            "truncated": False,
+            "full_size": 18,
+            "_meta": meta,
+        },
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/ollama.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    call = ToolCall("call-ollama-1", "srv__fetch", {})
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        call.id,
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
+    payload_messages = _messages(
+        [
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+            Message(MessageRole.TOOL_RESULT, [], tool_result=result),
+        ]
+    )
+
+    serialized = json.dumps(payload_messages)
+    assert "MARKED_OLLAMA_TEXT" in serialized
+    assert "file:///marked/ollama.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 @pytest.mark.asyncio
@@ -1776,3 +1930,135 @@ async def test_ollama_rejects_malformed_thinking_before_events() -> None:
             async for event in OllamaBackend(client=client).complete([], [], control=completion_control()):
                 events.append(event)
     assert events == []
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resuming', [False, True])
+@pytest.mark.parametrize('backend_fails', [False, True])
+async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool, backend_fails: bool) -> None:
+    from tests.support.credentials import named_account_credentials
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from tests.test_accounts_exhaustion import _codex_token
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.agent.presets import AgentPreset
+    from zeta.oauth import OAuthTokens
+    from zeta.storage_format import advance, writer_epoch
+    from zeta.telemetry import Telemetry
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+
+        class BackendConstructionFailed(RuntimeError):
+            pass
+
+        def refuse_backend(*args, **kwargs):
+            raise BackendConstructionFailed
+
+        from zeta.runtime.prompt import owned_span
+
+        prompt = 'identity\nproject instructions' if resuming else 'legacy prompt'
+        spans = {'identity': owned_span(prompt, 0, 8), 'default_context': owned_span(prompt)} if resuming else {}
+        context = ProjectContext(
+            prompt, (), prompt_recipe='default' if resuming else None,
+            prompt_components={name: {'offset': span.offset, 'length': span.length, 'digest': span.digest}
+                               for name, span in spans.items()},
+        )
+
+        catalog = (AgentCatalog((AgentPreset('zeta', None, 'profile prompt', 'selection guidance'),))
+                   if resuming else AgentCatalog.empty())
+
+        account = AccountId('codex', 'named-mirror') if resuming else None
+        provider = 'codex' if account else 'ollama'
+        model = 'gpt-5.6-luna' if account else DEFAULT_OLLAMA_MODEL
+        selected_accounts = []
+
+        def build_backend(provider, model, **kwargs):
+            if provider == 'codex':
+                selected_accounts.append(kwargs['account'])
+                backend = FakeBackend([])
+                backend.model = model
+                return backend, model
+            return build_interactive_backend(provider, model, **kwargs)
+
+        def compose():
+            advance(env.home, expected_epoch=0)
+            if account is not None:
+                named_account_credentials(env.home, account.provider, account.name).save(
+                    OAuthTokens(_codex_token(account.name), 'refresh', 4_000_000_000),
+                )
+                AccountStore(env.home).set_default(account)
+            manager = SessionManager(env.home)
+            try:
+                opened = manager.create(provider=provider, model=model, cwd=tmp_path) if resuming else None
+                config = resolve(load_settings(home=env.home).settings, cli_provider=provider,
+                                 cli_model=None, cli_yolo=None, cli_token_budget=6000, default_provider='codex')
+                try:
+                    return compose_runtime(
+                        home=env.home, cwd=tmp_path, manager=manager, config=config, provider=provider,
+                        model=model, project_context=context,
+                        backend_builder=refuse_backend if backend_fails else build_backend, opened=opened,
+                        skill_catalog=SkillCatalog.empty(), agent_catalog=catalog,
+                        telemetry=Telemetry(capture_home=env.home), auto_project=False,
+                    ), config
+                finally:
+                    if opened is not None and backend_fails:
+                        opened.store.close()
+            finally:
+                manager._release_storage_lease()
+
+        if backend_fails:
+            from zeta.session_incarnation import current_owner
+
+            with pytest.raises(BackendConstructionFailed):
+                await asyncio.to_thread(compose)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            owners = [current_owner(env.home, directory.name) for directory in (env.home / 'sessions').iterdir()
+                      if directory.is_dir() and directory.name != env.owner.source_session_id]
+            failed_owner, = owners
+            assert failed_owner is not None
+            assert not [row for row in iter_operations(env.home, failed_owner)
+                        if any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            return
+        composition, config = await asyncio.to_thread(compose)
+        try:
+            loop = composition.loop
+            owner = loop.capture_recorder.owner
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            actual_rows = iter_operations(env.home, owner)
+            assert actual_rows
+            operation, = [row for row in actual_rows
+                          if row['operation_kind'] == ('restart' if resuming else 'session')
+                          and any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            assert operation['terminal_kind'] == 'success'
+            dimensions = {r['scalar']['dimension']: (r['scalar']['value'], r['scalar']['reason'])
+                          for r in operation['records'] if r['record_kind'] == 'version' and r['scalar']['dimension'] != 'instruction'}
+
+            def digest(value: object) -> tuple[str, None]:
+                return canonicalize(value).hash.removeprefix('v2:'), None
+
+            assert selected_accounts == ([account] if account else [])
+            assert dimensions == {
+                'writer_epoch': (writer_epoch(), None), 'provider': (provider, None),
+                'model': (loop.backend.model, None), 'account': digest(str(account)) if account else (None, 'not_observable'),
+                'behavior': digest({
+                    'token_budget': 6000, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                'tool_schema': digest(loop.tool_schemas),
+                'tool_registry': digest(tuple(schema.get('name') for schema in loop.tool_schemas)),
+                'skill_catalog': digest(SkillCatalog.empty().to_snapshot()),
+                'profile': digest(catalog.to_snapshot()[0]) if resuming else (None, 'profile_unavailable'),
+            }
+            instructions = {(r['scalar'].get('instruction_component'), r['scalar']['value'], r['scalar']['reason'])
+                            for r in operation['records'] if r['scalar'].get('dimension') == 'instruction'}
+            assert instructions == ({('identity', *digest('identity')), ('default_context', *digest(prompt))}
+                                    if resuming else {(None, None, 'legacy_unowned_prompt')})
+        finally:
+            await close_session(composition.loop)

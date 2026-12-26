@@ -7,10 +7,12 @@ import binascii
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Final,
     Literal,
     NotRequired,
     Protocol,
@@ -18,6 +20,8 @@ from typing import (
     TypeGuard,
     runtime_checkable,
 )
+
+from ..core.http_privacy import UpstreamResponse
 
 if TYPE_CHECKING:
     from ..providers.completion import CompletionControl, CompletionRun
@@ -30,7 +34,7 @@ from ..media.images import (
     image_signature_matches,
     image_validation_status,
 )
-from ..storage_format import reject_unknown_keys
+from ..storage_format import reject_unknown_keys, require_closed_variant
 
 
 class MessageRole(StrEnum):
@@ -44,6 +48,8 @@ class MessageRole(StrEnum):
 
 
 MESSAGE_ORIGIN_METADATA = "zeta.origin"
+# Codex Responses output items, replayed instead of the message content.
+CODEX_OUTPUT_ITEMS_METADATA = "codex_output_items"
 
 
 class MessageOrigin(StrEnum):
@@ -206,6 +212,26 @@ RedactedThinkingBlock = RedactedThinkingContent
 ToolUseBlock = ToolUseContent
 
 
+MEMORY_EXCLUSION_META_KEY: Final = "io.github.hwang2409.zeta/memory"
+MEMORY_EXCLUSION_VALUE: Final = "exclude"
+VISIBLE_RESPONSE_META_KEY: Final = "io.github.hwang2409.zeta/visible_response"
+
+ToolContentMeta = TypedDict(
+    "ToolContentMeta",
+    {
+        "io.github.hwang2409.zeta/memory": Literal["exclude"],
+        "io.github.hwang2409.zeta/visible_response": Literal[True],
+    },
+    total=False,
+)
+
+
+class ToolMemoryExclusionSummary(TypedDict):
+    excluded_items: int
+    types: dict[Literal["text", "image", "resource"], int]
+    structured_content_omitted: bool
+
+
 class ToolAnnotations(TypedDict, total=False):
     audience: list[Literal["user", "assistant"]]
     priority: float
@@ -223,6 +249,7 @@ class ToolTextBlock(TypedDict):
     next_offset: NotRequired[int]
     spill_path: NotRequired[str]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 type StructuredContentValue = (
@@ -245,6 +272,7 @@ class ToolImageBlock(TypedDict):
     path: NotRequired[str]
     size: NotRequired[int]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolTextResource(TypedDict):
@@ -263,35 +291,70 @@ class ToolTextResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolTextResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolBlobResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolBlobResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 ToolResourceBlock = ToolTextResourceBlock | ToolBlobResourceBlock
 ToolContentBlock = ToolTextBlock | ToolImageBlock | ToolResourceBlock
 
 
+def _validate_json_value(value: object) -> None:
+    if value is None or type(value) in {str, int, bool, float}:
+        if type(value) is float and not math.isfinite(value):
+            raise ValueError("floating point values must be finite")
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_json_value(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("object keys must be strings")
+            _validate_json_value(item)
+        return
+    raise ValueError("must contain JSON values")
+
+
 def validate_tool_content_block(
-    index: int, block: object, *, complete_image: bool = False
+    index: int,
+    block: object,
+    *,
+    complete_image: bool = False,
+    allow_transient_meta: bool = False,
 ) -> ToolContentBlock:
     prefix = f"content[{index}]"
     if type(block) is not dict:
         raise ValueError(f"{prefix} must be an object")
     block_type = block.get("type")
     if block_type == "text":
-        return _validate_text_block(prefix, block)
+        return _validate_text_block(
+            prefix, block, allow_transient_meta=allow_transient_meta
+        )
     if block_type == "image":
-        return _validate_image_block(prefix, block, complete_image=complete_image)
+        return _validate_image_block(
+            prefix,
+            block,
+            complete_image=complete_image,
+            allow_transient_meta=allow_transient_meta,
+        )
     if block_type == "resource":
-        return _validate_resource_block(prefix, block)
+        return _validate_resource_block(
+            prefix, block, allow_transient_meta=allow_transient_meta
+        )
     raise ValueError(f"{prefix}.type is unsupported: {block_type}")
 
 
-def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
+def _validate_text_block(
+    prefix: str, block: dict[str, Any], *, allow_transient_meta: bool = False
+) -> ToolTextBlock:
     required_keys = {"type", "text", "truncated", "full_size"}
     try:
         reject_unknown_keys(block, "tool_result_text")
@@ -331,11 +394,19 @@ def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
         normalized["spill_path"] = block["spill_path"]
     if "annotations" in block:
         normalized["annotations"] = _validate_annotations(prefix, block["annotations"])
+    if "_meta" in block:
+        normalized["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized
 
 
 def _validate_image_block(
-    prefix: str, block: dict[str, Any], *, complete_image: bool
+    prefix: str,
+    block: dict[str, Any],
+    *,
+    complete_image: bool,
+    allow_transient_meta: bool = False,
 ) -> ToolImageBlock:
     required_keys = {"type", "data", "mimeType"}
     try:
@@ -385,10 +456,16 @@ def _validate_image_block(
         normalized_image["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_image["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized_image
 
 
-def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResourceBlock:
+def _validate_resource_block(
+    prefix: str, block: dict[str, Any], *, allow_transient_meta: bool = False
+) -> ToolResourceBlock:
     required_keys = {"type", "resource"}
     try:
         reject_unknown_keys(block, "tool_result_resource")
@@ -433,6 +510,10 @@ def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResource
         normalized_block["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_block["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized_block
 
 
@@ -472,6 +553,110 @@ def _validate_annotations(prefix: str, value: object) -> ToolAnnotations:
             raise ValueError(f"{prefix}.annotations.lastModified must be a string")
         normalized["lastModified"] = last_modified
     return normalized
+
+
+def _validate_tool_content_meta(
+    prefix: str, value: object, *, allow_transient: bool = False
+) -> ToolContentMeta:
+    if type(value) is not dict:
+        raise ValueError(f"{prefix}._meta must be an object")
+    # The durable shape is still the ZETA-562 closed map. Only live result
+    # validation admits the transient member, which the agent adapter consumes.
+    try:
+        reject_unknown_keys(
+            {key: val for key, val in value.items() if key != VISIBLE_RESPONSE_META_KEY}
+            if allow_transient else value,
+            "tool_result_meta",
+        )
+    except ValueError:
+        raise ValueError(f"{prefix}._meta has unsupported fields") from None
+    normalized: ToolContentMeta = {}
+    if not value or MEMORY_EXCLUSION_META_KEY in value:
+        marker = value.get(MEMORY_EXCLUSION_META_KEY)
+        if type(marker) is not str:
+            raise ValueError(
+                f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+            )
+        try:
+            require_closed_variant("tool_result_meta.memory", marker)
+        except ValueError:
+            raise ValueError(
+                f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+            ) from None
+        normalized[MEMORY_EXCLUSION_META_KEY] = MEMORY_EXCLUSION_VALUE
+    if VISIBLE_RESPONSE_META_KEY in value:
+        visible = value[VISIBLE_RESPONSE_META_KEY]
+        if visible is not True:
+            raise ValueError(
+                f"{prefix}._meta.{VISIBLE_RESPONSE_META_KEY} must be True"
+            )
+        normalized[VISIBLE_RESPONSE_META_KEY] = True
+    return normalized
+
+
+def consume_visible_response_meta(
+    blocks: Sequence[ToolContentBlock],
+) -> tuple[list[ToolContentBlock], bool]:
+    """Strip the exact marker from normalized blocks without mutating them."""
+    cleaned: list[ToolContentBlock] = []
+    marked = False
+    for block in blocks:
+        meta = block.get("_meta")
+        if meta is not None and meta.get(VISIBLE_RESPONSE_META_KEY) is True:
+            marked = True
+            block = block.copy()
+            marker = meta.get(MEMORY_EXCLUSION_META_KEY)
+            if marker is None:
+                del block["_meta"]
+            else:
+                block["_meta"] = {MEMORY_EXCLUSION_META_KEY: marker}
+        cleaned.append(block)
+    return cleaned, marked
+
+
+def memory_excluded(block: object) -> bool:
+    """Return whether a tool content block carries the recognized auto-memory exclusion marker."""
+    if not isinstance(block, Mapping):
+        return False
+    meta = block.get("_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    marker = meta.get(MEMORY_EXCLUSION_META_KEY)
+    return type(marker) is str and marker == MEMORY_EXCLUSION_VALUE
+
+
+def memory_exclusion_summary(
+    blocks: Sequence[Mapping[str, Any]] | None,
+    *,
+    has_structured_content: bool = False,
+) -> ToolMemoryExclusionSummary | None:
+    """Return the bounded non-reconstructable summary for excluded spans, or None."""
+    if not blocks:
+        return None
+    counts: dict[Literal["text", "image", "resource"], int] = {}
+    excluded = 0
+    for block in blocks:
+        if not memory_excluded(block):
+            continue
+        excluded += 1
+        block_type = block.get("type")
+        if block_type == "text":
+            counts["text"] = counts.get("text", 0) + 1
+        elif block_type == "image":
+            counts["image"] = counts.get("image", 0) + 1
+        elif block_type == "resource":
+            counts["resource"] = counts.get("resource", 0) + 1
+    if excluded == 0:
+        return None
+    ordered_types: dict[Literal["text", "image", "resource"], int] = {}
+    for kind in ("text", "image", "resource"):
+        if kind in counts:
+            ordered_types[kind] = counts[kind]
+    return {
+        "excluded_items": excluded,
+        "types": ordered_types,
+        "structured_content_omitted": bool(has_structured_content),
+    }
 
 
 def flatten_tool_content(
@@ -591,6 +776,11 @@ class ToolResult:
     )
     is_canceled: bool = field(default=False, compare=False)
     lifecycle_projection: dict[str, Any] | None = field(default=None, compare=False)
+    # UTC ISO-8601 dispatch and result times (tool_timing storage feature); both or neither.
+    started_at: str | None = field(default=None, compare=False)
+    ended_at: str | None = field(default=None, compare=False)
+    # Turn-local only: never serialized in to_dict() or decoded in from_dict().
+    visible_response: bool = field(default=False, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -600,6 +790,9 @@ class ToolResult:
         }
         if self.is_canceled:
             result["is_canceled"] = True
+        if self.started_at is not None:
+            result["started_at"] = self.started_at
+            result["ended_at"] = self.ended_at
         if self.content_blocks is not None:
             result["content_blocks"] = self.content_blocks
         if self.structured_content is not None:
@@ -657,6 +850,13 @@ class ToolResult:
                 )
         if structured_content is not None and type(structured_content) is not dict:
             raise ValueError("tool result structured_content must be an object")
+        started_at = value.get("started_at")
+        ended_at = value.get("ended_at")
+        if (started_at is None) != (ended_at is None):
+            raise ValueError("tool result started_at and ended_at come together")
+        for stamp in (started_at, ended_at):
+            if stamp is not None and not _is_utc_timestamp(stamp):
+                raise ValueError("tool result timing must be UTC ISO-8601 strings")
         return cls(
             tool_call_id=tool_call_id,
             content=content,
@@ -666,7 +866,34 @@ class ToolResult:
                 dict(structured_content) if structured_content is not None else None
             ),
             is_canceled=is_canceled,
+            started_at=started_at,
+            ended_at=ended_at,
         )
+
+
+def without_tool_timing(value: Any) -> Any:
+    """A tool_result dict without started_at/ended_at, for wire shapes and model prompts."""
+    if isinstance(value, dict) and "started_at" in value:
+        return {key: item for key, item in value.items() if key not in {"started_at", "ended_at"}}
+    return value
+
+
+def message_prompt_dict(message: Message) -> dict[str, Any]:
+    """``message.to_dict()`` for text a model reads: tool timing stays out of prompts."""
+    value = message.to_dict()
+    if "tool_result" in value:
+        value["tool_result"] = without_tool_timing(value["tool_result"])
+    return value
+
+
+def _is_utc_timestamp(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.utcoffset() == timedelta(0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -713,6 +940,16 @@ class Message:
             ),
             metadata=dict(metadata_value),
         )
+
+
+def bounded_child_harness(value: object) -> str | None:
+    return "agy" if type(value) is str and value == "agy" else None
+
+
+# Providers send this line before each harness-authored system message.
+HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER = (
+    "[harness-injected system message; not written by the user]"
+)
 
 
 def harness_notice(
@@ -843,11 +1080,17 @@ class StreamEventType(StrEnum):
     TOOL_EXECUTION_END = "tool_execution_end"
     AGENT_NOTIFICATION = "agent_notification"
     CONFIG_CHANGED = "config_changed"
+    SESSION_SETTINGS_CHANGED = "session_settings_changed"
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
     TURN_END = "turn_end"
     AGENT_END = "agent_end"
+    NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated"
+    DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed"
+    SESSION_TREE_BUDGET_WINDOW_CHANGED = "session_tree_budget_window_changed"
+    SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed"
+    SESSION_TREE_BUDGET_CONFIG_CHANGED = "session_tree_budget_config_changed"
     ERROR = "error"
 
 
@@ -859,6 +1102,7 @@ class ErrorInfo:
     status_code: int | None = None
     provider_error: bool = False
     retryable: bool = field(default=False, compare=False, repr=False)
+    local_connection_failure: bool = field(default=False, compare=False, repr=False)
 
     @property
     def provider_auth_failure(self) -> bool:
@@ -894,8 +1138,12 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
     # seq of the committed history row this event presents; serve-internal, never sent
     row_seq: int | None = None
+    # Consumed inbox messages on AGENT_END, for the served turn finalizer.
+    inbox_message_ids: tuple[str, ...] = ()
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
+    # Internal completion metadata, never persisted or presented as a session event.
+    upstream_response: UpstreamResponse | None = field(default=None, compare=False, repr=False)
 
     @property
     def kind(self) -> StreamEventType:

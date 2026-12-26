@@ -70,5 +70,9 @@ async def bind_shell_cwd_async(
         close_is_thread_safe=True,
     )
     if recovery is not None:
-        registry.commit_cwd_recovery(*recovery)
+        try:
+            await registry.commit_cwd_recovery(*recovery)
+        except BaseException:
+            os.close(fd)
+            raise
     return start_cwd, fd

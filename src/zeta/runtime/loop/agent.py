@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -12,31 +11,32 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import ExitStack, aclosing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
-from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
     HARD_MAX_AGENT_DEPTH,
     agent_tool_available,
 )
 from ...agent.durable import durable_message
-from ...agent.notifications import AgentNotificationMixin
+from ...agent.notifications import AgentNotificationMixin, _NotificationHold
 from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
+    PreparedRequest,
     ProducerResult,
-    complete_notification_context_staging,
+    StepDeliveryFlow,
     delivery_disposition,
 )
 from ...agent.plan_mode import (
     PLAN_MODE_POLICY,
-    plan_mode_messages,
     plan_mode_tool_schemas,
 )
 from ...agent.result_payload import ChildResultPayloadMixin
@@ -45,13 +45,25 @@ from ...agent.tool_results import validated_tool_result as _validated_tool_resul
 from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
-from ...core.context import BudgetExceeded, ContextAssembler
-from ...core.context_parts.code_audit import nested_approval_anchors
+from ...core.context import ContextAssembler
+from ...core.context_parts.code_audit import branch_nested_approval_anchors
+from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
+from ...core.session_tree_budget import (
+    BudgetCapacityRefusal,
+    BudgetRefusal,
+    BudgetSnapshot,
+    BudgetWindowSnapshot,
+    SessionTreeBudget,
+)
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
-from ...core.tool_dispatch import dispatch_tool_calls, execute_owned_tool
+from ...core.tool_dispatch import (
+    ToolBatchOutcome,
+    dispatch_tool_calls,
+    execute_owned_tool,
+)
 from ...mcp import MCPManagementService, MCPMount
 from ...memory.auto import AutoMemoryReconciler
 from ...prompts import load_identity
@@ -80,15 +92,17 @@ from ...providers.completion import (
     CompletionRun,
     ProviderAccountSwitched,
     ResetPolicy,
+    commit_assistant,
 )
 from ...providers.must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from ...runtime.tool_setup import select_tool_registry
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
+from ...telemetry.recorder import ObservationRecorder
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
-from ...tools.agent import agent_model_parameter
+from ...tools.agent import AgentModelPolicy, agent_model_policy
 from ...tools.registry import (
     ToolExecutionContext,
     ToolOrigin,
@@ -97,17 +111,18 @@ from ...tools.registry import (
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
-    InferenceObservation,
+    ObservedCompletion,
     _error_info,
-    _sanitize_account_message,
     account_generation,
+    account_safe_message,
     can_retry_context,
-    ensure_context_reduced,
-    observed_completion,
+    held_attempt_failure,
     provider_prompt_tokens,
+    rate_limit_failure,
     subscription_limit_failure,
     task_is_cancelling,
 )
+from ._context_services import ContextServicesMixin
 from ._store_writes import StoreWriteMixin
 from .backend_owners import BackendOwnerMixin
 from .empty_turn import (
@@ -124,11 +139,19 @@ from .empty_turn import (
 )
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
+from .nested_tools import LoopNestedToolExecutor, describe_code
 from .plan_mode_runtime import PlanModeRuntimeMixin
-from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
+from .pre_dispatch import (
+    DeliveryPreparation,
+    PreDispatchTimeout,
+    PreDispatchWatchdog,
+    prepare_delivery,
+)
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
 from .relay import RelayMixin
+from .resource_notice import ResourceNotice
+from .session_startup import SessionStartupMixin
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
@@ -137,6 +160,7 @@ TaskResult = TypeVar("TaskResult")
 
 class AgentLoop(
     BackendOwnerMixin,
+    ContextServicesMixin,
     TurnPersistenceMixin,
     ChildResultPayloadMixin,
     PlanModeRuntimeMixin,
@@ -147,6 +171,7 @@ class AgentLoop(
     RelayMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
+    SessionStartupMixin,
 ):
     def __init__(
         self,
@@ -175,6 +200,8 @@ class AgentLoop(
         root_project_id: str | None = None,
         parent_session_id: str | None = None,
         root_session_dir: Any = None,
+        session_tree_budget: SessionTreeBudget | None = None,
+        budget_home: Path | None = None,
         project_registry: Any = None,
         child_lineage_publisher: ChildLineagePublisher | None = None,
         background_owner: BackgroundAgentOwner | None = None,
@@ -185,6 +212,7 @@ class AgentLoop(
         configured_model: str | None = None,
         child_turn_control: ChildTurnControl | None = None,
         telemetry: Telemetry | None = None,
+        capture_recorder: ObservationRecorder | None = None,
         pre_dispatch_clock: DeadlineClock | None = None,
     ) -> None:
         if type(max_agent_depth) is not int or not (
@@ -202,8 +230,6 @@ class AgentLoop(
         self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
         self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
         self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
-        # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
-        self.telemetry = telemetry or Telemetry.disabled()
         # span identity: the child runner sets the profile name and background flag
         self.agent_profile = "zeta"
         self.agent_background = False
@@ -247,15 +273,18 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
+        self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
-        self._delivery_wake_pending = False
+        self._notification_hold = _NotificationHold()
         self.explicit_finish = False
+        self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
         self._delivering_prompt_id: str | None = None
         # Preserve provider metadata if the partial assistant stream fails.
         self._turn_stop_reason: str | None = None
         self._turn_output_tokens: int | None = None
         self.memory_reconciler: AutoMemoryReconciler | None = None
+        self.automatic_memory_off = "off"
         self._turn_provider_retry_records: list[dict[str, object]] = []
         self.tool_registry = select_tool_registry(
             store,
@@ -321,7 +350,14 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
-        self.context_assembler.telemetry = self.telemetry
+        self._configure_context_services(telemetry, capture_recorder)
+        self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
+        self.session_tree_budget_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None
+        self._budget_config_revision: int = -1
+        self._budget_home = budget_home
+        self._budget_startup = asyncio.Lock() if budget_home is not None else None
+        self.context_assembler.request_admission.source_session_id = self.conversation_id
+        self.context_assembler.request_admission.tree_budget = session_tree_budget
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
@@ -338,10 +374,11 @@ class AgentLoop(
             self.hooks.bind_session(store.session_id)
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
+        self._resource_notice = ResourceNotice()
         self._plan_mode = False
         self._plan_mode_policy = PLAN_MODE_POLICY
         self._plan_mode_prior_prompt: str | Message | None = None
-        if "agent" in self.tool_registry.definitions_by_name:
+        if "agent" in self.tool_registry.registered_names:
             self.tool_registry.set_agent_runner(self._run_agent_tool)
     @property
     def conversation_id(self) -> str:
@@ -356,9 +393,10 @@ class AgentLoop(
             if record.running
         )
         return self._background_owner.active_descriptions + process_work
-    def allowed_child_models(self) -> tuple[str, ...] | None:
-        return self.tool_registry.agent_catalog.allowed_model_names(
-            self.configured_model, getattr(self.backend, "model", None),
+    def child_model_policy(self) -> AgentModelPolicy:
+        return agent_model_policy(
+            self.tool_registry.agent_catalog, configured_model=self.configured_model,
+            inherited_model=getattr(self.backend, "model", None),
         )
 
     def _active_tool_schemas(self) -> list[ToolSchema]:
@@ -379,30 +417,20 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                properties = schema.get("parameters", {}).get("properties", {})
-                if "model" in properties:
-                    allowed = self.allowed_child_models()
-                    model = agent_model_parameter(allowed)
-                    if allowed:
-                        model["enum"] = list(allowed)
-                    properties["model"] = model
+                schema["description"] = self.child_model_policy().provider_description
                 break
-        return canonical_tool_schemas(schemas)
+        # The code description names only what this loop lets a script call.
+        return canonical_tool_schemas(describe_code(self.tool_registry, schemas, headless=getattr(self, "one_shot", False)))
+    async def _append_resource_notice(self) -> None:
+        if (notice := await self._resource_notice.due(self)) is not None:
+            await self._append_turn_message(notice)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
         provider = account_context.active_provider if account_context is not None else None
-        sequence = account_context.switch_sequence if account_context is not None else 0
-        if provider is None or sequence == 0:
+        if provider is None:
             return messages
-        return [
-            message
-            if (
-                message.metadata.get("account_provider") == provider
-                and message.metadata.get("account_switch_sequence") == sequence
-            )
-            else _sanitize_account_message(message)
-            for message in messages
-        ]
+        sequence = account_context.switch_sequence
+        return [account_safe_message(message, provider, sequence) for message in messages]
     def set_token_budget(self, token_budget: int) -> None:
         """Align compaction and provider-side context budgets."""
         if self.openai_metadata is not None:
@@ -435,6 +463,8 @@ class AgentLoop(
         tool_result. Callers must pass a durable USER-role message.
         """
         self.store.queue_client_steering(message)
+        if self.step_delivery is not None:
+            self.step_delivery.input_arrived()
     @property
     def has_pending_steering(self) -> bool:
         return self.store.has_pending_client_steering
@@ -449,6 +479,8 @@ class AgentLoop(
     ) -> None:
         """Set the sink for progress from children that outlive their turn."""
         self._background_event_sink = sink
+        if self.agent_depth == 0:
+            self._background_owner.event_sink = sink
 
     @property
     def background_children_running(self) -> bool:
@@ -495,23 +527,25 @@ class AgentLoop(
         )
 
     def _nested_executor_for(self, call, abort, publish, environment, coordinator):
-        from .nested_tools import LoopNestedToolExecutor
-
         return LoopNestedToolExecutor(
             self, call, abort or self.tool_registry.abort_signal, publish, environment,
             coordinator=coordinator,
         )
 
-    def prepare_resume_pending_tool(self, tool_call: ToolCall) -> bool:
-        """Reserve the abort generation before resuming an approved tool."""
+    def prepare_resume_pending_tool(self, tool_call: ToolCall) -> ToolBatchOutcome | None:
+        """Reserve the abort generation before resuming an approved tool.
+
+        The returned batch records the call's outcome; the caller settles it
+        if the resume task is cancelled before it runs.
+        """
         if self._existing_tool_result(tool_call.id) is not None:
-            return False
+            return None
         if ":code:" in tool_call.id and tool_call.id in self._nested_approval_ids():
-            return False
+            return None
         if not self.store.prepare_pending_approval_execution(tool_call.id):
-            return False
+            return None
         self.tool_registry.start_batch()
-        return True
+        return ToolBatchOutcome(self, (tool_call,), _validated_tool_result)
 
     async def _close_delivery_resources(
         self, *, background_task_cause: str
@@ -528,6 +562,8 @@ class AgentLoop(
                 if pending:
                     for task in pending:
                         task.cancel()
+                    if (error := self._background_owner.first_storage_failure) is not None:
+                        raise error
                     raise RuntimeError("shutdown delivery admission timed out")
                 for task in done:
                     task.result()
@@ -552,43 +588,47 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
-        await self._close_project_context_recovery()
-        if self.memory_reconciler is not None:
-            await self.memory_reconciler.close()
-        if self.agent_depth == 0:
-            self._background_owner.set_wake_callback(None)
         try:
-            await self._close_relay()
-            await self._drain_transcript_refreshes()
-            if cancel_background and self.agent_depth == 0:
-                self.tool_registry.background_tasks.begin_shutdown(
-                    background_task_cause
+            # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
+            try:
+                await self._close_project_context_recovery()
+                if self.memory_reconciler is not None:
+                    await self.memory_reconciler.close()
+                if self.agent_depth == 0:
+                    self._background_owner.set_wake_callback(None)
+                self._notification_hold.close()
+                await self._close_relay()
+                await self._drain_transcript_refreshes()
+                if cancel_background and self.agent_depth == 0:
+                    self.tool_registry.background_tasks.begin_shutdown(
+                        background_task_cause
+                    )
+                    await self._background_owner.close_children()
+                elif cancel_background:
+                    for cancel in tuple(self._background_child_cancellers.values()):
+                        cancel()
+                    watchers = tuple(self._background_child_watchers.values())
+                    await asyncio.gather(*watchers, return_exceptions=True)
+            finally:
+                tracked_tasks = tuple(
+                    task
+                    for task in self._tracked_tasks
+                    if cancel_background
+                    or task not in self._background_child_watchers.values()
                 )
-                await self._background_owner.close_children()
-            elif cancel_background:
-                for cancel in tuple(self._background_child_cancellers.values()):
-                    cancel()
-                watchers = tuple(self._background_child_watchers.values())
-                await asyncio.gather(*watchers, return_exceptions=True)
-            tracked_tasks = tuple(
-                task
-                for task in self._tracked_tasks
-                if cancel_background
-                or task not in self._background_child_watchers.values()
-            )
-            for task in tracked_tasks:
-                task.cancel()
-            await asyncio.gather(*tracked_tasks, return_exceptions=True)
-            if self.hooks is not None:
-                self.hooks.stop()
-                await self.hooks.close()
-            if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
-                self._mcp_mount_task.cancel()
-                await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
-            await self.close_mcp_management()
-            if self._mcp_mount is not None:
-                await self._mcp_mount.close()
-                self._mcp_mount = None
+                for task in tracked_tasks:
+                    task.cancel()
+                await asyncio.gather(*tracked_tasks, return_exceptions=True)
+                if self.hooks is not None:
+                    self.hooks.stop()
+                    await self.hooks.close()
+                if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
+                    self._mcp_mount_task.cancel()
+                    await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
+                await self.close_mcp_management()
+                if self._mcp_mount is not None:
+                    await self._mcp_mount.close()
+                    self._mcp_mount = None
         finally:
             await self.close_backend_owners(stage="runtime_close")
             killed = await self._close_delivery_resources(
@@ -608,42 +648,9 @@ class AgentLoop(
                 tui_presented=item.tui_presented,
             )
         )
-    async def activate(self) -> None:
-        """Run frontend startup hooks after the frontend installs its sinks."""
-        if self._activated:
-            return
-        self.store.bind_owner_thread()
-        self._activated = True
-        from ...attention_replies import AttentionReplies
 
-        def recover_attention():
-            try:
-                os.stat("attention", dir_fd=self.store.directory_fd)
-            except FileNotFoundError:
-                return
-            return AttentionReplies(
-                self.store.session_dir.parent.parent, self.store.session_id,
-                registry_state=self.tool_registry.project_registry_state,
-                on_inbox_visible=self.notify_project_inbox_publication,
-            ).recover()
-
-        await asyncio.to_thread(recover_attention)
-        await self._ensure_step_delivery()
-        for item in self._pending_task_recovery:
-            await self.tool_registry.background_tasks.deliver_recovered_exit(item)
-        self._pending_task_recovery = ()
-        await self._recover_nested_approvals()
-        await recovery_lease.activate_agent_children(self)
-        self.session_start()
-        if self.memory_reconciler is not None:
-            self.memory_reconciler.activity()
-        await self._activate_project_inbox()
-        await self._activate_relay()
-        # Render now; MCP-dependent operations await the background connection.
-        if not self._mcp_mount_attempted and self._mcp_mount_task is None:
-            self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
     def _nested_approval_ids(self) -> dict[str, str]:
-        return nested_approval_anchors(tuple(self.store.entry(ref) for ref in self.store.branch_refs()))
+        return branch_nested_approval_anchors(self.store)
 
     async def _recover_nested_approvals(self) -> None:
         for call_id in self._nested_approval_ids():
@@ -660,66 +667,15 @@ class AgentLoop(
 
     async def resume_pending_tool(
         self,
-        request_id: str,
+        batch: ToolBatchOutcome,
         *,
-        prepared: bool = False,
         event_sink: Callable[[StreamEvent], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
     ) -> ToolResult | None:
         """Finish a durable approval request before starting another turn."""
-        await self._ensure_mcp_servers()
-        state = await self.store.approval_state(request_id)
-        if state is None or state[1] is None:
-            return None
-        tool_call = state[0]
-        # Only now, with MCP mounted, is the identity real after a restart.
-        self.store.bind_pending_approval_definition(
-            tool_call.id, self.tool_registry.approval_definition_identity(tool_call.name)
-        )
-        existing = self._existing_tool_result(tool_call.id)
-        if existing is not None:
-            return existing
-        if ":code:" in request_id and request_id in self._nested_approval_ids():
-            return None
-        if not self.plan_mode_allows(tool_call):
-            result = ToolResult(
-                tool_call.id,
-                f"tool execution denied in plan mode: {tool_call.name} is not allowed",
-                is_error=True,
-            )
-            return self._finalize_tool_results([tool_call], [result])[0]
-        if not prepared:
-            self.tool_registry.start_batch()
-        abort_signal = self.tool_registry.abort_signal
-        def lifecycle(kind: str, data: dict[str, object] | None = None) -> None:
-            if event_sink is None:
-                return
-            event_type = {
-                "approval_start": StreamEventType.TOOL_APPROVAL_START,
-                "approval_end": StreamEventType.TOOL_APPROVAL_END,
-                "execution_start": StreamEventType.TOOL_EXECUTION_START,
-            }.get(kind)
-            if event_type is not None:
-                event_sink(
-                    StreamEvent(
-                        event_type,
-                        tool_call=tool_call,
-                        data={} if data is None else data,
-                    )
-                )
-        try:
-            result = await execute_owned_tool(
-                self, tool_call, _validated_tool_result,
-                abort_signal=abort_signal,
-                _scope_signal=abort_signal,
-                _host_environment=host_environment,
-                _lifecycle_sink=lifecycle,
-                _lifecycle_payload_sink=lifecycle,
-                _retain_approval_origin=True,
-                _pending_execution_claimed=prepared,
-            )
-        except asyncio.CancelledError:
-            result = self.finalize_canceled(tool_call)
+        tool_call = batch.calls[0]
+
+        def emit_end(result: ToolResult | None) -> None:
             if event_sink is not None and result is not None:
                 event_sink(
                     StreamEvent(
@@ -728,21 +684,67 @@ class AgentLoop(
                         tool_result=result,
                     )
                 )
+
+        try:
+            await self._ensure_mcp_servers()
+            state = await self.store.approval_state(tool_call.id)
+            if state is None or state[1] is None:
+                return None
+            # Only now, with MCP mounted, is the identity real after a restart.
+            self.store.bind_pending_approval_definition(
+                tool_call.id, self.tool_registry.approval_definition_identity(tool_call.name)
+            )
+            existing = self._existing_tool_result(tool_call.id)
+            if existing is not None:
+                return existing
+            if self.store.approval_requires_live_delivery(tool_call.id):
+                return batch.record(0, ToolResult(
+                    tool_call.id, "tool execution denied: original delivery approval is no longer live", is_error=True,
+                ))
+            if not self.plan_mode_allows(tool_call):
+                return batch.record(0, ToolResult(
+                    tool_call.id,
+                    f"tool execution denied in plan mode: {tool_call.name} is not allowed",
+                    is_error=True,
+                ))
+            abort_signal = self.tool_registry.abort_signal
+            def lifecycle(kind: str, data: dict[str, object] | None = None) -> None:
+                if event_sink is None:
+                    return
+                event_type = {
+                    "approval_start": StreamEventType.TOOL_APPROVAL_START,
+                    "approval_end": StreamEventType.TOOL_APPROVAL_END,
+                    "execution_start": StreamEventType.TOOL_EXECUTION_START,
+                }.get(kind)
+                if event_type is not None:
+                    event_sink(
+                        StreamEvent(
+                            event_type,
+                            tool_call=tool_call,
+                            data={} if data is None else data,
+                        )
+                    )
+            result = await batch.start(0, execute_owned_tool(
+                self, tool_call, _validated_tool_result,
+                abort_signal=abort_signal,
+                _scope_signal=abort_signal,
+                _host_environment=host_environment,
+                _stream_sink=event_sink,
+                _lifecycle_sink=lifecycle,
+                _lifecycle_payload_sink=lifecycle,
+                _retain_approval_origin=True,
+                _pending_execution_claimed=True,
+            ))
+        except asyncio.CancelledError:
+            try:
+                await batch.stop()
+            finally:
+                emit_end(batch.results[0])
             raise
         except Exception as exc:  # noqa: BLE001 - report execution failures
             result = ToolResult(tool_call.id, str(exc), is_error=True)
-        if result.is_canceled:
-            result = self.finalize_canceled(tool_call)
-        else:
-            result = self._finalize_tool_results([tool_call], [result])[0]
-        if event_sink is not None and result is not None:
-            event_sink(
-                StreamEvent(
-                    StreamEventType.TOOL_EXECUTION_END,
-                    tool_call=tool_call,
-                    tool_result=result,
-                )
-            )
+        result = batch.record(0, result)
+        emit_end(result)
         return result
     def finalize_canceled(self, tool_call: ToolCall) -> ToolResult | None:
         """Persist one canceled result for a durable approval request.
@@ -777,18 +779,24 @@ class AgentLoop(
         user_text: str,
         *,
         origin: MessageOrigin,
+        inbox_delivery: set[str],
+        delivery_scope: ExitStack,
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         system_message: Message | None = None,
-        on_persisted: Callable[[], None] | None = None,
         notification_turn: bool = False,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        await self.prepare_session_tree_budget()
+        self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
+        foreground = self.tool_registry.delivery_policy
+        self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
@@ -808,7 +816,7 @@ class AgentLoop(
         if self.hooks is not None and system_message is None and not notification_turn:
             self.hooks.user_prompt_submit(user_text)
         if system_message is not None and not notification_turn:
-            await self._append_turn_message(system_message, on_persisted=on_persisted)
+            await self._append_turn_message(system_message)
         elif system_message is None and not notification_turn and persist_user_message:
             user_message = user_message_for_turn(
                 user_text,
@@ -824,13 +832,6 @@ class AgentLoop(
             await self._append_turn_message(user_message)
         if not reload_child_profile:
             await self._flush_live_config_notices()
-        setup_error: ErrorInfo | None = None
-        try:
-            await self._ensure_mcp_servers()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - report setup failures
-            setup_error = _error_info(exc)
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -851,20 +852,11 @@ class AgentLoop(
                     )
                 ),
             )
-        if setup_error is not None:
-            self._persist_partial_with_cancelled_tools([], None, failure=setup_error)
-            yield StreamEvent(StreamEventType.AGENT_START)
-            yield StreamEvent(StreamEventType.ERROR, error=setup_error)
-            if self.agent_instance_id is None:
-                await step_delivery.admit_terminal("foreground_end")
-            yield StreamEvent(StreamEventType.AGENT_END)
-            return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
         wake_start = None
         redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
-        self._turn_provider_retry_records = []
         recovery_state = EmptyTurnRecoveryState()
         nudge_turn_pending = False
         recovering_output_limit = False
@@ -872,8 +864,12 @@ class AgentLoop(
         iteration_consuming_notifications = False
         provider_retry_budget: CompletionRetryBudget | None = None
         provider_budget_prompt_id: str | None = None
+        # a root wake before its first output ends on a holdable limit; the notification gate releases it
+        root_wake = notification_turn and self.agent_instance_id is None
+        wake_acknowledged = False
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
+        delivery_announced = False
         while (
             self.max_turns is None
             or turn_number < self.max_turns
@@ -895,16 +891,16 @@ class AgentLoop(
                         await self._append_turn_message(warning)
                 provider_retry_budget = None
                 delivery_published = False
-                self._turn_provider_retry_records = []
+                delivery_announced = False
+                self._reset_turn_annotations()
                 iteration_consuming_notifications = consuming_notifications
                 consuming_notifications = False
                 turn_number += 1
                 nudge_turn_pending = False
-                self._turn_stop_reason = None
-                self._turn_output_tokens = None
                 if reload_child_profile:
                     await self.refresh_live_config()
                     await self._flush_live_config_notices()
+                await self._append_resource_notice()
                 self.tool_registry.start_batch()
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")
@@ -929,11 +925,13 @@ class AgentLoop(
             provider_error_source: BaseException | ErrorInfo | None = None
             provider_error_data: dict[str, Any] = {}
             attempt_credentials = None
+            rate_limit_account = None
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
+            observed = ObservedCompletion()
             # the one owner of this call's inference span: leaving the block ends it once
-            with InferenceObservation() as inference:
+            with self._observe_inference() as inference:
                 try:
                     if redispatch != "provider":
                         account_context = getattr(self, "account_context", None)
@@ -948,83 +946,21 @@ class AgentLoop(
                                 partial(account_context.ensure_account_state, self),
                             )
                             self._set_pre_dispatch_step("preparing context")
-                        try:
-                            should_compact = await watchdog.wait(
-                                "context preparation", "preparing context",
-                                partial(
-                                    self.context_assembler.prepare_context,
-                                    force=retrying_context,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                            if should_compact:
-                                self._set_pre_dispatch_step("compacting context")
-                                yield StreamEvent(StreamEventType.COMPACTION_START, data={"turn": turn_number})
-                            context_messages = await watchdog.wait(
-                                "eviction" if should_compact else "context assembly",
-                                "compacting context" if should_compact else "assembling context",
-                                partial(
-                                    self.context_assembler.assemble,
-                                    backend=self.backend,
-                                    force=retrying_context,
-                                    emergency=retrying_context,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                        except BudgetExceeded:
-                            if not notification_turn:
-                                raise
-                            self._set_pre_dispatch_step("compacting context")
-                            context_messages = await watchdog.wait(
-                                "eviction", "compacting context",
-                                partial(
-                                    self.context_assembler.assemble,
-                                    backend=self.backend,
-                                    force=True,
-                                    emergency=True,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                        finally:
-                            # cancellation must not retain the prepared message graph.
-                            self.context_assembler.discard_prepared_context()
-                        if self._plan_mode:
-                            context_messages = plan_mode_messages(context_messages)
-                        context_messages = self._account_safe_context(context_messages)
-                        context = self.context_assembler.last_context
-                        if retrying_context:
-                            current_tokens = None if context is None else context.token_count
-                            ensure_context_reduced(current_tokens, overflow_context_tokens)
-                        if context is not None and context.compacted:
-                            yield StreamEvent(
-                                StreamEventType.COMPACTION_END,
-                                data={
-                                    "turn": turn_number,
-                                    "token_count": context.token_count,
-                                },
-                            )
-                        # a tool result can announce new tools; give that refresh its capped wait
-                        await self._wait_for_pending_mcp_refreshes()
-                        active_tools = self._active_tool_schemas()
-                        steering = self.store.pending_client_steering()
-                        notification_context = system_message if notification_turn else None
-                        self._set_pre_dispatch_step("admitting request")
-                        if owner is not None:
-                            await owner.repair_before_replay()
-                        prepared_delivery = await watchdog.wait(
-                            "request admission", "admitting request",
-                            partial(
-                                step_delivery.prepare_request,
-                                "after_tools", context_messages, steering, active_tools,
-                                notification_context=notification_context,
+                        async with aclosing(prepare_delivery(
+                            self, step_delivery, watchdog, delivery_scope, foreground,
+                            DeliveryPreparation(
+                                "after_tools" if new_request else "retry", turn_number,
+                                host_instruction,
+                                turn_number == 1 and not notification_turn and system_message is None
+                                and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
+                                retrying_context, overflow_context_tokens,
                             ),
-                        )
-                        system_message, on_persisted = complete_notification_context_staging(
-                            prepared_delivery, system_message, notification_turn, on_persisted
-                        )
-                        self._delivery_wake_pending = False
-                        context_messages = list(prepared_delivery.messages)
-                        steering = prepared_delivery.steering
+                        )) as preparation:
+                            async for result in preparation:
+                                if isinstance(result, StreamEvent):
+                                    yield result
+                                else:
+                                    prepared_delivery = result
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
@@ -1053,7 +989,7 @@ class AgentLoop(
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
                     ):
-                        provider_retry_budget = CompletionRetryBudget()
+                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=not root_wake)
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
                     admitted_request = prepared_delivery.admitted_request
@@ -1061,6 +997,13 @@ class AgentLoop(
                     await watchdog.close()
                     if self._abort_admitted:
                         return
+                    if before_dispatch is not None:
+                        if not await before_dispatch(prepared_delivery, step_delivery):
+                            step_delivery.release_active(stopped=True)
+                            yield StreamEvent(StreamEventType.AGENT_END)
+                            return
+                        if self._abort_admitted:
+                            return
                     # one span per logical call: provider retries inside the run are events on it
                     inference.start(self.telemetry.inference_span(
                         getattr(self.backend, "model", ""),
@@ -1068,10 +1011,27 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
+                    if self.tool_registry.delivery_policy is not None:
+                        # Admission already reserved the earlier, no-narrower
+                        # schema. A steer may have committed during that await.
+                        from .nested_tools import describe_code
+
+                        admitted_request = replace(admitted_request, tool_schemas=tuple(describe_code(
+                            self.tool_registry,
+                            self.tool_registry.allowed_schemas(admitted_request.tool_schemas),
+                            headless=getattr(self, "one_shot", False),
+                        )))
                     attempt_credentials = getattr(self.backend, "token_store", None)
-                    completion = self.context_assembler.dispatch_admitted_request(
+                    limit_account = getattr(getattr(self, "account_context", None), "rate_limit_account", None)
+                    rate_limit_account = None if limit_account is None else limit_account(attempt_credentials)
+                    provider_retry_budget.hold_rate_limit = not (
+                        root_wake and not wake_acknowledged and rate_limit_account is not None
+                    )
+                    completion = await self.context_assembler.dispatch_admitted_request(
                         self.backend,
                         admitted_request,
+                        purpose=("notification" if notification_turn else
+                                 "background" if self.agent_background else "foreground"),
                         control=CompletionControl(
                             abort=turn_abort_signal,
                             reset=(
@@ -1087,10 +1047,9 @@ class AgentLoop(
                     )
                     self._set_pre_dispatch_step("thinking")
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
-                    provider_stream = observed_completion(
+                    provider_stream = observed.events(
                         completion,
-                        self.store,
-                        steering,
+                        step_delivery.publish_active_steering,
                     )
                     async for event in provider_stream:
                         if event.type in {
@@ -1099,6 +1058,16 @@ class AgentLoop(
                             StreamEventType.MESSAGE_END,
                         }:
                             provider_started = True
+                            # Acknowledging delivery retires membership, not its authority.
+                            # Later requests still consume the reply and its tool results.
+                            foreground = self.tool_registry.delivery_policy
+                            # the provider accepted the staged inputs: show their cards before its answer
+                            if has_active_delivery and not delivery_announced:
+                                delivery_announced = True
+                                for publication in self._delivery_publication_events(
+                                    step_delivery.active_publications
+                                ):
+                                    yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
                             await owner.provider_replay_progress()
                         self.context_assembler.observe_event(event)
@@ -1158,11 +1127,19 @@ class AgentLoop(
                 except (asyncio.CancelledError, GeneratorExit):
                     if completion is not None:
                         await completion.aclose()
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
+                    self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                        provider_retry_budget, rate_limit_account))
                     raise
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
+                    # before the close: a stop while it closes must not lose the old account's record
+                    if (held := held_attempt_failure(
+                        provider_retry_budget, rate_limit_account, ended="account switched during the hold"
+                    )) is not None:
+                        self._persist_partial_for_control([], None, held)
                     await completion.aclose()  # type: ignore[union-attr]
+                    if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
+                        redispatch = "account"
                     if reload_child_profile:
                         redispatch = redispatch or "account"
                     else:
@@ -1172,12 +1149,10 @@ class AgentLoop(
                     if completion is not None:
                         await completion.aclose()
                     if task_is_cancelling():
-                        self._persist_partial_for_control(partial_blocks, assistant_message)
+                        self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                            provider_retry_budget, rate_limit_account))
                         raise asyncio.CancelledError() from exc
-                    error = _error_info(
-                        exc, provider_error=getattr(exc, "provider_error", True)
-                    )
-                    provider_error = error
+                    provider_error = observed.error_info(exc)
                     provider_error_source = exc
                     completion = None
                 finally:
@@ -1189,7 +1164,8 @@ class AgentLoop(
                     except BaseException as exc:  # noqa: BLE001 - preserve close errors
                         cleanup_error = exc
                 if task_is_cancelling():
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
+                    self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                        provider_retry_budget, rate_limit_account))
                     raise asyncio.CancelledError()
                 if cleanup_error is not None and provider_error is None:
                     provider_error = _error_info(cleanup_error, provider_error=True)
@@ -1213,7 +1189,20 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
-                if not isinstance(source, PreDispatchTimeout):
+                if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
+                    self._dispatch_progress.reset()
+                    self._persist_partial_with_cancelled_tools(
+                        partial_blocks, assistant_message, failure=provider_error,
+                    )
+                    field = ("session_tree_budget_window" if isinstance(source.snapshot, BudgetWindowSnapshot)
+                             else "session_tree_budget")
+                    yield StreamEvent(StreamEventType.ERROR, error=provider_error,
+                                      data={field: source.snapshot.to_wire()})
+                    if self.agent_instance_id is None:
+                        await step_delivery.admit_terminal("foreground_end")
+                    yield StreamEvent(StreamEventType.AGENT_END)
+                    return
+                if provider_error.code != "harness_error" and not isinstance(source, PreDispatchTimeout):
                     provider_error, limit_event = await subscription_limit_failure(
                         getattr(self, "account_context", None), provider_error, source
                     )
@@ -1223,11 +1212,9 @@ class AgentLoop(
                 if provider_retry_usage is None and isinstance(retry_usage, Mapping):
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
-                    async for publication in self._accepted_delivery_events(
-                        step_delivery
-                    ):
-                        yield publication
-                if self._can_recover_provider(owner, provider_retry_budget):
+                    await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+                    wake_acknowledged = True
+                if provider_error.code != "harness_error" and self._can_recover_provider(owner, provider_retry_budget):
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in self._suspend_for_provider(
                         owner, provider_retry_budget, reset=bool(partial_blocks or assistant_message is not None),
@@ -1239,7 +1226,8 @@ class AgentLoop(
                     redispatch = "provider"
                     continue
                 if (
-                    provider_retry_budget is not None
+                    provider_error.code != "harness_error"
+                    and provider_retry_budget is not None
                     and provider_retry_budget.exhausted
                 ):
                     original = provider_retry_budget.original_error
@@ -1250,6 +1238,10 @@ class AgentLoop(
                             original,
                             provider_error=getattr(original, "provider_error", True),
                         )
+                if provider_retry_budget is not None and provider_retry_budget.refused_retry_after is not None:
+                    provider_error = rate_limit_failure(
+                        self.account_context, rate_limit_account, source, provider_retry_budget.refused_retry_after
+                    )
                 self._dispatch_progress.reset()
                 self._persist_partial_with_cancelled_tools(
                     partial_blocks, assistant_message, failure=provider_error
@@ -1274,8 +1266,10 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery):
-                    yield publication
+                await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+                wake_acknowledged = True
+            if completion_succeeded and isinstance(attempt_credentials, AccountCredentials):
+                self._account_succeeded(attempt_credentials.account)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()
                 if inspect.isawaitable(completion_result):
@@ -1314,9 +1308,7 @@ class AgentLoop(
                 if isinstance(block, ToolUseContent)
             ]
             _validate_unique_tool_call_ids(calls)
-            assistant_message, calls, preparation_errors = (
-                await self.tool_registry.prepare_tool_calls(assistant_message)
-            )
+            assistant_message, calls, preparation_errors = await self.tool_registry.prepare_tool_calls(assistant_message)
             approval_requests: list[ApprovalAuditRequest] = []
             try:
                 for tool_call in calls:
@@ -1325,7 +1317,7 @@ class AgentLoop(
                     request = await self.tool_registry.prepare_approval(tool_call)
                     if request is not None:
                         approval_requests.append(request.audit_record())
-                await self._append_turn_message_with_approvals(
+                assistant_entry = await self._append_turn_message_with_approvals(
                     durable_message(assistant_message),
                     approval_requests,
                 )
@@ -1333,7 +1325,10 @@ class AgentLoop(
                 for tool_call in calls:
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
-            completion.commit()
+            commit_assistant(completion, assistant_entry, self.agent_instance_id)
+            if not calls and task_is_cancelling():
+                # The append deferred this cancel until the row was durable.
+                raise asyncio.CancelledError
             provider_retry_budget = None
             provider_budget_prompt_id = None
             self._turn_provider_retry_records = []
@@ -1429,23 +1424,28 @@ class AgentLoop(
                 if done:
                     return
                 continue
+            batch = ToolBatchOutcome(self, calls, _validated_tool_result)
             dispatch = dispatch_tool_calls(
-                self,
-                calls,
-                _validated_tool_result,
+                batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
             )
             try:
+                if task_is_cancelling():
+                    # Deferred by the append: abort the durable approvals below.
+                    raise asyncio.CancelledError
                 async for event in dispatch:
                     recovery_state.record_event(event)
                     yield event
             except (asyncio.CancelledError, GeneratorExit):
-                # The assistant message is already durable, so finalization prevents
-                # an unpaired tool call whether cancellation precedes or follows dispatch.
-                for call in calls:
-                    await self.tool_registry.abort_approval(call)
-                self._finalize_tool_results(calls, [None] * len(calls))
+                # The assistant message is already durable, so the batch records every
+                # call whether cancellation precedes or follows dispatch.
+                try:
+                    for call in calls:
+                        await self.tool_registry.abort_approval(call)
+                    await dispatch.aclose()
+                finally:
+                    await batch.stop()
                 raise
             finally:
                 await dispatch.aclose()

@@ -5,9 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import platform  # noqa: F401 - tests patch the module for paste behavior
-import shutil  # noqa: F401 - tests patch the module for paste behavior
-import subprocess  # noqa: F401 - tests patch the module for paste behavior
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
@@ -23,8 +20,11 @@ from prompt_toolkit.key_binding.vi_state import InputMode
 from rich.text import Text
 
 from ..core.abort import AbortSignal
+from ..core.slash import compaction_row_text
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
+    FAILED_TURN_ERROR,
+    FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
     ErrorInfo,
     ImageContent,
@@ -34,22 +34,18 @@ from ..protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    is_passive_harness_message,
     with_message_origin,
 )
 from ..submission.notification_retry import NotificationFailure, NotificationOutcome
 from . import theme
 from ._attachments import (
-    ATTACHMENT_MAX_TEXT_BYTES,  # noqa: F401 - preserve the composer import
     ATTACHMENT_TOKEN_RE,
-    AttachmentRef,  # noqa: F401 - preserve the composer import
     _attachment_path,
-    _image_media_type,  # noqa: F401 - preserve the composer import
-    _read_attachment,  # noqa: F401 - preserve the composer import
-    attachment_refs,  # noqa: F401 - preserve the composer import
     build_user_message,
-    paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
+from .checkpoints import StoredRowEcho
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,
@@ -62,8 +58,13 @@ from .key_bindings import (
     build_key_bindings,
 )
 from .paste_runtime import StagedImage
-from .render import is_retryable_error, render_event
-from .user import displayed_user_text, user_message
+from .render import (
+    NotificationDisposition,
+    is_retryable_error,
+    render_event,
+    system_row,
+)
+from .user import rendered_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
@@ -86,6 +87,7 @@ class TurnConsumerMixin:
     _stream_invalidation_handle: asyncio.TimerHandle | None = None
     _stream_invalidation_pending = False
     _background_invalidation_handle: asyncio.TimerHandle | None = None
+    _compaction_markers_seen = 0
 
     def _schedule_stream_invalidation_release(self) -> None:
         try:
@@ -268,11 +270,17 @@ class TurnConsumerMixin:
                                 json.dumps(event.to_dict(), sort_keys=True), style=theme.DIM
                             )
                         )
+                    if event.type is StreamEventType.MESSAGE_START:
+                        self._settle_pending_answer(end=True)
                     if event.type is StreamEventType.MESSAGE_UPDATE:
+                        # Streamed output belongs to the next assistant row stored.
+                        self._pending_answer.begin(self.loop.store.active_branch_length())
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue
-                    if event.type is StreamEventType.TURN_START:
+                    if event.type is StreamEventType.AGENT_START:
+                        self._compaction_markers_seen = self.loop.store.compaction_marker_count()
+                    elif event.type is StreamEventType.TURN_START:
                         self._todo_widget.turn_boundary()
                         self._spinner_frame = 0
                         self._spinner_reset.set()
@@ -281,8 +289,12 @@ class TurnConsumerMixin:
                         self._loop_state = "compacting"
                     elif event.type is StreamEventType.COMPACTION_END:
                         self._loop_state = "streaming"
+                        self._echo_new_compaction_marker()
                     elif event.type is StreamEventType.MESSAGE_END:
+                        answer_rows = self._presenter.answer_rows
+                        # Read after the finish: it ends a thought still streaming.
                         self._finish_message(event)
+                        self._pending_answer.ended(answer_rows, self._presenter.thought_rows)
                         self._streaming = False
                         self._finish_stream_invalidation()
                     elif event.type is StreamEventType.AGENT_END:
@@ -291,9 +303,11 @@ class TurnConsumerMixin:
                         if not turn_failed:
                             self._failed_turn = None
                         if not self._turn_had_visible_output and not notification:
-                            self._print_unit(Text("no response", style=theme.CHROME))
+                            self._print_notice(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
-                    if event.type not in {
+                    if event.type is StreamEventType.AGENT_NOTIFICATION:
+                        await self._present_agent_notification(event, blank_before=True)
+                    elif event.type not in {
                         StreamEventType.TOOL_APPROVAL_START,
                         StreamEventType.TOOL_APPROVAL_END,
                         StreamEventType.TOOL_EXECUTION_UPDATE,
@@ -309,7 +323,6 @@ class TurnConsumerMixin:
                             if event.type in {
                                 StreamEventType.AGENT_END,
                                 StreamEventType.ERROR,
-                                StreamEventType.AGENT_NOTIFICATION,
                             }:
                                 turn_failed |= await self._print_special_event(
                                     event,
@@ -319,7 +332,7 @@ class TurnConsumerMixin:
                                     retry_message=retry_message,
                                 )
                             else:
-                                self._print(rendered)
+                                self._print_event_row(event, rendered, blank_before=None)
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
                     self._invalidate_prompt()
@@ -341,6 +354,7 @@ class TurnConsumerMixin:
             self._loop_state = "idle"
             self._print_ui_error(exc, suppress=suppress_errors)
         finally:
+            self._settle_pending_answer(end=True)
             self._usage_tracker.record_compaction(self.model)
             self._presenter.clear_active_tool_calls()
             self._discard_tool_region()
@@ -357,37 +371,60 @@ class TurnConsumerMixin:
         return notification_failure
 
     async def _present_agent_notification(
-        self, event: StreamEvent, rendered: Any
+        self, event: StreamEvent, *, blank_before: bool
     ) -> bool:
-        if event.type is not StreamEventType.AGENT_NOTIFICATION:
+        """Show a notification card once; return whether it printed a visible row.
+
+        A durable card writes its presentation marker first and prints as an echo
+        of that row, where history shows it again. A failed write prints a notice.
+        """
+        notification_id = self._stored_notification_id(event)
+        if notification_id is None:
+            return self._present_unstored_notification(event, blank_before=blank_before)
+        if self.loop.store.is_agent_notification_presented_to_tui(notification_id):
             return False
-        notification_id = event.data.get("notification_id")
-        if isinstance(notification_id, str) and (
-            event.data.get("tui_presented") is True
-            or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
-        ):
-            return True
-        self._root_notices.publish(
-            rendered,
-            receipt_id=notification_id if isinstance(notification_id, str) else None,
-            blank_before=True,
-        )
-        if not isinstance(notification_id, str):
-            return True
-        marker = asyncio.create_task(
-            self.loop.store.mark_agent_notifications_presented_to_tui_async(
-                [notification_id]
-            )
-        )
+        projected = self._presenter.project_agent_notification(event)
+        if projected is None:
+            return False
+        visible = projected is not NotificationDisposition.SUPPRESSED
+        marker = self._settle_tui_notifications([notification_id])
         cancelled = False
+        # Off the loop; a cancel waits for the write, so the card is never lost.
         while not marker.done():
             try:
-                await asyncio.shield(marker)
+                # wait, unlike await, never raises the write's own error here.
+                await asyncio.wait((marker,))
             except asyncio.CancelledError:
                 cancelled = True
+        stored = not marker.cancelled() and marker.exception() is None
+        if stored and (
+            not marker.result()
+            or any(self._root_pager.holds(row) for row in (notification_id, *marker.result()))
+        ):
+            # Another presentation printed the card first, or a repaint during the
+            # write showed it at its own row or at its marker row.
+            visible = False
+        if visible:
+            self._print_event_row(event, projected, blank_before=blank_before, stored=stored)
         marker.result()
         if cancelled:
             raise asyncio.CancelledError
+        return visible
+
+    def _stored_notification_id(self, event: StreamEvent) -> str | None:
+        notification_id = event.data.get("notification_id")
+        if isinstance(notification_id, str) and (
+            notification_id in self.loop.store.delivery_fold.notification_ids
+        ):
+            return notification_id
+        return None
+
+    def _present_unstored_notification(self, event: StreamEvent, *, blank_before: bool) -> bool:
+        """Print a card the store does not hold, as a notice; return whether it showed."""
+        projected = self._presenter.project_agent_notification(event)
+        if projected is None or projected is NotificationDisposition.SUPPRESSED:
+            return False
+        self._print_event_row(event, projected, blank_before=blank_before)
         return True
 
     async def _print_special_event(
@@ -399,10 +436,13 @@ class TurnConsumerMixin:
         user_text: str,
         retry_message: Message,
     ) -> bool:
-        if await self._present_agent_notification(event, rendered):
-            return False
         if not (suppress_errors and event.type is StreamEventType.ERROR):
-            self._print_unit(rendered)
+            self._print_event_row(
+                event,
+                rendered,
+                blank_before=False,
+                stored=self._failed_turn_stored(event.error),
+            )
             if event.type is StreamEventType.ERROR:
                 self._turn_had_visible_output = True
         if event.type is not StreamEventType.ERROR or not is_retryable_error(
@@ -413,6 +453,24 @@ class TurnConsumerMixin:
         self._turn_had_visible_output = True
         return True
 
+    def _failed_turn_stored(self, error: ErrorInfo | None) -> bool:
+        """The loop stores a failed-turn row before it yields most, not all, turn errors."""
+        if error is None:
+            return False
+        store = self.loop.store
+        for ref in reversed(store.branch_refs()):
+            if ref.type != "message":
+                continue
+            message = Message.from_dict(store.entry(ref).data["message"])
+            # Skip only the cancelled tool results and harness rows the loop appends after the failed row.
+            if message.role is MessageRole.TOOL_RESULT or (
+                message.role is MessageRole.SYSTEM and is_passive_harness_message(message)
+            ):
+                continue
+            metadata = message.metadata
+            return bool(metadata.get(FAILED_TURN_MARKER)) and metadata.get(FAILED_TURN_ERROR) == error.to_dict()
+        return False
+
     def _print_ui_error(self, exc: Exception, *, suppress: bool) -> None:
         if suppress:
             return
@@ -420,14 +478,8 @@ class TurnConsumerMixin:
             message = str(exc).strip() or type(exc).__name__
         except Exception:
             message = "unexpected ui error"
-        self._print_unit(
-            render_event(
-                StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("ui_error", message),
-                )
-            )
-        )
+        event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
+        self._print_event_row(event, render_event(event), blank_before=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +539,7 @@ class ComposerAttachmentMixin:
                 if self._approval_policy is not None:
                     self._approval_policy.abort(request.key)
                 self.loop.finalize_canceled(request.tool_call)
-            if self._loop_state == "tool-running" and not self._resuming_tool:
+            if self._loop_state == "tool-running":
                 self._abort_requested = True
             else:
                 task.cancel()
@@ -711,16 +763,23 @@ class ComposerAttachmentMixin:
 
         if self._reject_during_startup_replay("undo"):
             return
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # Undo acts on the root's turn; a child view must not abort it unseen.
+            # The hint goes to the viewed child transcript (a root notice is hidden there); a page reload clears it.
+            navigation.viewed_transcript.append(
+                system_row("undo applies to the main session; return to it first")
+            )
+            return
         if not self._submissions.has_pending:
             candidate = self._undo_candidate
             if (
                 candidate is None
                 or self._active_task is None
                 or self._active_task.done()
-                or self._loop_state
-                not in {"streaming", "compacting", "tool-running", "approval"}
+                or self._loop_state not in {"streaming", "compacting", "tool-running"}
             ):
-                self._print_unit(
+                self._print_notice(
                     Text("undo unavailable: turn already completed", style=theme.DIM)
                 )
                 return
@@ -748,7 +807,7 @@ class ComposerAttachmentMixin:
         if isinstance(user, str):
             self._presenter.print_user(user_message(Text(user, style=theme.BODY)))
             return
-        rendered = Text(displayed_user_text(user), style=theme.BODY)
+        rendered = rendered_user_text(user)
         for block in user.content:
             if isinstance(block, TextContent) and block.path is not None:
                 label = self._display_attachment_path(Path(block.path))
@@ -756,7 +815,11 @@ class ComposerAttachmentMixin:
                     f"\n  file · {label} · {block.size or 0} bytes",
                     style="dim",
                 )
-        self._presenter.print_user(user_message(rendered))
+        self._printing_prompt = user
+        try:
+            self._presenter.print_user(user_message(rendered))
+        finally:
+            self._printing_prompt = None
 
     def _consume_macro_receipts(
         self, user_text: str, user_message: Message | None
@@ -816,7 +879,26 @@ class SubmissionMixin:
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
         return await self.loop.slash_mcp_prompt(name, arguments)
 
-    def _submit_input(self, value: str, *, internal: bool = False) -> None:
+    async def slash_steer(self, args: str) -> str:
+        if args.strip():
+            return "/steer takes no text; it steers with the oldest queued message"
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # A root notice is hidden in a child view; show it in the viewed transcript.
+            navigation.viewed_transcript.append(
+                system_row("/steer applies to the main session; press esc to return")
+            )
+            return ""
+        result = await self._submissions.promote()
+        if result == "no_turn":
+            return "nothing to steer: no turn is running"
+        if result == "nothing_queued":
+            return "nothing queued; type a message and press shift+enter"
+        return ""
+
+    def _submit_input(
+        self, value: str, *, internal: bool = False, steer: bool = False
+    ) -> None:
         if self._remote_view is not None:
             command = value.strip().split(maxsplit=1)[0] if value.strip() else ""
             if command not in {"/detach", "/remote"}:
@@ -825,7 +907,7 @@ class SubmissionMixin:
         # Any submission retires an open model picker: its card would otherwise
         # linger with keys that no longer do anything.
         self._dismiss_model_picker()
-        text, steer, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(value)
         if passthrough is not None:
             self._draft.mark_submitted()
             task = asyncio.create_task(self._run_shell_passthrough(passthrough))
@@ -833,6 +915,9 @@ class SubmissionMixin:
             task.add_done_callback(self._clear_active_task)
             return
         if text is None:
+            if steer:
+                # Shift+Enter on an empty composer steers with the oldest queued message.
+                self._submissions.promote()
             return
         draft_revision = self._draft.mark_submitted()
         paths, tokens, next_image_token = self._capture_pending_attachment_state()
@@ -850,12 +935,12 @@ class SubmissionMixin:
         if self._active_task is task:
             self._active_task = None
 
-    async def _handle_prompt_value(self, value: str) -> None:
+    async def _handle_prompt_value(self, value: str, *, steer: bool = False) -> None:
         if self._input_loop_active:
-            self._submit_input(value)
+            self._submit_input(value, steer=steer)
             await asyncio.sleep(0)
             return
-        text, steer, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(value)
         if passthrough is not None:
             self._draft.mark_submitted()
             await self._run_shell_passthrough(passthrough)
@@ -882,11 +967,25 @@ class SubmissionMixin:
     def _record_macro_receipt(self, receipt: str) -> None:
         self._macro_receipts.append(receipt)
 
+    def _echo_new_compaction_marker(self) -> None:
+        # COMPACTION_END repeats on every step after one compaction; print each marker once.
+        count = self.loop.store.compaction_marker_count()
+        if count == self._compaction_markers_seen:
+            return
+        self._compaction_markers_seen = count
+        marker = self.loop.store.latest_compaction_marker()
+        if marker is not None and (row := compaction_row_text(marker)) is not None:
+            # An echo of the stored row, so a reload shows that row in its place.
+            self._print_unit(system_row(row))
+
     def _handle_slash_output(self, output: str) -> None:
         if self._fork_rebuilt:
             self._fork_rebuilt = False
         elif output.startswith("[Image #"):
             self._insert_paste_token(output)
+        elif isinstance(output, StoredRowEcho):
+            # The command stored this row: print an echo, so a reload shows it once.
+            self._print_unit(system_row(output))
         elif output:
             self._print_system(output)
 
@@ -985,54 +1084,26 @@ def parse_input(value: str) -> str | None:
     return stripped or None
 
 
-# --- composer submission intents ------------------------------------------
-#
-# Steering is the default: while a turn is running, ``Enter`` injects the
-# next composer message at the next tool boundary rather than starting a
-# fresh turn once the current one ends. A leading backslash marks a message
-# as follow-up instead — deliver it after the current turn ends. The prefix
-# is stripped from the model-visible text, so ``\\hello`` sends ``hello`` as
-# a queued follow-up. Two backslashes at the start escape to a literal
-# backslash (``\\\\path`` → ``\\path``). This is the per-message toggle
-# called out in the ZETA-82 contract.
-FOLLOW_UP_PREFIX = "\\"
-
-
-def parse_submission(value: str) -> tuple[str | None, bool, str | None]:
+def parse_submission(value: str) -> tuple[str | None, str | None]:
     """Classify one composer submission.
 
-    Returns ``(text, steer, passthrough)``:
+    Returns ``(text, passthrough)``:
 
     * ``text`` — the composer text to submit through the pipeline, or ``None``
       when the input is blank or is a passthrough command (which never
       reaches the model). Whitespace is preserved so undo restores exactly
       what the user typed; the submission pipeline strips through
       :func:`parse_input` before sending to the model.
-    * ``steer`` — whether the message should inject at the next tool boundary
-      when a turn is running (``True`` is the default); ``False`` restores
-      the pre-ZETA-82 "deliver after turn end" behavior.
     * ``passthrough`` — a shell command to run as a one-off receipt (no model
       turn), or ``None`` when this is a normal submission.
     """
 
     stripped = value.strip()
     if not stripped:
-        return None, True, None
+        return None, None
     if stripped.startswith("!"):
         rest = stripped[1:]
         if rest.startswith("!"):
-            return None, True, rest[1:].strip()
-        return None, True, rest.strip()
-    if stripped.startswith(FOLLOW_UP_PREFIX):
-        # Two backslashes escape to a literal single-backslash message.
-        if stripped.startswith(FOLLOW_UP_PREFIX * 2):
-            return value.lstrip()[1:], True, None
-        # Strip only the marker + one trailing whitespace character so the
-        # remaining composer text stays as the user typed it. That keeps undo
-        # restore faithful and lets follow-up messages carry their own
-        # indentation.
-        prefix_index = value.find(FOLLOW_UP_PREFIX)
-        rest = value[prefix_index + len(FOLLOW_UP_PREFIX) :]
-        rest = rest.removeprefix(" ")
-        return (rest or None), False, None
-    return value, True, None
+            return None, rest[1:].strip()
+        return None, rest.strip()
+    return value, None

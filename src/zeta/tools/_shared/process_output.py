@@ -50,11 +50,22 @@ def utf8_char_chunk(data: bytes, limit: int) -> bytes:
         return b""
     if data.isascii():
         return data[:limit]
+    try:
+        text = data.decode()
+    except UnicodeDecodeError as exc:
+        valid_end = exc.start
+    else:
+        return data if len(text) <= limit else data[: len(text[:limit].encode())]
+    # the valid prefix decodes in C; only bytes from the first bad one on
+    # go through the per-byte decoder, which fixes where replacements end
+    text = data[:valid_end].decode()
+    if len(text) >= limit:
+        return data[: len(text[:limit].encode())]
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    character_start = 0
-    characters = 0
-    for index, value in enumerate(data):
-        emitted = decoder.decode(bytes((value,)), final=False)
+    character_start = valid_end
+    characters = len(text)
+    for index in range(valid_end, len(data)):
+        emitted = decoder.decode(data[index : index + 1], final=False)
         if not emitted:
             continue
         if characters + len(emitted) > limit:

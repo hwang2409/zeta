@@ -4,8 +4,10 @@ version = "0.1.0"
 description = "zeta: custom agent harness: own loop, plan-authenticated provider backends"
 requires-python = ">=3.12"
 dependencies = [
+    "agent-client-protocol==1.1.0",
     # 4.16 fixes a lost task cancel and a socket leak when a cancel ends connect_tcp
     "anyio>=4.16",
+    "cryptography==51.0.1",
     "httpx>=0.27",
     "markdown-it-py>=3.0",
     "mdit-py-plugins>=0.4",
@@ -14,12 +16,13 @@ dependencies = [
     "pyvips[binary]>=3.2.0",
     "pyyaml>=6.0",
     "rich>=13.9",
+    "setproctitle>=1.3.7; sys_platform == 'linux'",
     "tomlkit>=0.15.2",
+    "wasmtime==50.0.1",
     "websockets>=15,<16",
 ]
 
 [project.optional-dependencies]
-code = ["wasmtime==50.0.1"]
 otel = [
     "opentelemetry-sdk==1.45.2",
     "opentelemetry-exporter-otlp-proto-http==1.45.2",
@@ -30,11 +33,14 @@ otel = [
 
 [dependency-groups]
 dev = [
+    "jsonschema>=4.23",
     "pip",
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.8.0",
     "ruff>=0.16.6",
+    # Local runs need the extras CI installs, or extra-gated tests fail or skip.
+    "zeta[otel]",
 ]
 
 [build-system]
@@ -42,7 +48,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.scripts]
-zeta = "zeta.cli.main:main"
+zeta = "zeta.cli.process_name:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zeta"]
@@ -60,6 +66,7 @@ filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 markers = [
     "environment_sensitive: test behavior that depends on terminal environment",
     "retention_on_loop_allowed: test deliberately exercising on-loop retention access",
+    "platform: platform-sensitive test, run on the labeled-PR macOS subset (tests/support/platform_marks.py)",
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -68,18 +75,17 @@ markers = [
 # a file's violations to delete its entry; never add to this list in a feature
 # PR. RUF100 appears where grandfathering a rule makes a file's existing
 # `# noqa` directives for it look unused.
-"src/zeta/__init__.py" = ["I001", "RUF022"]
 "src/zeta/cli/main.py" = ["BLE001"]
 "src/zeta/core/context.py" = ["I001"]
-"src/zeta/core/hooks.py" = ["BLE001", "I001", "UP041"]
+"src/zeta/core/hooks.py" = ["I001"]
 "src/zeta/core/login_flow.py" = ["I001", "UP041", "UP046", "UP047"]
 "src/zeta/core/session.py" = ["I001", "UP035"]
-"src/zeta/core/tool_dispatch.py" = ["BLE001", "S112"]
-"src/zeta/mcp/server_actor.py" = ["B008", "BLE001", "F401", "I001", "RUF100"]
+"src/zeta/core/tool_dispatch.py" = ["BLE001"]
+"src/zeta/mcp/server_actor.py" = ["B008", "BLE001", "I001", "RUF100"]
 "src/zeta/models/catalog.py" = ["I001"]
 "src/zeta/runtime/loop/persistence.py" = ["I001"]
 "src/zeta/providers/__init__.py" = ["I001"]
-"src/zeta/providers/anthropic.py" = ["BLE001", "F401", "F821", "FURB188", "I001", "TRY004"]
+"src/zeta/providers/anthropic.py" = ["BLE001", "I001", "TRY004"]
 "src/zeta/providers/anthropic_payload.py" = ["TRY004"]
 "src/zeta/providers/codex.py" = ["BLE001", "I001", "SIM114"]
 "src/zeta/providers/stream_diagnostics.py" = ["I001", "UP040"]
@@ -93,7 +99,7 @@ markers = [
 "src/zeta/tui/models.py" = ["I001"]
 "src/zeta/tui/slash_handlers/__init__.py" = ["BLE001"]
 "src/zeta/tui/transcript/transcript.py" = ["I001"]
-"tests/test_anthropic.py" = ["FLY002", "I001", "RUF012", "SIM117"]
+"tests/test_anthropic.py" = ["FLY002", "I001", "RUF012"]
 "tests/test_context.py" = ["I001"]
 "tests/test_hooks.py" = ["I001"]
 "tests/test_import_boundaries.py" = ["I001", "PLW1510"]

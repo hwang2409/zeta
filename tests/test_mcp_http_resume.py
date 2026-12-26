@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import ClassVar
 
 import httpx
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail
 from zeta.mcp.config import MCPServerConfig
 from zeta.mcp.http import StreamableHTTPMCPClient
@@ -138,7 +139,7 @@ def resumable_notification_server(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport, "handle_async_request", _REAL_ASYNC_HTTP
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ResumableNotificationHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), _ResumableNotificationHandler)
     _ResumableNotificationHandler.get_headers = []
     _ResumableNotificationHandler.raw_get_headers = []
     _ResumableNotificationHandler.second_stream_open = threading.Event()
@@ -275,3 +276,68 @@ async def test_http_notification_resume_resets_for_new_session(
         "event-1",
         None,
     ]
+
+
+@pytest.mark.asyncio
+async def test_http_notification_stream_tolerates_quiet_ping_and_split_id() -> None:
+    gets: list[httpx.Request] = []
+    settled = asyncio.Event()
+    notifications: list[str] = []
+    failures: list[str] = []
+    listed = b'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+
+    async def chunks():
+        # The stream ends `data: ...\nid: evt-2` with no newline: EOF still applies the id.
+        tail = listed.rstrip(b"\n") + b"\nid: evt-2"
+        for chunk in (b"data: ping\n\n", b"id:", b" evt-1\n" + listed, tail):
+            yield chunk
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            gets.append(request)
+            if len(gets) == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=chunks(),
+                    request=request,
+                )
+            settled.set()
+            return httpx.Response(405, request=request)
+        payload = json.loads(request.content)
+        if "id" not in payload:
+            return httpx.Response(202, request=request)
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+            },
+            headers={"mcp-session-id": "session"},
+            request=request,
+        )
+
+    transport = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = StreamableHTTPMCPClient(
+        MCPServerConfig("quiet", "streamable-http", url="https://mcp.test"),
+        client=transport,
+    )
+    client.set_notification_sink(notifications.append)
+
+    def fail(reason: str) -> None:
+        failures.append(reason)
+        settled.set()
+
+    client.set_failure_sink(fail)
+    try:
+        await client.connect()
+        await await_or_fail(settled.wait(), what="notification stream reconnect")
+    finally:
+        await client.close()
+        await transport.aclose()
+
+    assert failures == []
+    assert notifications == ["notifications/tools/list_changed"] * 2
+    assert gets[0].extensions["timeout"]["read"] is None
+    assert gets[1].headers["last-event-id"] == "evt-2"

@@ -26,20 +26,23 @@ from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsM
 from prompt_toolkit.layout.mouse_handlers import MouseHandler, MouseHandlers
 from prompt_toolkit.layout.screen import Char, Screen, WritePosition
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+from prompt_toolkit.widgets import Box
 from rich.cells import cell_len
 
 import zeta
 
+from ..core.session_tree_budget import BudgetWindowSnapshot
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
-from ..models.catalog import OpenAIModelMetadata
+from ..models.catalog import OpenAIModelMetadata, provider_for_model
 from . import theme
-from .agent_card import AgentNavigation
+from .agent_card import AgentNavigation, child_model_label
 from .cards.picker_card import PickerCardControl
 from .composer import status_formatted_text, vim_state_label
 from .render import format_status
 from .todo import TODO_PAD_BOTTOM, VISIBLE_ROWS, TodoWidget
+from .hyperlinks import without_link
 from .user import USER_BAND_CLASS
 
 
@@ -211,7 +214,18 @@ class TranscriptMargins(VSplit):
     content width, so after painting, rows the transcript tagged with
     ``USER_BAND_CLASS`` are extended across the margins in their edge style.
     Untagged rows, tool cards included, keep their inset whatever their colour.
+
+    While ``dimmed()`` holds (a panel overlays the transcript), every painted
+    cell gets the theme's dim foreground appended, so the text stays in place
+    but reads as background. Only the cell styles change; the transcript
+    content is not rendered again.
     """
+
+    def __init__(
+        self, children: Sequence[AnyContainer], *, dimmed: Callable[[], bool] = lambda: False
+    ) -> None:
+        super().__init__(children)
+        self._dimmed = dimmed
 
     def write_to_screen(
         self,
@@ -225,6 +239,8 @@ class TranscriptMargins(VSplit):
         super().write_to_screen(
             screen, mouse_handlers, write_position, parent_style, erase_bg, z_index
         )
+        if self._dimmed():
+            screen.fill_area(write_position, f"fg:{theme.DIM}", after=True)
         start = write_position.xpos
         end = start + write_position.width
         left, right = start + CONTENT_MARGIN, end - CONTENT_MARGIN - 1
@@ -233,7 +249,9 @@ class TranscriptMargins(VSplit):
         for y in range(write_position.ypos, write_position.ypos + write_position.height):
             row = screen.data_buffer[y]
             if USER_BAND_CLASS in row[left].style and USER_BAND_CLASS in row[right].style:
-                left_margin, right_margin = Char(" ", row[left].style), Char(" ", row[right].style)
+                # A margin copies the edge colour, never its link.
+                left_margin = Char(" ", without_link(row[left].style))
+                right_margin = Char(" ", without_link(row[right].style))
                 for x in range(start, left):
                     row[x] = left_margin
                 for x in range(right + 1, end):
@@ -267,8 +285,13 @@ def queued_lines(panel: QueuedPanel, terminal_width: int) -> StyleAndTextTuples:
     messages = panel.messages
     fragments: StyleAndTextTuples = []
     if messages:
+        # Only the main queue can be promoted into the running turn.
+        hint = " · /steer or shift+enter to steer" if panel.label == "main" else ""
         fragments.append(
-            (f"fg:{theme.CHROME}", f"{indent}queued · {panel.label} · {len(messages)}")
+            (
+                f"fg:{theme.CHROME}",
+                f"{indent}queued · {panel.label} · {len(messages)}{hint}",
+            )
         )
     width = max(1, content_width(terminal_width) - 2)
     for message in messages[:QUEUED_VISIBLE_ROWS]:
@@ -422,6 +445,12 @@ class WheelRouter(Container):
         return [self.content]
 
 
+def status_card_frame_limit(terminal_width: int) -> int:
+    """Maximum status-style card width, including its frame but not its gutter."""
+
+    return max(1, min(STATUS_CARD_MAX_WIDTH, terminal_width - STATUS_CARD_MARGIN * 2))
+
+
 def status_card_float(
     status_window: AnyContainer, status_active: Callable[[], bool]
 ) -> Float:
@@ -431,9 +460,14 @@ def status_card_float(
     edge offsets receives the entire space between those edges.  The card is
     allowed to grow with its content, but never beyond a comfortable width or
     the terminal's usable height.  Its window then owns the remaining scroll.
+    A one-cell blank gutter around the frame keeps transcript text from
+    running up to the card border.
     """
 
-    content = ConditionalContainer(status_window, Condition(status_active))
+    gutter = 1
+    content = ConditionalContainer(
+        Box(status_window, padding=gutter, char=" "), Condition(status_active)
+    )
 
     def card_width() -> int:
         terminal_width = get_app().output.get_size().columns
@@ -441,14 +475,7 @@ def status_card_float(
             natural_width = status_window.content.preferred_width(terminal_width) or 1
         else:
             natural_width = status_window.preferred_width(terminal_width).preferred
-        return max(
-            1,
-            min(
-                STATUS_CARD_MAX_WIDTH,
-                natural_width,
-                max(1, terminal_width - STATUS_CARD_MARGIN * 2),
-            ),
-        )
+        return max(1, min(natural_width, status_card_frame_limit(terminal_width)))
 
     def card_height() -> int:
         size = get_app().output.get_size()
@@ -458,7 +485,12 @@ def status_card_float(
 
     if isinstance(status_window, Window):
         status_window.width = card_width
-    return Float(content, width=card_width, height=card_height, z_index=10)
+    return Float(
+        content,
+        width=lambda: card_width() + 2 * gutter,
+        height=lambda: card_height() + 2 * gutter,
+        z_index=10,
+    )
 
 
 def finder_float(
@@ -497,6 +529,118 @@ def finder_float(
     )
 
 
+def _child_worktree_label(lifecycle: Any) -> str:
+    """Project one bounded worktree badge from the viewed child's own lifecycle only."""
+    from ..core.child_runs import project_child_worktree
+    from .cards.base import strip_terminal_controls
+
+    wt = project_child_worktree(lifecycle)
+    if wt is None:
+        return ""
+    branch = strip_terminal_controls(wt["branch"])
+    base = strip_terminal_controls(wt["base"]) if wt.get("base") else ""
+    base_sha = strip_terminal_controls(wt["base_sha"][:12]) if wt.get("base_sha") else ""
+    if base and base_sha:
+        label = f"wt {branch} {base}@{base_sha}"
+    elif base:
+        label = f"wt {branch} {base}"
+    elif base_sha:
+        label = f"wt {branch}@{base_sha}"
+    else:
+        label = f"wt {branch}"
+    if state := wt.get("state"):
+        label = f"{label} ({strip_terminal_controls(state)})"
+    return label[:64] + "..." if len(label) > 64 else label
+
+
+def viewed_session_status(app: Any) -> dict[str, Any]:
+    """Pick the status bar fields that belong to the session on screen.
+
+    In a child view the bar shows the child's own lifecycle record. Root-only
+    state (plan mode, root tasks, undo) is left out, and the root loop state
+    is labeled as the parent's.
+    """
+    from ..runtime.status import viewed_delivery_policy
+
+    child = app._agent_navigation.child_metadata()
+    # The endpoint catalog snapshot belongs to the root session's OpenAI model.
+    metadata = (app.loop.openai_metadata or OpenAIModelMetadata()) if app.provider == "openai" else None
+    context_warning = metadata.warning if metadata else None
+    budget = getattr(app.loop, "session_tree_budget_snapshot", None)
+    budget_label = ""
+    if budget is not None:
+        prefix = "root budget" if child is not None else "budget"
+        if isinstance(budget, BudgetWindowSnapshot):
+            prefix += " today"
+        budget_label = f"{prefix} exhausted" if budget.state == "exhausted" else f"{prefix} {budget.percent}%"
+        if child is None and isinstance(budget, BudgetWindowSnapshot) and budget.assignments is not None:
+            assignments = budget.assignments
+            budget_label += f" · assignments {assignments.used}/{assignments.limit}"
+    if child is None:
+        usage = dict(app._usage)
+        assembler = app.loop.context_assembler
+        usage.setdefault(
+            "cache_read_input_tokens", assembler.cache_read_input_tokens_this_session
+        )
+        usage.setdefault(
+            "cache_creation_input_tokens",
+            assembler.cache_creation_input_tokens_this_session,
+        )
+        return {
+            "budget_label": budget_label,
+            "worktree_label": "",
+            "delivery_tool_policy": viewed_delivery_policy(app.loop),
+            "provider": app.provider,
+            "model": app.model,
+            "loop_state": app._root_loop_state(),
+            "usage": usage,
+            "session_id": app.loop.store.session_id[:8],
+            "token_count": assembler.display_context_tokens,
+            "retained_tail": assembler.retained_tail,
+            "streaming": app._streaming,
+            "spinner_active": app._spinner_active,
+            "model_window": metadata.window if metadata else context_window(app.provider, app.model),
+            "context_warning": context_warning,
+            "plan_state": "PLAN" if app.loop.plan_mode else None,
+            "background_count": app.loop.tool_registry.background_tasks.running_count,
+            "undo_available": (
+                app._undo_candidate is not None
+                and app.active
+                and app._loop_state in {"streaming", "compacting", "tool-running"}
+            ),
+            "cwd": app.loop.store.cwd,
+        }
+    model = child_model_label(child)
+    try:
+        provider = provider_for_model(model)
+    except ValueError:
+        provider = ""
+    handle = child.get("handle")
+    root, colon, child_id = (
+        handle if type(handle) is str and handle
+        else f"{app.loop.store.session_id}:{app._agent_navigation.current_path.name}"
+    ).partition(":")
+    cwd = child.get("cwd")
+    own_approvals = len(app.viewed_child_approvals)
+    # When the root waits only on this child's requests, they are this view's approval.
+    parent_state = (
+        app._loop_state if own_approvals == len(app.pending_approvals) else app._root_loop_state()
+    )
+    return {
+        "provider": provider,
+        "model": model,
+        "loop_state": "approval" if own_approvals else str(child.get("state") or "running"),
+        "session_id": f"{root[:8]}{colon}{child_id}",
+        "spinner_active": False,
+        "budget_label": budget_label,
+        "worktree_label": _child_worktree_label(child),
+        "parent_state": parent_state,
+        "delivery_tool_policy": viewed_delivery_policy(app.loop, handle if isinstance(handle, str) else ""),
+        "cwd": cwd if type(cwd) is str and cwd else None,
+        "context_warning": f"main: {context_warning}" if context_warning else None,
+    }
+
+
 def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[str, str]]:
     """Build the status footer and pad it to the composer's content width."""
     terminal_width = terminal_width or get_app().output.get_size().columns
@@ -507,54 +651,30 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         if state.disconnected:
             text += " · disconnected"
         return [("class:status-bar", text.ljust(width)[:width])]
+    if notice := app.status_notice:
+        # A short reply to the user's own command; it may cover the notices below briefly.
+        return [("class:status-bar", notice.ljust(width)[:width])]
     if process_update_monitor(zeta.__file__ or "").current is not None:
         text = "zeta updated · /restart"
         if app.restart_pending:
             text = "restart pending · " + text
         return [("class:status-bar", text.ljust(width)[:width])]
+    if process := app._proxy_status_text():
+        return [("class:status-bar", process.ljust(width)[:width])]
     if voice := app.voice_status():
         return [("class:status-bar", voice.ljust(width)[:width])]
-    usage = dict(app._usage)
-    usage.setdefault(
-        "cache_read_input_tokens",
-        app.loop.context_assembler.cache_read_input_tokens_this_session,
-    )
-    usage.setdefault(
-        "cache_creation_input_tokens",
-        app.loop.context_assembler.cache_creation_input_tokens_this_session,
-    )
     transcript = app._viewed_transcript()
-    metadata = (app.loop.openai_metadata or OpenAIModelMetadata()) if app.provider == "openai" else None
-    context_warning = metadata.warning if metadata else None
-    if context_warning and app._agent_navigation.child_view_active:
-        context_warning = f"main: {context_warning}"
     status = format_status(
-        app.provider,
-        app.model,
-        app._loop_state,
-        usage,
-        app._partial,
-        session_id=app.loop.store.session_id[:8],
-        token_count=app.loop.context_assembler.token_count,
-        retained_tail=app.loop.context_assembler.retained_tail,
-        streaming=app._streaming,
+        **viewed_session_status(app),
         width=width,
         spinner_frame=app._spinner_frame,
-        spinner_active=app._spinner_active,
-        model_window=metadata.window if metadata else context_window(app.provider, app.model),
-        context_warning=context_warning,
         vim_state=vim_state_label(app.vim_mode),
-        plan_state="PLAN" if app.loop.plan_mode else None,
-        background_count=app.loop.tool_registry.background_tasks.running_count,
         decisions_count=app.decisions_count,
+        decisions_elsewhere=app.decisions_elsewhere_count,
+        decisions_fyi=app.decisions_fyi_count,
         decisions_error=app.decisions_error,
         decisions_staged=app.decisions_staged_count,
         main_active=app.main_activity_pending,
-        undo_available=(
-            app._undo_candidate is not None
-            and app.active
-            and app._loop_state in {"streaming", "compacting", "tool-running", "approval"}
-        ),
         transcript_search=(
             transcript.search_query if transcript.search_active else None
         ),
@@ -563,14 +683,13 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         approval_mode=(
             app._approval_policy.default.value if app._approval_policy is not None else None
         ),
-        cwd=app.loop.store.cwd,
     )
     fragments = status_formatted_text(status)
     if app.restart_pending:
         fragments.insert(0, ("class:status-bar", "restart pending · "))
     status_width = cell_len(status.plain) + (18 if app.restart_pending else 0)
     if status_width < width:
-        fragments.append(("class:status-bar", " " * (width - status_width - 1) + "·"))
+        fragments.append(("class:status-bar", " " * (width - status_width)))
     return fragments
 
 
@@ -589,6 +708,8 @@ def full_screen_content(
     tasks_active: Callable[[], bool] | None = None,
     decisions_window: AnyContainer | None = None,
     decisions_active: Callable[[], bool] | None = None,
+    telemetry_window: AnyContainer | None = None,
+    telemetry_active: Callable[[], bool] | None = None,
     finder_window: AnyContainer | None = None,
     finder_active: Callable[[], bool] | None = None,
     queued_messages: Callable[[], Sequence[str]] = tuple,
@@ -718,7 +839,11 @@ def full_screen_content(
             Window(width=CONTENT_MARGIN, char=" "),
             transcript,
             Window(width=CONTENT_MARGIN, char=" "),
-        ]
+        ],
+        dimmed=lambda: any(
+            active is not None and active()
+            for active in (status_active, tasks_active, decisions_active, telemetry_active, finder_active)
+        ),
     )
     content_rows = [transcript_content, bottom]
     if decisions_answer_window is not None:
@@ -735,6 +860,8 @@ def full_screen_content(
         floats.append(status_card_float(tasks_window, tasks_active))
     if decisions_window is not None and decisions_active is not None:
         floats.append(status_card_float(decisions_window, decisions_active))
+    if telemetry_window is not None and telemetry_active is not None:
+        floats.append(status_card_float(telemetry_window, telemetry_active))
     if finder_window is not None and finder_active is not None:
         if overlay_field_windows:
             finder_window = HSplit([to_container(finder_window), *overlay_field_windows])

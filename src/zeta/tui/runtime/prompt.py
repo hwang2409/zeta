@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import weakref
 
 from prompt_toolkit import PromptSession
@@ -11,6 +12,7 @@ from rich.text import Text
 
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
+from ...subscription_proxy.status import read_process_status
 from .. import theme
 from ..cards.picker_card import PickerCardControl
 from ..composer import FullScreenPromptSession
@@ -21,10 +23,29 @@ from ..loop_errors import (
     run_prompt_toolkit,
     start_prompt_during_activation,
 )
+from ..render import display_state
 
 
 class PromptRuntimeMixin:
     """Own prompt input, full-screen layout, and app lifecycle."""
+
+    def _proxy_status_text(self) -> str | None:
+        snapshot = self._proxy_process_status
+        now = time.monotonic_ns()
+        return snapshot.display(now) if snapshot is not None and snapshot.deadline_ns > now else None
+
+    async def _watch_proxy_status(self) -> None:
+        home = self._zeta_home or env_home()
+        previous = None
+        while True:
+            self._proxy_process_status = await asyncio.to_thread(read_process_status, home)
+            current = self._proxy_status_text()
+            if current != previous:
+                if self.status_card_active:
+                    self._set_status_card(self._status_values)
+                self._invalidate_prompt()
+                previous = current
+            await asyncio.sleep(1)
 
     async def _read_prompt(self, session: PromptSession[str]) -> str | None:
         app = weakref.proxy(self)
@@ -54,8 +75,13 @@ class PromptRuntimeMixin:
             while not self._exit_requested:
                 try:
                     await prompt_task
-                except (EOFError, asyncio.CancelledError):
+                except EOFError:
                     pass
+                except asyncio.CancelledError:
+                    # Absorb only the prompt's own cancel; a cancel of this run propagates.
+                    current = asyncio.current_task()
+                    if not prompt_task.cancelled() or (current is not None and current.cancelling()):
+                        raise
                 break
         finally:
             self._input_loop_active = False
@@ -74,6 +100,7 @@ class PromptRuntimeMixin:
         self._status_card_window = self._status_card.window()
         self._tasks_panel_window = self._tasks_panel_control.window()
         self._decisions_panel_window = self._decisions_panel_control.window()
+        self._telemetry_panel_window = self._telemetry_panel_control.window()
         app = weakref.proxy(self)
         root.children[:] = [
             full_screen_content(
@@ -90,6 +117,8 @@ class PromptRuntimeMixin:
                 tasks_active=lambda: app.tasks_panel_active,
                 decisions_window=self._decisions_panel_window,
                 decisions_active=lambda: app.decisions_panel_active,
+                telemetry_window=self._telemetry_panel_window,
+                telemetry_active=lambda: app.telemetry_panel_active,
                 finder_window=self._finder_control.window(),
                 finder_active=lambda: app._active_finder.finder_active,
                 queued_messages=lambda: app.queued_messages,
@@ -100,7 +129,8 @@ class PromptRuntimeMixin:
             )
         ]
         self._agent_navigation.bind_layout(
-            session.layout, session.default_buffer, self._invalidate_prompt
+            session.layout, session.default_buffer, self._invalidate_prompt,
+            root_state=lambda: display_state(app._root_loop_state()),
         )
         # A click returns to the composer from the agent list or a child transcript.
         for window in session.layout.find_all_windows():
@@ -120,6 +150,11 @@ class PromptRuntimeMixin:
             )
             self._restart_idle_buffers.add(id(buffer))
 
+    async def _start_observer(self) -> None:
+        if error := await self.observer_host.start_or_close():
+            self.observer_host = None  # optional endpoint: never stops the TUI or a fork
+            self._handle_background_notice(f"remote observer unavailable: {error}")
+
     async def run(
         self,
         session: PromptSession[str] | None = None,
@@ -137,6 +172,7 @@ class PromptRuntimeMixin:
         self._exit_requested = False
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
+        proxy_status = asyncio.create_task(self._watch_proxy_status())
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),
             zeta_home=self._zeta_home or env_home(),
@@ -149,10 +185,12 @@ class PromptRuntimeMixin:
                 )
             if not resume_ui:
                 self._begin_startup_replay()
-            observer_host = getattr(self, "observer_host", None)
-            if observer_host is not None and (error := await observer_host.start_or_close()):
-                self.observer_host = None  # optional endpoint: never stops the TUI or a fork
-                self._handle_background_notice(f"remote observer unavailable: {error}")
+            if (
+                getattr(self, "observer_host", None) is not None
+                and getattr(self, "_observer_start", None) is None
+            ):
+                # Optional endpoint: it starts beside first paint; close() cancels it.
+                self._observer_start = asyncio.create_task(self._start_observer())
             self.loop.set_mcp_notice_sink(self._handle_background_notice)
             session = session or self._session or self._make_session()
             self._active_session = session
@@ -232,6 +270,7 @@ class PromptRuntimeMixin:
                     if self._active_task is not None and not self._active_task.done():
                         self._active_task.cancel()
                         await asyncio.gather(self._active_task, return_exceptions=True)
+                    await self._cancel_observer_start()
                     if isinstance(session, FullScreenPromptSession):
                         self._release_ui_ownership()
                         self._detach_ui_notice_sinks()
@@ -247,6 +286,8 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
+            proxy_status.cancel()
+            await asyncio.gather(proxy_status, return_exceptions=True)
             if watchdog is not None:
                 await watchdog.close()
             if not self._suspending_for_fork:
@@ -254,22 +295,22 @@ class PromptRuntimeMixin:
 
     def _present_startup_output(self) -> None:
         for warning in self._startup_warnings:
-            self._print_unit(Text(warning, style=theme.WARNING))
+            self._print_notice(Text(warning, style=theme.WARNING))
         # After the MCP mount so dropped argument-scoped rules report too (ZETA-86).
         if self._approval_policy is not None:
             for notice in self._approval_policy.notices:
-                self._print_unit(Text(notice, style=theme.WARNING))
+                self._print_notice(Text(notice, style=theme.WARNING))
         for alert in self._startup_alerts:
-            self._print_unit(Text(alert, style=theme.COMMAND))
+            self._print_notice(Text(alert, style=theme.COMMAND))
         for notice in self._startup_notices:
-            self._print_unit(Text(notice, style=theme.DIM))
+            self._print_notice(Text(notice, style=theme.DIM))
         for notice in self._slash_commands.notices:
             style = (
                 theme.COMMAND
                 if notice in self._slash_commands.warning_notices
                 else theme.DIM
             )
-            self._print_unit(Text(f"command · {notice}", style=style))
+            self._print_notice(Text(f"command · {notice}", style=style))
         header = self.fork_header_notice
         if header is not None:
-            self._print_unit(Text(header, style=theme.DIM))
+            self._print_notice(Text(header, style=theme.DIM))

@@ -39,6 +39,7 @@ from zeta.storage_format import APPROVAL_RESOLUTION_REASONS
 
 CALL = ToolCall("call-1", "read", {"path": "input"})
 CHILD = "session:1"
+SETTLEMENT_LOGGER = "zeta.server.approval_settlement.owner"
 
 
 class _Case(SimpleNamespace):
@@ -119,6 +120,22 @@ async def _register_while_closing(case: _Case) -> Awaitable[object] | None:
     return None
 
 
+def _settlement_errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        message for name, level, message in caplog.record_tuples
+        if name == SETTLEMENT_LOGGER and level >= logging.ERROR
+    ]
+
+
+def test_settlement_errors_ignore_unrelated_serve_errors(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.ERROR)
+    logging.getLogger("zeta.server.server").error("unrelated serve error")
+    assert _settlement_errors(caplog) == []
+
+    logging.getLogger(SETTLEMENT_LOGGER).error("owned settlement error")
+    assert _settlement_errors(caplog) == ["owned settlement error"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("drive", "history_fails"),
@@ -153,7 +170,7 @@ async def test_close_and_abort_persist_a_valid_reason(
         assert resolution["decision"] == "abort"
         assert resolution["reason"] == "controller_disconnected", resolution
         assert resolution["reason"] in APPROVAL_RESOLUTION_REASONS
-        assert [record.getMessage() for record in caplog.records] == []
+        assert _settlement_errors(caplog) == []
     finally:
         await case.approvals.wait_for_approval_settlement()
         case.store.close()

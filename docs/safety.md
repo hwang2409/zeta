@@ -42,8 +42,9 @@ or an action-specific subject: `task`, `task(output)`, and
 as `bash(git status*)` is unchanged. The default interactive behavior asks before
 tools that need approval. `--yolo` sets the default approval decision to allow;
 explicit approval rules still apply. `--no-yolo` sets the default to ask; it does
-not force every call to prompt. In headless mode, calls that need approval are
-denied unless `--yolo` is set.
+not force every call to prompt. In headless mode, every call that would prompt
+in the terminal UI is denied, including calls that match an ask rule under
+`--yolo`.
 
 In the terminal UI, `/permissions` shows the active default, deny/ask/allow
 rules, and grants from `/always`. Rules take precedence in that order:
@@ -74,6 +75,25 @@ allow = ["bash(git status*)"]
 ask = ["bash(git push*)"]
 deny = ["bash(rm *)"]
 ```
+
+An external (`agy`) child's permission requests use the tool name
+`external_operation`, never `bash` or `edit`: the vendor runs outside zeta's
+sandbox. The rule subject of an `execute` request is its command line, split
+into simple commands like `bash`: `external_operation(git status*)` allows
+`git status` but asks for `git status; rm -rf x`, and
+`external_operation(rm*)` denies `ls && rm x`. Any other request's subject is
+`<kind>:<title>`, such as `external_operation(edit:*)`. `/always` on a single
+command remembers only that exact subject. A request with no readable subject
+matches every `external_operation` deny or ask rule, with or without a pattern,
+but only an allow rule without a pattern; otherwise the default mode decides it.
+`/always` cannot remember it.
+
+Bash deny and ask rules match the command text, so they are best-effort. When a
+bash deny or ask rule exists, a command that Zeta cannot read reliably (it
+contains `$`, a backtick, `\`, `#`, `bash -c`, `sh -c`, or `eval`) asks instead
+of being allowed, also under `--yolo`, and an `/always bash` grant does not cover
+it. When the default is deny, an allow or deny rule whose path cannot be resolved
+denies the call.
 
 Project settings cannot set approval rules. Start a new Zeta process to load
 changes to the global settings file.

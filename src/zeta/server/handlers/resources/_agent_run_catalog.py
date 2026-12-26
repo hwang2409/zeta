@@ -24,7 +24,12 @@ from ....core.child_runs import (
 )
 from ....core.session import validate_session_id
 from ....core.session_execution import execution_owner_state
-from ....core.session_files import child_directory, open_session_file, session_root
+from ....core.session_files import (
+    SessionFileTooLarge,
+    child_directory,
+    read_session_file,
+    session_root,
+)
 from ....core.store._child_runs import parse_child_run_id
 
 STATES = NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES
@@ -60,10 +65,10 @@ def _roots(fd: int) -> list[tuple[int, str]]:
 
 
 def _metadata(fd: int, name: str) -> Any:
-    with os.fdopen(open_session_file(fd, name, os.O_RDONLY), "rb") as source:
-        raw = source.read(_MAX_METADATA_BYTES + 1)
-    if len(raw) > _MAX_METADATA_BYTES:
-        raise ValueError("catalog metadata exceeds read limit")
+    try:
+        raw = read_session_file(fd, name, limit=_MAX_METADATA_BYTES)
+    except SessionFileTooLarge as exc:
+        raise ValueError("catalog metadata exceeds read limit") from exc
     return load_session_json(raw)
 
 
@@ -94,12 +99,11 @@ def _row(fd: int, parent_fd: int, run_id: str, state: str | None, child_recovery
         session_id, parent_run_id = run_row_identity(run_id)
         row = project_child_run_row(
             item, session_id=session_id, parent_run_id=parent_run_id,
-            accepts_follow_ups=False,
+            accepts_follow_ups=marker.get("accepts_follow_ups") is True,
         )
         row = child_run_for_features(row, child_recovery=child_recovery)
         if state is not None and row["status"] != state:
             return None
-        row["accepts_follow_ups"] = marker.get("accepts_follow_ups") is True
         return row
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None

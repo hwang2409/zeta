@@ -26,7 +26,7 @@ from ..runtime.cleanup import CloseOnce
 _URL = "https://api.openai.com/v1/decisions"
 _MODEL = "gpt-6-luna"
 _MAX_FIELD_LENGTH = 1_048_576
-_MAX_INPUT_TEXT = 10_485_760
+MAX_INPUT_TEXT_CHARS = 10_485_760
 _MAX_PARTS = 16_384
 
 
@@ -271,9 +271,9 @@ def _valid_part(part: object, kinds: tuple[str, ...]) -> bool:
         return False
     match part["type"]:
         case "input_text" | "output_text":
-            return part.keys() == {"type", "text"} and _text(part["text"], _MAX_INPUT_TEXT)
+            return part.keys() == {"type", "text"} and _text(part["text"], MAX_INPUT_TEXT_CHARS)
         case "refusal":
-            return part.keys() == {"type", "refusal"} and _text(part["refusal"], _MAX_INPUT_TEXT)
+            return part.keys() == {"type", "refusal"} and _text(part["refusal"], MAX_INPUT_TEXT_CHARS)
         case "input_json":
             return part.keys() == {"type", "data"} and _valid_json_part(part["data"])
         case "input_image":
@@ -292,7 +292,7 @@ def _valid_image(part: dict) -> bool:
 
 
 def _valid_content(
-    value: object, kinds: tuple[str, ...], *, text_limit: int = _MAX_INPUT_TEXT, min_parts: int = 0
+    value: object, kinds: tuple[str, ...], *, text_limit: int = MAX_INPUT_TEXT_CHARS, min_parts: int = 0
 ) -> bool:
     return _text(value, text_limit) or (
         _array(value, min_parts, _MAX_PARTS) and all(_valid_part(part, kinds) for part in value)
@@ -385,7 +385,7 @@ def _valid_input_item(item: object, calls: set[tuple[str, str]]) -> bool:
 
 def _valid_input(value: object) -> bool:
     calls: set[tuple[str, str]] = set()
-    return _text(value, _MAX_INPUT_TEXT) or (
+    return _text(value, MAX_INPUT_TEXT_CHARS) or (
         _array(value, 0, 131_072) and all(_valid_input_item(item, calls) for item in value)
     )
 

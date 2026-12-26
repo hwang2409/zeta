@@ -7,7 +7,12 @@ import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from ..checkpoints import ConversationIntegrityError
+from ...protocol.types import Message
+from ..checkpoints import (
+    ConversationEntry,
+    ConversationIntegrityError,
+    load_session_json,
+)
 
 _READ_SIZE = 64 * 1024
 
@@ -114,3 +119,35 @@ class TranscriptStream:
         raise ConversationIntegrityError(
             f"transcript changed during validation: {reason}"
         )
+
+
+class TranscriptObservation(TranscriptStream):
+    """One authenticated transcript generation shared by status and discovery."""
+
+    def __init__(self, fd: int, directory_fd: int) -> None:
+        super().__init__(fd, os.fstat(fd))
+        directory = os.fstat(directory_fd)
+        self.directory_identity = directory.st_dev, directory.st_ino
+        self._source_rows = super().rows()
+        self._rows: list[PhysicalRow] = []
+        self._decoded: dict[int, object] = {}
+        self.entries: dict[int, ConversationEntry] = {}
+        self.messages: dict[int, Message] = {}
+        self.store_validated = False
+
+    def rows(self) -> Iterator[PhysicalRow]:
+        yield from self._rows
+        for row in self._source_rows:
+            self._rows.append(row)
+            yield row
+
+    def decode(self, row: PhysicalRow) -> object:
+        if row.row_number not in self._decoded:
+            try:
+                self._decoded[row.row_number] = load_session_json(row.data)
+            except ConversationIntegrityError as exc:
+                self._decoded[row.row_number] = exc.with_traceback(None)
+        value = self._decoded[row.row_number]
+        if isinstance(value, ConversationIntegrityError):
+            raise value
+        return value

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import re
 import time
 from collections.abc import (
-    AsyncIterator,
     Awaitable,
     Callable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -20,11 +19,20 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..core.checkpoints import ConversationEntry
 from ..core.child_questions import answer_question_id
 from ..core.child_runs import read_agent_status
+from ..core.delivery_tool_policy import (
+    DeliveryPolicyBinding,
+    PolicyError,
+    binding_owners,
+    combine_policy_owners,
+    read_policy_bounds,
+)
+from ..core.delivery_tool_policy._deferred import DeferredPolicies
 from ..core.store import (
     ConversationStore,
     PendingPromptCommitTimeoutError,
     PendingPromptsClosedError,
 )
+from ..core.store._delivery_fold import staged_notification_ids
 from ..core.store._pending_prompts import (
     PENDING_PROMPT_ID_METADATA,
     PendingPromptWriterReloadedError,
@@ -42,34 +50,29 @@ from ..core.store._step_delivery import (
     TerminalSettlement,
     validate_delivery_input,
 )
-from ..protocol.types import ErrorInfo, Message, MessageOrigin, StreamEvent
+from ..core.store.notification_context import association_event
+from ..protocol.types import (
+    ErrorInfo,
+    Message,
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+)
 from ._delivery_notifications import (
-    _message_notification_ids,
     _notification_digest,
     _select_notification_delivery,
+    without_delivered_ordinary_updates,
 )
 from .conversation_channel import ConversationChannel, has_follow_up_loop
-
-
-async def complete_delivery(
-    publications: object | None,
-    acknowledge: Callable[[], Awaitable[object]] | None,
-    publication_events: Callable[[object], Iterator[StreamEvent]] | None,
-) -> AsyncIterator[StreamEvent]:
-    if publications is not None and publication_events is not None:
-        for event in publication_events(publications):
-            yield event
-    if acknowledge is not None:
-        await acknowledge()
-
 
 if TYPE_CHECKING:
     from ..core.context import ContextAssembler
     from ..core.context_parts.admission import AdmittedSessionRequest
-    from ..core.store._client_delivery import ClientSteeringBatch
+    from ..core.store._client_delivery import ClientSteeringClaim
     from .background_owner import BackgroundAgentOwner
 
-AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 1.0
+# Off-loop wait for the child store lock; one child fsync took 1.1 s on a loaded host.
+AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 10.0
 SHUTDOWN_DELIVERY_TIMEOUT_SECONDS = 1.0
 _PREVIEW_WHITESPACE = re.compile(r"\s+")
 _LOGGER = logging.getLogger(__name__)
@@ -85,14 +88,18 @@ def delivery_preview(text: str) -> str:
 
 
 RequestCause = Literal["after_tools", "terminal_fallback", "idle_start", "retry"]
+NotificationMatch = Callable[[ConversationEntry], bool]
+WaitOutcome = Literal["notification", "input", "timeout"]
+# the consumer wake a running turn could not take: owed, or taken by a claim that may end unsent
+OwedWake = Literal["none", "pending", "claimed"]
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedRequest:
     messages: tuple[Message, ...]
-    steering: ClientSteeringBatch | None
     notification_ids: tuple[str, ...] = ()
     prompt_id: str | None = None
+    has_steering: bool = False
     overflow_message: str | None = None
     deferred_low_capacity: bool = False
     low_capacity_notice: str | None = None
@@ -102,28 +109,18 @@ class PreparedRequest:
     def has_active_delivery(self) -> bool:
         return bool(self.prompt_id or self.notification_ids)
 
-    @property
-    def contains_turn_context(self) -> bool:
-        return any(message.metadata.get("turn_context") for message in self.messages)
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryClaim:
+    staged: StagedDelivery
+    binding: DeliveryPolicyBinding | None
 
 
 @dataclass(frozen=True, slots=True)
 class TerminalResult:
     pending: bool
     closed_empty: bool
-
-
-def complete_notification_context_staging(
-    prepared: PreparedRequest,
-    system_message: Message | None,
-    notification_turn: bool,
-    on_persisted: Callable[[], None] | None,
-) -> tuple[Message | None, Callable[[], None] | None]:
-    if not notification_turn or not prepared.contains_turn_context:
-        return system_message, on_persisted
-    if on_persisted is not None:
-        on_persisted()
-    return None, None
 
 
 def delivery_disposition(
@@ -136,10 +133,10 @@ def delivery_disposition(
     if prepared.low_capacity_notice is not None and notice_sink is not None:
         notice_sink(prepared.low_capacity_notice)
     if prepared.deferred_low_capacity and notification_turn:
-        flow.release_active()
+        flow.release_active(stopped=True)
         return "deferred"
     if prepared.overflow_message is not None:
-        flow.release_active()
+        flow.release_active(stopped=True)
         return ErrorInfo("context_length_exceeded", prepared.overflow_message)
     return "dispatch"
 
@@ -154,6 +151,7 @@ class StepDeliveryFlow:
         wake_sink: Callable[[DeliverySource], None] | None = None,
         context_assembler: ContextAssembler | None = None,
         causal_episodes: Any | None = None,
+        deferred_policies: DeferredPolicies | None = None,
     ) -> None:
         self.store = store
         self._loop = asyncio.get_running_loop()
@@ -162,8 +160,11 @@ class StepDeliveryFlow:
         self._causal_episodes = causal_episodes
         self._suppressed_ids: set[str] = set()
         self._edges: set[DeliverySource] = set()
-        self._active: StagedDelivery | None = None
-        self._active_steering: ClientSteeringBatch | None = None
+        self._claim: DeliveryClaim | None = None
+        self._owed_wake: OwedWake = "none"
+        self._announced_context_rows: set[str] = set()
+        self._policies = deferred_policies or DeferredPolicies(store)
+        self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
@@ -173,6 +174,8 @@ class StepDeliveryFlow:
         self._stalled_had_wake_source = False
         self._initialized = False
         self.question_settlement = False
+        self._tool_reserve: tuple[list[Mapping[str, Any]], int] | None = None
+        self._waiters: list[tuple[NotificationMatch, asyncio.Future[WaitOutcome]]] = []
 
     async def initialize(self) -> None:
         """Warm the isolated writer before this flow accepts timed input."""
@@ -184,6 +187,22 @@ class StepDeliveryFlow:
             if not self._initialized:
                 await self.store.warm_step_delivery_writer()
                 self._initialized = True
+
+    async def reserved_tool_tokens(
+        self, tool_schemas: Sequence[Mapping[str, Any]]
+    ) -> int:
+        """Return the context budget the request's tool schemas take."""
+
+        assembler = self._context_assembler
+        if assembler is None:
+            return 0
+        cached = self._tool_reserve
+        if cached is not None and cached[0] == list(tool_schemas):
+            return cached[1]
+        tokens = await asyncio.to_thread(assembler.estimate_tool_schemas, tool_schemas)
+        # a copy: registry schemas are edited in place, which would hide a change
+        self._tool_reserve = (copy.deepcopy(list(tool_schemas)), tokens)
+        return tokens
 
     async def produce(self, item: DeliveryInput, /) -> ProducerResult:
         source = validate_delivery_input(item)
@@ -218,7 +237,11 @@ class StepDeliveryFlow:
                     or item.data.get("display_only") is True
                 )
             ):
-                self._arm_edge(source)
+                # a claim that staged this input in between holds it: no edge,
+                # but the consumer still wakes, since that claim may never send
+                if not self._already_staged(result.entries):
+                    self._edges.add(source)
+                self._wake(source)
             return result
 
     async def publish_stalled(
@@ -264,236 +287,266 @@ class StepDeliveryFlow:
     def wake(self, source: DeliverySource) -> None:
         if source not in {"prompt", "notification"}:
             raise ValueError("unknown delivery source")
+        self._on_owner_loop(self._arm_edge, source)
+
+    def undelivered_notifications(
+        self, match: NotificationMatch
+    ) -> tuple[ConversationEntry, ...]:
+        """Return committed model-visible notifications ``match`` selects, oldest first.
+
+        A read only: nothing is acknowledged, so the model still gets each body
+        exactly once through normal delivery.
+        """
+
+        return tuple(sorted(
+            (
+                entry
+                for entry in self.store.delivery_fold.active_notifications.values()
+                if entry.data.get("display_only") is not True and match(entry)
+            ),
+            key=lambda entry: entry.seq,
+        ))
+
+    async def wait_for_notification(
+        self, match: NotificationMatch, timeout: float
+    ) -> WaitOutcome:
+        """Wait until a notification ``match`` selects commits, new input arrives,
+        or ``timeout`` passes. It acknowledges nothing; a cancel ends it at once.
+        """
+
+        self._require_owner_loop()
+        if self.store.has_pending_client_steering or any(
+            prompt_id != self.active_prompt_id
+            for prompt_id in self.store.delivery_fold.active_prompts
+        ):
+            return "input"
+        waiter = (match, self._loop.create_future())
+        self._waiters.append(waiter)
+        try:
+            async with asyncio.timeout(timeout):
+                return await waiter[1]
+        except TimeoutError:
+            return "timeout"
+        finally:
+            self._waiters.remove(waiter)
+
+    def input_arrived(self) -> None:
+        """End every notification wait: user input must not wait behind a script."""
+
+        self._on_owner_loop(self._wake_waiters, "prompt")
+
+    def _on_owner_loop(self, callback: Callable[[DeliverySource], None], source: DeliverySource) -> None:
         try:
             owner_loop = asyncio.get_running_loop() is self._loop
         except RuntimeError:
             owner_loop = False
         if owner_loop:
-            self._arm_edge(source)
+            callback(source)
         else:
-            self._loop.call_soon_threadsafe(self._arm_edge, source)
+            self._loop.call_soon_threadsafe(callback, source)
+
+    def _wake_waiters(self, source: DeliverySource) -> None:
+        for match, future in self._waiters:
+            if future.done():
+                continue
+            if source == "prompt":
+                future.set_result("input")
+            elif self.undelivered_notifications(match):
+                future.set_result("notification")
 
     async def prepare_request(
+        self, cause: RequestCause, assembled: Sequence[Message],
+        tool_schemas: Sequence[Mapping[str, Any]] = (), *,
+        prefer_question_answer: bool = False,
+        include_update_digest: bool = False,
+    ) -> PreparedRequest:
+        """Prepare a delivery-only request for a consumer without native tools."""
+        claim = await self.claim_request(
+            cause,
+            prefer_question_answer=prefer_question_answer, include_update_digest=include_update_digest,
+        )
+        if claim.binding is not None:
+            self.release_active()
+            raise PolicyError
+        request = await self.materialize_claim(claim, assembled, tool_schemas)
+        while request.overflow_message is not None and (fallback := self.defer_claim(claim, None)) is not None:
+            claim = fallback
+            request = await self.materialize_claim(claim, assembled, tool_schemas)
+        return request
+
+    @property
+    def _active(self) -> StagedDelivery | None:
+        return self._claim.staged if self._claim is not None else None
+
+    async def claim_request(
         self,
         cause: RequestCause,
-        assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
-        tool_schemas: Sequence[Mapping[str, Any]] = (),
         *,
-        notification_context: Message | None = None,
-    ) -> PreparedRequest:
-        """Stage one fixed suffix within the calibrated whole-request budget."""
-
+        foreground: DeliveryPolicyBinding | None = None,
+        prefer_question_answer: bool = False,
+        include_update_digest: bool = False,
+    ) -> DeliveryClaim:
+        """Persist exact membership and publish authority in root causal order."""
         self._require_owner_loop()
-        await self.initialize()
-        assembler = self._context_assembler
-        if cause == "retry" and self._active is not None:
-            staged = self._active
-            steering = self._active_steering
-        else:
-            staged = await self._stage_new_request(
-                cause, assembler, steering, notification_context
-            )
-            if self._prompt_priority is not None:
-                steering = None
-            self._active_steering = steering
-        if assembler is None:
-            return self._compose(staged, assembled, steering)
-        tool_tokens = await asyncio.to_thread(
-            assembler.estimate_tool_schemas, tool_schemas
-        )
-        prepared = await self._prepare_budgeted(
-            staged,
-            assembled,
-            steering,
-            max(0, assembler.estimator_token_budget - tool_tokens),
-            notification_context,
-        )
-        if prepared.overflow_message is None:
-            from ..core.context import BudgetExceeded
-
-            try:
-                admitted = await assembler.admit_request(
-                    prepared.messages, tool_schemas
-                )
-            except BudgetExceeded:
-                request_tokens = await asyncio.to_thread(
-                    assembler.estimate_request, prepared.messages, tool_schemas
-                )
-                return self._request_overflow(
-                    staged, steering, request_tokens, assembler.estimator_token_budget
-                )
-            prepared = replace(prepared, admitted_request=admitted)
-        return prepared
-
-    async def _stage_new_request(
-        self,
-        cause: RequestCause,
-        assembler: ContextAssembler | None,
-        steering: ClientSteeringBatch | None,
-        notification_context: Message | None,
-    ) -> StagedDelivery:
-        if cause not in {"after_tools", "terminal_fallback", "idle_start", "retry"}:
-            raise ValueError("unknown request cause")
-        self._edges.clear()
-        if assembler is None:
-            staged = await self.store.stage_delivery_request(
-                None, None, _select_notification_delivery, notification_context,
-                ignore_prompts=self.question_settlement,
-            )
-        else:
-            staged = await self.store.stage_delivery_request(
-                0, assembler.estimate_messages, _select_notification_delivery, None,
-                ignore_prompts=self.question_settlement,
-            )
-        self._active = staged
-        self._active_steering = steering
-        if staged.more_prompts:
-            self._edges.add("prompt")
-        if staged.more_notifications:
-            self._edges.add("notification")
-        return staged
-
-    async def _prepare_budgeted(
-        self,
-        staged: StagedDelivery,
-        assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
-        budget: int,
-        notification_context: Message | None,
-    ) -> PreparedRequest:
-        assembler = self._context_assembler
-        assert assembler is not None
-        context = self._without_staged(assembled, staged)
-        context_tokens, prompt_tokens, steering_tokens = await asyncio.gather(
-            asyncio.to_thread(assembler.estimate_messages, context),
-            asyncio.to_thread(
-                assembler.estimate_messages,
-                () if staged.prompt_message is None else (staged.prompt_message,),
-            ),
-            asyncio.to_thread(
-                assembler.estimate_messages,
-                () if steering is None else steering.messages,
-            ),
-        )
-        if context_tokens + prompt_tokens + steering_tokens <= budget:
-            return await self._add_notification(
-                staged,
-                context,
-                steering,
-                budget,
-                context_tokens + prompt_tokens + steering_tokens,
-                notification_context,
-            )
-        context = await self._reserved_context(prompt_tokens + steering_tokens)
-        context = self._without_staged(context, staged)
-        context_tokens = await asyncio.to_thread(assembler.estimate_messages, context)
-        if context_tokens + prompt_tokens + steering_tokens <= budget:
-            return await self._add_notification(
-                staged,
-                context,
-                steering,
-                budget,
-                context_tokens + prompt_tokens + steering_tokens,
-                notification_context,
-            )
-        return self._defer_fixed_suffix(
-            staged,
-            context,
-            steering,
-            context_tokens,
-            prompt_tokens,
-            steering_tokens,
-            budget,
-        )
-
-    async def _reserved_context(self, reserved_tokens: int) -> list[Message]:
-        from ..core.context import BudgetExceeded
-
-        assembler = self._context_assembler
-        assert assembler is not None
+        if cause == "retry" and self._claim is not None:
+            return self._claim
         try:
-            return await assembler.assemble(
-                force=True,
-                emergency=True,
-                reserved_estimator_tokens=reserved_tokens,
+            await self.initialize()
+            if cause != "retry" and self._active_steering is None and self._prompt_priority is None:
+                self._active_steering = self.store.claim_client_steering()
+            self._edges.clear()
+            assembler = self._context_assembler
+            # Membership is durable before authority is resolved. A steer that
+            # commits in between is published first, so resolution sees it.
+            staged = await self.store.stage_delivery_request(
+                None if assembler is None else assembler.delivery_notification_budget,
+                None if assembler is None else assembler.estimate_messages,
+                _select_notification_delivery,
+                ignore_prompts=self.question_settlement,
+                prefer_question_answer=prefer_question_answer,
+                include_update_digest=include_update_digest and self._active_steering is None,
             )
-        except BudgetExceeded:
-            return await assembler.assemble(force=True, emergency=True)
+            self._claim = DeliveryClaim(staged, None)
+            if self._owed_wake == "pending":
+                # this claim takes the owed wake; settle_owed_wake returns it if input stays pending
+                self._owed_wake = "claimed"
+            self._drop_edges_staged_by(staged)
+            if staged.more_prompts:
+                self._edges.add("prompt")
+            if staged.more_notifications:
+                self._edges.add("notification")
+            bounds = {
+                bound for entry in staged.publications.notifications
+                for bound in read_policy_bounds(entry.data)
+            }
+            if any(bound.root_session_id != self._policies.root.session_id for bound in bounds):
+                raise PolicyError
+            async with self._policies.publication_lock:
+                owners = await self._policies.resolve_locked(bounds)
+                if owners.keys() != {bound.causal_policy_id for bound in bounds}:
+                    raise PolicyError
+                inherited = binding_owners(foreground)
+                binding = foreground if all(owner in inherited for owner in owners.values()) else (
+                    combine_policy_owners((*inherited, *owners.values()))
+                )
+                self._claim = DeliveryClaim(staged, binding)
+                return self._claim
+        except BaseException:
+            self.release_active()
+            # The writer may have finished staging before cancellation reached
+            # its result handoff. Neither staging nor release acknowledges input.
+            self.initialize_resident_edges()
+            raise
 
-    def _defer_fixed_suffix(
-        self,
-        staged: StagedDelivery,
-        context: Sequence[Message],
-        steering: ClientSteeringBatch | None,
-        context_tokens: int,
-        prompt_tokens: int,
-        steering_tokens: int,
-        budget: int,
-    ) -> PreparedRequest:
+    def announce_notification_context(self, claim: DeliveryClaim) -> StreamEvent | None:
+        staged = claim.staged
+        if staged.notification_source is None or staged.notification_message is None:
+            return None
+        row_id, seq = staged.notification_source
+        if row_id in self._announced_context_rows:
+            return None
+        data = association_event(staged.notification_message)
+        if data is None:
+            return None
+        self._announced_context_rows.add(row_id)
+        return StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED, data=data, row_seq=seq)
+
+    async def reserved_claim_tokens(self, claim: DeliveryClaim, schemas: Sequence[Mapping[str, Any]]) -> int:
+        assembler = self._context_assembler
+        if assembler is None:
+            return 0
+        suffix = self._compose(claim.staged, (), self._active_steering).messages
+        return await self.reserved_tool_tokens(schemas) + await asyncio.to_thread(assembler.estimate_messages, suffix)
+
+    async def assembly_overflow(self, claim: DeliveryClaim, error: str) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
-        if staged.prompt_id is not None:
+        steering = self._active_steering
+        if steering is not None:
+            suffix = steering.messages
+        elif claim.staged.prompt_message is not None:
+            suffix = (claim.staged.prompt_message,)
+        else:
+            return PreparedRequest((), overflow_message=error)
+        tokens = await asyncio.to_thread(assembler.estimate_messages, suffix)
+        if tokens > assembler.estimator_token_budget:
+            return self._request_overflow(claim.staged, steering, tokens, assembler.estimator_token_budget)
+        return PreparedRequest((), overflow_message=error)
+
+    def defer_claim(self, claim: DeliveryClaim, foreground: DeliveryPolicyBinding | None) -> DeliveryClaim | None:
+        """Defer an irreducible suffix without acknowledging its dropped inputs."""
+        assert claim is self._claim
+        staged = claim.staged
+        steering = self._active_steering is not None
+        if not staged.notification_ids and not (steering and staged.prompt_id):
+            # Final overflow: nothing staged reached the provider, so none of it
+            # stays in the active suffix that a later step could acknowledge.
+            self._claim = DeliveryClaim(self._request_active(staged, notification=False, prompt=False), claim.binding)
+            return None
+        if steering and staged.prompt_id is not None:
             self._prompt_priority = staged.prompt_id
             self._edges.add("prompt")
-        steering_only = self._compose(
-            staged,
-            context,
-            steering,
-            include_notification=False,
-            include_prompt=False,
-        )
-        if steering is not None and context_tokens + steering_tokens <= budget:
-            self._active = self._request_active(
-                staged, notification=False, prompt=False
-            )
-            return steering_only
-        self._active = self._request_active(staged, notification=False, prompt=False)
-        self._active_steering = None
-        if steering is None:
-            overflow = (
-                "the pending message was not sent: it does not fit in this model's "
-                "context window "
-                f"({prompt_tokens} of {assembler.estimator_token_budget} tokens). "
-                "compact the "
-                "context or switch to a larger model."
-            )
-        else:
-            overflow = (
-                "your message was not sent: it is larger than this model's context "
-                "window "
-                f"({steering_tokens} of {assembler.estimator_token_budget} tokens). "
-                "shorten it and resend "
-                "it, or switch to a larger model."
-            )
-        return PreparedRequest((), None, overflow_message=overflow)
+        if staged.notification_ids:
+            self._edges.add("notification")
+        # A notification-only wake without a dispatchable suffix is deferred,
+        # not sent as an unrelated request under the foreground policy.
+        self._claim = DeliveryClaim(self._request_active(staged, notification=False, prompt=not steering), foreground)
+        return self._claim
+
+    async def materialize_claim(
+        self, claim: DeliveryClaim, assembled: Sequence[Message],
+        tool_schemas: Sequence[Mapping[str, Any]] = (),
+    ) -> PreparedRequest:
+        assert claim is self._claim
+        staged = claim.staged
+        steering = self._active_steering
+        request = self._compose(staged, assembled, steering)
+        assembler = self._context_assembler
+        if assembler is None:
+            return request
+        from ..core.context import BudgetExceeded
+
+        try:
+            admitted = await assembler.admit_request(request.messages, tool_schemas)
+        except BudgetExceeded:
+            if staged.notification_ids:
+                # Notifications that do not fit take the low-capacity deferral;
+                # the caller's context stays as supplied.
+                request_tokens = await asyncio.to_thread(assembler.estimate_request, request.messages, tool_schemas)
+                return self._request_overflow(staged, steering, request_tokens, assembler.estimator_token_budget)
+            # The fixed suffix does not fit beside the schemas. Rebuild the
+            # context once for the same frozen claim; never restage.
+            reserve = await self.reserved_claim_tokens(claim, tool_schemas)
+            try:
+                context = await assembler.assemble(force=True, emergency=True, reserved_estimator_tokens=reserve)
+            except BudgetExceeded:
+                context = await assembler.assemble(force=True, emergency=True)
+            request = self._compose(staged, context, steering)
+            try:
+                admitted = await assembler.admit_request(request.messages, tool_schemas)
+            except BudgetExceeded:
+                request_tokens = await asyncio.to_thread(assembler.estimate_request, request.messages, tool_schemas)
+                return self._request_overflow(staged, steering, request_tokens, assembler.estimator_token_budget)
+        return replace(self._mark_capacity(request, staged), admitted_request=admitted)
 
     def _request_overflow(
         self,
         staged: StagedDelivery,
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         request_tokens: int,
         budget: int,
     ) -> PreparedRequest:
         if staged.prompt_id is not None:
             self._prompt_priority = staged.prompt_id
             self._edges.add("prompt")
-        self._active = self._request_active(staged, notification=False, prompt=False)
-        self._active_steering = None
-        subject = "your message" if steering is not None else "the pending message"
-        action = (
-            "shorten it and resend it, or switch to a larger model"
-            if steering is not None
-            else "compact the context or switch to a larger model"
+        overflow = (
+            "the pending message was not sent: it does not fit in this model's context "
+            f"window ({request_tokens} of {budget} tokens). compact the context or switch to a larger model."
+            if steering is None else
+            "your message was not sent: it is larger than this model's context "
+            f"window ({request_tokens} of {budget} tokens). shorten it and resend it, or switch to a larger model."
         )
-        return PreparedRequest(
-            (),
-            None,
-            overflow_message=(
-                f"{subject} was not sent: it is larger than this model's context "
-                f"window ({request_tokens} of {budget} tokens). {action}."
-            ),
-        )
+        return PreparedRequest((), overflow_message=overflow)
 
     @staticmethod
     def _without_staged(
@@ -501,58 +554,23 @@ class StepDeliveryFlow:
     ) -> list[Message]:
         notification_ids = frozenset(staged.notification_ids)
         return [
-            message
+            projected
             for message in assembled
             if (
                 staged.prompt_id is None
                 or message.metadata.get(PENDING_PROMPT_ID_METADATA) != staged.prompt_id
             )
-            and not notification_ids.intersection(_message_notification_ids(message))
+            and not notification_ids.intersection(staged_notification_ids(message.metadata))
             and not (
                 staged.prompt_message is not None
                 and staged.prompt_message.metadata.get(PENDING_PROMPT_ID_METADATA)
                 is None
                 and message == staged.prompt_message
             )
+            and (projected := without_delivered_ordinary_updates(message)) is not None
         ]
 
-    async def _add_notification(
-        self,
-        staged: StagedDelivery,
-        context: Sequence[Message],
-        steering: ClientSteeringBatch | None,
-        budget: int,
-        without_tokens: int,
-        notification_context: Message | None,
-    ) -> PreparedRequest:
-        assembler = self._context_assembler
-        assert assembler is not None
-        context_tokens = (
-            await asyncio.to_thread(
-                assembler.estimate_messages, (notification_context,)
-            )
-            if notification_context is not None
-            else 0
-        )
-        capacity = min(
-            assembler.delivery_notification_budget,
-            max(0, budget - without_tokens - context_tokens),
-        )
-        selected = staged
-        if capacity > 0:
-            selected = await self.store.stage_delivery_request(
-                capacity,
-                assembler.estimate_messages,
-                _select_notification_delivery,
-                notification_context,
-                ignore_prompts=self.question_settlement,
-            )
-        request = self._compose(
-            selected,
-            context,
-            steering,
-            include_notification=selected.notification_message is not None,
-        )
+    def _mark_capacity(self, request: PreparedRequest, selected: StagedDelivery) -> PreparedRequest:
         deferred = (
             selected.more_notifications and selected.notification_message is None
         )
@@ -575,11 +593,6 @@ class StepDeliveryFlow:
         else:
             self._low_capacity_notifications = False
             self._low_capacity_notice_emitted = False
-        if not selected.more_notifications:
-            self._edges.discard("notification")
-        if not selected.more_prompts and selected.prompt_id is not None:
-            self._edges.discard("prompt")
-        self._active = selected
         return replace(
             request,
             deferred_low_capacity=deferred,
@@ -590,7 +603,7 @@ class StepDeliveryFlow:
         self,
         staged: StagedDelivery,
         assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         *,
         include_notification: bool = True,
         include_prompt: bool = True,
@@ -604,9 +617,9 @@ class StepDeliveryFlow:
             context.extend(steering.messages)
         return PreparedRequest(
             tuple(context),
-            steering,
             staged.notification_ids if include_notification else (),
             staged.prompt_id if include_prompt else None,
+            has_steering=steering is not None,
         )
 
     @staticmethod
@@ -622,11 +635,12 @@ class StepDeliveryFlow:
             staged.prompt_message if prompt else None,
             staged.prompt_id if prompt else None,
             staged.more_prompts or bool(staged.prompt_id and not prompt),
-            staged.more_notifications or bool(staged.notification_ids and not notification),
+            staged.more_notifications or bool(staged.publications.notifications and not notification),
             DeliveryPublications(
                 staged.publications.notifications if notification else (),
                 staged.publications.delivered_prompt if prompt else None,
             ),
+            staged.notification_source if notification else None,
         )
 
     @property
@@ -657,8 +671,8 @@ class StepDeliveryFlow:
             self._causal_episodes.release_staged(active_ids)
         if active.prompt_id is not None and active.prompt_id == self._prompt_priority:
             self._prompt_priority = None
-        self._active = None
-        self._active_steering = None
+        self._claim = None
+        self._release_steering()
         return publications
 
     def pending_ids(self) -> tuple[str, ...]:
@@ -679,10 +693,36 @@ class StepDeliveryFlow:
         if not self.pending_ids():
             self._edges.clear()
 
-    def release_active(self) -> None:
-        """Re-arm a staged request that ended before provider acknowledgement."""
+    async def publish_active_steering(self) -> None:
+        """Publish once at provider start, even when the request is retried."""
+
+        claim = self._active_steering
+        if claim is not None:
+            try:
+                await self.store.deliver_client_steering(claim)
+            finally:
+                if self.store.client_steering_claim is not claim:
+                    self._active_steering = None
+
+    def _release_steering(self) -> None:
+        claim = self._active_steering
+        if claim is not None and self.store.client_steering_claim is claim:
+            self.store.release_client_steering_claim(claim)
+        self._active_steering = None
+
+    def release_active(self, *, stopped: bool = False) -> None:
+        """Re-arm a staged request that ended before provider acknowledgement.
+
+        ``stopped``: the turn ends on this claim on purpose (overflow, a
+        low-capacity hold, no progress, a refused dispatch), so the wake the
+        claim took is dropped: a wake would meet the same condition with
+        nothing new. Its input waits for new input.
+        """
 
         self._require_owner_loop()
+        if stopped and self._owed_wake == "claimed":
+            self._owed_wake = "none"
+        self._release_steering()
         staged = self._active
         if staged is None:
             return
@@ -692,8 +732,7 @@ class StepDeliveryFlow:
             self._edges.add("notification")
         if self._prompt_priority is not None:
             self._edges.add("prompt")
-        self._active = None
-        self._active_steering = None
+        self._claim = None
 
     async def settle_terminal(self) -> TerminalSettlement:
         """Settle a terminal run: deliver a prompt, or close admission and fold.
@@ -765,6 +804,24 @@ class StepDeliveryFlow:
             shown += f"\n- … (+{len(lines) - 5} more)"
         return shown
 
+    def owe_wake(self) -> None:
+        """Record a consumer wake that the running turn cannot take now."""
+
+        self._owed_wake = "pending"
+
+    def settle_owed_wake(self) -> bool:
+        """End the turn's owed wake; True means wake the consumer once now.
+
+        Call after ``release_active``. An owed wake, or one a claim took, is
+        paid while an edge is still pending: a claim released unsent, a failed
+        or cancelled request, or notifications deferred around a sent prompt.
+        An acked claim leaves no edge, so it wakes nothing. A turn woken by
+        this wake starts with none owed, so a repeat failure cannot loop.
+        """
+
+        owed, self._owed_wake = self._owed_wake, "none"
+        return owed != "none" and self.has_pending_edge
+
     def initialize_resident_edges(self) -> None:
         """Seed level state from the already-loaded resident store."""
 
@@ -791,6 +848,11 @@ class StepDeliveryFlow:
     @property
     def has_prompt_edge(self) -> bool:
         return "prompt" in self._edges
+
+    @property
+    def owner_loop(self) -> asyncio.AbstractEventLoop:
+        """The event loop this flow was created on; its timers run there."""
+        return self._loop
 
     @property
     def has_pending_edge(self) -> bool:
@@ -832,8 +894,50 @@ class StepDeliveryFlow:
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("step delivery flow used from a non-owning event loop")
 
+    def _already_staged(self, entries: Sequence[ConversationEntry]) -> bool:
+        """Whether a concurrent claim staged or acked every committed input.
+
+        A producer arms its edge only after its commit returns, so a claim
+        that staged the same input in between must not leave a wake behind.
+        """
+
+        if not entries:
+            return False
+        fold = self.store.delivery_fold
+        staged_notifications = {
+            notification_id
+            for batch in fold.staged_notification_batches.newest_first
+            for notification_id in batch.notification_ids
+        }
+        return all(
+            entry.id not in fold.active_prompts or entry.id in fold.prompt_messages
+            if entry.type == "pending_prompt"
+            else entry.type == "notification" and (
+                entry.id not in fold.active_notifications
+                or entry.id in staged_notifications
+            )
+            for entry in entries
+        )
+
+    def _drop_edges_staged_by(self, staged: StagedDelivery) -> None:
+        """Drop an edge armed while staging for input this claim now holds."""
+
+        fold = self.store.delivery_fold
+        if not any(prompt_id != staged.prompt_id for prompt_id in fold.active_prompts):
+            self._edges.discard("prompt")
+        if not any(
+            notification_id not in staged.notification_ids
+            and entry.data.get("display_only") is not True
+            for notification_id, entry in fold.active_notifications.items()
+        ):
+            self._edges.discard("notification")
+
     def _arm_edge(self, source: DeliverySource) -> None:
         self._edges.add(source)
+        self._wake(source)
+
+    def _wake(self, source: DeliverySource) -> None:
+        self._wake_waiters(source)
         if self._wake_sink is not None and not (
             source == "notification" and self._low_capacity_notifications
         ):
@@ -911,6 +1015,13 @@ def send_rejection(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class FollowUpQueued:
+    """Receipt for one follow-up: the id of its durable pending-prompt row."""
+
+    prompt_id: str
+
+
 async def send_to_run(
     parent_store: ConversationStore,
     child_instance_id: object,
@@ -919,8 +1030,11 @@ async def send_to_run(
     owner: BackgroundAgentOwner,
     channel: ConversationChannel,
     origin: MessageOrigin = MessageOrigin.AGENT_SEND,
-) -> str | None:
-    """Queue one follow-up through the child's resident delivery flow."""
+) -> FollowUpQueued | str:
+    """Queue one follow-up through the child's resident delivery flow.
+
+    Returns the queued receipt, or the reason the child refused it.
+    """
 
     if type(child_instance_id) is not str or not child_instance_id.strip():
         return "child_instance_id must be a nonempty string"
@@ -935,9 +1049,10 @@ async def send_to_run(
         return rejection
     transition = owner.run_transition(child_instance_id)
     question_id = answer_question_id(message)
+    queued: list[ConversationEntry] = []
 
     async def enqueue() -> None:
-        await channel.produce_to(
+        result = await channel.produce_to(
             child_instance_id,
             PromptInput(
                 message,
@@ -947,6 +1062,7 @@ async def send_to_run(
                 answer_question_id=question_id,
             ),
         )
+        queued.append(result.entries[0])
 
     durable = transition is not None and transition.durable_questions and bool(transition.questions())
     try:
@@ -974,4 +1090,4 @@ async def send_to_run(
                 },
             ),
         )
-    return None
+    return FollowUpQueued(queued[0].id)

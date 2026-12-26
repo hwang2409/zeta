@@ -8,13 +8,14 @@ from . import validation
 
 
 async def list_run_work(client, request_id, params, controller):
-    del client, request_id
+    del request_id
     runtime = controller.runtime
     store = validation.active(runtime, params)
     if runtime.loop is None:
         raise ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, "session runtime is unavailable")
-    result = await controller.control._run_blocking(
-        lambda: run_work_snapshot(runtime.loop.tool_registry.background_tasks, store.todo_items())
+    tasks = runtime.loop.tool_registry.background_tasks
+    result = await client.connections.run_read(
+        client, lambda: run_work_snapshot(tasks, store.todo_items()), controller
     )
     assert isinstance(result, dict)
     return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import queue
 import time
@@ -15,11 +16,15 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from .process import AUTHORITY, OTLP_URL, URL
+from .. import AUTHORITY
+from ..health import Kind, Outcome, ProcessHealth, Reason
+from ..spool import CAPTURE_PROTOCOL, CapacityRefused
+from .capacity import SAMPLE_INTERVAL_SECONDS
+from .control import ControlRefused
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
 
@@ -36,17 +41,24 @@ _SECURITY_HEADERS = [
 
 
 class IdleTimer:
-    """Time since the last ingest or ``/health`` request; ``seconds=math.inf`` never expires."""
+    """Time since the last ingest or ``/health`` request; ``seconds=math.inf`` never expires.
+
+    ``expire_now`` (a granted capture RETIRE) is sticky: a later request does not undo it.
+    """
 
     def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
         self.seconds, self._clock = seconds, clock
         self._last = clock()
+        self._retired = False
 
     def touch(self) -> None:
         self._last = self._clock()
 
+    def expire_now(self) -> None:
+        self._retired = True
+
     def expired(self) -> bool:
-        return self._clock() - self._last >= self.seconds
+        return self._retired or self._clock() - self._last >= self.seconds
 
 
 class IdleExitServer(uvicorn.Server):
@@ -70,8 +82,15 @@ class _Guard:
     The exact ``Host`` check stops DNS-rebinding pages; a present ``Origin`` must be the receiver's own.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, health: ProcessHealth, authority: str) -> None:
         self.app = app
+        self.health = health
+        self.authority = authority
+
+    def _reject(self, scope: Any, reason: Reason, status: int, message: str) -> JSONResponse:
+        if scope["path"] == "/v1/traces" and scope["method"] == "POST":
+            self.health.counts.add(Kind.REQUEST, Outcome.REJECTED, reason)
+        return _error(status, message)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -85,55 +104,93 @@ class _Guard:
 
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
-        if headers.getlist("host") != [AUTHORITY]:
-            await _error(400, "invalid host")(scope, receive, send_with_headers)
-        elif origins and origins != [URL.rstrip("/")]:
-            await _error(403, "invalid origin")(scope, receive, send_with_headers)
+        if headers.getlist("host") != [self.authority]:
+            await self._reject(scope, Reason.INVALID_HOST, 400, "invalid host")(scope, receive, send_with_headers)
+        elif origins and origins != [f"http://{self.authority}"]:
+            await self._reject(scope, Reason.INVALID_ORIGIN, 403, "invalid origin")(scope, receive, send_with_headers)
         else:
             await self.app(scope, receive, send_with_headers)
 
 
-def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> Starlette:
+def create_app(
+    directory: Path,
+    home_id: str,
+    idle: IdleTimer | None = None,
+    *,
+    authority: str = AUTHORITY,
+    capture_factory=None,
+    capture_health: Callable[[], dict[str, Any] | None] | None = None,
+    max_bytes: int | None = None,
+    sample_interval: float = SAMPLE_INTERVAL_SECONDS,
+) -> Starlette:
     """Build the app; during its lifespan the writer thread migrates ``directory/telemetry.sqlite3`` and catches up.
 
     Each ingest and ``/health`` request touches ``idle``.
     """
     idle = idle or IdleTimer(math.inf)
-    writer = Writer(directory / "telemetry.sqlite3")
+    process_health = ProcessHealth()
+    writer = Writer(
+        directory / "telemetry.sqlite3",
+        counts=process_health.counts,
+        max_bytes=max_bytes,
+        sample_interval=sample_interval,
+    )
     accepting = True
+    capture = None
     dropped_foreign_home = 0  # spans from another zeta home's exporter; only the count is kept
 
+    last_ingest_ns = None
+
+    def reject(reason: Reason, status: int, message: str) -> JSONResponse:
+        process_health.counts.add(Kind.REQUEST, Outcome.REJECTED, reason)
+        return _error(status, message)
+
     async def ingest(request: Request) -> Response:
-        nonlocal dropped_foreign_home
+        nonlocal dropped_foreign_home, last_ingest_ns
         idle.touch()
+        last_ingest_ns = time.time_ns()
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if media_type != "application/x-protobuf":
-            return _error(415, "content type must be application/x-protobuf")
+            return reject(Reason.MEDIA_TYPE, 415, "content type must be application/x-protobuf")
         if request.headers.get("content-encoding", "identity").strip().lower() != "identity":
-            return _error(415, "compressed bodies are not accepted")
+            return reject(Reason.ENCODING, 415, "compressed bodies are not accepted")
         declared = request.headers.get("content-length")
-        if declared is not None and (not declared.isdigit() or int(declared) > MAX_BODY_BYTES):
-            return _error(413, "body too large")
+        if declared is not None and (not declared.isascii() or not declared.isdigit() or len(declared) > 20 or int(declared) > MAX_BODY_BYTES):
+            return reject(Reason.OVERSIZE, 413, "body too large")
         if not accepting:
-            return _error(503, "receiver stopping")
+            return reject(Reason.STOPPING, 503, "receiver stopping")
+        if not writer.capacity.admits_raw():
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
         body = bytearray()
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > MAX_BODY_BYTES:
-                return _error(413, "body too large")
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_BODY_BYTES:
+                    return reject(Reason.OVERSIZE, 413, "body too large")
+                body += chunk
+        except ClientDisconnect:
+            return reject(Reason.DISCONNECTED, 400, "client disconnected")
         try:
             rows, foreign = await asyncio.to_thread(project_request, bytes(body), home_id)
         except Reject as exc:
-            return _error(400, str(exc))
+            return reject(Reason.INVALID_BATCH, 400, str(exc))
         dropped_foreign_home += foreign
+        process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.FOREIGN_HOME, foreign)
         try:
-            committed = writer.submit(rows)
+            committed = writer.submit(rows, wire_bytes=len(body))
         except queue.Full:
-            return _error(503, "receiver busy")
+            process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.QUEUE_FULL, len(rows))
+            return reject(Reason.QUEUE_FULL, 503, "receiver busy")
+        except ControlRefused:
+            process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.STOPPING, len(rows))
+            return reject(Reason.STOPPING, 503, "receiver writer stopped")
         try:
             await committed
-        except Exception:  # noqa: BLE001 - any write failure is a retryable refusal; nothing was committed
+        except CapacityRefused:
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
+        except Exception:  # noqa: BLE001 - writer failure is a retryable refusal
+            process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
+        process_health.counts.add(Kind.REQUEST, Outcome.ACCEPTED, Reason.OK)
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
             ExportTraceServiceResponse,
         )
@@ -146,29 +203,58 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
 
     async def health(request: Request) -> Response:
         idle.touch()
+        depth, high_water = writer.queue_health()
+        capture_snapshot = (
+            capture_health()
+            if capture_health is not None
+            else (None if capture is None else capture.health_snapshot)
+        )
+        ready = writer.alive
         return JSONResponse({
+            "health": {
+                "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
+            },
             "home_id": home_id,
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
-            "otlp_url": OTLP_URL,
-            "ready": True,
+            "capture_protocol": CAPTURE_PROTOCOL,
+            "otlp_url": f"http://{authority}/v1/traces",
+            "ready": ready,
+            "not_ready_reason": None if ready else "writer_stopped",
+            "storage": writer.storage_status,
+            "capture": capture_snapshot,
             "dropped": {"foreign_home": dropped_foreign_home},
         })
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        nonlocal accepting
-        await asyncio.to_thread(writer.start)  # migration and catch-up block; ingest is accepted only after them
+        nonlocal accepting, capture
+        capture = capture_factory(writer) if capture_factory is not None else None
+        app.state.capture = capture
+        capture_started = False
         try:
+            await asyncio.to_thread(writer.start)
+            if capture is not None:
+                try:
+                    await asyncio.to_thread(capture.start)
+                    capture_started = True
+                except Exception:  # OTLP ingest stays up; capture health shows the failed state
+                    logging.getLogger(__name__).exception("capture server failed to start; serving OTLP only")
+            await asyncio.to_thread(writer.start_capacity_timer)
             yield
         finally:
             accepting = False
-            await asyncio.to_thread(writer.close)
+            await asyncio.to_thread(writer.stop_capacity_timer)
+            try:
+                if capture_started:
+                    await asyncio.to_thread(capture.close)
+            finally:
+                await asyncio.to_thread(writer.close)
 
     routes = [
         Route("/v1/traces", ingest, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
     ]
-    app = Starlette(routes=routes, middleware=[Middleware(_Guard)], lifespan=lifespan)
+    app = Starlette(routes=routes, middleware=[Middleware(_Guard, health=process_health, authority=authority)], lifespan=lifespan)
     app.state.writer = writer
     return app

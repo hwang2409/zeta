@@ -17,7 +17,7 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
-from zeta.agent.pending_delivery import send_to_run
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -276,10 +276,10 @@ async def test_running_child_refreshes_selected_profile_before_next_request(
         _write_agent(home / "agents" / "delegate.md", "delegate", "delegated specialist")
         handle, = loop.store.agent_children()
         owner = loop._background_owner
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             loop.store, handle, "also check the tests",
             owner=owner, channel=owner.conversation_channel,
-        ) is None
+        ), FollowUpQueued)
         backend.release_children.set()
         await wait_background_owner(loop)
 
@@ -768,3 +768,86 @@ async def test_config_changed_projection_is_byte_exact(tmp_path: Path) -> None:
     assert encoded == expected
     loop.store.close()
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp_path):
+    loop, home, _ = _loop(tmp_path)
+    profile = home / 'agents' / 'neon-review.md'
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text('---\nname: neon-review\ndescription: offline review\nharness: agy\n---\nReview.\n')
+    try:
+        await _refresh(loop)
+        registered = loop.tool_registry.definitions_by_name['agent'].schema()['parameters']
+        assert 'neon-review' in registered['properties']['preset']['enum']
+        assert 'allOf' not in registered
+        schema = next(tool for tool in loop._active_tool_schemas() if tool['name'] == 'agent')
+        assert 'allOf' not in schema['parameters']
+        assert 'neon-review' in schema['parameters']['properties']['preset']['enum']
+        models = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+        assert f"neon-review: model required, one of: {', '.join(models)}" in schema['description']
+        policy = loop.child_model_policy()
+        for model in models:
+            assert policy.admit({'agent_type': 'neon-review', 'model': model}).effective_model == model
+            assert policy.admit({'model': model}).error
+        assert policy.admit({'preset': 'neon-review'}).error
+    finally:
+        await loop.close()
+        loop.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_live_config_source_mirror(tmp_path, monkeypatch):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        loop, home, _ = _loop(tmp_path)
+        try:
+            loop.capture_recorder = env.recorder
+            _write_skill(home / 'skills' / 'added.md', 'added')
+            _write_agent(home / 'agents' / 'specialist.md', 'specialist', 'local agent')
+            await _refresh(loop)
+            await _refresh(loop)  # No publication on the unchanged scan.
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            row, = [row for row in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                    if row['operation_kind'] == 'session']
+            assert row['terminal_kind'] == 'success'
+            actual = {record['scalar']['dimension']: record['scalar']['value']
+                      for record in row['records'] if record['record_kind'] == 'version'}
+            installed = {
+                'agent_catalog': loop.agent_catalog.to_snapshot(),
+                'skill_catalog': loop.tool_registry.skill_catalog.to_snapshot(),
+                'tool_schema': loop.tool_schemas,
+            }
+            assert actual == {key: canonicalize(value).hash.removeprefix('v2:') for key, value in installed.items()}
+            watcher = loop._live_config_watcher
+            assert watcher is not None
+            manifest = watcher.manifest
+
+            def fail_preparation(_base, *, force):
+                raise OSError('candidate read failed')
+
+            # test-contract: preparation I/O fails before the live commit cut.
+            monkeypatch.setattr(watcher, 'prepare', fail_preparation)
+            with pytest.raises(OSError, match='candidate read failed'):
+                await _refresh(loop)
+            assert watcher.manifest is manifest
+            assert loop.tool_schemas is installed['tool_schema']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            committed, failed = [entry for entry in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                                 if entry['operation_kind'] == 'session']
+            assert committed == row
+            assert failed['terminal_kind'] == 'failed'
+            assert {record['scalar']['dimension']: (record['scalar']['value'], record['scalar']['reason'])
+                    for record in failed['records'] if record['record_kind'] == 'version'} == {
+                        key: (None, 'unavailable') for key in installed
+                    }
+        finally:
+            loop.store.close()
+            await loop.close()

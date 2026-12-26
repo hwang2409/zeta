@@ -758,7 +758,7 @@ async def test_controller_overflow_does_not_cancel_active_turn(
     turn_event_queued = asyncio.Event()
     turn_finalized = asyncio.Event()
     outcomes: list[str] = []
-    finalized_turn_ids: list[object] = []
+    finalized_turn_ids: list[str] = []
     original_write = _Client._write_physical
     original_release = server.connections.release
     original_enqueue = server.connections._enqueue
@@ -785,12 +785,14 @@ async def test_controller_overflow_does_not_cancel_active_turn(
     async def record_finalize(
         session_id: str,
         state: Any,
-        *args: Any,
+        turn_id: str,
+        outcome: control_module.TurnOutcome,
+        *,
+        inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
-        turn_id, outcome = args if len(args) == 2 else (None, args[0])
         finalized_turn_ids.append(turn_id)
         outcomes.append(str(outcome))
-        await original_finalize(session_id, state, *args)
+        await original_finalize(session_id, state, turn_id, outcome, inbox_message_ids=inbox_message_ids)
         turn_finalized.set()
 
     # test-contract: seam stalls the real transport at a deterministic write

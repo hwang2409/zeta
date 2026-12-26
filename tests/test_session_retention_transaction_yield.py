@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import multiprocessing
 import os
 import threading
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import zeta.session_retention.transaction as transaction_module
+from tests.support.owned import hang_guard
 from tests.support.retention_owner import _age_tree, _create_closed, _run_sweep
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.session import SessionManager
@@ -24,31 +24,18 @@ from zeta.session_retention.handshake import planner_request_pending
 from zeta.storage_format import open_writer
 
 
-def _probe_exclusive(path: str, result) -> None:
+def _exclusive_free(path: str) -> bool:
+    # flock binds to the open file description, so this fresh fd conflicts with the
+    # planner's planner-active lock in this process exactly as another process would
     fd = os.open(path, os.O_RDWR)
-    acquired = False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
         except BlockingIOError:
-            result.send(False)
-        else:
-            result.send(True)
-    finally:
-        if acquired:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
-def _hold_user_request(path: str, ready, release) -> None:
-    fd = os.open(path, os.O_RDWR)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        ready.send(True)
-        release.recv()
-    finally:
+            return False
         fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
         os.close(fd)
 
 
@@ -91,13 +78,13 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
         if charge_calls == 1:
             checkpoint.set()
             if request_kind == "user":
-                assert request_seen.wait(10)
+                assert request_seen.wait(hang_guard())
             else:
-                assert stop_seen.wait(10)
+                assert stop_seen.wait(hang_guard())
             raise transaction_module.TransactionYield
         elif charge_calls == 2:
             second_checkpoint.set()
-            assert second_continue.wait(10), "second transaction charge did not receive stop"
+            assert second_continue.wait(hang_guard()), "second transaction charge did not receive stop"
         return original_charge(budget, size)
 
     monkeypatch.setattr(transaction_module._Budget, "charge", charge)
@@ -109,20 +96,9 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
         probe_index = len(probes)
         if charge_calls == 1 and probe_index < 2:
             probes.append(False)
-        result_read, result_write = multiprocessing.Pipe(False)
-        probe = multiprocessing.get_context("spawn").Process(
-            target=_probe_exclusive, args=(str(active_path), result_write)
-        )
-        probe.start()
-        assert result_read.poll(10)
+        free = _exclusive_free(str(active_path))
         if probes and probe_index < len(probes):
-            probes[probe_index] = not result_read.recv()
-        result_read.close()
-        result_write.close()
-        probe.join(10)
-        if probe.is_alive():
-            probe.terminate()
-            probe.join(10)
+            probes[probe_index] = not free
         return original_close(planner)
 
     monkeypatch.setattr(RetentionPlanner, "close", close)
@@ -141,34 +117,29 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
     owner.set_publish(lambda projection: published.append(projection))
     owner.start()
     opened = None
-    request_process = None
-    release_request = None
-    request_released = False
+    request_fd = None
     try:
-        await asyncio.wait_for(asyncio.to_thread(checkpoint.wait, 10), 10)
+        await asyncio.wait_for(asyncio.to_thread(checkpoint.wait, hang_guard()), hang_guard())
         if request_kind == "user":
-            ready_request, ready_child = multiprocessing.Pipe(False)
-            release_child, release_request = multiprocessing.Pipe(False)
-            request_process = multiprocessing.Process(
-                target=_hold_user_request,
-                args=(
-                    str(home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, "user-open-request")),
-                    ready_child,
-                    release_child,
-                ),
+            request_fd = os.open(
+                home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, "user-open-request"),
+                os.O_RDWR,
             )
-            request_process.start()
-            assert await asyncio.wait_for(asyncio.to_thread(ready_request.recv), 10)
+            # bounded: a timeout leaves the fd open only until finally closes it,
+            # which drops the lock if the thread got it late
+            await asyncio.wait_for(
+                asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_SH), hang_guard()
+            )
             assert await asyncio.to_thread(planner_request_pending, home)
             request_seen.set()
             open_task = asyncio.create_task(asyncio.to_thread(manager.open, session_id))
-            opened = await asyncio.wait_for(open_task, 10)
+            opened = await asyncio.wait_for(open_task, hang_guard())
             opened.store.close()
-            release_request.send(True)
-            request_released = True
-            await asyncio.to_thread(request_process.join, 10)
+            fcntl.flock(request_fd, fcntl.LOCK_UN)
             owner.wake()
-            assert await asyncio.wait_for(asyncio.to_thread(second_checkpoint.wait, 10), 10), (
+            assert await asyncio.wait_for(
+                asyncio.to_thread(second_checkpoint.wait, hang_guard()), hang_guard()
+            ), (
                 "second transaction charge did not reach its checkpoint"
             )
             owner._stop.set()
@@ -177,7 +148,7 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
         else:
             stop_task = asyncio.create_task(owner.stop())
             stop_seen.set()
-            await asyncio.wait_for(stop_task, 10)
+            await asyncio.wait_for(stop_task, hang_guard())
 
         assert episodes
         assert probes
@@ -199,15 +170,8 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
             assert len(rows) == 1
             assert not published
     finally:
-        if release_request is not None:
-            if not request_released:
-                release_request.send(True)
-            release_request.close()
-        if request_process is not None:
-            request_process.join(10)
-            if request_process.is_alive():
-                request_process.terminate()
-                request_process.join(10)
+        if request_fd is not None:
+            os.close(request_fd)
         if opened is not None:
             opened.store.close()
         await owner.stop()

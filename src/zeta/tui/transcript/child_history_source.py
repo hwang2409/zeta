@@ -15,6 +15,7 @@ from ...core.store import ConversationStore, ObserverSnapshotChanged
 from ...core.store._history_index import StaleHistorySnapshot
 from ...core.store._row_history import searchable_units
 from ...core.store._rows import MessageFacts
+from ...core.store.notification_context import STAGED_CONTEXT
 from ...protocol.types import (
     FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
@@ -23,6 +24,7 @@ from ...protocol.types import (
     MessageRole,
     ToolUseContent,
     is_passive_harness_message,
+    is_visible_harness_notice,
 )
 from ..agent_view_state import _bounded_message
 from ..user import displayed_user_text
@@ -33,7 +35,7 @@ from .paged_history import (
     TUIHistoryUnit,
     TUIPaintSegment,
 )
-from .root_history_source import _project_entry, dependency_unit_id, owning_entry_id
+from .root_history_source import dependency_unit_id, owning_entry_id, project_entry
 from .transcript_finder import finder_row_contains
 
 
@@ -178,7 +180,10 @@ class ChildLogHistorySource:
         projected: list[tuple[str, Any]] = []
         if entry.type == "message":
             raw_message = entry.data["message"]
-            if is_passive_harness_message(raw_message):
+            if (
+                is_passive_harness_message(raw_message) and not is_visible_harness_notice(raw_message)
+                and STAGED_CONTEXT not in raw_message.get("metadata", {})
+            ):
                 return [], 0
             # The per-line bound main's child replay used; the message stays whole.
             bounded = _bounded_message(raw_message)
@@ -191,7 +196,7 @@ class ChildLogHistorySource:
         units: list[TUIHistoryUnit] = []
         decoded_bytes = 0
         for entry_id, item in projected:
-            value = _project_entry(item)
+            value = project_entry(item)
             units.append(TUIHistoryUnit(entry_id, value))
             decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
         return units, decoded_bytes

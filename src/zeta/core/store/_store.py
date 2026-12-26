@@ -3,42 +3,31 @@
 from __future__ import annotations
 
 import copy
-import fcntl  # noqa: F401 - re-exported by the compatibility store facade
-import json  # noqa: F401 - re-exported by the compatibility store facade
-import math  # noqa: F401 - re-exported by the compatibility store facade
+import json
 import os
 import threading
-import time  # noqa: F401 - re-exported by the compatibility store facade
 import uuid
-import warnings  # noqa: F401 - re-exported by the compatibility store facade
 import weakref
-from collections.abc import (  # noqa: F401 - re-exported by store facade
-    Callable,
-    Iterable,
-    Iterator,
-    Mapping,
-)
-from contextlib import (  # noqa: F401 - re-exported by the store facade
-    AbstractContextManager,
-    ExitStack,
-    contextmanager,
-    nullcontext,
-)
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Self  # noqa: F401 - re-exported by the store facade
+from typing import Any
 
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
 from ...protocol.types import (
     Message,
     MessageRole,
-    ToolCall,
     ToolResult,
     ToolUseContent,
+    memory_excluded,
     require_new_message_origin,
 )
 from ...storage_format import (
+    StorageFeature,
+    StorageFormatError,
     WriterLease,
+    feature_enabled,
     open_writer,
     release_later,
 )
@@ -53,10 +42,10 @@ from ..checkpoints import (
 from ..checkpoints.entry_types import validate_conversation_entry
 from ..checkpoints.mutation import (
     AppendConversationRows,
-    ConversationGenerationConflict,
     ConversationRow,
     register_conversation_target,
 )
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ..session_files import (
     child_directory,
     open_session_file,
@@ -64,20 +53,27 @@ from ..session_files import (
     session_directory,
     session_root,
 )
+from ..session_tree_budget import WINDOW_EVENT_ROW
 from ..todo import TodoItem, parse_todo_items
 from ..transcript_recovery import (
     RepairResult,
     RepairTarget,
     repair_target_for_session_dir,
 )
+from ..transcript_recovery.stream import TranscriptObservation
 from ._approval_display import ApprovalAuditRequest, normalize_approval_requests
 from ._approval_history import ApprovalHistoryStoreMixin
-from ._async_writes import AsyncDurableWritesMixin, _AppendMessageCommand
+from ._async_writes import (
+    AsyncDurableWritesMixin,
+    _AppendMessageCommand,
+    _AppendMessageWithApprovalsCommand,
+)
 from ._child_runs import ChildRunStoreMixin
 from ._client_delivery import ClientDeliveryMixin
 from ._delivery_fold import DeliveryFold
 from ._execution_owner import ExecutionOwnerStoreMixin
-from ._history_index import HistoryIndex, HistoryPageStoreMixin
+from ._history_index import HistoryIndex
+from ._history_rebuild import HistoryPageStoreMixin
 from ._incremental_validation import (
     IncrementalValidationMixin,
     _ApprovalValidationOverlay,
@@ -87,16 +83,11 @@ from ._lifecycle import StoreLifecycleMixin
 from ._log import ConversationLogMixin, PersistedAppend, _DetachedLogState
 from ._notifications import NotificationStateMixin
 from ._observer import ObserverSnapshotMixin
-from ._pending_prompts import (
-    MAX_PENDING_PROMPT_TEXT,  # noqa: F401 - re-exported by store facade
-    PendingPromptCommitTimeoutError,  # noqa: F401 - re-exported by store facade
-    PendingPromptQueue,
-    PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
-    PendingPromptStoreMixin,
-)
+from ._pending_prompts import PendingPromptQueue, PendingPromptStoreMixin
 from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
+    NotificationEvidence,
     ResidentRows,
     RowRef,
     StartupFactsMixin,
@@ -108,9 +99,8 @@ from ._session_state import ChildMarkers, SessionStatePersistenceMixin
 from ._step_delivery import StepDeliveryStoreMixin
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
-    MAX_AGENT_NOTIFICATION_TEXT,  # noqa: F401 - re-exported by store facade
     NOTIFICATION_KINDS,
-    TASK_EXITED_NOTIFICATION_KIND,  # noqa: F401 - re-exported by store facade
+    _ValidatedAgentNotification,
 )
 
 
@@ -154,12 +144,15 @@ class ConversationStore(
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
         _mutation_target: bool = False,
+        _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
-        _initialization_authority: AbstractContextManager[object] | None = None,
+        _expected_directory: os.stat_result | None = None,
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
+        _on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
+        _transcript_observation: TranscriptObservation | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
         # Descendant lifecycle lookups reuse this absolute root without querying cwd.
@@ -187,14 +180,21 @@ class ConversationStore(
                 else open_writer(home)
             )
             self.on_persisted_activity: Callable[[int], None] | None = None
-            self._initialize_entries_installed()
+            self._initialize_append_unlock_work()
             self.session_dir = self.root_dir / self.session_id
             if _observer_snapshot and not _read_only:
                 raise ValueError("observer snapshots must be read-only")
             self._read_only = _read_only
             self._observer_snapshot = _observer_snapshot
+            self._transcript_observation = _transcript_observation
+            if _transcript_observation is not None and (
+                not _read_only or _observer_snapshot or _history_index is not None
+            ):
+                raise ValueError("transcript observation requires a fresh read-only store")
             self._must_exist = _must_exist
             self._mutation_target = _mutation_target
+            # A durable writer posts lifecycle progress as the resident store it writes for (weak: no cycle).
+            self._resident = _resident
             self._repair_explicit = _repair_explicit
             self._repair_target = _repair_target or repair_target_for_session_dir(
                 self.session_dir, self.session_id
@@ -224,6 +224,10 @@ class ConversationStore(
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
             self._history_index_owner = _history_index is None
+            # One background sidecar rebuild per owner store; close settles it.
+            self._history_rebuild: threading.Thread | None = None
+            self._history_rebuild_lock = threading.Lock()
+            self._history_rebuild_open = self._history_index_owner
             self.agent_lifecycle_path = self.session_dir / "agent_lifecycle.json"
             self.lock_path = self.session_dir / ".lock"
             self.cwd = str(cwd or Path.cwd())
@@ -257,6 +261,14 @@ class ConversationStore(
                 _, self.directory_fd = lease.enter_context(
                     session_directory(self.root_dir, self.session_id, lifetime=True)
                 )
+                directory = os.fstat(self.directory_fd)
+                self.directory_identity = (directory.st_dev, directory.st_ino)
+                if _expected_directory is not None and not os.path.samestat(
+                    _expected_directory, directory,
+                ):
+                    from ..session_operation import SessionGenerationChangedError
+
+                    raise SessionGenerationChangedError("session directory changed before open")
                 self._resident_rows.bind_source(
                     self.directory_fd,
                     None,
@@ -264,13 +276,21 @@ class ConversationStore(
                     lambda: self._reset_generation,
                 )
                 if _read_only:
-                    if _observer_snapshot:
+                    # The observer index exists before the load so a current sidecar serves the warm path.
+                    self._initialize_history_index(observer=True)
+                    if _on_validated_delivery is not None:
+                        self._load_full(on_validated_delivery=_on_validated_delivery)
+                    elif _transcript_observation is not None:
+                        directory = os.fstat(self.directory_fd)
+                        if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
+                            raise ConversationIntegrityError("session directory changed during observation")
+                        self._load_full()
+                    elif _observer_snapshot:
                         self._sync_observer_snapshot()
                     else:
                         self._load()
                     self._load_session_state()
                     self._refresh_repair_generation()
-                    self._initialize_history_index(observer=True)
                 else:
                     self._runtime_lease = self._open_execution_lease(
                         self.directory_fd,
@@ -290,7 +310,6 @@ class ConversationStore(
                     with self._append_lock(
                         deadline=_lock_deadline,
                         rank_execution=_initialization_execution_ranked,
-                        nested_authority=_initialization_authority,
                         after_shape=(
                             None
                             if _on_initialized is None
@@ -330,9 +349,7 @@ class ConversationStore(
         resolved = str(cwd)
         if not resolved:
             raise ValueError("bash cwd must be a nonempty string")
-        with self._append_lock():
-            self._write_session_state(resolved, self._todo_items)
-            self.bash_cwd = resolved
+        self._update_session_state(bash_cwd=resolved)
 
     def refresh_todo_state(self) -> None:
         """Reload durable TODO state without reparsing the conversation log."""
@@ -377,9 +394,7 @@ class ConversationStore(
 
     def dismiss_todo(self) -> None:
         """Persist dismissal of the terminal todo receipt."""
-        with self._append_lock():
-            self._todo_dismissed = True
-            self._write_session_state(self.bash_cwd, self._todo_items)
+        self._update_session_state(_todo_dismissed=True)
 
     def _parse_session_state(
         self, value: object
@@ -411,6 +426,23 @@ class ConversationStore(
         return bash_cwd, todo_items, todo_dismissed, agent_state
 
     def _load_session_state(self) -> None:
+        self._load_session_state_file()
+        self._agent_lifecycle = None
+        try:
+            lifecycle = load_session_json(
+                read_session_file(self.directory_fd, "agent_lifecycle.json")
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            if type(lifecycle) is not dict:
+                raise ConversationIntegrityError(
+                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
+                )
+            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
+
+    def _load_session_state_file(self) -> None:
+        """Reload only session_state.json; the in-memory lifecycle can be ahead of its file."""
         try:
             raw = read_session_file(self.directory_fd, "session_state.json")
         except FileNotFoundError:
@@ -433,19 +465,6 @@ class ConversationStore(
         self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
         self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
         self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])
-        self._agent_lifecycle = None
-        try:
-            lifecycle = load_session_json(
-                read_session_file(self.directory_fd, "agent_lifecycle.json")
-            )
-        except FileNotFoundError:
-            pass
-        else:
-            if type(lifecycle) is not dict:
-                raise ConversationIntegrityError(
-                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
-                )
-            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
 
     def _validate_entries(
         self,
@@ -596,19 +615,78 @@ class ConversationStore(
 
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
-            return validate_conversation_entry(self, entry)
+            if entry.type == WINDOW_EVENT_ROW:
+                self._require_budget_window_epoch()
+            payload = validate_conversation_entry(self, entry)
+            if entry.type == "notification_context_registered":
+                from .notification_context import NotificationContextRegistry
+
+                if entry.data["version"] == 2 and not feature_enabled(
+                    self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+                ):
+                    raise ValueError("notification context v2 requires an advanced storage epoch")
+                NotificationContextRegistry(self).validate_registration_entry(entry)
+            if isinstance(payload, Message):
+                from .notification_context import (
+                    STAGED_CONTEXT,
+                    NotificationContextRegistry,
+                )
+
+                if (
+                    payload.tool_result is not None
+                    and payload.tool_result.started_at is not None
+                    and not self.tool_timing_enabled
+                ):
+                    raise ValueError("tool timing requires an advanced storage epoch")
+                if STAGED_CONTEXT in payload.metadata:
+                    if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
+                        raise ValueError("notification context claim requires an advanced storage epoch")
+                    NotificationContextRegistry(self).validate_staged(entry, payload)
         except (KeyError, TypeError, ValueError) as exc:
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
+        if (
+            isinstance(payload, Message)
+            and payload.tool_result is not None
+            and payload.tool_result.content_blocks is not None
+            and any(memory_excluded(block) for block in payload.tool_result.content_blocks)
+            and not feature_enabled(
+                self._storage_lease.observed_epoch,
+                StorageFeature.MCP_MEMORY_EXCLUSION,
+            )
+        ):
+            raise StorageFormatError(
+                "MCP memory exclusion requires an advanced storage epoch"
+            )
+        return payload
 
-    @staticmethod
-    def _validate_notification_write(entry_type: str, data: Mapping[str, Any]) -> None:
+    def _require_budget_window_epoch(self) -> None:
+        if not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+        ):
+            raise StorageFormatError("window budget events require an advanced storage epoch")
+
+    def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == WINDOW_EVENT_ROW:
+            self._require_budget_window_epoch()
+            if "generation_id" in data and not feature_enabled(
+                self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+            ):
+                raise StorageFormatError("window budget v2 events require an advanced storage epoch")
+        if entry_type == "notification_context_registered" and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
+        ):
+            raise StorageFormatError("notification context requires an advanced storage epoch")
         if entry_type != "notification":
             return
         kind = data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
         if kind not in NOTIFICATION_KINDS:
             raise ValueError(f"unknown notification kind: {kind!r}")
+        if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
+        ):
+            raise StorageFormatError("deferred delivery tool policy requires an advanced storage epoch")
 
     def _append_row(
         self,
@@ -617,15 +695,9 @@ class ConversationStore(
         parent_id: str | None = None,
     ) -> ConversationEntry:
         command = AppendConversationRows(
-            (ConversationRow(entry_type, data, parent_id),)
+            (ConversationRow(entry_type, data, parent_id),), accept_external_generation=True
         )
-        for _attempt in range(3):
-            try:
-                delta = self.commit(command, self.conversation_generation)
-                return delta.committed_entries[0]
-            except ConversationGenerationConflict:
-                continue
-        raise ConversationIntegrityError("conversation kept changing during append")
+        return self.commit(command, self.conversation_generation).committed_entries[0]
 
     def append_many(
         self, rows: Iterable[tuple[str, dict[str, Any]]]
@@ -640,32 +712,28 @@ class ConversationStore(
         command = AppendConversationRows(
             tuple(
                 ConversationRow(entry_type, data) for entry_type, data in materialized
-            )
+            ),
+            accept_external_generation=True,
         )
-        for _attempt in range(3):
-            try:
-                delta = self.commit(command, self.conversation_generation)
-                return list(delta.committed_entries)
-            except ConversationGenerationConflict:
-                continue
-        raise ConversationIntegrityError("conversation kept changing during append")
+        return list(self.commit(command, self.conversation_generation).committed_entries)
 
     def _append_many_unlocked(
         self, rows: list[tuple[str, dict[str, Any]]]
     ) -> list[ConversationEntry]:
-        prior_ids = set(self._entry_ids)
+        prior_ids = self._entry_ids
+        batch_ids: set[str] = set()
         parent_id = self._resident_rows.rows[-1].id if self._resident_rows.rows else None
         next_seq = self._resident_rows.rows[-1].seq + 1 if self._resident_rows.rows else 1
         entries: list[ConversationEntry] = []
         validated_messages: list[Message | None] = []
         for index, (entry_type, data) in enumerate(rows):
-            self._validate_notification_write(entry_type, data)
+            self._validate_row_write(entry_type, data)
             entry_id = uuid.uuid4().hex
-            if entry_id in prior_ids:
+            if entry_id in prior_ids or entry_id in batch_ids:
                 raise ConversationIntegrityError(
                     f"duplicate conversation id: {entry_id}"
                 )
-            prior_ids.add(entry_id)
+            batch_ids.add(entry_id)
             entry = ConversationEntry(
                 seq=next_seq + index,
                 id=entry_id,
@@ -680,22 +748,10 @@ class ConversationStore(
             )
             entries.append(entry)
             parent_id = entry_id
-        # Validate the complete candidate sequence before authoritative bytes
-        # reach disk. The authoritative approval overlay is built only when the
-        # batch actually touches an approval row (one scan), like the single-row
-        # and incremental paths; otherwise an empty overlay skips that scan.
-        touched = _ApprovalValidationOverlay.touched(entries)
-        approvals = (
-            self._full_branch_approval_overlay()
-            if touched
-            else _ApprovalValidationOverlay()
-        )
-        resident_length = len(self._resident_rows.rows)
-        self._resident_rows.extend(entries)
-        try:
-            self._validate_entries(approvals, {entry.id for entry in entries})
-        finally:
-            self._resident_rows.truncate_to(resident_length)
+        # The batch extends the validated active tip and this loop fixed its
+        # seq, ids and parents, so only its relations need checks before
+        # authoritative bytes reach disk.
+        self._validate_linear_tail(entries)
         encoded_rows = [encode_json(entry.to_dict()) + b"\n" for entry in entries]
         encoded = b"".join(encoded_rows)
         self._write_bytes(encoded)
@@ -717,7 +773,7 @@ class ConversationStore(
                 entry, offset=offset, length=len(encoded_row)
             )
             offset += len(encoded_row)
-            self._record_entry_prefix(entry)
+            self._record_entry_prefix(encoded_row)
             self._entry_ids.add(entry.id)
             if validated_message is None:
                 fold.apply(entry)
@@ -729,20 +785,24 @@ class ConversationStore(
         self._record_client_delivery_entries(entries)
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entries[-1].seq)
-        self._publish_entries_installed(tuple(entries))
         return entries
 
     def _append_row_unlocked(
         self,
         entry_type: str,
-        data: dict[str, Any],
+        data: dict[str, Any] | _ValidatedAgentNotification,
         parent_id: str | None = None,
         *,
         deadline: float | None = None,
         copy_data: bool = True,
     ) -> ConversationEntry:
         self._assert_owner_thread()
-        self._validate_notification_write(entry_type, data)
+        validated_notice = isinstance(data, _ValidatedAgentNotification)
+        if isinstance(data, _ValidatedAgentNotification):
+            assert entry_type == "notification"
+            data = json.loads(data.payload)
+            copy_data = False
+        self._validate_row_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
@@ -763,30 +823,40 @@ class ConversationStore(
         )
         # Reject with the same payload and relation validators used while loading
         # before any authoritative bytes reach disk.
-        validated_payload = self._validate_entry_payload(entry)
+        validated_payload = None if validated_notice else self._validate_entry_payload(entry)
         validated_message = (
             validated_payload if isinstance(validated_payload, Message) else None
         )
         linear = not self._resident_rows.rows or entry.parent_id == self._resident_rows.rows[-1].id
-        touched = _ApprovalValidationOverlay.touched([entry])
-        if touched or entry.type == "approval_request":
-            if linear:
-                self._full_branch_approval_overlay().record(entry)
+        if linear:
+            # Stage the fold first: it raises the relation errors, and it is
+            # swapped in only after the write.
+            fold = self._delivery_fold.staged()
+            if validated_message is None:
+                fold.apply(entry)
             else:
-                # A fork re-selects the active branch, so the active-branch
-                # index cannot seed a sibling branch. Validate the whole
-                # candidate branch before any bytes reach disk.
-                resident_length = len(self._resident_rows.rows)
-                self._resident_rows.append(entry)
-                try:
-                    self._validate_entries()
-                finally:
-                    self._resident_rows.truncate_to(resident_length)
-        encoded_length = len(encode_json(entry.to_dict())) + 1
+                fold.apply_validated(entry, None, validated_message)
+            if _ApprovalValidationOverlay.touched([entry]) or entry.type == "approval_request":
+                self._full_branch_approval_overlay().record(entry)
+        else:
+            # A fork re-selects the active branch, so the active-branch
+            # index cannot seed a sibling branch. Validate the whole
+            # candidate branch before any bytes reach disk.
+            resident_length = len(self._resident_rows.rows)
+            self._resident_rows.append(entry)
+            try:
+                self._validate_entries(
+                    _ApprovalValidationOverlay(),
+                    {row.id for row in self._resident_rows.rows},
+                )
+            finally:
+                self._resident_rows.truncate_to(resident_length)
+        encoded_line = self._encoded_entry_line(entry)
+        encoded_length = len(encoded_line)
         previous_deadline = self._write_deadline
         self._write_deadline = deadline
         try:
-            self._write_line(entry.to_dict())
+            self._write_line(encoded_line)
         finally:
             self._write_deadline = previous_deadline
         if linear:
@@ -808,21 +878,13 @@ class ConversationStore(
             ),
             length=encoded_length,
         )
-        self._record_entry_prefix(entry)
+        self._record_entry_prefix(encoded_line)
         self._entry_ids.add(entry.id)
         self._sent_message_receipts.extend(sent_message_receipts(entry))
         if linear:
-            fold = self._delivery_fold.staged()
-            if validated_message is None:
-                fold.apply(entry)
-            else:
-                fold.apply_validated(entry, None, validated_message)
             self._delivery_fold = fold
         else:
             # Explicit branch appends are rare; rebuild active-branch indexes.
-            self._validate_entries(
-                _ApprovalValidationOverlay(), {row.id for row in self._resident_rows.rows}
-            )
             self._rebuild_incremental_validation_state()
             self._sync_history_index(
                 self._resident_rows.stream_rows(self._resident_rows.rows)
@@ -830,7 +892,6 @@ class ConversationStore(
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entry.seq)
         self._record_physical_entry(entry)
-        self._publish_entries_installed((entry,))
         return entry
 
     def append_message(
@@ -910,8 +971,8 @@ class ConversationStore(
         view: list[dict[str, Any]] | None = None,
         telemetry: Mapping[str, Any] | None = None,
         fact_floor: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Commit an unshared marker without copying its large payload."""
+    ) -> str:
+        """Commit an unshared marker and return its id without copying its payload."""
         data = self._compaction_marker_data(
             summary,
             source_seq_start,
@@ -928,9 +989,9 @@ class ConversationStore(
                 raise ConversationIntegrityError(
                     "active branch changed while appending compaction"
                 )
-            self._append_row_unlocked(
+            return self._append_row_unlocked(
                 "compaction", data, expected_parent_id, copy_data=False
-            )
+            ).id
 
     @staticmethod
     def _compaction_marker_data(
@@ -967,6 +1028,24 @@ class ConversationStore(
                 raise ValueError("compaction pinned message must be a user message")
             data["pinned_message"] = pinned_message.to_dict()
         return data
+
+    async def append_message_with_approval_requests_async(
+        self,
+        message: Message,
+        approval_requests: Iterable[ApprovalAuditRequest] = (),
+    ) -> ConversationEntry:
+        """Append off-loop; a cancel during the write returns the committed entry.
+
+        The caller owns delivering that deferred cancel after its follow-up
+        work for the committed row (receipts, aborts).
+        """
+        return await self._commit_storage_command(
+            _AppendMessageWithApprovalsCommand(
+                message=message,
+                approval_requests=tuple(approval_requests),
+                return_committed_on_cancel=True,
+            )
+        )
 
     def append_message_with_approval_requests(
         self,
@@ -1078,23 +1157,6 @@ class ConversationStore(
                 else None
             )
         return list(self._resident_rows.stream_rows(reversed(branch)))
-
-    def append_approval_request(
-        self,
-        request_id: str,
-        tool_call: ToolCall,
-        *,
-        parent_id: str | None = None,
-    ) -> ConversationEntry:
-        return self.append_message_with_approval_requests(
-            Message(
-                MessageRole.ASSISTANT,
-                [ToolUseContent(tool_call)],
-                metadata={"response_state": "synthetic"},
-            ),
-            [(request_id, tool_call)],
-            parent_id=parent_id,
-        )
 
     def append_approval_resolution(
         self,
@@ -1221,14 +1283,36 @@ class ConversationStore(
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
+    def unresolved_notification_evidence(
+        self, pending: frozenset[tuple[str, str]],
+    ) -> tuple[tuple[NotificationEvidence, ...], tuple[tuple[str, str, str], ...]]:
+        self._assert_owner_thread()
+        cards = self._delivery_fold.question_cards
+        return self._resident_rows.unresolved_notices(), tuple(
+            (card.id, handle, question_id) for handle, question_id in pending
+            if (card := cards.get((handle, question_id))) is not None
+        )
+
+    def notification_branch_snapshot(self) -> TranscriptRows:
+        self._assert_owner_thread()
+        return self._resident_rows.notification_branch_snapshot(self.path)
+
+    def notification_generation(self) -> tuple[str | None, int, int]:
+        self._assert_owner_thread()
+        return (self.active_branch_head_id(), self.active_branch_head_sequence(), self.conversation_generation)
+
+    def active_branch_length(self) -> int:
+        """Return the active branch length without materializing the branch."""
+        return self._resident_rows.branch_length()
+
     def context_refs(self):
         return self._resident_rows.context_refs()
 
     def context_source_seqs(self):
         return self._resident_rows.context_source_seqs()
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._resident_rows.legacy_pinned_source_seq(marker_id)
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        return self._resident_rows.pinned_source_seq(marker)
 
     def last_message_ref(self):
         return self._resident_rows.last_message_ref()
@@ -1274,6 +1358,8 @@ class ConversationStore(
         return self._resident_rows.resident_refs()
 
     def entry(self, ref):
+        if self._transcript_observation is not None:
+            return self._transcript_observation.entries[ref.seq + 1]
         return self._resident_rows.entry(ref)
 
     def transcript_rows(self, refs) -> TranscriptRows:
@@ -1282,12 +1368,14 @@ class ConversationStore(
             path=self.path,
             refs=tuple(refs),
             source_identity=(stat.st_dev, stat.st_ino),
-            relative_offsets=self._resident_rows.relative_offsets,
         )
 
     def stream_rows(self, refs, *, batch=256):
         if self._owner_thread_id == threading.get_ident():
             raise RuntimeError("stream_rows must run off the owner thread")
+        if self._transcript_observation is not None:
+            entries = self._transcript_observation.entries
+            return (entries[ref.seq + 1] for ref in refs)
         return self._resident_rows.stream_rows(refs, batch=batch)
 
     def active_agent_receipts(self) -> tuple[tuple[str, str], ...]:

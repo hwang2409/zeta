@@ -7,7 +7,6 @@ import inspect
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import replace
 from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any
@@ -18,15 +17,21 @@ from prompt_toolkit.layout.containers import HSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.text import Text
 
-from ..agent.child_stream import live_child_text
-from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
+from ..agent.child_stream import live_child_text, started_child_calls
+from ..core.agent_progress import (
+    live_agent_lifecycle,
+    overlay_agent_progress,
+    register_child_run_sink,
+)
 from ..core.checkpoints import ConversationIntegrityError
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
-from ..protocol.types import Message, ToolCall
+from ..protocol.terminal_error import read_terminal_error
+from ..protocol.types import Message
 from . import theme
 from .agent_view_state import (
     _TERMINAL_AGENT_STATES,
@@ -77,7 +82,8 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
-from .checkpoints import render_replayed_message
+from .checkpoints import HistoryEntryRenderer
+from .render import system_row
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
 
@@ -119,14 +125,23 @@ async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[
     # Rows after the anchor let the viewport start exactly at it.
     return (page, await source.page(page.newer, direction="newer"))
 
+
+def child_model_label(metadata: dict[str, Any]) -> str:
+    """The model a child's lifecycle record names, as the TUI shows it."""
+
+    try:
+        return resolve_recorded_child_model(metadata).model or "default"
+    except ValueError:
+        return "unavailable"
+
+
 class AgentTranscriptControl(UIControl):
-    """Render the shared pager for the focused child view."""
+    """Select the retained root pager or the reusable child pager."""
     def __init__(self, history_pager: Any = None) -> None:
         from .transcript import TranscriptPresenter, TranscriptWidget
         from .transcript.paged_history import PagedTranscriptHistory
-        self._history_pager = (
-            history_pager if history_pager is not None else PagedTranscriptHistory(None)
-        )
+        self._root_pager = history_pager
+        self._child_pager = PagedTranscriptHistory(None)
         self.transcript = TranscriptWidget(max_lines=None)
         self.presenter = TranscriptPresenter(
             self.transcript,
@@ -134,9 +149,11 @@ class AgentTranscriptControl(UIControl):
             lambda: True,
             self.transcript.append,
         )
-        self._tool_calls: dict[str, ToolCall] = {}
         self._live_text = ""
         self._live_unit = None
+        self.approval_cards: Callable[[Path], tuple[tuple[str, RenderableType], ...]] | None = None
+        self.approval_units: list[Any] = []
+        self._started_calls: frozenset[str] = frozenset()
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -165,12 +182,13 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path: Callable[[int], None] | None = None
         self._finish_path: Callable[[int], None] | None = None
         self._render_active: Callable[[], None] | None = None
-        self._root_endpoint: Callable[[], str | None] | None = None
         self._invalidate: Callable[[], None] | None = None
-        self.on_history_edge: Callable[[str], None] | None = None
+        self.on_history_edge: Callable[..., None] | None = None
     @property
     def history_pager(self) -> Any:
-        return self._history_pager
+        if self._root_pager is not None and self._path in (None, self._root_path):
+            return self._root_pager
+        return self._child_pager
 
     @property
     def loading_path(self) -> Path | None:
@@ -206,7 +224,6 @@ class AgentTranscriptControl(UIControl):
         rollback_path: Callable[[int], None],
         finish_path: Callable[[int], None],
         render_active: Callable[[], None],
-        root_endpoint: Callable[[], str | None],
         invalidate: Callable[[], None],
     ) -> None:
         self._root_path = root_path
@@ -222,7 +239,6 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path = rollback_path
         self._finish_path = finish_path
         self._render_active = render_active
-        self._root_endpoint = root_endpoint
         self._invalidate = invalidate
     def start_search(
         self,
@@ -236,7 +252,7 @@ class AgentTranscriptControl(UIControl):
         if self.search_task is not None:
             self.search_task.cancel()
         async def reveal_match() -> None:
-            matches = await self._history_pager.search(query) if query else ()
+            matches = await self.history_pager.search(query) if query else ()
             if not transcript.finder_active:
                 return
             if not matches:
@@ -247,12 +263,12 @@ class AgentTranscriptControl(UIControl):
             target = matches[0]
             resident = {
                 unit.entry_id
-                for page in self._history_pager.pages
+                for page in self.history_pager.pages
                 for unit in page.units
             }
             if (
                 target.entry_id not in resident
-                and not (await self._history_pager.reveal(target.entry_id)).segments
+                and not (await self.history_pager.reveal(target.entry_id)).segments
             ):
                 # A later reveal or reset owns the view now.
                 return
@@ -277,7 +293,7 @@ class AgentTranscriptControl(UIControl):
         async def reveal() -> None:
             # n/N run after the finder closed; the search itself must still be shown.
             if (
-                not (await self._history_pager.reveal(target.entry_id)).segments
+                not (await self.history_pager.reveal(target.entry_id)).segments
                 or not transcript.search_active
             ):
                 return
@@ -312,7 +328,7 @@ class AgentTranscriptControl(UIControl):
         if self._render_active is not None:
             self._render_active()
         else:
-            self.render_pages(self._history_pager.pages)
+            self.render_pages(self.history_pager.pages)
 
     def _active_transcript(self) -> Any:
         return self._root_transcript if self._path == self._root_path else self.transcript
@@ -340,14 +356,14 @@ class AgentTranscriptControl(UIControl):
             anchor = self.transcript.durable_scroll_anchor
             follow_tail = self.transcript.follow_tail
             latest = await source.page(None, direction="older")
-            resident = self._history_pager.pages
+            resident = self.history_pager.pages
             newest = resident[-1] if resident else None
             # A scrolled window above the tail stays as is: its rows are durable,
             # newer paging reaches appends, and stale cursors reset in load().
             stale = newest is None or (
                 latest.repair_generation != newest.repair_generation
                 or (
-                    not self._history_pager.can_load_newer
+                    not self.history_pager.can_load_newer
                     and latest.endpoint_id != newest.endpoint_id
                 )
             )
@@ -364,7 +380,7 @@ class AgentTranscriptControl(UIControl):
                 and self.transcript.follow_tail == follow_tail
             )
             if published and fresh != resident:
-                self.show_pages(fresh, None if follow_tail else anchor)
+                self.show_pages(fresh, anchor)
             if published and (follow_tail or not stale or anchor is not None):
                 self._source_revision = revision
         self.render_live_text()
@@ -381,11 +397,7 @@ class AgentTranscriptControl(UIControl):
         if path is None:
             return True
         transcript = self._root_transcript if path == self._root_path else self.transcript
-        anchor = (
-            transcript.durable_scroll_anchor
-            if transcript is not None and not transcript.follow_tail
-            else None
-        )
+        anchor = transcript.durable_scroll_anchor if transcript is not None else None
         state = capture_inactive_view(
             buffer=self._composer_buffer,
             prompt_history=self._prompt_history,
@@ -427,7 +439,7 @@ class AgentTranscriptControl(UIControl):
             self.search_task.cancel()
             tasks.append(self.search_task)
         self.search_task = None
-        tasks.extend(self._history_pager.cancel_pending())
+        tasks.extend(self.history_pager.cancel_pending())
         if self._prompt_history is not None:
             tasks.extend(self._prompt_history.cancel_pending())
         return tuple(dict.fromkeys(tasks))
@@ -497,11 +509,11 @@ class AgentTranscriptControl(UIControl):
         restore a place the same way (ux r5 M7).
         """
 
-        self._history_pager.reset(endpoint_id=endpoint)
+        self.history_pager.reset(endpoint_id=endpoint)
         for index, page in enumerate(pages):
-            self._history_pager.adopt(page, direction="newer" if index else "older")
+            self.history_pager.adopt(page, direction="newer" if index else "older")
         if anchor is not None:
-            self._history_pager.set_anchor(*anchor)
+            self.history_pager.set_anchor(*anchor)
         self._render_resident()
         transcript = self._active_transcript()
         if anchor is not None and transcript is not None:
@@ -540,40 +552,21 @@ class AgentTranscriptControl(UIControl):
                 return
 
             state = self._saved_view(path)
-            if path == self._root_path:
-                prepared_source = self._root_source
-            else:
+            returning_root = path == self._root_path
+            anchor = state.anchor if state is not None else None
+            prepared_pages: tuple[Any, ...] = ()
+            if not returning_root:
                 worker = asyncio.create_task(asyncio.to_thread(ChildLogHistorySource, path))
                 try:
                     prepared_source = await asyncio.shield(worker)
                 except asyncio.CancelledError:
                     prepared_source = await worker
-                    await prepared_source.close()
                     raise
+                prepared_pages = await _anchored_pages(prepared_source, anchor)
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None:
                     await prepared_source.close()
                 return
-
-            prepared_pages: tuple[Any, ...] = ()
-            if prepared_source is not None:
-                prepared_pages = await _anchored_pages(
-                    prepared_source, state.anchor if state is not None else None
-                )
-            if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
-                    await prepared_source.close()
-                return
-            endpoint = (
-                self._root_endpoint()
-                if prepared_source is self._root_source and self._root_endpoint
-                else None
-            )
-            if prepared_pages and endpoint is not None and not prepared_pages[0].endpoint_id:
-                prepared_pages = (
-                    replace(prepared_pages[0], endpoint_id=endpoint),
-                    *prepared_pages[1:],
-                )
 
             committed = (
                 self._commit_path(path, prepared_navigation, generation)
@@ -581,27 +574,28 @@ class AgentTranscriptControl(UIControl):
                 else True
             )
             if not committed:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None:
                     await prepared_source.close()
                 return
 
             previous = self._source
-            previous_path = self._path
-            if previous_path == self._root_path and self._root_transcript is not None:
-                self._root_transcript.clear()
-            elif previous_path is not None:
+            if previous is not None:
                 self.presenter.clear()
-                self._tool_calls.clear()
+                self._live_text = ""
+                self._live_unit = None
 
             self._path = path
-            self._source = None if prepared_source is self._root_source else prepared_source
+            self._source = prepared_source
             self._source_revision = None
-            self._history_pager.source = prepared_source
-            anchor = state.anchor if state is not None else None
-            self.show_pages(prepared_pages, anchor, endpoint=endpoint)
+            self._child_pager.source = prepared_source
+            if returning_root:
+                self._child_pager.reset()
+            else:
+                self.show_pages(prepared_pages, anchor)
             restored = state or _InactiveViewState(None, "", 0, None, None, "", 0)
             if self._prompt_history is not None:
-                self._prompt_history.bind(path, prepared_source, endpoint)
+                pager = self.history_pager
+                self._prompt_history.bind(path, pager.source, pager.endpoint_id)
                 self._prompt_history.restore_navigation(
                     restored.prompt_cursor,
                     restored.prompt_text,
@@ -627,7 +621,7 @@ class AgentTranscriptControl(UIControl):
             if transcript is not None and restored.finder_query:
                 transcript.open_finder()
                 transcript.finder_set_query(restored.finder_query)
-            if anchor is not None and transcript is not None:
+            if not returning_root and anchor is not None and transcript is not None:
                 self._restore_anchor(transcript, anchor)
                 asyncio.get_running_loop().call_soon(
                     self._restore_anchor, transcript, anchor
@@ -642,20 +636,20 @@ class AgentTranscriptControl(UIControl):
         except asyncio.CancelledError:
             if committed and self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             raise
         except (ConversationIntegrityError, OSError, SessionError, ValueError):
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             if self._invalidate is not None:
                 self._invalidate()
         except Exception:
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             raise
         finally:
@@ -688,45 +682,58 @@ class AgentTranscriptControl(UIControl):
         return task is not None
     def render_pages(self, pages: tuple[Any, ...]) -> None:
         anchor = self.transcript.durable_scroll_anchor
-        follow_tail = self.transcript.follow_tail
         self.presenter.clear()
-        self._tool_calls.clear()
         self._live_text = ""
         self._live_unit = None
-        provider = self._source.replay_provider if self._source is not None else None
-        for page in pages:
-            for unit in page.units:
-                entry = unit.value
-                if getattr(entry, "type", None) != "message" or entry.message is None:
-                    continue
-                self.transcript.begin_history_entry(unit.entry_id)
-                try:
-                    render_replayed_message(
-                        entry.message,
-                        presenter=self.presenter,
-                        print_user=self._print_user,
-                        print_unit=self.presenter.print_unit,
-                        tool_calls=self._tool_calls,
-                        include_thoughts=True,
-                        replay_tool_results=True,
-                        replay_tool_starts=True,
-                        provider=provider,
-                    )
-                finally:
-                    self.transcript.end_history_entry()
+        self.approval_units = []
+        # Only a call that began to run shows a running row; a queued call has no row yet.
+        self._started_calls = started_child_calls(self._path) if self._path is not None else frozenset()
+        units = tuple(unit for page in pages for unit in page.units)
+        renderer = HistoryEntryRenderer(
+            tuple(unit.value for unit in units),
+            presenter=self.presenter,
+            print_unit=self.presenter.print_unit,
+            print_user=self._print_user,
+            print_system=lambda text: self.presenter.print_unit(system_row(text)),
+            provider=self._source.replay_provider if self._source is not None else None,
+            # ctrl+y retries the root's failed turn, so the child card offers no retry.
+            offer_retry=False,
+            replay_tool_results=True,
+            replay_tool_start=self._started_calls.__contains__,
+        )
+        for unit in units:
+            self.transcript.begin_history_entry(unit.entry_id)
+            try:
+                renderer.render(unit.value)
+            finally:
+                self.transcript.end_history_entry()
         self.render_live_text()
-        if not follow_tail and anchor is not None:
+        self.render_approval_cards()
+        if anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)
 
-    def render_live_text(self) -> None:
-        """Update the transient tail without rebuilding the durable pages."""
+    def shows_child_tail(self) -> bool:
         path = self._path
-        text = (
-            live_child_text(path)
-            if path is not None and path != self._root_path
-            and not self._history_pager.can_load_newer
-            else ""
+        return (
+            path is not None and path != self._root_path
+            and not self.history_pager.can_load_newer
         )
+
+    def render_approval_cards(self) -> None:
+        """Show the viewed child's pending approval cards below its tail."""
+        for unit in self.approval_units:
+            self.transcript.remove(unit, leading_blank=True)
+        path = self._path
+        cards = self.approval_cards(path) if self.approval_cards and path and self.shows_child_tail() else ()
+        self.approval_units = [u for _id, card in cards if (u := self.presenter.print_unit(card)) is not None]
+
+    def render_live_text(self) -> None:
+        """Update the transient tail; a call that began to run since the last paint replays the pages."""
+        path = self._path
+        tail = path is not None and self.shows_child_tail()
+        if tail and started_child_calls(path) != self._started_calls:
+            return self.render_pages(self.history_pager.pages)
+        text = live_child_text(path) if tail else ""
         if text == self._live_text:
             return
         self._live_text = text
@@ -734,6 +741,9 @@ class AgentTranscriptControl(UIControl):
             rendered = Text(strip_terminal_controls(text), style=theme.BODY)
             if self._live_unit is None:
                 self._live_unit = self.transcript.append(rendered)
+                if self.approval_units:
+                    # Approval cards stay the last rows of the view.
+                    self.render_approval_cards()
             else:
                 self._live_unit = self.transcript.replace(self._live_unit, rendered)
         elif self._live_unit is not None:
@@ -780,15 +790,18 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path = None
         self._finish_path = None
         self._render_active = None
-        self._root_endpoint = None
         self._invalidate = None
         self.on_history_edge = None
+        await self._child_pager.close()
         source, self._source = self._source, None
-        if source is not None:
-            if inspect.iscoroutinefunction(source.close):
-                await source.close()
-            else:
-                await asyncio.to_thread(source.close)
+        try:
+            if source is not None:
+                if inspect.iscoroutinefunction(source.close):
+                    await source.close()
+                else:
+                    await asyncio.to_thread(source.close)
+        finally:
+            await self.transcript.drain_final_tails()
 
     def scroll(self, amount: int) -> None:
         self.cancel_finder_return()
@@ -796,7 +809,7 @@ class AgentTranscriptControl(UIControl):
         if amount < 0 and self.transcript.at_resident_top and self.on_history_edge:
             self.on_history_edge("older")
         elif amount > 0 and self.transcript.follow_tail and self.on_history_edge:
-            self.on_history_edge("newer")
+            self.on_history_edge("newer", keep_view=True)
 
     def half_page(self, amount: int) -> None:
         self.scroll(amount * max(1, self.transcript._viewport_height // 2))
@@ -813,8 +826,6 @@ class AgentTranscriptControl(UIControl):
         if self.on_history_edge:
             self.on_history_edge("newer")
 
-    def toggle_latest_agent(self) -> bool:
-        return self.transcript.toggle_latest_agent()
     def create_content(self, width: int, height: int | None) -> UIContent:
         return self.transcript.create_content(width, height)
     def vertical_scroll(self, window: Window) -> int:
@@ -834,6 +845,7 @@ class AgentNavigation:
         self.current_path = self.root_path
         self._path_stack: list[Path] = [self.root_path]
         self._breadcrumb_labels = ["main"]
+        self._terminal_error_message: str | None = None
         self.entries: list[AgentEntry] = []
         self.selected_index = 0
         self._fork_title: str | None = None
@@ -873,11 +885,13 @@ class AgentNavigation:
         self._external_view_container: Any = None
         self._external_view_transcript: Any = None
         self._todo_control = AgentTodoControl(cwd=self.store.cwd)
-        self._metadata_cache: dict[Path, tuple[tuple[int, ...], dict[str, Any]]] = {}
+        self._metadata_cache: dict[Path, tuple[tuple[object, ...], dict[str, Any]]] = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
         self._refresh_handle: asyncio.TimerHandle | None = None
         self._invalidate: Callable[[], None] | None = None
+        self._root_state: Callable[[], str] | None = None
+        self._unregister_child_runs: Callable[[], None] | None = None
         self._navigation_generation: int | None = None
         self._navigation_snapshot: _NavigationSnapshot | None = None
         self.refresh(force=True)
@@ -899,17 +913,30 @@ class AgentNavigation:
                 else "class:agent-breadcrumb.child"
             )
             fragments.append((role, label))
+        if self._terminal_error_message is not None:
+            fragments.append(("class:agent-breadcrumb", f" · failed: {self._terminal_error_message}"))
         return fragments
 
     @property
     def child_view_active(self) -> bool:
         return self.current_path != self.root_path
 
+    def child_metadata(self) -> dict[str, Any] | None:
+        """The viewed child's stat-cached lifecycle record; None at the root."""
+
+        if not self.child_view_active:
+            return None
+        return self._cached_agent_metadata(self.current_path)
+
     def child_instance_id(self) -> str | None:
         if not self.child_view_active:
             return None
-        metadata = self._cached_agent_metadata(self.current_path)
-        handle = metadata.get("handle")
+        return self.child_handle(self.current_path)
+
+    def child_handle(self, path: Path) -> str | None:
+        if path == self.root_path:
+            return None
+        handle = self._cached_agent_metadata(path).get("handle")
         return handle if type(handle) is str and handle else None
 
     def child_queued_messages(self) -> tuple[str, tuple[str, ...]] | None:
@@ -935,6 +962,7 @@ class AgentNavigation:
         return self._todo_control.snapshot(self.current_path)
 
     async def close(self) -> None:
+        self._stop_child_run_refresh()
         await close_agent_owners(self.transcript_control.close, self._todo_control.close)
 
     def child_view_focused(self) -> bool:
@@ -969,21 +997,67 @@ class AgentNavigation:
         layout: Any,
         composer_buffer: Any,
         invalidate: Callable[[], None] | None = None,
+        root_state: Callable[[], str] | None = None,
     ) -> None:
         self._layout = layout
         self._composer_buffer = composer_buffer
         self.transcript_control._composer_buffer = composer_buffer
         self._invalidate = invalidate
+        self._root_state = root_state
+        self._start_child_run_refresh()
+        if self.child_view_active and self._external_view_container is None:
+            # A rebuilt layout resumes the child view with the focus an entry gives it.
+            layout.focus(self.transcript_window)
         self._schedule_refresh(_AGENT_REFRESH_INTERVAL_SECONDS)
 
     def unbind_layout(self) -> None:
         if self._refresh_handle is not None:
             self._refresh_handle.cancel()
             self._refresh_handle = None
+        self._stop_child_run_refresh()
         self._invalidate = None
+        self._root_state = None
         self._layout = None
         self._composer_buffer = None
         self.transcript_control._composer_buffer = None
+
+    def _start_child_run_refresh(self) -> None:
+        """Drop a finished child from the list when it ends, not at the next poll."""
+
+        if self._unregister_child_runs is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def sink(kind: str, *_args: object) -> None:
+            # called by the lifecycle owner on any thread
+            if kind != "ended":
+                return
+            try:
+                loop.call_soon_threadsafe(self._child_run_ended)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        self._unregister_child_runs = register_child_run_sink(sink)
+
+    def _stop_child_run_refresh(self) -> None:
+        unregister, self._unregister_child_runs = self._unregister_child_runs, None
+        if unregister is not None:
+            unregister()
+
+    def _child_run_ended(self) -> None:
+        if self._invalidate is not None and self.refresh(force=True):
+            self._invalidate()
+
+    def entry_state(self, entry: AgentEntry) -> str:
+        """The root's state is the word its status bar shows; a child's is its lifecycle."""
+
+        if entry.path == self.root_path and self._root_state is not None:
+            return self._root_state()
+        return entry.state
 
     def bind_transcript_layout(self, layout: Any, main_transcript: Any) -> None:
         self._transcript_layout = layout
@@ -998,7 +1072,9 @@ class AgentNavigation:
             if child is main_transcript:
                 self._main_transcript_parent = parent
                 self._main_transcript_index = index
-                return
+                break
+        # A new layout shows the view navigation is on, not always main.
+        self._switch_transcript()
 
     @property
     def viewed_transcript(self) -> Any:
@@ -1187,28 +1263,30 @@ class AgentNavigation:
         lifecycle_path = path / "agent_lifecycle.json"
         try:
             stat = lifecycle_path.stat()
-            key = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
         except OSError:
+            # No lifecycle yet: the parent's marker, written later, supplies the label.
             try:
                 stat = (path / "session_state.json").stat()
-                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
             except OSError:
-                key = (0, 0, 0, 0)
+                key = (0, 0, 0, 0, fallback)
         cached = self._metadata_cache.get(path)
         if cached is None or cached[0] != key:
             cached = (key, _durable_agent_metadata(path, fallback))
             self._metadata_cache[path] = cached
         return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
 
-    def _root_entry(self) -> AgentEntry:
-        metadata = self._cached_agent_metadata(self.root_path)
+    def _root_entry(self, metadata: dict[str, Any] | None = None) -> AgentEntry:
+        if metadata is None:
+            metadata = self._cached_agent_metadata(self.root_path)
         forked = self._fork_title is not None
-        label = f"discussion: {self._fork_title}" if forked else "main"
+        # A root has no lifecycle of its own: its live state comes from entry_state.
         return AgentEntry(
             self.root_path,
-            label,
-            str(metadata.get("agent_type") or ("discussion" if forked else "main")),
-            str(metadata.get("state") or "running"),
+            f"discussion: {self._fork_title}" if forked else "main",
+            str(metadata.get("agent_type") or ""),
+            str(metadata.get("state") or ""),
         )
 
     def _main_entry(self) -> AgentEntry:
@@ -1238,12 +1316,12 @@ class AgentNavigation:
         else:
             self.focus_composer()
         self.refresh(force=True)
+        self.selected_index = min(1, max(0, len(self.entries) - 1))
 
     def list_back(self) -> None:
         self.back_to_parent()
 
-    def exit_navigation(self, *, preselect_path: Path | None = None) -> None:
-        del preselect_path
+    def exit_navigation(self) -> None:
         if self.current_path == self.root_path:
             self.focus_composer()
             return
@@ -1255,9 +1333,8 @@ class AgentNavigation:
         self.refresh(force=True)
 
     def move_selection(self, amount: int) -> None:
-        if not self.entries:
-            return
-        self.selected_index = (self.selected_index + amount) % len(self.entries)
+        if self.entries:  # The ends stop the selection; it does not wrap around.
+            self.selected_index = max(0, min(self.selected_index + amount, len(self.entries) - 1))
 
     def open_selected(self) -> asyncio.Task[None] | None:
         if not self.entries:
@@ -1270,11 +1347,11 @@ class AgentNavigation:
         ):
             self._on_return_to_main()
             return None
-        if entry.path == self.root_path:
-            if self.child_view_active:
-                self.exit_navigation(preselect_path=self.current_path)
-            return None
         if entry.path == self.current_path:
+            self.focus_composer()
+            return None
+        if entry.path == self.root_path:
+            self.exit_navigation()
             return None
         task = self.transcript_control.activate(entry.path)
         if task is None:
@@ -1300,6 +1377,7 @@ class AgentNavigation:
             tuple(self.entries),
             self.selected_index,
             focused,
+            self._terminal_error_message,
         )
 
     def _rollback_view_transition(self, generation: int) -> None:
@@ -1313,6 +1391,7 @@ class AgentNavigation:
         self.current_path = snapshot.current_path
         self._path_stack = list(snapshot.path_stack)
         self._breadcrumb_labels = list(snapshot.breadcrumb_labels)
+        self._terminal_error_message = snapshot.terminal_error_message
         self.entries = list(snapshot.entries)
         self.selected_index = snapshot.selected_index
         self._resize_list_window()
@@ -1346,25 +1425,16 @@ class AgentNavigation:
             )
             if entry.state not in _TERMINAL_AGENT_STATES:
                 children.append(entry)
-        root_metadata = _agent_metadata(self.root_path)
-        forked = self._fork_title is not None
-        entries = [
-            AgentEntry(
-                self.root_path,
-                f"discussion: {self._fork_title}" if forked else "main",
-                str(
-                    root_metadata.get("agent_type")
-                    or ("discussion" if forked else "main")
-                ),
-                str(root_metadata.get("state") or "running"),
-            )
-        ]
+        entries = [self._root_entry(_agent_metadata(self.root_path))]
         if path == self.root_path and self._fork_main_path is not None:
             entries.append(self._main_entry())
         entries.extend(children)
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
-        return _PreparedNavigation(tuple(entries))
+        metadata = _durable_agent_metadata(path) if path != self.root_path else {}
+        terminal_error = read_terminal_error(metadata.get("terminal_error"))
+        model = child_model_label(metadata) if metadata else None
+        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1386,6 +1456,8 @@ class AgentNavigation:
             )
             self._path_stack.append(path)
             self._breadcrumb_labels.append(label)
+        if prepared.model is not None:
+            self._breadcrumb_labels[-1] = self._breadcrumb_labels[-1].partition(" · model: ")[0] + f" · model: {prepared.model}"
         # A refresh keeps the selected row; a return to root selects the child left.
         selected = (
             self.entries[previous_index].path
@@ -1394,6 +1466,7 @@ class AgentNavigation:
         )
         self.current_path = path
         self.entries = list(prepared.entries)
+        self._terminal_error_message = prepared.terminal_error_message
         if path == self.root_path or path == previous:
             self.selected_index = next(
                 (
@@ -1421,11 +1494,6 @@ class AgentNavigation:
         else:
             self.focus_composer()
         return True
-
-    def toggle_latest_agent(self) -> bool:
-        if self.child_view_active:
-            return self.transcript_control.toggle_latest_agent()
-        return False
 
     def child_scroll(self, amount: int) -> None:
         self.transcript_control.scroll(amount)

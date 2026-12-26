@@ -22,6 +22,8 @@ from tests.support.serve_contract import ServeClient, ServeContract
 from tests.test_server import _connect, _request
 from tests.test_server_projects import _server
 from zeta import storage_format
+from zeta.memory.entry_store import AddOperation, MemoryEntry, MemorySource
+from zeta.memory.entry_views import active_entries
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
@@ -58,6 +60,15 @@ def _registry_write(root: Path, call) -> None:
     registry = ProjectRegistry(root / "home" / "projects")
     try:
         call(registry)
+    finally:
+        registry._storage_lease.close()
+
+
+def _active_kind_entries(root: Path, project_id: str, kind: str) -> dict[str, MemoryEntry]:
+    registry = ProjectRegistry(root / "home" / "projects")
+    try:
+        state = registry.memory_transactions.read(project_id).snapshot.state
+        return {entry.id: entry for entry in active_entries(state, kind=kind)}
     finally:
         registry._storage_lease.close()
 
@@ -178,6 +189,176 @@ async def test_format_two_memory_compare_and_set(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        shared = [*FEATURES, "projects-memory-v2", "multi_controller"]
+        controller = await _client(contract, [*shared, "project_memory_entry_ops_v1"])
+        legacy = await _client(contract, shared)
+
+        async def update(request_id: str, revision: str, mutation: dict, client: ServeClient = controller) -> dict:
+            return await client.request(request_id, "project_memory_update", {
+                "project_id": beta, "revision": revision, "mutation": {"format": 2, **mutation},
+            })
+
+        def rendered(memory: dict) -> str:
+            return {kind["key"]: kind["rendered"] for kind in memory["kinds"]}["decisions"]
+
+        first = await _memory(controller, beta)
+        unnegotiated = await update("legacy-add", first["digest"], {
+            "op": "add", "kind": "decisions", "content": "x",
+        }, legacy)
+        assert unnegotiated["error"]["data"] == {"code": "invalid_params"}, unnegotiated
+        assert (await _memory(controller, beta))["digest"] == first["digest"]
+        added = await update("add", first["digest"], {"op": "add", "kind": "decisions", "content": "use serve adds"})
+        assert "result" in added, added
+        after_add = await _memory(controller, beta)
+        assert added["result"] == {"revision": after_add["digest"], "data": {"format": 2, "version_id": after_add["version_id"]}}
+        assert "use serve adds" in rendered(after_add)
+        version = (await controller.request("version", "project_memory_log", {
+            "project_id": beta, "version_id": added["result"]["data"]["version_id"],
+        }))["result"]["version"]
+        [entry] = version["after_entries"]
+        assert entry["kind"] == "decisions" and entry["text"] == "use serve adds"
+
+        updated = await update("update", added["result"]["revision"], {
+            "op": "update", "target": entry["id"], "content": "use serve updates",
+        })
+        assert "result" in updated, updated
+        after_update = await _memory(controller, beta)
+        assert updated["result"]["revision"] == after_update["digest"]
+        assert "use serve updates" in rendered(after_update) and "use serve adds" not in rendered(after_update)
+
+        bad_kind = await update("bad-kind", after_update["digest"], {"op": "add", "kind": "nope", "content": "x"})
+        assert bad_kind["error"]["data"] == {"code": "invalid_params", "reason": "operation_rejected"}
+        for request_id, mutation in (
+            ("kind-shape", {"op": "add", "kind": "../decisions", "content": "x"}),
+            ("blank-add", {"op": "add", "kind": "decisions", "content": "  "}),
+            ("blank-update", {"op": "update", "target": entry["id"], "content": ""}),
+            ("no-target", {"op": "update", "content": "x"}),
+        ):
+            invalid = await update(request_id, after_update["digest"], mutation)
+            assert invalid["error"]["data"] == {"code": "invalid_params"}, (request_id, invalid)
+        unknown = await update("unknown", after_update["digest"], {
+            "op": "update", "target": "m_" + "0" * 32, "content": "x",
+        })
+        assert unknown["error"]["data"] == {"code": "invalid_params", "reason": "operation_rejected"}
+        assert (await _memory(controller, beta))["digest"] == after_update["digest"]
+
+        undo_update = (await update("undo-update", after_update["digest"], {"op": "undo"}))["result"]
+        restored = await _memory(controller, beta)
+        assert undo_update["revision"] == restored["digest"]
+        assert "use serve adds" in rendered(restored)
+        # A bare undo now would undo that undo, so name the add's version.
+        undo_add = (await update("undo-add", restored["digest"], {
+            "op": "undo", "target": added["result"]["data"]["version_id"],
+        }))["result"]
+        emptied = await _memory(controller, beta)
+        assert undo_add["revision"] == emptied["digest"]
+        assert rendered(emptied) == rendered(first)
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
+async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_set(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
+    source_a = (MemorySource("session-a", 1, 1, ("user",), "2026-10-08T12:00:00Z", 2),)
+    source_b = (MemorySource("session-b", 2, 2, ("user",), "2026-10-08T12:05:00Z", 2),)
+
+    def seed_entries(registry: ProjectRegistry) -> None:
+        digest = registry.memory_transactions.read(beta).snapshot.digest
+        registry._compare_and_swap_entries(
+            beta,
+            expected_digest=digest,
+            operations=(
+                AddOperation("decisions", "initial alpha", source_a),
+                AddOperation("decisions", "keep beta", source_b),
+            ),
+            reconciliation_key=None,
+            automatic=False,
+        )
+
+    await _off_loop(_registry_write, tmp_path, seed_entries)
+    before_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
+    by_text = {entry.text: entry for entry in before_entries.values()}
+    assert set(by_text) == {"initial alpha", "keep beta"}
+    before_a, before_b = by_text["initial alpha"], by_text["keep beta"]
+    assert before_a.id != before_b.id
+    assert before_a.kind == before_b.kind == "decisions"
+    assert before_a.sources and before_b.sources
+    assert before_a.sources != before_b.sources
+
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        controller = await _client(contract, [*FEATURES, "projects-memory-v2", "project_memory_entry_ops_v1"])
+
+        async def mutate(request_id: str, revision: str, mutation: dict) -> dict:
+            return await controller.request(request_id, "project_memory_update", {
+                "project_id": beta, "revision": revision, "mutation": {"format": 2, **mutation},
+            })
+
+        async def version_entries(request_id: str, version_id: str) -> list[dict]:
+            reply = await controller.request(request_id, "project_memory_log", {
+                "project_id": beta, "version_id": version_id,
+            })
+            return reply["result"]["version"]["after_entries"]
+
+        def decisions_kind(memory: dict) -> dict:
+            return {kind["key"]: kind for kind in memory["kinds"]}["decisions"]
+
+        before_update = await _memory(controller, beta)
+        wire_seeded = {
+            entry["id"]: entry for entry in await version_entries("log-seed", before_update["version_id"])
+        }
+        assert set(wire_seeded) == {before_a.id, before_b.id}
+        wire_a = wire_seeded[before_a.id]
+        assert wire_a["sources"] and wire_seeded[before_b.id]["sources"]
+        assert wire_a["sources"] != wire_seeded[before_b.id]["sources"]
+
+        before_update_revision = before_update["digest"]
+        updated = await mutate("update-a", before_update_revision, {
+            "op": "update", "target": before_a.id, "content": "revised alpha",
+        })
+        assert "result" in updated, updated
+        after_update = await _memory(controller, beta)
+        assert updated["result"] == {
+            "revision": after_update["digest"],
+            "data": {"format": 2, "version_id": after_update["version_id"]},
+        }
+
+        [wire_a_after] = await version_entries("log-update", updated["result"]["data"]["version_id"])
+        assert wire_a_after["id"] == before_a.id
+        assert wire_a_after["kind"] == before_a.kind == "decisions"
+        assert wire_a_after["sources"] == wire_a["sources"]
+        assert wire_a_after["text"] == "revised alpha"
+
+        decisions = decisions_kind(after_update)
+        assert decisions["active_count"] == 2
+        assert "revised alpha" in decisions["rendered"]
+        assert "initial alpha" not in decisions["rendered"]
+        assert "keep beta" in decisions["rendered"]
+
+        after_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
+        assert set(after_entries) == {before_a.id, before_b.id}
+        after_a, after_b = after_entries[before_a.id], after_entries[before_b.id]
+        assert (after_a.id, after_a.kind, after_a.sources, after_a.text) == (
+            before_a.id, before_a.kind, before_a.sources, "revised alpha",
+        )
+        assert after_b == before_b
+
+        stale = await mutate("stale-update", before_update_revision, {
+            "op": "update", "target": before_b.id, "content": "lost beta",
+        })
+        assert stale["error"] == STALE, stale
+        assert (await _memory(controller, beta))["digest"] == after_update["digest"]
+        assert await _off_loop(_active_kind_entries, tmp_path, beta, "decisions") == after_entries
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("memory_format", [1, 2])
 async def test_memory_set_with_a_secret_is_refused_and_writes_nothing(tmp_path: Path, memory_format: int) -> None:
     alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
@@ -205,9 +386,10 @@ async def test_memory_set_with_a_secret_is_refused_and_writes_nothing(tmp_path: 
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.parametrize("first_consumed", (False, True), ids=("unconsumed", "completed"))
 @pytest.mark.asyncio
 async def test_inbox_send_is_the_user_send_and_idempotent(
-    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, transport: Transport, first_consumed: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     alpha, beta = await _off_loop(_projects, tmp_path)
     monkeypatch.setenv("ZETA_TEST_SCRIPTED_PROVIDER", "1")
@@ -246,11 +428,31 @@ async def test_inbox_send_is_the_user_send_and_idempotent(
             refused = await controller.request(4, "project_inbox_send", {"project_id": beta, **forged})
             assert refused["error"]["data"] == {"code": "invalid_params"}
 
+        pending_batches: asyncio.Queue[list[str]] = asyncio.Queue()
+        if not first_consumed:
+            runtime = server.controllers.attached().runtime
+            store = runtime.opened.store
+
+            def hold_wake(_session_id: str) -> None:
+                # The wire notice comes from the turn. Read the durable batch before admission.
+                notices = [entry for entry in store.agent_notifications() if entry.data["kind"] == "project_inbox"]
+                pending_batches.put_nowait(max(notices, key=lambda entry: entry.seq).data["message_ids"])
+
+            # test-contract: seam observe committed inbox input without admitting a turn
+            runtime.set_background_wake_sink(hold_wake)
+
+        async def next_notice_ids() -> list[str]:
+            if not first_consumed:
+                return await await_or_fail(pending_batches.get(), what="committed inbox wake batch")
+            notice = await controller.event("project_inbox_notification")
+            return notice["data"]["message_ids"]
+
         params = {"project_id": alpha, "mutation": message}
         sent = (await controller.request(5, "project_inbox_send", params))["result"]
         message_id = sent["data"]["message_id"]
-        notice = await controller.event("project_inbox_notification")
-        assert notice["data"]["message_ids"] == [message_id]
+        assert await next_notice_ids() == [message_id]
+        if first_consumed:
+            await controller.event("agent_end")  # published after the receipt commits
         assert (await controller.request(6, "project_inbox_send", params))["result"] == sent
         changed = await controller.request(7, "project_inbox_send", {
             "project_id": alpha, "mutation": {**message, "body": "different"},
@@ -260,9 +462,9 @@ async def test_inbox_send_is_the_user_send_and_idempotent(
         second = (await controller.request(8, "project_inbox_send", {
             "project_id": alpha, "mutation": {**message, "delivery_id": "web-2"},
         }))["result"]["data"]["message_id"]
-        notice = await controller.event("project_inbox_notification")
-        # The poller names every unclaimed message; the retry added no second copy of the first.
-        assert sorted(notice["data"]["message_ids"]) == sorted([message_id, second])
+        # A retry adds no copy. Only a completed consuming turn removes the first id from wakes.
+        expected = [second] if first_consumed else [message_id, second]
+        assert sorted(await next_notice_ids()) == sorted(expected)
 
         inbox = (await controller.request(9, "project_inbox", {"project_id": alpha}))["result"]
         rows = {row["id"]: row for row in inbox["messages"]}
@@ -390,5 +592,51 @@ async def test_inbox_resend_below_delegation_epoch_is_idempotent(tmp_path: Path)
         assert retry[-1]["result"] == sent[-1]["result"]
         inbox = await _request(reader, writer, "inbox", "project_inbox", {"project_id": beta})
         assert [row["id"] for row in inbox[-1]["result"]["messages"]] == [sent[-1]["result"]["data"]["message_id"]]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_inbox_send_names_an_attention_item_only_with_inbox_reply_to(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path)
+    server = _server(tmp_path)
+    attention_id = "a" * 32
+    message = {"kind": "reply", "title": "t", "body": "yes", "delivery_id": "web-reply", "in_reply_to": attention_id}
+    params = {"project_id": beta, "mutation": message}
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        refused = await _request(reader, writer, "ungated", "project_inbox_send", params)
+        assert "error" in refused[-1], "in_reply_to was accepted without inbox_reply_to_v1"
+        assert refused[-1]["error"]["code"] == -32602, refused
+    finally:
+        await close_serve(server, writer)
+    (tmp_path / "gated").mkdir()
+    _alpha, beta = await _off_loop(_projects, tmp_path / "gated")
+    server = _server(tmp_path / "gated")
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd", "inbox_reply_to_v1"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "gated" / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        params = {"project_id": beta, "mutation": message}
+        sent = await _request(reader, writer, "send", "project_inbox_send", params)
+        message_id = sent[-1]["result"]["data"]["message_id"]
+        inbox = await _request(reader, writer, "inbox", "project_inbox", {"project_id": beta})
+        rows = inbox[-1]["result"]["messages"]
+        assert [(row["id"], row["in_reply_to"]) for row in rows] == [(message_id, attention_id)]
+        assert (await _request(reader, writer, "retry", "project_inbox_send", params))[-1]["result"] == sent[-1]["result"]
+        changed = await _request(reader, writer, "changed", "project_inbox_send", {
+            "project_id": beta, "mutation": {**message, "in_reply_to": "b" * 32},
+        })
+        assert changed[-1]["error"]["data"] == {"code": "invalid_params", "reason": "delivery_id_reused"}, changed
+        malformed = await _request(reader, writer, "malformed", "project_inbox_send", {
+            "project_id": beta, "mutation": {**message, "delivery_id": "web-bad", "in_reply_to": "not-an-id"},
+        })
+        assert malformed[-1]["error"]["code"] == -32602, malformed
     finally:
         await close_serve(server, writer)

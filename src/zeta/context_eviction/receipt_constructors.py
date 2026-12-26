@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     ContentBlock,
     Message,
     MessageRole,
@@ -125,6 +126,11 @@ def is_receipt_echo(message: Message) -> bool:
     return receipt_tokens("".join(texts)) is not None
 
 
+def receipt_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """Metadata a receipt may keep: Codex output items would resend the evicted output."""
+    return {key: value for key, value in metadata.items() if key != CODEX_OUTPUT_ITEMS_METADATA}
+
+
 def _valid_persisted_reasoning_receipt_metadata(value: Mapping[str, object]) -> bool:
     try:
         reject_unknown_keys(value, "eviction_reasoning_receipt_metadata")
@@ -199,11 +205,20 @@ def _tool_call_receipt(
         content,
         tool_result=message.tool_result,
         metadata={
-            **(metadata if metadata is not None else message.metadata),
+            **receipt_metadata(metadata if metadata is not None else message.metadata),
             "context_evicted": True,
             RECEIPT_KIND_METADATA: "tool_call",
             "source_seq": seq,
         },
+    )
+
+
+def _is_plain_assistant_text(message: Message) -> bool:
+    """An assistant row with no tool use that no eviction pass has replaced yet."""
+    return (
+        message.role is MessageRole.ASSISTANT
+        and not message.metadata.get("context_evicted")
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
     )
 
 
@@ -466,64 +481,6 @@ def _canonical_inbox_payload(payload: Mapping[str, object]) -> dict[str, object]
     if type(omitted := payload.get("omitted_messages")) is int:
         canonical["omitted_messages"] = omitted
     return canonical
-
-
-def _notification_receipt_from_fields(
-    *,
-    role: MessageRole,
-    seq: int,
-    payload: Mapping[str, object],
-    content_digest: str,
-) -> Message:
-    canonical = _canonical_notification_payload(payload)
-    receipt = _structured_receipt(
-        "notification receipt", canonical, seq, "notification"
-    )
-    return Message(
-        role,
-        [TextContent(receipt)],
-        metadata={
-            "context_evicted": True,
-            RECEIPT_KIND_METADATA: "notification",
-            RECEIPT_FIELDS_METADATA: {"payload": canonical},
-            "source_seq": seq,
-            "eviction_content_digest": content_digest,
-        },
-    )
-
-
-def _canonical_notification_payload(
-    payload: Mapping[str, object],
-) -> dict[str, object]:
-    notifications = payload.get("notifications")
-    canonical_notifications = []
-    if isinstance(notifications, list):
-        for item in notifications:
-            if not isinstance(item, Mapping):
-                continue
-            summary: dict[str, object] = {"kind": _one_line(item.get("kind"))}
-            for key in (
-                "child_instance_id",
-                "task_id",
-                "status",
-                "description",
-                "report_status",
-                "head_sha",
-                "verdict",
-            ):
-                if value := _one_line(item.get(key)):
-                    summary[key] = value
-            for key in ("summary", "summary_sha256"):
-                if value := _one_line(item.get(key)):
-                    summary[key] = value
-            if type(exit_code := item.get("exit_code")) is int:
-                summary["exit_code"] = exit_code
-            canonical_notifications.append(summary)
-    return {
-        "notifications": canonical_notifications,
-        "original_chars": payload.get("original_chars"),
-        "sha256": _one_line(payload.get("sha256"), limit=16),
-    }
 
 
 def _structured_receipt(

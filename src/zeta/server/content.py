@@ -35,7 +35,7 @@ def _decode_handle(handle: object) -> tuple[str, str, int] | None:
     if len(parts) != 4 or parts[0] != _ROW_PREFIX:
         return None
     entry_id, field, index = parts[1:]
-    if field not in {"mc", "tc"} or not entry_id or not index.isdigit():
+    if field not in {"mc", "tc"} or not entry_id or not (index.isascii() and index.isdigit()):
         return None
     return entry_id, field, int(index)
 

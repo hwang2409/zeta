@@ -8,10 +8,12 @@ import subprocess
 import threading
 import warnings
 
+from zeta.cli.main import main as cli_main
 from zeta.providers.completion import owned_completion
 from zeta.tui import app as tui_app
+from zeta.tui import bootstrap
 
-from .tui_backend import FakeInteractiveBackend
+from .tui_backend import FakeInteractiveBackend, scripted_readiness
 
 _PENDING: list[asyncio.Task[None]] = []
 
@@ -60,7 +62,8 @@ def _build_backend(provider: str, model: str | None, **_kwargs: object):
 
 def main() -> int:
     tui_app.build_backend = _build_backend
-    return tui_app.main()
+    bootstrap.check = scripted_readiness
+    return cli_main()
 
 
 if __name__ == "__main__":

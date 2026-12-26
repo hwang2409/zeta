@@ -23,6 +23,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import httpx
@@ -33,6 +34,7 @@ from .oauth_store import MCPOAuthToken
 logger = logging.getLogger(__name__)
 
 OAUTH_LISTEN_TIMEOUT_SECONDS = 300.0
+_REDIRECT_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_CLIENT_NAME = "zeta"
 DEFAULT_REDIRECT_PATH = "/callback"
 _MAX_SERVER_TEXT_LENGTH = 256
@@ -45,6 +47,30 @@ class MCPOAuthError(RuntimeError):
 
 class MCPOAuthStateError(MCPOAuthError):
     """Raised when the redirect state parameter does not match."""
+
+
+class MCPOAuthDeniedError(MCPOAuthError):
+    """Raised for a provider error callback whose state matched."""
+
+
+class MCPOAuthTimeoutError(MCPOAuthError):
+    """Raised when no valid callback arrived before the listen deadline."""
+
+
+class CallbackOutcome(Enum):
+    """What one offered callback URL did to the attempt; never carries input text."""
+
+    ACCEPTED = auto()
+    DECLINED = auto()
+    STATE_MISMATCH = auto()
+    MALFORMED = auto()
+    ALREADY_SUBMITTED = auto()
+    EXPIRED = auto()
+    NOT_OPEN = auto()
+
+
+CallbackOffer = Callable[[str], CallbackOutcome]
+MAX_CALLBACK_URL_LENGTH = 4096
 
 
 class MCPOAuthTokenEndpointError(MCPOAuthError):
@@ -138,10 +164,10 @@ def _has_ambiguous_url_parts(value: str) -> bool:
 
 
 def _resource_covers_server(resource: str, server_url: str) -> bool:
-    if "?" in resource or "#" in resource or urlparse(resource).username is not None:
-        return False
     if resource == server_url:
         return True
+    if "?" in resource or "#" in resource or urlparse(resource).username is not None:
+        return False
     if _has_ambiguous_url_parts(resource) or _has_ambiguous_url_parts(server_url):
         return False
     try:
@@ -432,33 +458,23 @@ def build_authorization_url(
 
 @dataclass(slots=True)
 class _RedirectPayload:
-    callback_url: str | None = None
+    offer: CallbackOffer | None = field(default=None, repr=False)
     launch: tuple[str, str, float] | None = field(default=None, repr=False)
+    writers: set[asyncio.StreamWriter] = field(default_factory=set, repr=False)
 
 
-async def wait_for_redirect(
-    server: asyncio.base_events.Server,
-    payload: _RedirectPayload,
-    signal: asyncio.Event,
-    *,
-    timeout: float = OAUTH_LISTEN_TIMEOUT_SECONDS,
-) -> _RedirectPayload:
-    """Block until the browser redirect fires (or the timeout expires)."""
-
+async def _close_redirect_listener(
+    server: asyncio.base_events.Server, payload: _RedirectPayload
+) -> None:
+    # wait_closed() waits for open connections, so close idle ones first.
+    payload.launch = None
+    server.close()
+    for writer in tuple(payload.writers):
+        writer.close()
     try:
-        await asyncio.wait_for(signal.wait(), timeout=timeout)
-    except TimeoutError as exc:
-        raise MCPOAuthError(
-            f"MCP OAuth: no redirect received after {timeout:.0f}s"
-        ) from exc
-    finally:
-        payload.launch = None
-        server.close()
-        try:
-            await server.wait_closed()
-        except (OSError, RuntimeError):
-            pass
-    return payload
+        await server.wait_closed()
+    except (OSError, RuntimeError):
+        pass
 
 
 async def start_redirect_listener(
@@ -466,24 +482,35 @@ async def start_redirect_listener(
     host: str = "127.0.0.1",
     port: int = 0,
     path: str = DEFAULT_REDIRECT_PATH,
-) -> tuple[asyncio.base_events.Server, str, _RedirectPayload, asyncio.Event]:
-    """Bind a localhost TCP listener that captures one redirect query string.
+) -> tuple[asyncio.base_events.Server, str, _RedirectPayload]:
+    """Bind a localhost TCP listener that offers each callback GET to ``payload.offer``.
 
-    Returns the server handle, the fully qualified redirect URI, the payload
-    that receives the captured code/state, and an event set once the redirect
-    fires.
+    Returns the server handle, the fully qualified redirect URI, and the
+    payload. Until an offer is installed, the callback path answers 503.
     """
 
     payload = _RedirectPayload()
-    signal = asyncio.Event()
     redirect_uri = ""
 
     async def handle(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        payload.writers.add(writer)
+        try:
+            await asyncio.wait_for(serve(reader, writer), _REDIRECT_REQUEST_TIMEOUT_SECONDS)
+        except TimeoutError:
+            writer.close()
+        finally:
+            payload.writers.discard(writer)
+
+    async def serve(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         try:
             request_line = await reader.readline()
         except (ConnectionError, asyncio.IncompleteReadError):
+            request_line = b""
+        if not request_line:
             writer.close()
             return
         try:
@@ -503,6 +530,11 @@ async def start_redirect_listener(
             _write_response(writer, 405, "method not allowed")
             await _drain_and_close(writer)
             return
+        if not target.startswith("/"):
+            # An absolute-form target names another origin; never offer it.
+            _write_response(writer, 400, "bad request")
+            await _drain_and_close(writer)
+            return
         if payload.launch is not None:
             launch_path, location, deadline = payload.launch
             if target == launch_path and asyncio.get_running_loop().time() < deadline:
@@ -515,18 +547,21 @@ async def start_redirect_listener(
             _write_response(writer, 404, "not found")
             await _drain_and_close(writer)
             return
-        payload.callback_url = urljoin(redirect_uri, target)
-        values = parse_qs(parsed.query, keep_blank_values=True)
-        errors = values.get("error", [])
-        error = errors[0] if errors else None
-        message = (
-            "Authorization received. You can close this tab and return to zeta."
-            if error is None
-            else f"Authorization failed: {_terminal_safe_server_text(error)}"
-        )
-        _write_response(writer, 200, message)
+        if payload.offer is None:
+            _write_response(writer, 503, "paste the callback URL into zeta")
+            await _drain_and_close(writer)
+            return
+        outcome = payload.offer(urljoin(redirect_uri, target))
+        if outcome is CallbackOutcome.ACCEPTED:
+            _write_response(writer, 200, "Authorization received. You can close this tab and return to zeta.")
+        elif outcome is CallbackOutcome.DECLINED:
+            [error] = parse_qs(parsed.query, keep_blank_values=True)["error"]
+            _write_response(writer, 200, f"Authorization failed: {_terminal_safe_server_text(error)}")
+        elif outcome in (CallbackOutcome.STATE_MISMATCH, CallbackOutcome.MALFORMED):
+            _write_response(writer, 400, "authorization callback rejected")
+        else:
+            _write_response(writer, 409, "authorization callback is no longer accepted")
         await _drain_and_close(writer)
-        signal.set()
 
     server = await asyncio.start_server(handle, host=host, port=port)
     sockets = server.sockets or ()
@@ -535,7 +570,7 @@ async def start_redirect_listener(
         raise MCPOAuthError("MCP OAuth: could not bind localhost listener")
     bound_port = sockets[0].getsockname()[1]
     redirect_uri = f"http://{host}:{bound_port}{path}"
-    return server, redirect_uri, payload, signal
+    return server, redirect_uri, payload
 
 
 def _validate_callback_url(
@@ -572,7 +607,9 @@ def _validate_callback_url(
         )
     params = parse_qs(callback.query, keep_blank_values=True)
     state = _single_callback_param(params, "state")
-    if not hmac.compare_digest(state, expected_state):
+    assert state is not None
+    # Compare bytes: str compare_digest raises TypeError on non-ASCII input.
+    if not hmac.compare_digest(state.encode("utf-8", "surrogatepass"), expected_state.encode("ascii")):
         raise MCPOAuthStateError(
             "MCP OAuth: authorization redirect state did not match"
         )
@@ -586,7 +623,7 @@ def _validate_callback_url(
             _terminal_safe_server_text(description) if description else ""
         )
         detail = f": {safe_description}" if safe_description else ""
-        raise MCPOAuthError(f"MCP OAuth: authorization denied: {safe_error}{detail}")
+        raise MCPOAuthDeniedError(f"MCP OAuth: authorization denied: {safe_error}{detail}")
     code = _single_callback_param(params, "code")
     assert code is not None
     return code
@@ -786,11 +823,17 @@ async def authorize(
     http_client: httpx.AsyncClient | None = None,
     browser_opener: BrowserOpener | None = None,
     launch_ready: Callable[[str], None] | None = None,
+    submit_ready: Callable[[CallbackOffer], None] | None = None,
+    on_accept: Callable[[], None] | None = None,
+    remote: bool = False,
     listen_timeout: float = OAUTH_LISTEN_TIMEOUT_SECONDS,
 ) -> MCPOAuthToken:
     """Drive the browser flow and return the resulting token candidate.
 
-    If supplied, launch_ready receives only a one-use loopback URL.
+    If supplied, launch_ready receives a one-use loopback URL, or with
+    ``remote`` the provider authorization URL itself. submit_ready receives
+    the validating callback offer before launch_ready runs; on_accept runs
+    once when the first valid callback (code or provider error) is taken.
     """
 
     owns_client = http_client is None
@@ -798,6 +841,7 @@ async def authorize(
         http_client = httpx.AsyncClient(timeout=10.0)
     listener: asyncio.base_events.Server | None = None
     payload: _RedirectPayload | None = None
+    slot: asyncio.Future[str] | None = None
     try:
         if launch_ready is not None:
             _validate_oauth_url(server_url, "server URL")
@@ -808,12 +852,7 @@ async def authorize(
         )
         auth_server = authorization_server_url or resource_meta.authorization_server or server_url
         metadata = await discover_auth_server(auth_server, http_client=http_client)
-        (
-            listener,
-            redirect_uri,
-            payload,
-            signal,
-        ) = await start_redirect_listener(
+        listener, redirect_uri, payload = await start_redirect_listener(
             **({"port": callback_port} if callback_port else {})
         )
         if client_id is None:
@@ -835,15 +874,58 @@ async def authorize(
             authorization_params=authorization_params,
         )
         if no_browser and launch_ready is None:
+            # The paste is the only consumer here; the listener answers 503.
             print(f"Open this URL to authorize {server_name}:\n{url}", file=sys.stderr)
             callback_url = await asyncio.to_thread(
                 input, "Paste the full callback URL: "
             )
-            listener.close()
-            await listener.wait_closed()
+            await _close_redirect_listener(listener, payload)
             listener = None
+            code = _validate_callback_url(
+                callback_url.strip(),
+                redirect_uri=redirect_uri,
+                expected_state=state,
+            )
         else:
-            if launch_ready is not None:
+            slot = asyncio.get_running_loop().create_future()
+            expired = False
+
+            def offer(callback_url: str) -> CallbackOutcome:
+                # Synchronous: the first valid callback from either producer wins.
+                if expired:
+                    return CallbackOutcome.EXPIRED
+                if slot.cancelled():
+                    return CallbackOutcome.NOT_OPEN
+                if slot.done():
+                    return CallbackOutcome.ALREADY_SUBMITTED
+                if len(callback_url) > MAX_CALLBACK_URL_LENGTH or not (
+                    callback_url.isascii() and callback_url.isprintable()
+                ):
+                    return CallbackOutcome.MALFORMED
+                try:
+                    code = _validate_callback_url(
+                        callback_url.strip(), redirect_uri=redirect_uri, expected_state=state,
+                    )
+                except MCPOAuthStateError:
+                    return CallbackOutcome.STATE_MISMATCH
+                except MCPOAuthDeniedError as exc:
+                    slot.set_exception(exc)
+                    if on_accept is not None:
+                        on_accept()
+                    return CallbackOutcome.DECLINED
+                except MCPOAuthError:
+                    return CallbackOutcome.MALFORMED
+                slot.set_result(code)
+                if on_accept is not None:
+                    on_accept()
+                return CallbackOutcome.ACCEPTED
+
+            payload.offer = offer
+            if submit_ready is not None:
+                submit_ready(offer)
+            if launch_ready is not None and remote:
+                launch_ready(url)
+            elif launch_ready is not None:
                 launch_path = f"/launch/{secrets.token_urlsafe(24)}"
                 deadline = asyncio.get_running_loop().time() + listen_timeout
                 payload.launch = (launch_path, str(httpx.URL(url)), deadline)
@@ -856,16 +938,19 @@ async def authorize(
                     logger.warning(
                         "MCP OAuth: browser opener failed for %s: %s", server_name, exc
                     )
-            outcome = await wait_for_redirect(
-                listener, payload, signal, timeout=listen_timeout
-            )
-            listener = None
-            callback_url = outcome.callback_url or ""
-        code = _validate_callback_url(
-            callback_url.strip(),
-            redirect_uri=redirect_uri,
-            expected_state=state,
-        )
+            try:
+                # asyncio.wait, not wait_for: the slot stays uncancelled, so offers
+                # in the close window below see EXPIRED, not ALREADY_SUBMITTED.
+                done, _ = await asyncio.wait({slot}, timeout=listen_timeout)
+                if not done:
+                    expired = True
+                    raise MCPOAuthTimeoutError(
+                        f"MCP OAuth: no redirect received after {listen_timeout:.0f}s"
+                    )
+            finally:
+                await _close_redirect_listener(listener, payload)
+                listener = None
+            code = slot.result()
         response = await exchange_code_for_token(
             metadata,
             code=code,
@@ -887,14 +972,12 @@ async def authorize(
         )
         return token
     finally:
-        if payload is not None:
-            payload.launch = None
-        if listener is not None:
-            listener.close()
-            try:
-                await listener.wait_closed()
-            except (OSError, RuntimeError):
-                pass
+        if slot is not None:
+            if slot.done() and not slot.cancelled():
+                slot.exception()  # Mark a decline retrieved on every exit path.
+            slot.cancel()  # Later offers get NOT_OPEN.
+        if listener is not None and payload is not None:
+            await _close_redirect_listener(listener, payload)
         if owns_client:
             await http_client.aclose()
 
@@ -908,8 +991,12 @@ __all__ = [
     "OAUTH_LISTEN_TIMEOUT_SECONDS",
     "AuthServerMetadata",
     "BrowserOpener",
+    "CallbackOffer",
+    "CallbackOutcome",
+    "MCPOAuthDeniedError",
     "MCPOAuthError",
     "MCPOAuthStateError",
+    "MCPOAuthTimeoutError",
     "MCPOAuthTokenEndpointError",
     "ProtectedResourceMetadata",
     "authorize",
@@ -922,5 +1009,4 @@ __all__ = [
     "register_client",
     "start_redirect_listener",
     "token_from_response",
-    "wait_for_redirect",
 ]

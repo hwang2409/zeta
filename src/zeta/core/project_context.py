@@ -34,9 +34,11 @@ SUPPORTED_MEMORY_FORMATS = frozenset({1, 2})
 import asyncio
 import hashlib
 import inspect
+import io
 import logging
 import os
 import shlex
+import stat
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable
@@ -101,6 +103,7 @@ class ProjectContext:
     prompt_recipe: str | None = None
     prompt_components: dict[str, dict[str, int | str]] = field(default_factory=dict)
     health: ProjectContextHealth | None = None
+    home_instruction_revision: str | None = None
 
 
 def _git_env() -> dict[str, str]:
@@ -288,9 +291,12 @@ def repo_agents_ignored_at(project: Project | None, directory: Path) -> bool:
 
     if project is None or project.repo_agents != "ignore" or project.canonical_integration_root is None:
         return False
-    return _repository_identity(directory) == _repository_identity(
-        Path(project.canonical_integration_root)
-    )
+    root = Path(project.canonical_integration_root)
+    identity = _repository_identity(directory)
+    if identity is None:
+        # Outside any repository, only the project's own non-Git tree is its "repository".
+        return _repository_identity(root) is None and directory.is_relative_to(root)
+    return identity == _repository_identity(root)
 
 
 def _valid_registry_candidate(
@@ -457,6 +463,15 @@ def _present(path: Path) -> bool:
     return True
 
 
+def _instruction_file(path: Path) -> bool:
+    """True when path is a regular file; a directory or a stat error counts as absent."""
+
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
 def _read_optional(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
@@ -464,34 +479,49 @@ def _read_optional(path: Path) -> str | None:
         return None
 
 
-def _load_home_identity(home: Path) -> tuple[str, str | None]:
+def _decode_legacy_utf8(raw: bytes) -> str:
+    return io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
+
+
+def _load_home_identity(
+    home: Path, *, _revision_out: list[str] | None = None
+) -> tuple[str, str | None]:
     """Load or atomically seed the user-editable base identity."""
 
     path = home / AGENTS_FILENAME
     try:
-        return path.read_text(encoding="utf-8"), None
+        raw = path.read_bytes()
+        text = _decode_legacy_utf8(raw)
+        if _revision_out is not None:
+            _revision_out.append(hashlib.sha256(raw).hexdigest())
+        return text, None
     except FileNotFoundError:
         packaged = load_packaged_identity()
+        packaged_raw = packaged.encode("utf-8")
         temporary: Path | None = None
         identity = packaged
         seed_notice: str | None = None
         try:
             home.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
+                mode="wb",
                 dir=home,
                 prefix=f".{AGENTS_FILENAME}.",
                 delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                stream.write(packaged)
+                stream.write(packaged_raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             try:
                 os.link(temporary, path)
+                if _revision_out is not None:
+                    _revision_out.append(hashlib.sha256(packaged_raw).hexdigest())
             except FileExistsError:
-                identity = path.read_text(encoding="utf-8")
+                winner_raw = path.read_bytes()
+                identity = _decode_legacy_utf8(winner_raw)
+                if _revision_out is not None:
+                    _revision_out.append(hashlib.sha256(winner_raw).hexdigest())
         except OSError as exc:
             seed_notice = (
                 f"context · could not seed {path}: {exc}; using packaged identity"
@@ -613,6 +643,17 @@ def _format_section(path: Path, content: str) -> str:
     )
 
 
+_AUTOMATIC_MEMORY_WRAPPER_BYTES = len(
+    (
+        _AUTOMATIC_MEMORY_START
+        + "\n"
+        + _AUTOMATIC_MEMORY_FRAME
+        + "\n\n\n"
+        + _AUTOMATIC_MEMORY_END
+    ).encode("utf-8")
+)
+
+
 def budget_memory_block(
     home: Path, project_id: str, entries: Iterable[MemoryContextEntry], budget: int
 ) -> tuple[str, list[Path], list[str]]:
@@ -625,17 +666,35 @@ def budget_memory_block(
     automatic: list[str] = []
     admitted: list[Path] = []
     skipped: list[str] = []
+    memory_dir = home / "projects" / project_id / "memory"
+    current_bytes = len(
+        (
+            PROJECT_MEMORY_START
+            + "\nproject-id: "
+            + project_id
+            + "\n"
+            + PROJECT_MEMORY_END
+        ).encode("utf-8")
+    )
     for entry in entries:
-        path = home / "projects" / project_id / "memory" / entry.name
-        candidate_manual = list(manual)
-        candidate_automatic = list(automatic)
-        target = candidate_automatic if entry.automatic else candidate_manual
-        target.append(_format_section(path, entry.content))
-        candidate = _render_memory_block(
-            project_id, candidate_manual, candidate_automatic
-        )
-        if len(candidate.encode("utf-8")) <= budget:
-            manual, automatic = candidate_manual, candidate_automatic
+        path = memory_dir / entry.name
+        section = _format_section(path, entry.content)
+        section_bytes = len(section.encode("utf-8"))
+        if entry.automatic:
+            if not automatic:
+                delta = _AUTOMATIC_MEMORY_WRAPPER_BYTES + section_bytes + (
+                    2 if manual else 1
+                )
+            else:
+                delta = section_bytes + 2
+        else:
+            delta = section_bytes + (2 if (manual or automatic) else 1)
+        if current_bytes + delta <= budget:
+            if entry.automatic:
+                automatic.append(section)
+            else:
+                manual.append(section)
+            current_bytes += delta
             admitted.append(path)
         else:
             skipped.append(entry.name)
@@ -693,7 +752,7 @@ def _walk_up_agents_files(cwd: Path, stop_at: Path) -> list[Path]:
     files: list[Path] = []
     for directory in dirs:
         agents = directory / AGENTS_FILENAME
-        if _present(agents):
+        if _instruction_file(agents):
             files.append(agents)
     return files
 
@@ -868,11 +927,11 @@ def _instruction_files(
     """Return the instruction files and whether project settings dropped any."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
-    if _present(stop_agents):
+    if _instruction_file(stop_agents):
         candidates.append(stop_agents)
     else:
         claude = stop_at / CLAUDE_FILENAME
-        if _present(claude):
+        if _instruction_file(claude):
             candidates.append(claude)
 
     seen: set[Path] = set()
@@ -895,16 +954,19 @@ def _instruction_files(
         private_agents = (
             home / "projects" / private_project.project_id / AGENTS_FILENAME
         )
-        if _present(private_agents):
+        if _instruction_file(private_agents):
             files.append(private_agents.resolve())
     return files, dropped
 
 
-def load_project_context(
+def compose_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
     zeta_home: str | Path | None = None,
+    home_identity_text: str,
+    home_instruction_revision: str | None = None,
+    seed_notice: str | None = None,
     system_override: str | None = None,
     system_append: str | None = None,
     byte_cap: int = CONTEXT_BYTE_CAP,
@@ -915,14 +977,7 @@ def load_project_context(
     registry: ProjectRegistry | ProjectRegistryState,
     project_projection: ProjectContextProjection | None = None,
 ) -> ProjectContext:
-    """Load the composed system prompt for one session.
-
-    ``system_override`` and ``system_append`` come from CLI flags after any
-    ``@file`` shorthand has been resolved by the caller. When either is
-    ``None`` this function falls back to ``~/.zeta/SYSTEM.md`` and
-    ``~/.zeta/APPEND_SYSTEM.md`` respectively; the resulting content is used
-    as-is (no further escape, since the user is authoring their own prompt).
-    """
+    """Compose the system prompt from an already-loaded home identity without touching ``AGENTS.md``."""
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
@@ -933,7 +988,7 @@ def load_project_context(
     if system_append is None:
         system_append = _read_optional(home / APPEND_SYSTEM_FILENAME)
 
-    home_identity, seed_notice = _load_home_identity(home)
+    home_identity = home_identity_text
     notices: list[str] = []
     if seed_notice is not None:
         notices.append(seed_notice)
@@ -1013,14 +1068,20 @@ def load_project_context(
                         "omitted the memory block"
                     )
                 else:
-                    entry_snapshot = (
-                        project_projection.entry_memory
-                        if project_projection is not None
-                        else None
-                    )
-                    if entry_snapshot is not None:
+                    memory_projection = None
+                    entry_state = None
+                    if project_projection is not None:
+                        if project_projection.entry_memory is not None:
+                            entry_state = project_projection.entry_memory.state
+                    else:
+                        memory_projection = available_registry.memory_transactions.read(
+                            project.project_id
+                        )
+                        if memory_projection.format == 2:
+                            entry_state = memory_projection.snapshot.state
+                    if entry_state is not None:
                         entry_projection = render_entry_memory(
-                            entry_snapshot.state,
+                            entry_state,
                             now=utc_now(),
                             byte_cap=min(MEMORY_PROMPT_BYTE_CAP, budget_for_memory),
                         )
@@ -1035,38 +1096,25 @@ def load_project_context(
                                 "omitted the memory block"
                             )
                     else:
-                        memory_projection = (
-                            available_registry.memory_transactions.read(project.project_id)
-                            if project_projection is None
-                            else None
+                        context_entries = (
+                            project_projection.memory
+                            if project_projection is not None
+                            else memory_projection.memory
                         )
-                        if memory_projection is not None and memory_projection.format == 2:
-                            entry_projection = render_entry_memory(
-                                memory_projection.snapshot.state,
-                                now=utc_now(),
-                                byte_cap=min(MEMORY_PROMPT_BYTE_CAP, budget_for_memory),
+                        memory_block, admitted, skipped_memory = (
+                            budget_memory_block(
+                                home,
+                                project.project_id,
+                                context_entries,
+                                budget_for_memory,
                             )
-                            memory_block = entry_projection.block
-                        else:
-                            context_entries = (
-                                project_projection.memory
-                                if project_projection is not None
-                                else memory_projection.memory
-                            )
-                            memory_block, admitted, skipped_memory = (
-                                budget_memory_block(
-                                    home,
-                                    project.project_id,
-                                    context_entries,
-                                    budget_for_memory,
-                                )
-                            )
-                            loaded.extend(admitted)
-                            notices.extend(
-                                "context · project memory exceeded "
-                                f"{byte_cap} byte cap; skipped {name}"
-                                for name in skipped_memory
-                            )
+                        )
+                        loaded.extend(admitted)
+                        notices.extend(
+                            "context · project memory exceeded "
+                            f"{byte_cap} byte cap; skipped {name}"
+                            for name in skipped_memory
+                        )
                     if memory_block is not None:
                         memory_index = len(sections)
                         memory_project_id = project.project_id
@@ -1144,6 +1192,53 @@ def load_project_context(
         prompt_recipe="custom" if has_override else "default",
         prompt_components=components,
         health=(project_projection.health if project_projection is not None else None),
+        home_instruction_revision=None if has_override else home_instruction_revision,
+    )
+
+
+def load_project_context(
+    *,
+    cwd: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    zeta_home: str | Path | None = None,
+    system_override: str | None = None,
+    system_append: str | None = None,
+    byte_cap: int = CONTEXT_BYTE_CAP,
+    catalog: SkillCatalog,
+    session_project: Project | None = None,
+    cwd_project: Project | None = None,
+    inbox_enabled: bool = True,
+    registry: ProjectRegistry | ProjectRegistryState,
+    project_projection: ProjectContextProjection | None = None,
+) -> ProjectContext:
+    """Load the composed system prompt for one session.
+
+    ``system_override`` and ``system_append`` come from CLI flags after any
+    ``@file`` shorthand has been resolved by the caller. When either is
+    ``None`` this function falls back to ``~/.zeta/SYSTEM.md`` and
+    ``~/.zeta/APPEND_SYSTEM.md`` respectively; the resulting content is used
+    as-is (no further escape, since the user is authoring their own prompt).
+    """
+
+    home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
+    revision_out: list[str] = []
+    home_identity, seed_notice = _load_home_identity(home, _revision_out=revision_out)
+    return compose_project_context(
+        cwd=cwd,
+        repo_root=repo_root,
+        zeta_home=home,
+        home_identity_text=home_identity,
+        home_instruction_revision=revision_out[0] if revision_out else None,
+        seed_notice=seed_notice,
+        system_override=system_override,
+        system_append=system_append,
+        byte_cap=byte_cap,
+        catalog=catalog,
+        session_project=session_project,
+        cwd_project=cwd_project,
+        inbox_enabled=inbox_enabled,
+        registry=registry,
+        project_projection=project_projection,
     )
 
 
@@ -1157,6 +1252,7 @@ __all__ = [
     "ProjectDiscovery",
     "PromptArgumentError",
     "associate_project_discovery",
+    "compose_project_context",
     "discover_project",
     "discover_project_root",
     "discover_repo_root",

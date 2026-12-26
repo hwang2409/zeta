@@ -7,6 +7,7 @@ import time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ...protocol.types import MessageOrigin
@@ -96,15 +97,26 @@ def _require_off_loop_lock() -> None:
     )
 
 
+@dataclass
+class RunSeal:
+    """One session's terminal seal, shared by its resident store and every durable writer."""
+
+    # Set by the terminal drain (off-loop, under the append lock) so a late
+    # notification producer is refused and re-resolves to the live ancestor.
+    drained: bool = False
+    run_ended: bool = False
+
+
 class PendingPromptQueue:
     """Own every durable append, acknowledgement, close, and timeout decision."""
 
     def __init__(self, store: ConversationStore) -> None:
         self._store = weakref.proxy(store)
-        # Set by the terminal drain (off-loop, under the append lock) so a late
-        # notification producer is refused and re-resolves to the live ancestor.
-        self._drained = False
-        self._run_ended = False
+        resident = store._resident() if store._resident is not None else None
+        # A replaced durable writer must not reopen a drained or ended run.
+        self.seal = (
+            resident.pending_prompt_queue.seal if resident is not None else RunSeal()
+        )
 
     @contextmanager
     def _lock(self, *, deadline: float | None = None) -> Iterator[None]:
@@ -143,7 +155,7 @@ class PendingPromptQueue:
             ):
                 raise PendingPromptWriterReloadedError
             self._check_deadline(deadline)
-            if self._run_ended:
+            if self.seal.run_ended:
                 raise PendingPromptsClosedError("run ended")
             if self._queue_closed_unlocked() and (
                 not starts_new_episode or self._terminal_transition_unlocked() is not None
@@ -193,7 +205,7 @@ class PendingPromptQueue:
         exits. The consumer's ``finally`` calls this once more, lock-free and
         best-effort, for the error and cancel exits.
         """
-        self._run_ended = True
+        self.seal.run_ended = True
 
     def accept_explicit_finish(
         self,

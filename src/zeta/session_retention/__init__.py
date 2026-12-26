@@ -23,23 +23,28 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Literal, Self
 
+from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     SessionNotFoundError,
     SessionReferenceGate,
     SessionReferenceUnavailable,
     atomic_publish_file,
     child_directory,
-    open_session_file,
     read_reference_generation,
+    read_session_file,
     unlink_session_file,
 )
+from ..core.store.preview import first_user_message_at
 from ..locking import RETENTION_HOME_ID, domain_authority
+from ..session_display import preview_text
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
     WriterLease,
     feature_enabled,
+    open_reader,
     validate_retention_arm,
     validate_retention_history,
     validate_retention_state,
@@ -124,6 +129,8 @@ class RootOutcome:
     closed: bool
     reason: str | None
     bytes: int = 0
+    # the walk's last transcript activity (ns) of a closed root; the age the sweep judged
+    activity_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -588,26 +595,22 @@ def _read_json(directory_fd: int, name: str, scan=None) -> object | None:
     raises so the caller can treat the root conservatively. ``scan`` charges
     the record and its size to the reference budget before the read.
     """
+    def charge(info: os.stat_result) -> None:
+        if scan is not None and info.st_size <= _MAX_JSON_BYTES:
+            scan.charge(info.st_size)
+
     try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
+        data = read_session_file(directory_fd, name, limit=_MAX_JSON_BYTES, check=charge)
     except FileNotFoundError:
         return None
+    except SessionFileTooLarge as exc:
+        raise RetentionPlannerError(f"retention read too large: {name}") from exc
     except (OSError, SessionError) as exc:
         raise RetentionPlannerError(f"unsafe retention read: {name}") from exc
     try:
-        info = os.fstat(fd)
-        if info.st_size > _MAX_JSON_BYTES:
-            raise RetentionPlannerError(f"retention read too large: {name}")
-        if scan is not None:
-            scan.charge(info.st_size)
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return json.loads(stream.read())
-    except (OSError, ValueError) as exc:
+        return json.loads(data)
+    except ValueError as exc:
         raise RetentionPlannerError(f"malformed retention read: {name}") from exc
-    finally:
-        if fd != -1:
-            os.close(fd)
 
 
 def _load_state(home_fd: int) -> dict | None:
@@ -878,9 +881,10 @@ class RetentionPlanner:
         self._prepared_commit = None
         self._commit_baseline = _load_state(home_fd)
         if self._latest is _UNLOADED or self._reload_latest:
-            # other processes can write state; a removal step clears its preview, so keep ours
-            # then, but a removed state (disarm) drops it
-            stored = self._commit_baseline["preview"] if self._commit_baseline is not None else None
+            # other processes can write state; a removal state's preview only binds the arm's days,
+            # so keep ours then, but a removed state (disarm) drops it
+            baseline = self._commit_baseline
+            stored = baseline["preview"] if baseline is not None and baseline["phase"] != "removing" else None
             if type(stored) is dict and stored.get("days") == days:
                 self._latest = stored
             elif self._latest is _UNLOADED or self._commit_baseline is None:
@@ -907,6 +911,7 @@ class RetentionPlanner:
         deadline_ns = self._now_ns() + self.bounds.worker_ns
         transaction.prepare()
         with _coordinator_authority(self.home) as token:
+            self._disarm_if_days_changed(token, home_fd, days)
             outcome = transaction.advance(
                 days=days,
                 preview=candidates,
@@ -920,9 +925,7 @@ class RetentionPlanner:
         if transaction_result is not None:
             return transaction_result
         if outcome.yielded:
-            self.close()
-            reason = yield_check() if yield_check is not None else "user"
-            return Yielded("stop" if reason == "stop" else "user")
+            return self._yielded(yield_check)
         budget = _Budget(
             self.bounds, self._now_ns, self._now_ns() + self.bounds.worker_ns,
             yield_check=yield_check or (lambda: planner_request_pending(self.home)),
@@ -931,7 +934,10 @@ class RetentionPlanner:
         if sweep is None or sweep.days != days:
             self.close()
             sweep = self._sweep = _Sweep(days, self._now_ns())
-        reasons = self._advance(home_fd, sweep, budget)
+        try:
+            reasons = self._advance(home_fd, sweep, budget)
+        except _UserYield:
+            return self._yielded(yield_check)
         complete = (
             sweep.discovery_done
             and not sweep.discovery_blocked
@@ -948,6 +954,11 @@ class RetentionPlanner:
                 sweep.root_scan.close()
             self._sweep = None
         prepared = copy.deepcopy(self._state_payload())
+        carried = self._commit_baseline["preview"] if self._commit_baseline is not None else None
+        if prepared["preview"] is None and type(carried) is dict and carried.get("days") == days:
+            # a planner that started mid-removal has no preview of its own; keep the stored
+            # same-days preview so the arm still binds its days (it never picks deletions here)
+            prepared["preview"] = copy.deepcopy(carried)
         self._prepared_commit = (copy.deepcopy(self._commit_baseline), prepared)
         with _coordinator_authority(self.home) as token:
             if commit_state:
@@ -959,6 +970,12 @@ class RetentionPlanner:
             expected_generation=expected_generation,
             skip_counts=dict(sweep.skips), errors=tuple(sweep.errors),
         )
+
+    def _yielded(self, yield_check: Callable[[], bool | str] | None) -> Yielded:
+        """Release every lease at once and commit nothing: the user's open goes first."""
+        self.close()
+        reason = yield_check() if yield_check is not None else "user"
+        return Yielded("stop" if reason == "stop" else "user")
 
     def commit_state(self, token: CoordinatorToken) -> bool:
         token.require_active()
@@ -976,6 +993,20 @@ class RetentionPlanner:
             return True
         finally:
             os.close(home_fd)
+
+    def _disarm_if_days_changed(self, token: CoordinatorToken, home_fd: int, days: int) -> None:
+        """An arm covers only the days of the preview it armed; other days need a fresh arm."""
+        try:
+            os.stat(_ARM_FILENAME, dir_fd=home_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        # the state keeps the armed days' preview, also through a removal; anything else disarms
+        state = _load_state(home_fd)
+        preview = state.get("preview") if state is not None else None
+        if type(preview) is dict and preview.get("days") == days:
+            return
+        _disarm_locked(token, self.home, self.lease, lambda: datetime.now(UTC).isoformat())
+        self._commit_baseline = None
 
     def _transaction_result(self, outcome: TransactionOutcome, expected_generation: RetentionGeneration) -> PassResult | None:
         if not outcome.advanced and outcome.blocked is None:
@@ -1009,7 +1040,7 @@ class RetentionPlanner:
         )
 
     @contextmanager
-    def _verify_candidate(self, root_id: str, days: int):
+    def _verify_candidate(self, root_id: str, days: int, *, reserved: bool = False):
         """Repeat the full closure proof while the transaction owns authority."""
         budget = _Budget(
             self.bounds, self._now_ns, self._now_ns() + self.bounds.worker_ns,
@@ -1026,7 +1057,7 @@ class RetentionPlanner:
                     flight = self._hold(sessions_fd, root_id, scan)
                     if not self._walk(flight, budget):
                         raise CandidateRejected("final candidate walk exceeded its bound")
-                    reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan)
+                    reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan, reserved=reserved)
                 except (OSError, SessionError, RetentionPlannerError) as exc:
                     reason = _failure_reason(exc)
                 except _UserYield as exc:
@@ -1078,6 +1109,8 @@ class RetentionPlanner:
                         if sweep.current_root is None:
                             break
                     outcome = self._decide(home_fd, sessions_fd, sweep, budget)
+                except _UserYield:
+                    raise
                 except _Deferred:
                     break
                 if outcome is None:
@@ -1102,6 +1135,8 @@ class RetentionPlanner:
             if not self._walk(flight, budget):
                 return None
             reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan)
+        except _UserYield:
+            raise
         except _Deferred:
             if self._flight is None:
                 reason = "references not fully scanned"
@@ -1112,9 +1147,13 @@ class RetentionPlanner:
                 reason = "references not fully scanned"
         except (OSError, SessionError, RetentionPlannerError) as exc:
             reason = _failure_reason(exc)
-        bytes_ = self._flight.walk.bytes if reason is None else 0
+        if reason is None:
+            walk = self._flight.walk
+            outcome = RootOutcome(root_id, True, None, walk.bytes, walk.max_activity)
+        else:
+            outcome = RootOutcome(root_id, False, reason)
         self._close_flight()
-        return RootOutcome(root_id, reason is None, reason, bytes_)
+        return outcome
 
     def _hold(self, sessions_fd, root_id, scan) -> _InFlight:
         """Return the held lease set for ``root_id``, taking it when needed."""
@@ -1174,8 +1213,8 @@ class RetentionPlanner:
         flight.walk, flight.rewalked = _Walk(), True
         return False
 
-    def _closure_reason(self, home_fd, sessions_fd, flight, sweep, scan) -> str | None:
-        return _ClosureAuthority(self, home_fd, sessions_fd, flight, sweep, scan).classify()
+    def _closure_reason(self, home_fd, sessions_fd, flight, sweep, scan, *, reserved=False) -> str | None:
+        return _ClosureAuthority(self, home_fd, sessions_fd, flight, sweep, scan).classify(reserved=reserved)
 
     def _authority_sent_reason(self, flight, scan) -> str | None:
         for comps in flight.store_dirs:
@@ -1252,7 +1291,7 @@ class _ClosureAuthority:
         self.scan = scan
         self._store_names = None
 
-    def classify(self) -> str | None:
+    def classify(self, *, reserved: bool = False) -> str | None:
         root_id = self.flight.root_id
         generation = _generation_value(self.planner.home, self.scan)
         ids = {root_id}
@@ -1261,7 +1300,7 @@ class _ClosureAuthority:
                 child_parts = [part for part in comps if part != _AGENTS_DIRNAME]
                 ids.add(root_id + ":" + ":".join(child_parts))
         checks = (
-            lambda: "session is being deleted" if _reservation_present(self.home_fd, root_id, self.scan) else None,
+            lambda: "session is being deleted" if not reserved and _reservation_present(self.home_fd, root_id, self.scan) else None,
             lambda: _authority_store_reason(self.flight, self.scan),
             lambda: _authority_transcript_recovery_reason(
                 self.flight, self._names_by_store()
@@ -1296,6 +1335,62 @@ class _ClosureAuthority:
 
 
 PlannerError = RetentionPlannerError
+
+
+@dataclass(frozen=True)
+class DryRunCandidate:
+    """One root the sweep would select for deletion."""
+
+    session_id: str
+    age_days: float
+    preview: str
+
+
+def retention_dry_run(
+    home: str | Path, *, days: int, bounds: RetentionBounds | None = None, now_ns=_now_ns,
+) -> tuple[DryRunCandidate, ...]:
+    """Run the sweep's candidate selection and nothing else.
+
+    It takes no lease, coordinator, or state; it only reads and holds the same
+    non-blocking session flocks the sweep holds, so it writes nothing to the home.
+    """
+    if type(days) is not int or days <= 0 or days > 3650:
+        raise RetentionPlannerError("retention days must be in 1..3650")
+    root = Path(home)
+    with open_reader(root) as epoch:
+        if not feature_enabled(epoch, StorageFeature.SESSION_RETENTION):
+            raise RetentionPlannerError(_UPGRADE_HINT)
+    planner = RetentionPlanner(root, None, bounds=bounds, now_ns=now_ns)  # type: ignore[arg-type]
+    sweep = planner._sweep = _Sweep(days, now_ns())
+    selected: list[RootOutcome] = []
+    home_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while not (sweep.discovery_done and sweep.current_root is None):
+            if sweep.discovery_blocked:
+                raise RetentionPlannerError("unsafe session root entry")
+            budget = _Budget(planner.bounds, now_ns, now_ns() + planner.bounds.worker_ns)
+            selected += [outcome for outcome in planner._advance(home_fd, sweep, budget) if outcome.closed]
+        with child_directory(home_fd, "sessions") as sessions_fd:
+            return tuple(
+                DryRunCandidate(
+                    outcome.root_id,
+                    (sweep.anchor - min(outcome.activity_ns, sweep.anchor)) / _NS_PER_DAY,
+                    _dry_run_preview(sessions_fd, outcome.root_id),
+                )
+                for outcome in selected
+            )
+    finally:
+        planner.close()
+        os.close(home_fd)
+
+
+def _dry_run_preview(sessions_fd: int, session_id: str) -> str:
+    """The session list's preview text, read without the list's session lease."""
+    try:
+        with child_directory(sessions_fd, session_id) as session_fd:
+            return preview_text(first_user_message_at(session_fd))
+    except (OSError, SessionError, ConversationIntegrityError):
+        return ""
 
 from ._helpers import (
     _authority_dependents,

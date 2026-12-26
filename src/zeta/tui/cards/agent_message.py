@@ -2,28 +2,44 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
-from typing import Any
+import copy
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.text import Text
 
 from ...accounts.status import account_status_text, project_account_status
-from ...agent.conversation_channel import child_note_prefix
+from ...agent.conversation_channel import (
+    CHILD_NOTE_KINDS,
+    child_note_prefix,
+    child_stalled_prefix,
+)
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
     split_killed_task_notice,
     terminal_state,
 )
-from ...core.child_questions import answer_question_id, reply_prefix
-from ...protocol.types import StreamEvent, ToolCall
+from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
+from ...core.child_questions import answer_question_id
+from ...protocol.terminal_error import read_terminal_error
+from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
-from .shared import MAX_CARD_LINES, MAX_TOOL_SCAN_BYTES, scan_tool_output
+from .shared import (
+    MAX_CARD_LINES,
+    MAX_RESULT,
+    MAX_TOOL_SCAN_BYTES,
+    format_elapsed,
+    scan_tool_output,
+)
+
+if TYPE_CHECKING:
+    from ..transcript.transcript import _ToolUnit
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,10 +169,11 @@ def agent_header(
     *,
     state: str | None = None,
     answer_to: str | None = None,
+    harness: str | None = None,
 ) -> Text:
     header = Text.assemble(
         (f"{verb} {direction} ", theme.AGENT_MAIN),
-        (identity.label, theme.AGENT_CHILD),
+        (f"{identity.label} ({harness})" if harness else identity.label, theme.AGENT_CHILD),
     )
     if answer_to is not None:
         header.append(f" · answer to {answer_to}", style=theme.NOTICE)
@@ -169,7 +186,7 @@ def render_agent_tool_message(
     event: StreamEvent,
     running: bool,
     identity_index: AgentIdentityIndex | None,
-) -> Panel | None:
+) -> Panel | Text | None:
     call = event.tool_call
     if call is None:
         return None
@@ -246,6 +263,9 @@ def _render_agent_send(
         result_content=result.content if result is not None else None,
         is_error=result.is_error if result is not None else False,
     )
+    structured = result.structured_content if result is not None else None
+    prompt_id = structured.get("prompt_id") if isinstance(structured, dict) else None
+    receipt = f"prompt {prompt_id}" if isinstance(prompt_id, str) else None
     return render_agent_message(
         agent_header(
             "send",
@@ -255,7 +275,7 @@ def _render_agent_send(
             answer_to=short_answer_id(message),
         ),
         body=message,
-        result=result.content if result is not None and result.is_error else None,
+        result=result.content if result is not None and result.is_error else receipt,
         state="error" if result is not None and result.is_error else state,
     )
 
@@ -276,6 +296,8 @@ def _render_ask_parent(
         or any(not isinstance(option, str) for option in options)
     ):
         return None
+    kind = call.arguments.get("kind")
+    noun = kind if kind in CHILD_NOTE_KINDS else "question"
     result = event.tool_result
     if running or result is None:
         state, receipt = "pending", None
@@ -290,9 +312,11 @@ def _render_ask_parent(
         receipt = (
             f"question {question_id}"
             if isinstance(question_id, str)
-            else "question sent"
+            else f"{noun} sent"
         )
-    header = Text("ask → parent", style=theme.AGENT_MAIN)
+    header = Text(
+        "ask → parent" if noun == "question" else f"{noun} → parent", style=theme.AGENT_MAIN
+    )
     header.append(f" · {state}", style=_state_style(state))
     return render_agent_message(
         header,
@@ -322,20 +346,41 @@ def _agent_status_row(
     fields = [identity.label]
     for value in (
         child.get("agent_type") or identity.agent_type,
-        child.get("model") or identity.model,
+        child.get("model") or "default" if "model" in child else identity.model,
         child.get("state"),
     ):
         if isinstance(value, str) and value:
             fields.append(value)
     row = " · ".join(fields)
     reason = child.get("reason")
+    if (error := read_terminal_error(child.get("terminal_error"))) is not None:
+        reason = error["message"]
     if child.get("suspension_reason") == "provider_unavailable":
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:
         row = f"{row} — {reason}"
+    if isinstance(update := child.get("latest_update"), str):
+        row += f"\n  latest update: {update}"
+    final_result = child.get("final_result")
+    if isinstance(final_result, str) and final_result.strip() and final_result != reason:
+        line = final_result.strip().split("\n", 1)[0]
+        if len(line) > MAX_RESULT:
+            line = line[: MAX_RESULT - 3] + "..."
+        row += f"\n  result: {line}"
+    handoff_path = child.get("handoff_path")
+    if child.get("state") == "turn_limit" and isinstance(handoff_path, str):
+        row += f"\n  handoff: {handoff_path}"
     account = project_account_status(child.get("account_status"))
     if account is not None and account["held"]:
         row += "\n  " + account_status_text(account)
+    follow_ups = child.get("follow_ups")
+    counts = follow_ups.get("counts") if isinstance(follow_ups, Mapping) else None
+    if isinstance(counts, Mapping) and (parts := [
+        f"{count} {state}"
+        for state, count in counts.items()
+        if isinstance(state, str) and type(count) is int
+    ]):
+        row += "\n  follow-ups: " + " · ".join(parts)
     return row
 
 
@@ -344,17 +389,22 @@ def _render_agent_status(
     running: bool,
     identities: AgentIdentityIndex,
 ) -> Panel | None:
-    call = event.tool_call
     result = event.tool_result
     structured = result.structured_content if result is not None else None
     children = structured.get("children") if isinstance(structured, dict) else None
-    if call is not None and call.arguments and not isinstance(children, list):
-        return None
     if running or not isinstance(children, list):
-        state = "error" if result is not None and result.is_error else "running"
+        # A code cell replays a finished nested call as its text summary only.
+        state = (
+            "running" if running or result is None
+            else "error" if result.is_error
+            else "canceled" if result.is_canceled
+            else "completed"
+        )
+        handle = _control_handle(event)
+        target = f" · {identities.resolve(handle).label}" if handle is not None else ""
         return render_agent_message(
-            Text(f"agent_status · {state}", style=_state_style(state)),
-            result=result.content if result is not None and result.is_error else None,
+            Text(f"agent_status{target} · {state}", style=_state_style(state)),
+            result=result.content if state == "error" else None,
             state=state,
         )
     rows = [
@@ -383,7 +433,20 @@ def _render_agent_status(
         for value in accounts
         if (status := project_account_status(value)) is not None
     ] if isinstance(accounts, list) else []
-    body_rows = ([" · ".join(pagination)] if pagination else []) + account_rows + rows
+    recent = structured.get("recent_terminal")
+    recent_rows = [
+        "  " + " · ".join(
+            value for key in ("handle", "state", "finished_at", "description")
+            if isinstance(value := child.get(key), str) and value
+        )
+        for child in recent
+        if isinstance(child, Mapping)
+    ] if isinstance(recent, list) else []
+    if recent_rows:
+        recent_rows.insert(0, "recent finished (newest first):")
+    body_rows = (
+        ([" · ".join(pagination)] if pagination else []) + account_rows + rows + recent_rows
+    )
     body = "\n".join(body_rows) or "no children"
     return render_agent_message(header, body=body)
 
@@ -409,7 +472,8 @@ def _render_agent_output(
         "output", "←", identity, state="error" if result.is_error else None
     )
     if type(offset) is int and type(total) is int:
-        end = min(total, offset + len(result.content))
+        next_offset = structured.get("next_offset")
+        end = next_offset if type(next_offset) is int else total
         page = f"page {offset + 1}-{end} of {total}" if end > offset else f"page {offset} of {total}"
         header.append(f" · {page}", style=theme.NOTICE)
     return render_agent_message(
@@ -423,7 +487,7 @@ def _render_agent_cancel(
     event: StreamEvent,
     running: bool,
     identities: AgentIdentityIndex,
-) -> Panel | None:
+) -> Panel | Text | None:
     handle = _control_handle(event)
     if handle is None:
         return None
@@ -440,83 +504,43 @@ def _render_agent_cancel(
             "cancellation_confirmed": "canceled",
             "already_finished": "already_finished",
         }.get(status, status if isinstance(status, str) else "canceled")
-    return render_agent_message(
-        agent_header("cancel", "→", identity, state=outcome),
-        result=result.content if result is not None and result.is_error else None,
-        state="error" if result is not None and result.is_error else outcome,
-    )
+    header = agent_header("cancel", "→", identity, state=outcome)
+    if result is not None and result.is_error:
+        return render_agent_message(header, result=result.content, state="error")
+    return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
 
 
 def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
-) -> Panel | Text | None:
-    """Render child notification kinds owned by the shared agent card."""
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
+) -> RenderableType | None:
+    """Render child notification kinds owned by the shared agent card.
+
+    ``cards_for``: a child session path's agent cards in this transcript; see ``AgentCompletion``.
+    """
 
     kind = event.data.get("kind", "agent_completion")
     identities = identity_index or AgentIdentityIndex()
     if kind == "child_question":
         return _render_child_question(event, identities)
-    if kind == "child_question_withdrawn":
-        return _render_child_question_withdrawn(event, identities)
-    if kind == "child_suspended":
-        presentation = child_suspension_presentation({
-            "status": "suspended",
-            "suspension_reason": "provider_unavailable",
-            "retry_state": "retrying",
-            "next_retry_at": event.data.get("next_retry_at"),
-        })
-        return render_child_suspension_message(event, identities, presentation)
-    if kind == "child_recovered":
-        identity = _notification_identity(event, identities)
-        if identity is None:
-            return _unavailable_notification()
-        return render_agent_message(agent_header("recovered", "←", identity, state="running"), state="running")
     if kind == "child_idle":
         return _render_child_idle(event, identities)
     if kind == "child_hold":
         return _render_child_hold(event, identities)
+    if kind == "child_stall":
+        return _render_child_stall(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities)
+        return _render_child_completion(event, identities, cards_for)
     return None
-
-
-ChildSuspensionPresentation = tuple[str, str, str | None]
-
-
-def child_suspension_presentation(row: Mapping[str, object]) -> ChildSuspensionPresentation:
-    """Map the current child-run row to the original suspension card's copy."""
-    status = row.get("status")
-    if status == "suspended":
-        if row.get("suspension_reason") != "provider_unavailable":
-            return "suspended", "suspended", "suspended for restart"
-        if row.get("retry_state") == "stopped":
-            return "suspended", "suspended", "suspended: provider unavailable, retry stopped"
-        if row.get("retry_state") == "retrying":
-            return "suspended", "suspended", _provider_retry_text(row)
-        return "suspended", "suspended", "suspended: provider unavailable"
-    if status in ("completed", "failed", "canceled"):
-        return "finished", str(status), None
-    return "recovered", str(status), "provider recovered"
-
-
-def render_child_suspension_message(
-    event: StreamEvent,
-    identities: AgentIdentityIndex,
-    presentation: ChildSuspensionPresentation,
-) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    if identity is None:
-        return _unavailable_notification()
-    verb, state, text = presentation
-    return render_agent_message(
-        agent_header(verb, "←", identity, state=state), result=text, state=state
-    )
 
 
 def _provider_retry_text(data: Mapping[str, object]) -> str:
     next_at = data.get("next_retry_at")
     text = "suspended: provider unavailable"
+    if data.get("retry_state") == "stopped":
+        return f"{text}, retry stopped"
     if isinstance(next_at, str):
         text += f", retrying (next retry: {next_at})"
     return text
@@ -538,6 +562,8 @@ def _notification_identity(
             return AgentIdentity(_identity_description(description), "")
         return None
     resolved = identities.resolve(handle)
+    if event.data.get("kind", "agent_completion") == "agent_completion":
+        resolved = replace(resolved, model=resolve_recorded_child_model(event.data).model or "default")
     if resolved.description == "child" and isinstance(description, str) and description:
         return AgentIdentity(
             _identity_description(description),
@@ -550,6 +576,14 @@ def _notification_identity(
 
 def _unavailable_notification() -> Text:
     return Text("background agent notification unavailable", style=theme.ERROR)
+
+
+def _notice_header(event: StreamEvent, verb: str, identity: AgentIdentity, state: str) -> Text:
+    header = agent_header(verb, "←", identity, state=state, harness=bounded_child_harness(event.data.get("harness")))
+    orphaned_from = event.data.get("orphaned_from")
+    if isinstance(orphaned_from, str) and orphaned_from:
+        header.append(f" · orphaned from {short_agent_handle(orphaned_from)}", style=theme.NOTICE)
+    return header
 
 
 def _render_child_question(
@@ -569,26 +603,10 @@ def _render_child_question(
     ):
         return _unavailable_notification()
     return render_agent_message(
-        agent_header("ask", "←", identity, state="pending"),
+        _notice_header(event, "ask", identity, "pending"),
         body=question,
         options=options,
-        result=f'Start the agent_send message with "{reply_prefix(question_id)}".',
         state="pending",
-    )
-
-
-def _render_child_question_withdrawn(
-    event: StreamEvent,
-    identities: AgentIdentityIndex,
-) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    question_id = event.data.get("question_id")
-    if identity is None or not isinstance(question_id, str):
-        return _unavailable_notification()
-    return render_agent_message(
-        agent_header("withdraw", "←", identity, state="withdrawn"),
-        result=f"question {question_id}",
-        state="withdrawn",
     )
 
 
@@ -600,16 +618,25 @@ def _render_child_idle(
     report = event.data.get("text")
     if identity is None or not isinstance(report, str):
         return _unavailable_notification()
-    prefix = child_note_prefix(str(event.data.get("child_instance_id")))
-    if report.startswith(prefix):
-        # a note travels as child_idle (no stored-format change); the child keeps running
+    for note_kind in CHILD_NOTE_KINDS:
+        prefix = child_note_prefix(str(event.data.get("child_instance_id")), note_kind)
+        if report.startswith(prefix):
+            return render_agent_message(
+                _notice_header(event, note_kind, identity, "running"),
+                body=report.removeprefix(prefix),
+                state="running",
+            )
+    stalled = child_stalled_prefix(str(event.data.get("child_instance_id")))
+    if report.startswith(stalled):
+        # a stalled idle child owns no wake source; it waits for the parent
         return render_agent_message(
-            agent_header("note", "←", identity, state="running"),
-            body=report.removeprefix(prefix),
-            state="running",
+            _notice_header(event, "idle", identity, "stalled"),
+            body=report.removeprefix(stalled),
+            result="owns no wake source; will not wake by itself",
+            state="stalled",
         )
     return render_agent_message(
-        agent_header("idle", "←", identity, state="idle"),
+        _notice_header(event, "idle", identity, "idle"),
         body=report,
         state="idle",
     )
@@ -619,6 +646,12 @@ def _render_child_hold(
     event: StreamEvent,
     identities: AgentIdentityIndex,
 ) -> Panel | Text:
+    switch = event.data.get("provider_switch")
+    switch = switch if isinstance(switch, Mapping) else {}
+    to_model = switch.get("to_model")
+    if switch.get("state") == "switched" and isinstance(to_model, str):
+        # later cards for this child show the model it switched to
+        identities.observe_item({**event.data, "model": to_model})
     identity = _notification_identity(event, identities)
     reason = event.data.get("reason")
     until = event.data.get("until")
@@ -627,11 +660,47 @@ def _render_child_hold(
         isinstance(value, str) for value in (reason, until, report)
     ):
         return _unavailable_notification()
+    if switch.get("state") == "switched":
+        return render_agent_message(
+            _notice_header(event, "switch", identity, "switched"),
+            body=report,
+            result=f"{switch.get('from_model')} → {to_model}",
+            state="switched",
+        )
+    if switch.get("state") == "moved":
+        return render_agent_message(
+            _notice_header(event, "move", identity, "moved"),
+            body=report,
+            result=f"{switch.get('from_account')} → {switch.get('to_account')}",
+            state="moved",
+        )
+    result = f"{reason.replace('_', ' ')} until {until}"
+    if switch:
+        not_switched = switch.get("reason")
+        known = isinstance(not_switched, str) and not_switched in SWITCH_REASONS
+        result += f"; no switch: {not_switched.replace('_', ' ') if known else 'unknown'}"
     return render_agent_message(
-        agent_header("hold", "←", identity, state="held"),
+        _notice_header(event, "hold", identity, "held"),
         body=report,
-        result=f"{reason.replace('_', ' ')} until {until}",
+        result=result,
         state="held",
+    )
+
+
+def _render_child_stall(
+    event: StreamEvent,
+    identities: AgentIdentityIndex,
+) -> Panel | Text:
+    identity = _notification_identity(event, identities)
+    report = event.data.get("text")
+    stalled = event.data.get("stalled_seconds")
+    if identity is None or not isinstance(report, str) or type(stalled) is not int:
+        return _unavailable_notification()
+    return render_agent_message(
+        _notice_header(event, "stall", identity, "stalled"),
+        body=report,
+        result=f"no progress for {stalled // 60}m",
+        state="stalled",
     )
 
 
@@ -640,20 +709,14 @@ def _notification_stats(data: Mapping[str, Any]) -> list[str]:
     if not isinstance(stats, Mapping):
         return []
     parts: list[str] = []
-    elapsed = stats.get("elapsed")
-    if type(elapsed) in {int, float} and elapsed >= 0:
-        seconds = round(float(elapsed), 1)
-        if seconds >= 3600:
-            parts.append(f"{int(seconds // 3600)}h{int(seconds // 60) % 60:02d}m")
-        elif seconds >= 60:
-            minutes, remainder = divmod(int(seconds), 60)
-            parts.append(f"{minutes}m{remainder:02d}s")
-        else:
-            parts.append(f"{seconds:.1f}s")
+    # The same fields, order, and format as the agent row: "2 turns · 1m01s".
     turns = stats.get("turns_used")
     if type(turns) is int and turns >= 0:
         noun = "turn" if turns == 1 else "turns"
         parts.append(f"{turns} {noun}")
+    elapsed = stats.get("elapsed")
+    if type(elapsed) in {int, float} and elapsed >= 0:
+        parts.append(format_elapsed(float(elapsed)))
     return parts
 
 
@@ -677,33 +740,66 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
     return ("failed" if conflict else state), conflict
 
 
+class AgentCompletion:
+    """A completed child's notice whose result shows once in the transcript.
+
+    While one of the child's resident agent cards shows the result in full at the
+    render width, this is a one-line receipt; otherwise it is the full box. The
+    cards are looked up at each render, and ``revision`` follows them, so a tail
+    update, a fold, a resize, or a dropped card repaints it.
+    """
+
+    def __init__(self, line: Text, box: Panel, result: str, cards: Callable[[], Sequence[_ToolUnit]]) -> None:
+        self._line = line
+        self._box = box
+        self._result = result
+        self._cards = cards
+
+    @property
+    def revision(self) -> int:
+        return hash(tuple((id(unit), unit.revision) for unit in self._cards()))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AgentCompletion:
+        # The search worker renders a copy off the event loop: look the cards up now.
+        units = copy.deepcopy(tuple(self._cards()), memo)
+        return AgentCompletion(copy.deepcopy(self._line, memo), copy.deepcopy(self._box, memo), self._result, lambda: units)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        shown = any(unit.card.shows_in_full(self._result, options.max_width) for unit in self._cards())
+        yield self._line if shown else self._box
+
+
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
-) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    if identity is None:
-        return _unavailable_notification()
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
+) -> RenderableType:
     try:
+        identity = _notification_identity(event, identities)
+        if identity is None:
+            return _unavailable_notification()
         state, state_conflict = _completion_state(event.data)
     except (TypeError, ValueError):
         return _unavailable_notification()
-    header = agent_header("complete", "←", identity, state=state)
+    header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
+    line = Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
+    verdict = event.data.get("verdict")
+    summary = event.data.get("summary")
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
         text = text.rsplit(" · ", 5)[0]
+    header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
     if state in {"failed", "canceled"}:
-        reason = "conflicting completion state" if state_conflict else text
+        error = read_terminal_error(event.data.get("terminal_error"))
+        reason = "conflicting completion state" if state_conflict else error["message"] if error else text
         if isinstance(reason, str):
             reason, stopped = split_killed_task_notice(reason)
             reason = "; ".join(part for part in (reason, stopped) if part)
         body = f"reason: {reason}" if isinstance(reason, str) and reason else None
     else:
         lines: list[str] = []
-        verdict = event.data.get("verdict")
-        summary = event.data.get("summary")
         if isinstance(verdict, str) and verdict:
             lines.append(f"verdict: {verdict}")
         if isinstance(summary, str) and summary:
@@ -719,9 +815,18 @@ def _render_child_completion(
     if body and isinstance(handle, str) and event.data.get("report_status"):
         truncation = finish_report_truncation_note(handle)
         if body.endswith(truncation):
+            # The agent_output pointer is for the model; the user sees the child view.
             body = body.removesuffix(truncation).rstrip()
-            note = truncation
-    return render_agent_message(header, body=body, result=note, state=state)
+            note = "[truncated]"
+    box = render_agent_message(header, body=body, result=note, state=state)
+    result = summary if isinstance(summary, str) and summary else text
+    path = event.data.get("child_session_path")
+    if (
+        cards_for and isinstance(path, str) and path
+        and state == "completed" and not verdict and isinstance(result, str) and result
+    ):
+        return AgentCompletion(line, box, result, lambda: cards_for(path))
+    return box
 
 
 def render_agent_message(
@@ -757,5 +862,5 @@ def _message_body(body: str) -> Text:
         total_lines = body.count("\n") + (0 if body.endswith("\n") else 1)
         scan = scan._replace(total_lines=total_lines)
     if scan.truncated or scan.total_lines is None or scan.total_lines > MAX_CARD_LINES:
-        return render_tool_output(body, scan=scan)
+        return render_tool_output(scan)
     return safe_text(body, style=theme.BODY, wrap=True)

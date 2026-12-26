@@ -8,6 +8,7 @@ from ...resource_protocol import (
     ResourceMethod,
     require_params,
     require_revision,
+    require_secret_refusal,
 )
 from .library import project_root, valid_name
 
@@ -28,7 +29,7 @@ def _handler(*, profiles, delete):
         if delete:
             require_params(params, "name", "scope", "revision")
         else:
-            require_params(params, "name", "scope", "mutation", optional=("revision",))
+            require_params(params, "name", "scope", "mutation", optional=("revision", "refuse_secrets"))
             mutation = params["mutation"]
             if not isinstance(mutation, dict) or mutation.keys() != {"document"} or not isinstance(mutation["document"], str):
                 raise invalid_resource_params()
@@ -44,6 +45,8 @@ def _handler(*, profiles, delete):
             raise invalid_resource_params(reason="packaged_read_only")
         if scope not in ("home", "project"):
             raise invalid_resource_params()
+        if not delete:
+            require_secret_refusal(client, params, mutation["document"])
         if scope == "home":
             base = client.server.home
         else:

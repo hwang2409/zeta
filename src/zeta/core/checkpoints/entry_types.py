@@ -164,6 +164,7 @@ def _turn_end(_context: EntryValidationContext, entry: Any) -> None:
 
 
 def _notification(_context: EntryValidationContext, entry: Any) -> None:
+    from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
     from ..store._validation import (
         AGENT_COMPLETION_NOTIFICATION_KIND,
         NOTIFICATION_KINDS,
@@ -171,8 +172,14 @@ def _notification(_context: EntryValidationContext, entry: Any) -> None:
     )
 
     kind = entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
-    if kind in NOTIFICATION_KINDS:
+    if kind in NOTIFICATION_KINDS or DELIVERY_POLICY_BOUNDS in entry.data:
         validate_notification_data(entry.data)
+
+
+def _notification_context_registered(context: EntryValidationContext, entry: Any) -> None:
+    from ..store.notification_context import validate_registration
+
+    validate_registration(context.session_id, entry.data)
 
 
 def _notification_ack(_context: EntryValidationContext, entry: Any) -> None:
@@ -239,18 +246,27 @@ def _terminal_transition(_context: EntryValidationContext, entry: Any) -> None:
     validate_terminal_transition_data(entry.data)
 
 
+def _budget_window_event(context: EntryValidationContext, entry: Any) -> None:
+    from ..session_tree_budget import parse_window_event
+
+    if parse_window_event(entry.data).root_session_id != context.session_id:
+        raise ValueError("window event belongs to another session")
+
+
 CONVERSATION_ENTRY_SPECS: dict[str, ConversationEntrySpec] = {
     "message": ConversationEntrySpec(_message),
     "child_run_started": ConversationEntrySpec(_child_run_started),
     "compaction": ConversationEntrySpec(_compaction),
     "client_delivery": ConversationEntrySpec(_client_delivery),
     "warning": ConversationEntrySpec(_warning),
+    "session_tree_budget_window_event": ConversationEntrySpec(_budget_window_event),
     "checkpoint": ConversationEntrySpec(_checkpoint_or_fork),
     "fork": ConversationEntrySpec(_checkpoint_or_fork),
     "approval_resolution": ConversationEntrySpec(_approval_resolution),
     "approval_history": ConversationEntrySpec(_approval_history),
     "turn_end": ConversationEntrySpec(_turn_end),
     "notification": ConversationEntrySpec(_notification),
+    "notification_context_registered": ConversationEntrySpec(_notification_context_registered),
     "notification_ack": ConversationEntrySpec(_notification_ack),
     "notification_tui_presented": ConversationEntrySpec(_notification_tui_presented),
     "child_question_state": ConversationEntrySpec(_child_question_state),

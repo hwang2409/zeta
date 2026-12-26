@@ -230,10 +230,8 @@ def test_interrupted_publication_is_not_discoverable(
         manager.create(provider="codex", model="offline")
 
     assert interrupted is not None
-    assert interrupted.is_dir()
+    assert not interrupted.exists()
     assert manager.list_sessions() == []
-    with pytest.raises(SessionError, match="has no meta.json"):
-        manager.open(interrupted.name)
 
 
 def test_shared_session_json_depth_limit() -> None:
@@ -251,6 +249,12 @@ def test_shared_session_json_depth_limit() -> None:
         excessive = opening + allowed + closing
         with pytest.raises(ConversationIntegrityError, match="depth"):
             load_session_json(excessive.encode())
+    # The deep branch is found wherever it sits among its siblings.
+    deep = "[" * MAX_SESSION_JSON_DEPTH + "]" * MAX_SESSION_JSON_DEPTH
+    for wide in (f'{{"a":{deep},"b":[1,{{}}]}}', f'[[1],{deep},"x"]', f'[{deep}]'):
+        with pytest.raises(ConversationIntegrityError, match="depth"):
+            load_session_json(wide.encode())
+    assert load_session_json(f'{{"a":{deep[1:-1]},"b":[]}}'.encode())["b"] == []
     # Brackets and escaped quotes inside strings do not contribute to depth.
     text = json.dumps({"text": '[\\"' * 500})
     assert load_session_json(text.encode()) == json.loads(text)
@@ -490,7 +494,7 @@ def test_export_rejects_corrupt_rows_cleanly(
         handle.write(row)
     before = opened.store.path.read_bytes()
     with pytest.raises(SessionError, match="could not be exported"):
-        manager.export(opened.metadata.session_id)
+        manager.export(opened.metadata.session_id, StringIO())
     out, err = StringIO(), StringIO()
     destination = tmp_path / "export.jsonl"
     args = argparse.Namespace(
@@ -532,3 +536,82 @@ def test_export_cli_explains_unavailable_transcript_repair(
     ) == err
     assert "/repair-transcript" not in err
     assert opened.store.path.read_bytes() == before
+
+
+def test_export_streams_large_transcript_with_bounded_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import hashlib
+    import json
+    import tracemalloc
+    from io import StringIO
+
+    from zeta.cli import session as session_cli
+
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    manager = SessionManager(tmp_path)
+    opened = manager.create(provider="codex", model="offline")
+    session_id = opened.metadata.session_id
+    opened.store.close()
+    # Compact, key-ordered rows round-trip byte-identically through export.
+    rows = b"".join(
+        json.dumps({"i": index, "text": "x" * 1000}, separators=(",", ":")).encode()
+        + b"\n"
+        for index in range(4300)
+    )
+    with opened.store.path.open("ab") as handle:
+        handle.write(rows)
+    transcript = opened.store.path.read_bytes()
+    header = json.dumps(
+        {"type": "session_export", "metadata": manager.read_metadata(session_id).to_dict()},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    expected = header.encode() + b"\n" + transcript
+
+    class HashSink(StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.digest = hashlib.sha256()
+            self.size = 0
+
+        def write(self, text: str) -> int:
+            data = text.encode()
+            self.digest.update(data)
+            self.size += len(data)
+            return len(text)
+
+    sink, err = HashSink(), StringIO()
+    args = argparse.Namespace(session_verb="export", session_id=session_id, out=None)
+    tracemalloc.start()
+    try:
+        assert session_cli.run(args, stdout=sink, stderr=err) == 0
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert err.getvalue() == ""
+    assert (sink.size, sink.digest.hexdigest()) == (
+        len(expected),
+        hashlib.sha256(expected).hexdigest(),
+    )
+    # Streaming holds a fixed copy buffer, not the transcript (old code: ~3x its size).
+    assert len(transcript) > 4 * 2**20
+    assert peak < 2 * 2**20, f"peak {peak} for {len(transcript)} bytes"
+
+    destination = tmp_path / "export.jsonl"
+    args.out = str(destination)
+    assert session_cli.run(args, stdout=StringIO(), stderr=err) == 0
+    assert destination.read_bytes() == expected
+
+    # A malformed row after megabytes of valid rows still fails before any output.
+    destination.unlink()
+    with opened.store.path.open("ab") as handle:
+        handle.write(b"broken\n")
+    for out_path in (None, str(destination)):
+        out, err = StringIO(), StringIO()
+        args.out = out_path
+        assert session_cli.run(args, stdout=out, stderr=err) == 1
+        assert out.getvalue() == ""
+        assert err.getvalue().startswith(f"zeta: session {session_id} could not be exported")
+        assert not destination.exists()

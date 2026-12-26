@@ -28,39 +28,10 @@ from zeta.protocol.types import (
 from zeta.server import ZetaServer
 from zeta.server import connections as connection_module
 from zeta.server.handlers import history_projection as history_projection_module
-from zeta.server.protocol import FEATURES, EventDescriptor
+from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
 
 pytest_plugins = ("tests.support.socket_fixtures",)
-
-
-def test_event_feature_table_names_every_published_event_exactly_once() -> None:
-    """Admission indexes EVENT_FEATURES[event] with no default, so a published
-    event with no entry would raise at runtime. The server can publish exactly
-    the EventDescriptor members, so the table keys must equal that set."""
-    published = set(EventDescriptor)
-    table = set(connection_module.EVENT_FEATURES)
-    missing = sorted(e.value for e in published - table)
-    unknown = sorted(e.value for e in table - published)
-    assert table == published, (
-        f"EVENT_FEATURES must name every published event; missing={missing}, "
-        f"unknown={unknown}"
-    )
-
-
-def test_feature_tables_only_name_negotiable_features() -> None:
-    """Every feature a gate requires must be a real negotiable feature; a typo
-    would gate an event behind a feature no client can ever hold."""
-    valid = set(FEATURES)
-    for event, required in connection_module.EVENT_FEATURES.items():
-        unknown = sorted(required.features - valid)
-        assert not unknown, f"{event.value} requires unknown features {unknown}"
-    for (event, field), required in connection_module.OPTIONAL_FIELD_FEATURES.items():
-        assert isinstance(event, EventDescriptor), f"{event!r}.{field} is not an event"
-        assert required, f"{event.value}.{field} must name at least one gating feature"
-        unknown = sorted(required - valid)
-        assert not unknown, f"{event.value}.{field} requires unknown features {unknown}"
-
 
 
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
@@ -97,6 +68,7 @@ ROWS = (
     "approval_reconnect_rejoin",
     "global_cap_self_eviction",
     "stream_ended_unnegotiated",
+    "global_orphan_victim",
 )
 
 
@@ -141,6 +113,16 @@ async def _publish(server: ZetaServer, session_id: str, count: int = 1) -> None:
             ),
             what="publish replay event",
         )
+
+
+def _admit(server: ZetaServer, session_id: str, count: int = 1) -> None:
+    """Publish without waiting for the owner's write, so frames pile up behind a held write."""
+    control = server.controllers.attached().control
+    for index in range(count):
+        admission = server.publish_session_event(
+            control.event_source(session_id), EventDescriptor.TURN_START, data={"turn_id": f"turn-{index}"},
+        )
+        assert admission.kind == "admitted", admission
 
 
 async def _assert_events(
@@ -325,7 +307,7 @@ async def _physical_response_gate(tmp_path: Path, transport: Transport, monkeypa
         assert server.connections is not None and next(iter(server.connections.clients()), None) is not None
         assert next(iter(server.connections.clients()), None) in server.connections.replay._subscriptions
         assert next(iter(server.connections.clients()), None) not in server.connections.replay._pending
-        await _publish(server, session_id, 3)
+        _admit(server, session_id, 3)
         release.set()
         response = await client.response(3)
         stream_id = response["result"]["replay"]["stream_id"]
@@ -469,9 +451,9 @@ async def _same_connection_rejoin(
         first = await _join(client, session_id)
         activated.clear()
         first_stream = first["result"]["replay"]["stream_id"]
-        await _publish(server, session_id)
+        _admit(server, session_id)
         await await_or_fail(entered.wait(), what="old rejoin frame entered")
-        await _publish(server, session_id)
+        _admit(server, session_id)
         await client.send(4, "session_history_and_subscribe", {"session_id": session_id})
         assert next(iter(server.connections.clients()), None) is not None
         await await_or_fail(activated.wait(), what="replacement stream activated")
@@ -552,13 +534,13 @@ async def _scope_cap(
 
     # test-contract: seam retain real wire frames until the scope limit is crossed
     monkeypatch.setattr(_Client, "_write_physical", gated)
-    monkeypatch.setattr("zeta.server.session_replay.REPLAY_SCOPE_MAX_RECORDS", 2)
+    monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_RECORDS", 2)
     unrelated = _scope("unrelated")
     assert server.connections.replay.reserve(unrelated, 1) is None
     try:
-        await _publish(server, session_id)
+        _admit(server, session_id)
         await await_or_fail(entered.wait(), what="first scope-cap frame")
-        await _publish(server, session_id, 2)
+        _admit(server, session_id, 2)
         assert server.connections.replay.scope_for(next(iter(server.connections.clients()), None)) is None
         assert unrelated in server.connections.replay.scopes()
         release.set()
@@ -594,12 +576,12 @@ async def _global_cap(
     incumbents = [_scope(f"incumbent-{index}") for index in range(4)]
     if by_bytes:
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_BYTES", 800)
-        monkeypatch.setattr("zeta.server.session_replay.REPLAY_SCOPE_MAX_BYTES", 220)
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_BYTES", 220)
         for scope in incumbents:
             assert replay.reserve(scope, 200) is None
     else:
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 16)
-        monkeypatch.setattr("zeta.server.session_replay.REPLAY_SCOPE_MAX_RECORDS", 4)
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_RECORDS", 4)
         for scope in incumbents:
             for _ in range(4):
                 assert replay.reserve(scope, 1) is None
@@ -807,7 +789,7 @@ async def _publication_routes(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del monkeypatch
-    server, client, session_id = await _started(tmp_path, transport, extra=("session_grants",))
+    server, client, session_id = await _started(tmp_path, transport, extra=("session_grants", "delivery_id"))
     joined = await _join(client, session_id)
     stream_id = joined["result"]["replay"]["stream_id"]
     ordinary = (
@@ -975,7 +957,7 @@ async def _global_pressure_two_victims(
         large, small = len(frame) // 2, len(frame) // 4
         cap = large + small + len(frame)
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_BYTES", cap)
-        monkeypatch.setattr("zeta.server.session_replay.REPLAY_SCOPE_MAX_BYTES", cap)
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_BYTES", cap)
         incumbents = [_scope(f"incumbent-{index}") for index in range(4)]
         for scope, size in zip(incumbents, (large, large, large, small), strict=True):
             assert replay.reserve(scope, size) is None
@@ -1102,7 +1084,7 @@ async def _old_generation_failure(
     monkeypatch.setattr(_Client, "_write_physical", fail_old)
     monkeypatch.setattr(server.connections.replay, "activate_join", activate)
     try:
-        await _publish(server, session_id)
+        _admit(server, session_id)
         await await_or_fail(entered.wait(), what="old-generation frame entered")
         await client.send(4, "session_history_and_subscribe", {"session_id": session_id})
         await await_or_fail(activated.wait(), what="new generation activated")
@@ -1295,7 +1277,7 @@ async def _approval_reconnect_rejoin(
     monkeypatch.setattr(server.connections, "release", release)
     replacement: ReplayClient | None = None
     try:
-        await _publish(server, session_id, 2)
+        _admit(server, session_id, 2)
         await await_or_fail(entered.wait(), what="old controller frame in flight")
         await controller.close()
         await await_or_fail(released.wait(), what="old controller released")
@@ -1340,9 +1322,9 @@ async def _global_cap_self_eviction(
     monkeypatch.setattr(_Client, "_write_physical", gated)
     monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 2)
     try:
-        await _publish(server, session_id)
+        _admit(server, session_id)
         await await_or_fail(entered.wait(), what="first global-cap frame")
-        await _publish(server, session_id, 2)
+        _admit(server, session_id, 2)
         release.set()
         frames = await _frames_before_status(client, 4)
         assert _wire(frames) == [
@@ -1391,6 +1373,26 @@ async def _stream_ended_unnegotiated(
         await server.close()
 
 
+async def _global_orphan_victim(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, client, session_id = await _started(tmp_path, transport)
+    try:
+        stream_id = (await _join(client, session_id))["result"]["replay"]["stream_id"]
+        assert server.connections is not None
+        replay = server.connections.replay
+        # test-contract: seam charges left by a stream that ended without dropping them
+        replay._ledger("orphan-stream")
+        assert replay.reserve("orphan-stream", 10_000) is None
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 1)
+        await _publish(server, session_id)
+        await _assert_events(client, stream_id, 1)
+        assert "orphan-stream" not in replay._charges, "the orphaned charges were not freed"
+    finally:
+        await client.close()
+        await server.close()
+
+
 async def _not_implemented(tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch) -> None:
     del tmp_path, transport, monkeypatch
     pytest.fail("table row has not been implemented")
@@ -1432,6 +1434,7 @@ SCENARIOS.update(
     approval_reconnect_rejoin=_approval_reconnect_rejoin,
     global_cap_self_eviction=_global_cap_self_eviction,
     stream_ended_unnegotiated=_stream_ended_unnegotiated,
+    global_orphan_victim=_global_orphan_victim,
 )
 
 

@@ -32,12 +32,15 @@ from ...accounts.login import (
     login_named_account,
     no_accounts_message,
     oauth_named_account,
+    same_identity_warning,
 )
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
+from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
+from ...core.permission_grants import permission_snapshot
 from ...core.project_context import project_command_view
 from ...core.session import (
     SessionError,
@@ -57,6 +60,7 @@ from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.factory import build_backend
+from ...resident.health import run_resident_health_slash
 from ...runtime.status import capture_slash_status
 from ...session_retention import (
     disarm_retention,
@@ -64,21 +68,23 @@ from ...session_retention import (
     retention_status,
 )
 from ...session_retention.pin import set_retention_pin
-from ...telemetry.receiver.process import OTLP_URL
+from ...telemetry import OTLP_URL
+from ...telemetry.health import freeze_live, live_view
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
-from .permissions import format_permissions, revoke_permissions
+from .permissions import publish_permissions
+from .telemetry_panel import TelemetryPanelMixin, version_notes
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin:
+class SlashHandlerMixin(TelemetryPanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property
@@ -94,37 +100,35 @@ class SlashHandlerMixin:
         )
 
     async def slash_approve(self, args: str) -> str:
-        """Approve the first pending request, or the request with this key."""
+        """Approve the request whose card shows y/n on the screen, or the request with this key."""
 
-        await self._resolve_approval(ApprovalDecision.ALLOW, args.strip() or None)
-        return ""
+        return await self._resolve_approval(ApprovalDecision.ALLOW, args.strip() or None)
 
     async def slash_always(self, args: str) -> str:
         """Allow this tool/action, with any arguments, for the running session."""
 
-        await self._resolve_approval(
+        return await self._resolve_approval(
             ApprovalDecision.ALLOW, args.strip() or None, always=True
         )
-        return ""
 
-    def slash_permissions(self, args: str) -> str:
-        """Inspect the active policy or explicitly revoke session grants."""
-
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput:
         registry = self.loop.tool_registry
-        if args.strip():
-            return revoke_permissions(registry.approval_policy, args)
-        return format_permissions(
-            registry.approval_policy,
-            registry.tool_policy,
-            settings_path=(self._zeta_home or env_home()) / "settings.toml",
-            plan_mode=self.loop.plan_mode,
+        policy = registry.approval_policy
+        return PermissionsInput(
+            args.strip(), self._zeta_home or env_home(),
+            permission_snapshot(policy) if policy is not None else None,
+            policy.notices if policy is not None else (),
+            registry.tool_policy, self.loop.plan_mode,
+            self._cli_yolo, self._enforce_approvals,
         )
 
-    async def slash_deny(self, args: str) -> str:
-        """Deny the first pending request, or the request with this key."""
+    def publish_slash_permissions(self, result: PermissionsResult) -> str:
+        return publish_permissions(result, self.loop.tool_registry.approval_policy)
 
-        await self._resolve_approval(ApprovalDecision.DENY, args.strip() or None)
-        return ""
+    async def slash_deny(self, args: str) -> str:
+        """Deny the request whose card shows y/n on the screen, or the request with this key."""
+
+        return await self._resolve_approval(ApprovalDecision.DENY, args.strip() or None)
 
     async def _resolve_approval(
         self,
@@ -132,12 +136,24 @@ class SlashHandlerMixin:
         requested_key: str | None,
         *,
         always: bool = False,
-    ) -> None:
+    ) -> str:
+        if requested_key is None:
+            # With no key, answer the card that shows the y/n hint on the screen, never another.
+            requested_key = self.first_pending_approval_key
+            if requested_key is None:
+                # The reply goes where the user looks: a scrolled-up or child view hides the transcript tail.
+                self.show_status_notice(
+                    "approval · no approval on screen; scroll to its card or name its key"
+                    if self.pending_approvals
+                    else "approval · no matching request"
+                )
+                return ""
         controller = self._fork_controller
         if controller is None:
             await self.resolve_local_approval(decision, requested_key, always=always)
-            return
-        await controller.resolve_approval(decision, requested_key, always=always)
+        else:
+            await controller.resolve_approval(decision, requested_key, always=always)
+        return ""
 
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]:
         card = not args.strip() and self._full_screen_active()
@@ -163,6 +179,7 @@ class SlashHandlerMixin:
             viewed_health = (
                 viewed_loop.project_context_health if viewed_loop is not None else None
             )
+        telemetry = live_view(self.telemetry)
         return capture_slash_status(
             self.loop,
             session_id=self.loop.store.session_id,
@@ -177,7 +194,10 @@ class SlashHandlerMixin:
             ),
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
-            otel_receiver=self._otel_receiver(),
+            otel_receiver=self._otel_receiver(telemetry),
+            otel_live=freeze_live(telemetry),
+            telemetry_home=self._zeta_home or env_home(),
+            codex_proxy_configured=self._codex_proxy_configured,
         )
 
     def _otel_status(self) -> str:
@@ -189,16 +209,28 @@ class SlashHandlerMixin:
             return f"{status.state} ({status.reason.replace('_', ' ')})"
         return status.state
 
-    def _otel_receiver(self) -> str | None:
+    def _otel_receiver(self, live: dict) -> str | None:
         receiver = self.telemetry.receiver()
         if receiver is None:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
-        exported = self.telemetry.status()
-        if exported.last_export_ns is None:
-            return f"{OTLP_URL} {state}, no export yet"
-        age = max(0, (time.time_ns() - exported.last_export_ns) // 1_000_000_000)
-        return f"{OTLP_URL} {state}, last export {exported.last_export} {age}s ago"
+        version = receiver.version
+        if version is not None and version["state"] != "compatible":
+            theirs, ours = version["receiver_protocol"], version["producer_protocol"]
+            if version["state"] == "replacing":
+                state = f"{receiver.state} (replacing receiver protocol {theirs})"
+            else:
+                state = f"{receiver.state} ({receiver.error}: receiver protocol {theirs}, this build {ours})"
+        notes = version_notes(version)
+        lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
+        # An upper bound: the receiver that restarted counted what its predecessor left behind.
+        if lost:
+            notes.append(f"up to {lost} captures lost at receiver restart")
+        lost_text = "".join(f" · {note}" for note in notes)
+        if live["last_export_ns"] is None:
+            return f"{OTLP_URL} {state}, no export yet{lost_text}"
+        age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)
+        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago{lost_text}"
 
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
@@ -376,7 +408,8 @@ class SlashHandlerMixin:
                 await asyncio.to_thread(login_named_account, context.home, provider, label)
         except Exception as exc:
             return login_failure_message(exc)
-        receipt = f"logged in as {account}"
+        warning = await asyncio.to_thread(same_identity_warning, context.home, account)
+        receipt = f"logged in as {account}" + (f"\n{warning}" if warning else "")
         try:
             snapshot = await context.list_snapshot()
         except (AccountError, OSError, ValueError):
@@ -682,9 +715,8 @@ class SlashHandlerMixin:
             self._account_switch_task = None
         self._dismiss_accounts_picker()
         if context.account_state_unknown:
-            self._presenter.print_unit(
-                render_event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN))
-            )
+            event = StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN)
+            self._print_event_row(event, render_event(event), blank_before=False)
         else:
             self._print_system(f"account: {account}")
 
@@ -737,12 +769,12 @@ class SlashHandlerMixin:
                 retention_status, home, self.loop.store._storage_lease
             )
             if history:
-                self._presenter.print_unit(render_retention_card(history[-1]))
+                self._print_notice(render_retention_card(history[-1]))
             return message
         if command == "disarm":
             result = await asyncio.to_thread(disarm_retention, home, self.loop.store._storage_lease)
             if result.projection["mode"] != "none" or result.projection["errors"]:
-                self._presenter.print_unit(render_retention_card(result.projection))
+                self._print_notice(render_retention_card(result.projection))
             return result.message
         if command == "arm":
             result = await asyncio.to_thread(
@@ -750,7 +782,7 @@ class SlashHandlerMixin:
                 days=lambda: load_settings(home=home).settings.retention_days,
             )
             if result.projection["mode"] != "none" or result.projection["errors"]:
-                self._presenter.print_unit(render_retention_card(result.projection))
+                self._print_notice(render_retention_card(result.projection))
             owner = getattr(self, "_retention_owner", None)
             if result.applied and result.projection["mode"] == "armed" and owner is not None:
                 owner.wake(result.projection)
@@ -1140,11 +1172,28 @@ class SlashHandlerMixin:
         if self._viewed_session_path() != self.loop.store.session_dir:
             return (
                 "relay authority requires a top-level project session"
-                if args.strip() else "relay authority: information"
+                if args.strip() else "relay assignment senders: none"
             )
         if args.strip() and (self.active or self.pending_approvals):
             return "relay authority unchanged: wait for the session to become idle"
         return await self.loop.slash_relay_authority(args)
+
+    async def slash_resident_budget(self, args: str) -> str:
+        tokens = args.split()
+        if tokens and tokens != ["enable"]:
+            return "usage: /resident-budget [enable]"
+        if self._viewed_session_path() != self.loop.store.session_dir:
+            return (
+                "resident budget requires an idle top-level root session"
+                if tokens else "resident budget: not enabled"
+            )
+        return await self.loop.slash_resident_budget(
+            args, busy=lambda: self.active or bool(self.pending_approvals),
+        )
+
+    async def slash_resident_health(self, args: str) -> str:
+        home = self._zeta_home or env_home()
+        return await asyncio.to_thread(run_resident_health_slash, home, args)
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

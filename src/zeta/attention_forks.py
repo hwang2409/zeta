@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import os
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,14 @@ from .core.checkpoints import ConversationEntry
 from .core.session import OpenedSession, SessionManager
 from .core.session_files import (
     SessionNotFoundError,
-    SessionReferenceAuthority,
     child_directory,
     open_session_file,
     session_directory,
     write_session_file,
+)
+from .core.session_publication import (
+    OwnedPublicationAttempt,
+    run_owned_publication_transaction,
 )
 from .core.store.prompt_composition import clone_prompt_composition
 from .protocol.types import Message, MessageRole, TextContent, ToolUseContent
@@ -270,9 +274,8 @@ def _create_fork_session(
     branch: list[ConversationEntry],
     cut: int,
     fork_id: str,
-    reference_stack: ExitStack,
-    reference_authorities: list[SessionReferenceAuthority],
-) -> str:
+    attempt: OwnedPublicationAttempt,
+) -> os.stat_result:
     note = _attention_fork_note(record)
 
     def populate(fork: OpenedSession) -> None:
@@ -319,8 +322,7 @@ def _create_fork_session(
             tool_allow=ATTENTION_FORK_POLICY.allow,
             auto_project=False,
             _session_id=fork_id,
-            _reference_stack=reference_stack,
-            _reference_authorities=reference_authorities,
+            _publication_attempt=attempt,
             _before_reference_publication=populate,
         )
         with session_directory(manager.sessions_dir, fork_id) as (_, fork_fd):
@@ -342,100 +344,105 @@ def _create_fork_session(
             )
     except BaseException:
         if fork is not None:
+            claimed = os.fstat(fork.store.directory_fd)
             fork.store.close()
-            manager.delete(fork_id)
+            manager._discard_claimed_session(fork_id, attempt, claimed)
         raise
+    claimed = os.fstat(fork.store.directory_fd)
     fork.store.close()
-    return fork_id
+    return claimed
+
+
+def _prepare_discussion_fork(
+    home: Path, source_session_id: str, attention_id: str,
+    registry_state: ProjectRegistryState | None,
+):
+    state = registry_state or available_project_registry(Path(home) / "projects")
+    manager = SessionManager(home, project_registry_state=state)
+    source = manager.open(source_session_id, _read_only=True)
+    try:
+        attention_store = AttentionStore(
+            source.store.session_dir, writer_epoch=manager.observed_storage_epoch,
+        )
+        record = attention_store.get(attention_id)
+        if record.session_id != source_session_id:
+            raise ValueError("attention record does not belong to the source session")
+        if record.project_id != source.metadata.project_id:
+            raise ValueError("attention record does not belong to the source project")
+        if record.fork_session_id:
+            return record.fork_session_id
+        source_metadata = source.metadata
+        identity = os.fstat(source.store.directory_fd)
+        branch = [source.store.entry(ref) for ref in source.store.branch_refs()]
+        anchor_index = next(
+            (index for index, entry in enumerate(branch) if entry.id == record.entry_id),
+            None,
+        )
+        if anchor_index is None:
+            raise ValueError("attention anchor is not on the active branch")
+        cut = _fork_cut(branch, anchor_index)
+    finally:
+        source.store.close()
+    fork_id = uuid4().hex
+
+    def publish(attempt: OwnedPublicationAttempt) -> str:
+        authority = attempt.reference(manager.home, source_session_id)
+        with _fork_allocation_lock(attention_store):
+            current = attention_store.get(attention_id)
+            reopened = manager.open(
+                source_session_id, _read_only=True, _reference_authority=authority,
+            )
+            try:
+                if not os.path.samestat(identity, os.fstat(reopened.store.directory_fd)):
+                    raise ValueError("source changed during fork allocation")
+                if current.fork_session_id:
+                    return current.fork_session_id
+                if (
+                    current != record or reopened.metadata != source_metadata
+                    or [reopened.store.entry(ref) for ref in reopened.store.branch_refs()] != branch
+                ):
+                    raise ValueError("source changed during fork allocation")
+            finally:
+                reopened.store.close()
+            claimed = _create_fork_session(
+                manager=manager, source_metadata=source_metadata, record=record,
+                branch=branch, cut=cut, fork_id=fork_id, attempt=attempt,
+            )
+            try:
+                attention_store.bind_fork(record, fork_id)
+            except BaseException:
+                try:
+                    bound = attention_store.get(attention_id).fork_session_id == fork_id
+                except (OSError, TypeError, ValueError):
+                    bound = False
+                if not bound:
+                    manager._discard_claimed_session(fork_id, attempt, claimed)
+                    raise
+            return fork_id
+
+    return manager, fork_id, publish
 
 
 def create_discussion_fork(
-    home: Path,
-    source_session_id: str,
-    attention_id: str,
+    home: Path, source_session_id: str, attention_id: str,
     registry_state: ProjectRegistryState | None = None,
 ) -> str:
-    """Create or reuse the read-only discussion fork for one attention record."""
-    state = registry_state or available_project_registry(Path(home) / "projects")
-    manager = SessionManager(home, project_registry_state=state)
-    attention_store = AttentionStore(
-        manager.sessions_dir / source_session_id,
-        writer_epoch=observed_epoch_for_session(manager.sessions_dir / source_session_id),
-    )
-    with _fork_allocation_lock(attention_store):
-        source = manager.open(source_session_id, _read_only=True)
-        try:
-            record = attention_store.get(attention_id)
-            if record.session_id != source_session_id:
-                raise ValueError(
-                    "attention record does not belong to the source session"
-                )
-            if record.project_id != source.metadata.project_id:
-                raise ValueError(
-                    "attention record does not belong to the source project"
-                )
-            if record.fork_session_id:
-                return record.fork_session_id
-            source_metadata = source.metadata
-            branch = [source.store.entry(ref) for ref in source.store.branch_refs()]
-            anchor_index = next(
-                (
-                    index
-                    for index, entry in enumerate(branch)
-                    if entry.id == record.entry_id
-                ),
-                None,
-            )
-            if anchor_index is None:
-                raise ValueError("attention anchor is not on the active branch")
-            cut = _fork_cut(branch, anchor_index)
-        finally:
-            source.store.close()
+    """Run the fixed-ID transaction from a synchronous caller."""
+    return asyncio.run(create_discussion_fork_async(home, source_session_id, attention_id, registry_state))
 
-        fork_id = uuid4().hex
-        reference_authorities: list[SessionReferenceAuthority] = []
-        with ExitStack() as publication:
-            fork_id = _create_fork_session(
-                manager=manager,
-                source_metadata=source_metadata,
-                record=record,
-                branch=branch,
-                cut=cut,
-                fork_id=fork_id,
-                reference_stack=publication,
-                reference_authorities=reference_authorities,
-            )
-            authority = reference_authorities[0]
-            bound_record = AttentionRecord.from_dict(
-                {**record.to_dict(), "fork_session_id": fork_id}
-            )
-            try:
-                reopened_source = manager.open(
-                    source_session_id,
-                    _read_only=True,
-                    _reference_authority=authority,
-                )
-                try:
-                    current = attention_store.get(attention_id)
-                    if (
-                        reopened_source.metadata != source_metadata
-                        or [reopened_source.store.entry(ref) for ref in reopened_source.store.branch_refs()] != branch
-                        or current != record
-                        or current.status == "resolved"
-                    ):
-                        raise ValueError("source changed during fork allocation")
-                    attention_store.replace(bound_record)
-                finally:
-                    reopened_source.store.close()
-            except BaseException:
-                try:
-                    publication_succeeded = (
-                        attention_store.get(attention_id).fork_session_id == fork_id
-                    )
-                except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                    publication_succeeded = False
-                if publication_succeeded:
-                    return fork_id
-                manager.delete(fork_id)
-                raise
-            return fork_id
+
+async def create_discussion_fork_async(
+    home: Path, source_session_id: str, attention_id: str,
+    registry_state: ProjectRegistryState | None = None,
+) -> str:
+    """Retry a fixed fork ID without blocking the loop or an executor worker."""
+    prepared = await asyncio.to_thread(
+        _prepare_discussion_fork, home, source_session_id, attention_id, registry_state,
+    )
+    if isinstance(prepared, str):
+        return prepared
+    manager, fork_id, publish = prepared
+    return await run_owned_publication_transaction(
+        manager.home, manager._storage_lease, fork_id, stripe_ids=(source_session_id,),
+        body=publish,
+    )

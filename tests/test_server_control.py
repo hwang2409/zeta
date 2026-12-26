@@ -18,6 +18,7 @@ import pytest
 
 import zeta.core.session as session_module
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import bind_notice_owner, seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.raw_frames import assert_raw_frames_preserved
 from tests.support.serve_close import close_serve
@@ -26,15 +27,15 @@ from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from tests.test_server import (
     TIMEOUT,
+    _configure_acp_for_wire_baseline,
     _connect,
     _read_raw,
     _request,
 )
 from tests.test_server_observers import _controller_event_stream
-from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.finish_gate import FinishGateState
 from zeta.agent.run_consumer import consume_run
-from zeta.core.store import ConversationStore
+from zeta.core.store import RECENT_ROW_WINDOW, ConversationStore
 from zeta.protocol.types import (
     CompletionBackend,
     Message,
@@ -256,6 +257,52 @@ async def test_receipt_settles_with_frame(monkeypatch, outcome) -> None:
         if attempt is not None:
             await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
         registry.release(connection)
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_receipt_window_keeps_in_flight_duplicates_suppressed(monkeypatch) -> None:
+    registry = ConnectionRegistry(asyncio.get_running_loop(), lambda *_: None)
+    slow, fast = _ControllerConnection(), _ControllerConnection()
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempt = None
+
+    async def gated_write(frame):
+        entered.set()
+        await await_or_fail(release.wait(), what="release the slow receipt write")
+        slow.frames.append(frame)
+        return True
+
+    async def publish(connection, session_id, notification_id):
+        return await registry.publish_session(
+            connection, EventDescriptor.SUB_AGENT_RECEIPT, session_id, wait_for_write=True,
+            data={"notification_id": notification_id},
+        ).delivered()
+
+    try:
+        for connection in (slow, fast):
+            registry.register(connection)
+            registry.negotiate_role(connection, "controller", "1.2", frozenset({"multi_controller"}))
+            registry.activate_controller(connection)
+            assert await registry.send(connection, _frame(connection, "hello"))
+        # test-contract: seam keep one physical write in flight while another output drains.
+        monkeypatch.setattr(slow, "_write_physical", gated_write)
+        attempt = asyncio.create_task(publish(slow, "slow", "held-receipt"))
+        await await_or_fail(entered.wait(), what="start the slow receipt write")
+        for index in range(RECENT_ROW_WINDOW + 1):
+            assert await publish(fast, "fast", str(index))
+        assert len(registry._receipts) <= RECENT_ROW_WINDOW + 1, "successful receipt history must be bounded"
+        assert await await_or_fail(publish(slow, "slow", "held-receipt"), what="suppress the in-flight duplicate")
+        assert await publish(fast, "fast", str(RECENT_ROW_WINDOW))
+        assert len(fast.frames) == RECENT_ROW_WINDOW + 2  # hello and one write per unique key
+        release.set()
+        assert await await_or_fail(attempt, what="finish the slow receipt write")
+    finally:
+        release.set()
+        if attempt is not None:
+            await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
+        for connection in (slow, fast):
+            registry.release(connection)
         await registry.aclose()
 
 
@@ -742,7 +789,9 @@ async def test_serve_control_detach_preserves_controller_raw_bytes(
     actual_controller = await _controller_event_stream(
         tmp_path, monkeypatch, observer=False
     )
-    actual_direct = await _capture_direct_raw_stream(tmp_path / "direct", monkeypatch)
+    direct_home = tmp_path / "direct"
+    _configure_acp_for_wire_baseline(direct_home)
+    actual_direct = await _capture_direct_raw_stream(direct_home, monkeypatch)
     assert_raw_frames_preserved(
         actual_controller, b"".join(expected_frames[:split])
     )
@@ -805,7 +854,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
     tmp_path: Path,
     child_instance_id: str,
 ) -> None:
-    backend = FakeBackend([])
+    backend = FakeBackend([ScriptedTurn([TextContent("checked")])])
     server = ZetaServer(
         home=tmp_path,
         socket_path=_socket_path(tmp_path),
@@ -818,7 +867,8 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
     reader, writer = await _connect(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
-        await _request(reader, writer, 2, "new_session", {})
+        created = (await _request(reader, writer, 2, "new_session", {}))[-1]
+        session_id = created["result"]["session"]["session_id"]
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         server_sink = root_loop._background_event_sink
@@ -845,16 +895,11 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
         child_loop.explicit_finish = True
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         child_store.start_agent_lifecycle(
-            handle=child_instance_id,
+            model="offline", handle=child_instance_id,
             started_at="2026-01-01T00:00:00+00:00",
             depth=child_instance_id.count(":"),
             agent_type="worker",
             description="idle worker",
-        )
-        child_loop._child_run_owner = ChildRunTransitionOwner(
-            child_store, "test-call", explicit_finish=True,
-            owned_work=lambda: (),
-            delivering_prompt_id=lambda: None,
         )
         root_loop._background_owner.conversation_channel.register_loop(
             child_instance_id
@@ -878,6 +923,9 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             def can_wake_again(self, loop: object) -> bool:
                 return True
 
+        async def prepare_cancel() -> None:
+            pass
+
         run = asyncio.create_task(
             consume_run(
                 child_result,
@@ -895,6 +943,11 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             )
         )
         try:
+            child_loop._child_run_owner = root_loop._background_owner.begin_run(
+                child_instance_id, child_store, "test-call", run, prepare_cancel,
+                parent_store=root_loop.store, parent_instance_id=None,
+                description="idle worker", explicit_finish=True, background=True,
+            )
             await asyncio.sleep(0)
             if run.done():
                 run.result()
@@ -904,12 +957,36 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             assert frame["params"]["event"] == "child_idle"
             assert frame["params"]["data"]["child_instance_id"] == child_instance_id
             assert frame["params"]["data"]["text"] == "child is idle"
+            assert frame["params"]["data"]["display_only"] is True
+            notice_id = frame["params"]["data"]["notification_id"]
+            history = (await _request(
+                reader, writer, 3, "session_history", {"session_id": session_id},
+            ))[-1]
+            [stored] = [
+                row["notification"] for row in history["result"]["messages"]
+                if row.get("id") == notice_id
+            ]
+            assert stored["child_instance_id"] == child_instance_id
+            assert stored["text"] == "child is idle"
+            assert stored["display_only"] is True
             assert backend.calls == []
+            sent = (await _request(reader, writer, 4, "send", {"text": "check progress"}))[-1]
+            assert "result" in sent
+            await read_until(reader, _is_turn_end(session_id), what="digest turn_end")
+            (request,) = backend.request_bytes
+            assert b"Ordinary child updates" in request
+            assert notice_id not in root_loop.store.delivery_fold.active_notifications
+            after = (await _request(
+                reader, writer, 5, "session_history", {"session_id": session_id},
+            ))[-1]
+            assert [row["notification"] for row in after["result"]["messages"] if row.get("id") == notice_id] == [stored]
+            assert "Ordinary child updates" not in json.dumps(after["result"]["messages"])
         finally:
             run.cancel()
             await asyncio.wait_for(
                 asyncio.gather(run, return_exceptions=True), 10
             )
+            root_loop._background_owner.unregister(child_instance_id)
             await asyncio.wait_for(child_loop.close(), 10)
             child_store.close()
     finally:
@@ -937,13 +1014,13 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         child_store.start_agent_lifecycle(
-            handle="root:1",
+            model="offline", handle="root:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
             description="stopped worker",
         )
-        child_store.append_agent_notification(
+        seed_completion(child_store,
             "root:notice",
             child_session_path=str(child_store.session_dir),
             description="held input",
@@ -959,6 +1036,7 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
             agent_instance_id="root:1",
             agent_depth=1,
         )
+        bind_notice_owner(root_loop._background_owner, child_store, "root:1")
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         flow = await await_or_fail(
             child_loop._ensure_step_delivery(), what="child flow"
@@ -1051,7 +1129,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         await asyncio.wait_for(backend.finalization_entered.wait(), TIMEOUT)
         server.connections.release(next(iter(server.connections.clients()), None))
         await next(iter(server.connections.clients()), None).close()
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "first",
             child_session_path="/tmp/first",
             description="first",
@@ -1061,7 +1139,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         backend.release_finalization.set()
         await asyncio.wait_for(backend.woke.wait(), TIMEOUT)
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "later",
             child_session_path="/tmp/later",
             description="later",
@@ -1141,7 +1219,7 @@ async def _serve_after_first_turn(tmp_path: Path):
 
 
 def _schedule_wake(server: ZetaServer, session_id: str) -> None:
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -1369,14 +1447,14 @@ async def test_wake_held_across_session_change_does_not_run_on_old_session(
 ) -> None:
     server, reader, writer, session_id = await _serve_after_first_turn(tmp_path)
     started: list[str] = []
-    original_run = server.turn_contexts.run_notification_turn
+    original_run = AgentLoop.run_notification_turn
 
-    async def observed_run(woken_session_id: str, *args: Any, **kwargs: Any):
-        started.append(woken_session_id)
-        return await original_run(woken_session_id, *args, **kwargs)
+    def observed_run(loop: AgentLoop, *args: Any, **kwargs: Any):
+        started.append(loop.store.session_id)
+        return original_run(loop, *args, **kwargs)
 
     # test-contract: seam the notification turn body starts only after the start gate
-    monkeypatch.setattr(server.turn_contexts, "run_notification_turn", observed_run)
+    monkeypatch.setattr(AgentLoop, "run_notification_turn", observed_run)
     hold = server.controllers.attached().control.hold_wake_start()
     hold.__enter__()
     held = True
@@ -1506,10 +1584,10 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         await _request(reader, writer, 3, "send", {"text": "start"})
         await await_or_fail(entered.wait(), what="child delivery committed before install")
         assert child_store is not None
-        assert child_store.agent_lifecycle()["current_step"] == "turn 1: admitting request"
+        assert child_store.agent_lifecycle()["current_step"] == "turn 1: claiming delivery"
         clock.advance(15 * 60)
         await await_or_fail(cancelled.wait(), what="watchdog cancelled durable stage")
-        step = "turn 1: stalled 15m in request admission, cancelling"
+        step = "turn 1: stalled 15m in delivery claim, cancelling"
         assert child_store.agent_lifecycle()["current_step"] == step
         assert backend.child_prompts == []
         assert not release.is_set()
@@ -1521,7 +1599,7 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         )
         notice = frames[-1]["params"]["data"]
         assert notice["text"] == (
-            "turn stalled for 15 min while admitting request (stage: request admission)"
+            "turn stalled for 15 min while claiming delivery (stage: delivery claim)"
         )
         assert any(
             frame.get("params", {}).get("data", {}).get("step") == step

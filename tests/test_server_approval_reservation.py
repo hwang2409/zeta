@@ -305,49 +305,6 @@ async def _wait_thread_gate(gate: _StoreGate) -> None:
     assert await asyncio.to_thread(gate.entered.wait, TIMEOUT)
 
 
-def _reservation_gate(
-    server: ZetaServer, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
-    entered = asyncio.Event()
-    reserve = getattr(server.controllers.attached().control, "_reserve", None)
-    if reserve is not None:
-
-        def gated_reserve(*args: object, **kwargs: object) -> bool:
-            result = reserve(*args, **kwargs)
-            entered.set()
-            return result
-
-        # test-contract: seam patches the attached pair's private hook
-        monkeypatch.setattr(server.controllers.attached().control, "_reserve", gated_reserve)
-    else:
-        terminate = server.controllers.attached().control._terminate_pending_approvals
-
-        async def gated_terminate(*args: object, **kwargs: object) -> None:
-            entered.set()
-            await terminate(*args, **kwargs)
-
-        # test-contract: seam patches the attached pair's private hook
-        monkeypatch.setattr(
-            server.controllers.attached().control, "_terminate_pending_approvals", gated_terminate
-        )
-    return entered
-
-
-def _terminal_gate(
-    server: ZetaServer, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
-    entered = asyncio.Event()
-    original = server.controllers.attached().control._end_approval
-
-    async def finish(*args: object, **kwargs: object) -> None:
-        await original(*args, **kwargs)
-        entered.set()
-
-    # test-contract: seam patches the attached pair's private hook
-    monkeypatch.setattr(server.controllers.attached().control, "_end_approval", finish)
-    return entered
-
-
 async def _approval_server(
     tmp_path: Path,
     approval_count: int = 1,
@@ -390,14 +347,6 @@ def _start_event(call: ToolCall) -> StreamEvent:
     return StreamEvent(StreamEventType.TOOL_APPROVAL_START, tool_call=call)
 
 
-def _end_event(call: ToolCall, decision: str = "abort") -> StreamEvent:
-    return StreamEvent(
-        StreamEventType.TOOL_APPROVAL_END,
-        tool_call=call,
-        data={"decision": decision},
-    )
-
-
 @pytest.mark.asyncio
 async def test_aborted_approval_without_live_turn_starts_no_recovery_turn(
     tmp_path: Path,
@@ -408,9 +357,10 @@ async def test_aborted_approval_without_live_turn_starts_no_recovery_turn(
         server.controllers.attached().runtime.opened.store.resolve_approval(
             call.id, "abort", reason="child_cleanup"
         )
-        result = await _decide(server, "deny", call.id)
+        with pytest.raises(ProtocolError) as lost:
+            await _decide(server, "deny", call.id)
 
-        assert result["decision"] == "abort"
+        assert lost.value.code == -32006
         assert server.controllers.attached().control._turn_task is None
         assert server.controllers.attached().runtime.opened.store.approval_state_now(call.id) == (call, "abort")
     finally:
@@ -1191,7 +1141,7 @@ async def test_unhealthy_session_preserves_delivery_id_idempotency_before_mutati
 async def test_unhealthy_session_rejects_every_loaded_session_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    features = ["abort_scope", "delivery_id", "turn_context"]
+    features = ["abort_scope", "delivery_id"]
     server, reader, writer, call = await _approval_server(
         tmp_path, protocol_version="1.2", features=features
     )
@@ -1215,7 +1165,6 @@ async def test_unhealthy_session_rejects_every_loaded_session_mutation(
                 "model": server.controllers.attached().runtime.model,
                 "approval_mode": "ask",
             },
-            "set_turn_context": {"text": "blocked"},
             "slash_run": {"session_id": session_id, "text": "/status"},
             "steer": {"text": "blocked"},
             "switch_branch": {"session_id": session_id, "head_id": "missing"},
@@ -1862,11 +1811,15 @@ async def test_confirmed_durable_outcome_controls_all_approval_side_effects(
         resolution = await store.approval_resolution(call.id)
         assert resolution is not None
         response = frames[-1]
-        assert "error" not in response
-        expected_rpc = (
-            "approve" if resolution["decision"] == "allow" else resolution["decision"]
+        aborted = competing_event != "none" or write_result == "raise"
+        assert resolution["decision"] == (
+            "abort" if aborted else "deny" if requested == "deny" else "allow"
         )
-        assert response["result"]["decision"] == expected_rpc
+        if aborted:
+            # the decision lost to a durable abort: it had no effect (ZETA-242)
+            assert response["error"]["code"] == -32006
+        else:
+            assert response["result"]["decision"] == method
         granted = policy.session_allow != frozenset()
         assert granted is (
             requested == "always_tool" and resolution["decision"] == "allow"
@@ -2425,5 +2378,52 @@ async def test_approval_reconnect_status_bound_is_negotiated(tmp_path: Path) -> 
         assert len(legacy) == 65
         assert all("resolution_pending" not in item for item in legacy)
         assert first.id == negotiated[0]["request_id"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["approve", "deny"])
+async def test_decision_write_failure_replies_with_an_error_not_an_abort_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """ZETA-242: a decision whose own write failed did not take effect, so it is an error."""
+    from tests.support.serve_contract import validate_frame, validate_reply
+
+    call = ToolCall("call-1", "read", {"path": str(tmp_path / "input")})
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (
+            FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn(content=[TextContent("done")])]),
+            model or "offline",
+        ),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
+        await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        await _request(reader, writer, 3, "send", {"text": "read it"})
+        approval = (await _frames_until_event(reader, "approval_request"))[-1]["params"]
+        resolve = ConversationStore.resolve_approval_async
+
+        async def decision_write_fails(store, request_id, decision, **kwargs):
+            # test-contract: seam — the decision write fails; the fallback abort write lands.
+            if decision != "abort":
+                raise OSError("disk full")
+            return await resolve(store, request_id, decision, **kwargs)
+
+        monkeypatch.setattr(ConversationStore, "resolve_approval_async", decision_write_fails)
+        params = {"request_id": approval["request_id"]}
+        frames = await _request(reader, writer, 4, method, params)
+        reply = frames[-1]
+        for frame in frames:
+            validate_frame(frame)
+        validate_reply(method, params, reply)
+        assert "result" not in reply, f"{method} reported a decision it did not persist: {reply}"
+        assert reply["error"]["code"] == -32006
+        ends = _named_events(frames, "approval_end") or _named_events(
+            await _frames_until_event(reader, "approval_end"), "approval_end"
+        )
+        assert [end["data"]["decision"] for end in ends] == ["abort"]
     finally:
         await close_serve(server, writer)

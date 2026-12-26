@@ -419,6 +419,26 @@ def test_websearch_import_does_not_load_providers() -> None:
     assert result.stdout.strip() == "[]"
 
 
+def test_product_entry_points_do_not_load_telemetry_receiver_or_cryptography() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import zeta.tui.app, zeta.cli.main, zeta.runtime.composition; "
+                "print(sorted(m for m in sys.modules if m.split('.')[0] == 'cryptography' "
+                "or m == 'zeta.telemetry.receiver' or m.startswith('zeta.telemetry.receiver.')))"
+            ),
+        ],
+        cwd=ROOT.parent.parent,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
 def test_production_does_not_import_test_backends() -> None:
     violations: list[str] = []
     for file_path in ROOT.rglob("*.py"):

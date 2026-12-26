@@ -138,10 +138,16 @@ class _PinEntryScan:
     """Enumerate pin sidecars through a no-follow directory descriptor."""
 
     def __init__(self, directory_fd: int, charge):
-        self._fd = os.open(
+        fd = os.open(
             ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd
         )
-        self._entries = os.scandir(self._fd)
+        try:
+            entries = os.scandir(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        self._entries = entries
         self._charge = charge
         self._pending = None
         self._closed = False

@@ -9,12 +9,16 @@ from typing import Any, Protocol
 from ..core.approval import ApprovalDecision
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import Message, ToolCall
-from .model import Submission
+from .model import PromoteResult, Submission
 from .notification_retry import NotificationOutcome
 
 
 class _Message(Protocol):  # noqa: PYI046 - the pipeline queue item type
     pass
+
+
+class _DispatchReady:
+    """Check the remaining queue without requesting a notification wake."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +76,7 @@ class _ApprovalLifecycle:
 @dataclass(frozen=True, slots=True)
 class _ApprovalAction:
     decision: ApprovalDecision
-    requested_key: str | None
+    requested_key: str
     acknowledged: asyncio.Future[None] | None = None
     always: bool = False
 
@@ -85,3 +89,8 @@ class _AbortAction:
 @dataclass(frozen=True, slots=True)
 class _UndoAction:
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _PromoteAction:
+    result: asyncio.Future[PromoteResult]

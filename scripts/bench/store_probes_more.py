@@ -156,13 +156,13 @@ def probe_evict(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def probe_context(args: argparse.Namespace) -> dict[str, Any]:
-    """Per-turn prompt build: needs_compaction() then assemble()
+    """Per-turn prompt build: prepare_context() then assemble()
     (runtime/loop/agent.py:845-866), plus the resume-time memory block refresh
     zeta.runtime.prompt_resume._conservative_context -> projected memory refresh."""
 
     out: dict[str, Any] = {
         "functions": [
-            "ContextAssembler.needs_compaction",
+            "ContextAssembler.prepare_context",
             "ContextAssembler.assemble",
             "zeta.runtime.prompt_resume._conservative_context",
         ]
@@ -184,24 +184,27 @@ def _context_row(args: argparse.Namespace, fraction: float) -> dict[str, Any]:
         assembler = _assembler(opened)
         counter = iter(range(10**9))
 
-        def needs() -> Any:
-            return assembler.needs_compaction()
+        def prepare() -> Any:
+            return asyncio.run(assembler.prepare_context())
 
         def assemble() -> Any:
             return asyncio.run(assembler.assemble())
 
         def turn_after_append() -> Any:
             store.append_message(user_message(f"turn {next(counter)}"))
-            assembler.needs_compaction()
-            return asyncio.run(assembler.assemble())
+            async def turn() -> Any:
+                await assembler.prepare_context()
+                return await assembler.assemble()
+
+            return asyncio.run(turn())
 
         def memory() -> Any:
             return _conservative_context(
                 opened.metadata, home=home, project_features_enabled=True
             )
 
-        row["needs_compaction"], _ = sample(needs, args.n)
-        row["needs_compaction_ops"] = count_ops(needs)
+        row["prepare_context"], _ = sample(prepare, args.n)
+        row["prepare_context_ops"] = count_ops(prepare)
         row["assemble"], messages = sample(assemble, args.n)
         row["assemble_messages"] = len(messages)
         row["assemble_ops"] = count_ops(assemble)
@@ -593,6 +596,9 @@ def probe_search(args: argparse.Namespace) -> dict[str, Any]:
     project_dir = home / "projects" / project_id
     out: dict[str, Any] = {"scale": scale(home, sid), "project_id": project_id}
     index = TranscriptIndex(project_dir, project_id)
+    source = TranscriptSource(sid, session_dir, project_id)
+    # A retained project index can contain unrelated sessions.
+    index.rebuild([source])
     out["index_bytes"] = index.path.stat().st_size
     for query in (
         "eviction marker",
@@ -605,7 +611,6 @@ def probe_search(args: argparse.Namespace) -> dict[str, Any]:
         )
         out[f"search[{query}]"]["hits"] = len(hits)
     out["search_ops"] = count_ops(lambda: index.search("eviction marker", limit=10))
-    source = TranscriptSource(sid, session_dir, project_id)
     started = time.perf_counter_ns()
     with OPS.measure() as ops:
         status = index.append(source)

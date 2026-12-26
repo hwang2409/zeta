@@ -20,7 +20,14 @@ MAX_PREFIX_ROWS = 64
 def first_user_message(sessions_dir: Path, session_id: str) -> str:
     """Read the first user message from a bounded conversation-log prefix."""
 
-    with session_directory(sessions_dir, session_id) as (_, directory_fd), os.fdopen(
+    with session_directory(sessions_dir, session_id) as (_, directory_fd):
+        return first_user_message_at(directory_fd)
+
+
+def first_user_message_at(directory_fd: int) -> str:
+    """Read the first user message of an open session directory; never write or lock."""
+
+    with os.fdopen(
         open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY), "rb"
     ) as conversation:
         for value in _prefix_rows(conversation):

@@ -167,6 +167,29 @@ def test_project_settings_can_only_lower_limits(tmp_path: Path) -> None:
     assert getattr(settings, "mcp_spill_after_bytes", None) == 524288
 
 
+def test_lower_project_wire_cap_also_caps_global_spill(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    _write(home, "[mcp]\nmax_wire_bytes = 1000000\nspill_after_bytes = 500000\n")
+    _write(project, "[mcp]\nmax_wire_bytes = 300000\n")
+
+    settings = load_settings(home=home, project_dir=project).settings
+
+    assert getattr(settings, "mcp_max_wire_bytes", None) == 300000
+    assert getattr(settings, "mcp_spill_after_bytes", None) == 300000
+
+
+def test_home_reached_through_a_symlink_is_one_layer(tmp_path: Path) -> None:
+    real = tmp_path / "real" / "home"
+    _write(real, '[otel]\nendpoint = "http://127.0.0.1:4318"\n')
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real")
+
+    settings = load_settings(home=link / "home", project_dir=real).settings
+
+    assert settings.otel_endpoint == "http://127.0.0.1:4318"
+
+
 def test_global_and_project_merge_with_project_wins(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -547,6 +570,18 @@ def test_project_and_global_pointing_to_same_dir_is_read_once(tmp_path: Path) ->
     assert loaded.notices == ()
 
 
+def test_project_dot_zeta_symlink_loop_gives_notice(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(home, 'provider = "claude"\n')
+    project = tmp_path / "repo" / ".zeta"
+    project.parent.mkdir()
+    project.symlink_to(project)
+    loaded = load_settings(home=home, project_dir=project)
+    assert loaded.settings.provider == "claude"
+    assert len(loaded.notices) == 1
+    assert "could not read" in loaded.notices[0]
+
+
 @pytest.mark.parametrize("value", ["", "\n", "   \n"])
 def test_empty_settings_file_is_silent(tmp_path: Path, value: str) -> None:
     home = tmp_path / "home"
@@ -777,6 +812,7 @@ def test_scoped_rules_reach_the_live_policy_through_create_app(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     _write(
         home,
         """
@@ -911,3 +947,13 @@ def test_project_otel_fails_instead_of_being_ignored(tmp_path: Path) -> None:
     with pytest.raises(SettingsError) as error:
         load_settings(home=home, project_dir=project)
     assert str(error.value) == f"[otel] is global-only; remove it from {path}"
+
+
+def test_tool_policy_normalization_keeps_first_occurrence_and_case(tmp_path: Path) -> None:
+    (tmp_path / "settings.toml").write_text(
+        'tools = [" read* ", "fetch(list)", "read*", "Read*", " fetch(list) "]\n'
+        'disallowed_tools = ["fetch(write)", "read[ab]", " fetch(write) "]\n'
+    )
+    settings = load_settings(home=tmp_path).settings
+    assert settings.tool_allow == ("read*", "fetch(list)", "Read*")
+    assert settings.tool_deny == ("fetch(write)", "read[ab]")

@@ -19,25 +19,32 @@ from ..project_schema import MAX_RECORD_SIZE
 from ..state_snapshot import BODY_BYTES, clip, timestamp_ns
 from .entry_store import EntryMemorySnapshot, MemoryEntry
 from .entry_views import (
+    GENERATED_MIRROR_HEADER,
+    _json_size,
     active_entries,
     entry_is_accepted,
     inspect_value,
     render_all_kinds,
 )
+from .profiles import BUILTIN_PROFILES
 
 if TYPE_CHECKING:
     from ..project_registry import ProjectRegistry
 
 
 STATE_MEMORY_KINDS = ("brief", "decision", "state", "backlog", "changelog", "legacy")
+# with serve's memory_profile_kinds, other built-in profiles report their own kinds too
+PROFILE_MEMORY_KINDS = STATE_MEMORY_KINDS + tuple(sorted(
+    {kind.key for schema in BUILTIN_PROFILES.values() for kind in schema.kinds} - {"decisions", *STATE_MEMORY_KINDS}
+))
 
 
-def _state_kind(entry: MemoryEntry) -> str:
+def _state_kind(entry: MemoryEntry, profile_kinds: bool) -> str:
     if entry.representation == "legacy_document":
         return "legacy"
     if entry.kind == "decisions":
         return "decision"
-    return entry.kind if entry.kind in STATE_MEMORY_KINDS else "legacy"
+    return entry.kind if profile_kinds or entry.kind in STATE_MEMORY_KINDS else "legacy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,13 +56,17 @@ class HealthyMemoryProjection:
     snapshot: MemorySnapshot | EntryMemorySnapshot
     memory: tuple[MemoryContextEntry, ...]
 
-    def view(self, *, byte_cap: int | None = None) -> dict[str, object] | dict[str, str]:
+    def view(
+        self, *, byte_cap: int | None = None, kind: str | None = None, offset: int = 0
+    ) -> dict[str, object] | dict[str, str]:
         if byte_cap is not None and (
             type(byte_cap) is not int or byte_cap < 0 or byte_cap > MAX_RECORD_SIZE
         ):
             raise ProjectRegistryError("invalid memory byte cap")
         if self.format == 1:
             assert isinstance(self.snapshot, MemorySnapshot)
+            if kind is not None or offset:
+                raise ProjectRegistryError("format-1 project memory has no entry kinds to page")
             remaining = byte_cap
             result: dict[str, str] = {}
             for name, content in self.snapshot.contents.items():
@@ -70,15 +81,22 @@ class HealthyMemoryProjection:
             **inspect_value(
                 self.snapshot.state,
                 byte_cap=None if byte_cap is None else max(1024, byte_cap - 256),
+                kind=kind,
+                offset=offset,
             ),
             "digest": self.digest,
             "version_id": self.generation,
         }
         entries = value["entries"]
         assert isinstance(entries, list)
-        while byte_cap is not None and len(str(value).encode()) > byte_cap and entries:
+        while byte_cap is not None and _json_size(value) > byte_cap and entries:
             entries.pop()
             value["entries_truncated"] = True
+        if value["entries_truncated"] and not entries:
+            # Returning next_offset == offset would make a paging caller loop.
+            raise ProjectRegistryError(f"memory entry at offset {offset} does not fit the byte cap")
+        if byte_cap is not None and _json_size(value) > byte_cap:
+            raise ProjectRegistryError("memory view metadata exceeds byte cap")
         return value
 
     def mirror_files(self) -> dict[str, str]:
@@ -115,6 +133,7 @@ class MemoryTransactions:
 
     def state_rows(
         self, project_id: str, *, kind: str | None = None, memory_id: str | None = None,
+        profile_kinds: bool = False,
     ) -> list[dict[str, object]] | dict[str, object] | None:
         """Project the current owner snapshot without taking a memory lock."""
         registry = self._registry
@@ -123,7 +142,7 @@ class MemoryTransactions:
             if not legacy:
                 snapshot = registry._entry_snapshot_locked(fd)
                 entries = (
-                    (e.id, _state_kind(e),
+                    (e.id, _state_kind(e, profile_kinds),
                      e.text, e.automatic, entry_is_accepted(e),
                      timestamp_ns(e.created_at), timestamp_ns(e.updated_at),
                      e.sources[0].session_id if e.sources else None)
@@ -189,7 +208,7 @@ class MemoryTransactions:
                         for name in PROJECT_MEMORY_FILES:
                             try:
                                 content = registry._read_memory_file(memory_fd, name)
-                                if content.startswith("<!-- zeta-memory-mirror:v1"):
+                                if content.startswith(GENERATED_MIRROR_HEADER):
                                     raise ProjectRegistryError(
                                         "memory mirror is not authoritative"
                                     )

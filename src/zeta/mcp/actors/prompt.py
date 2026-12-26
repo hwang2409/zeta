@@ -73,8 +73,8 @@ class CancelRequest:
 async def cancel_request(actor: MCPServerActor, identifier: int) -> None:
     """Cancel one queued actor request and wait for ownership cleanup."""
 
-    acknowledged = asyncio.get_running_loop().create_future()
-    if actor._task is not None and not actor._task.done():
+    if not actor.is_terminal:
+        acknowledged = asyncio.get_running_loop().create_future()
         actor._queue.put_nowait(CancelRequest(identifier, acknowledged))
         await asyncio.shield(acknowledged)
 

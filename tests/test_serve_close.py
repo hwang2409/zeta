@@ -19,18 +19,14 @@ def _run_owner_test(pytester: pytest.Pytester, source: str):
     pytester.makepyfile(test_owner=source)
     root = str(Path(__file__).resolve().parents[1])
     old_pythonpath = os.environ.get("PYTHONPATH")
-    os.environ["PYTHONPATH"] = (
-        root
-        if not old_pythonpath
-        else os.pathsep.join((root, old_pythonpath))
-    )
-    try:
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv(
+            "PYTHONPATH",
+            root if not old_pythonpath else os.pathsep.join((root, old_pythonpath)),
+        )
+        # the inner tests hang on purpose: keep their guard at the unscaled 10 s
+        env.delenv("RUNNER_OS", raising=False)
         return pytester.runpytest_subprocess("-q")
-    finally:
-        if old_pythonpath is None:
-            os.environ.pop("PYTHONPATH", None)
-        else:
-            os.environ["PYTHONPATH"] = old_pythonpath
 
 
 @dataclass

@@ -23,7 +23,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.attention_decisions import DecisionItem, open_decisions
 from zeta.attention_forks import create_discussion_fork, release_discussion_fork
 from zeta.attention_records import AttentionStore
@@ -85,9 +85,9 @@ def _request(opened, project_id, title, why, **kw):
 
 def test_status_bar_shows_decisions_only_when_present() -> None:
     with_count = format_status("codex", "fake", "idle", decisions_count=2).plain
-    assert "● 2 attention items" in with_count
+    assert "● 2 decisions" in with_count
     singular = format_status("codex", "fake", "idle", decisions_count=1).plain
-    assert "● 1 attention item" in singular
+    assert "● 1 decision" in singular
     none = format_status("codex", "fake", "idle", decisions_count=0).plain
     assert "decision" not in none
 
@@ -262,7 +262,7 @@ async def test_decisions_tick_clears_after_resolve_attention(tmp_path: Path) -> 
     fork_id = await asyncio.to_thread(
         lambda: create_discussion_fork(tmp_path, current.store.session_id, record.id)
     )
-    fork = manager.open(fork_id)
+    fork = (await asyncio.to_thread(manager.open, fork_id))
     registry = ToolRegistry(
         tmp_path,
         session_store=fork.store,
@@ -306,7 +306,7 @@ async def test_resolve_attention_event_refreshes_rendered_count_immediately(
     refreshed = asyncio.Event()
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         app._invalidate_prompt = lambda: (
             refreshed.set() if "● " not in _rendered_decisions_status(app) else None
         )
@@ -362,7 +362,7 @@ async def test_failed_decisions_poll_restarts_and_renders_later_resolution(
 
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         app._invalidate_prompt = lambda: (
             unavailable.set()
             if app.decisions_error is not None
@@ -430,7 +430,7 @@ async def test_decisions_refresh_table_renders_current_counts(
             task = app._decisions_scan_task
             assert task is not None
             task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")
             broken = current.store.session_dir / "attention" / f"{records[0].id}.json"
             broken.write_bytes(b'{"why":"cut off"')
             expected = (1, 1, "● 0 open, 1 staged")
@@ -459,14 +459,14 @@ async def test_decisions_refresh_table_renders_current_counts(
             await await_or_fail(asyncio.to_thread(entered.wait), what="started decision scan")
             await _stop_decisions(app)
             release.set()
-            expected = (0, 0, "idle")
+            expected = (0, 0, None)
         elif case == "duplicate_refresh":
             app.request_decisions_refresh()
             task = app._decisions_scan_task
             assert task is not None
             app.request_decisions_refresh()
             task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")
             expected = (2, 2, "● 0 open, 2 staged")
         else:
             loop_thread = threading.current_thread()
@@ -520,7 +520,8 @@ async def test_decisions_refresh_table_renders_current_counts(
             assert scan_threads and all(thread is not loop_thread for thread in scan_threads)
             assert staged_threads and all(thread is not loop_thread for thread in staged_threads)
         assert (app.decisions_count, app.decisions_staged_count) == expected[:2]
-        assert expected[2] in _rendered_decisions_status(app)
+        rendered = _rendered_decisions_status(app)
+        assert (expected[2] in rendered) if expected[2] else ("●" not in rendered)
     finally:
         release.set()
         await _stop_decisions(app)
@@ -567,7 +568,7 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
 
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         session = app._make_session()
         app._active_session = session
         app._install_full_screen_layout(session)
@@ -580,6 +581,12 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
         monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", 0.01, raising=False)
         app.start_decisions_poll()
         await await_or_fail(entered.wait(), what="started decision scan")
+        # The poll tick passed the shortened timeout to its read before the scan
+        # started, so it alone times out on the hung scan. Restore the seam now: a
+        # panel-open read that captured 0.01 s would outlive the release and apply
+        # it to every fresh scan it starts, flipping a recovered status back.
+        # test-contract: seam restored so every later read uses the real timeout
+        monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", real_scan_timeout)
         for _ in range(50):
             app._handle_tool_event(_resolved_event())
             app.close_decisions_panel()
@@ -588,20 +595,15 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
 
         rendered = _rendered_decisions_status(app)
         assert calls == 1
-        assert "decisions unavailable: TimeoutError" in rendered and "1 attention item" not in rendered
+        assert "decisions unavailable: TimeoutError" in rendered and "1 decision" not in rendered
 
-        # The shortened seam was only needed to force the one hung scan over the
-        # timeout; a poll tick or panel open that scans after the hung scan ends
-        # must not transiently time out and flip the status back to "unavailable".
-        # test-contract: seam restored so post-release scans use the real timeout
-        monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", real_scan_timeout)
         recovered.clear()
         release.set()
         await await_or_fail(recovered.wait(), what="late decision scan recovery")
         # a panel open that arrives after the shared scan ends may start a new scan;
         # the invariant is that scans never overlap.
         assert max_active == 1
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
     finally:
         release.set()
         await _stop_decisions(app)
@@ -841,13 +843,13 @@ def test_quick_answer_delivers_to_asking_session_and_closes(tmp_path: Path) -> N
         record.id, "Use SQLite.", from_session=answerer.store.session_id
     )
     assert not outcome.already_resolved
-    assert outcome.message_id is not None
+    assert outcome.items[0].message_id is not None
 
     inbox = ProjectInbox(manager.project_registry, sessions_root=tmp_path / "sessions")
     new = inbox.new_ids(project.project_id, session_id=asker.store.session_id)
-    assert new == (outcome.message_id,)
+    assert new == (outcome.items[0].message_id,)
     message = inbox.claim(
-        project.project_id, outcome.message_id, asker.store.session_id
+        project.project_id, outcome.items[0].message_id, asker.store.session_id
     )
     assert "Use SQLite." in message["body"]
     assert AttentionStore(asker.store.session_dir, writer_epoch=5).get(record.id).status == "resolved"
@@ -1180,3 +1182,54 @@ def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
     assert "truncated" in text
     assert "Recommendation:" in text
     assert "Prefer the first option" in text
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_discussion_fork_retries_the_same_fixed_id_off_loop(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from zeta import attention_forks
+    from zeta.core import session_publication as publication
+
+    manager = await asyncio.to_thread(SessionManager, tmp_path)
+
+    def prepare():
+        project = manager.project_registry.create_project("alpha", "git")
+        asker = _session(tmp_path, project.project_id)
+        try:
+            anchor = asker.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("Choose")]))
+            record = _request(asker, project.project_id, "Choice", "Pick one", entry_id=anchor.id, entry_seq=anchor.seq)
+            return asker.store.session_id, record.id
+        finally:
+            asker.store.close()
+
+    source_id, attention_id = await asyncio.to_thread(prepare)
+    fixed = "23" * 16
+    monkeypatch.setattr(attention_forks, "uuid4", lambda: SimpleNamespace(hex=fixed))
+    blocked = threading.Event()
+    original = publication.try_owned_publication_attempt
+
+    def attempt(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert args[2] == fixed and kwargs["stripe_ids"] == (source_id,)
+        if result is None:
+            blocked.set()
+        return result
+
+    owner = await asyncio.to_thread(publication.owned_publication_attempt, tmp_path, manager._storage_lease, fixed)
+    monkeypatch.setattr(publication, "try_owned_publication_attempt", attempt)
+    task = asyncio.create_task(attention_forks.create_discussion_fork_async(tmp_path, source_id, attention_id))
+    try:
+        assert await asyncio.to_thread(blocked.wait, hang_guard(10))
+        assert not task.done()
+        assert not (manager.sessions_dir / fixed).exists()
+        owner.close()
+        assert await await_or_fail(task, what="publish fixed-id fork") == fixed
+        bound = await asyncio.to_thread(AttentionStore(manager.sessions_dir / source_id, writer_epoch=manager.observed_storage_epoch).get, attention_id)
+        assert bound.fork_session_id == fixed
+    finally:
+        owner.close()
+        task.cancel()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")

@@ -10,12 +10,22 @@ activations survive instead of collapsing into the primary registry.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 
 from ..core.abort import AbortSignal
 from ..protocol.types import StructuredToolResult
+from ..telemetry.effects import (
+    ExternalToolCancelled,
+    ExternalToolEffectSpec,
+    ExternalToolFailed,
+    ExternalToolRefused,
+    ExternalToolSuccess,
+)
+from ..telemetry.final_body import begin_current_effect, current_effect_link
 from ..tools.registry import ToolRegistry
+from ..tools.wire_schema import wire_parameters
 from .client import MCPTool, make_error_result, notice
 from .config import MCPServerConfig, tool_prefix
 
@@ -75,11 +85,34 @@ class MCPDefinitionPublisher:
         async def handler(
             arguments: dict[str, object], abort_signal: AbortSignal
         ) -> StructuredToolResult:
+            linked = current_effect_link() is not None
             if self._primary_registry_only and target is not self._registry:
+                if linked:
+                    begin_current_effect(ExternalToolEffectSpec(
+                        "external_tool", "mcp_call", self.name, tool.name, generation, "refused",
+                    )).finish(ExternalToolRefused("refused", "unavailable"))
                 return make_error_result(f"MCP server '{self.name}' is not available")
-            return await self.call_tool(
-                tool.name, arguments, abort_signal, generation=generation
-            )
+            effect = begin_current_effect(ExternalToolEffectSpec(
+                "external_tool", "mcp_call", self.name, tool.name, generation, "submitted",
+            )) if linked else None
+            try:
+                result = await self.call_tool(
+                    tool.name, arguments, abort_signal, generation=generation
+                )
+            except asyncio.CancelledError:
+                if effect is not None:
+                    effect.finish(ExternalToolCancelled("cancelled"))
+                raise
+            except Exception:
+                if effect is not None:
+                    effect.finish(ExternalToolFailed("failed", "exception"))
+                raise
+            if effect is not None:
+                effect.finish(
+                    ExternalToolFailed("failed", "error_result") if result.get("isError") is True
+                    else ExternalToolSuccess("success")
+                )
+            return result
 
         try:
             registered = target.register_mcp(
@@ -122,36 +155,29 @@ class MCPDefinitionPublisher:
         """
         from .server_actor import MCP_EAGER_TOOL_LIMIT
 
-        tools_by_name = {tool.name: tool for tool in self._tools}
         prefix = tool_prefix(self.name)
         eager = len(self._tools) <= MCP_EAGER_TOOL_LIMIT
         for registry in tuple(self._owned_registries):
             if getattr(registry, "_closed", False):
                 continue
-            if registry is self._registry:
-                desired = [
-                    f"{prefix}{tool.name}"
-                    for tool in self._tools
-                    if eager
-                    or (
-                        registry.tool_allow is not None
-                        and registry.tool_is_allowed(f"{prefix}{tool.name}")
-                    )
-                ]
-            else:
-                desired = list(self._active_names.get(registry, set()))
-            for full in desired:
-                if not full.startswith(prefix):
+            if self.name in registry._mcp_excluded_servers:
+                continue
+            active = self._active_names.get(registry, set())
+            primary = registry is self._registry
+            for tool in self._tools:
+                full = f"{prefix}{tool.name}"
+                if full in registry._mcp_excluded_names:
                     continue
-                base = full[len(prefix) :]
-                tool = tools_by_name.get(base)
                 if (
-                    tool is None
-                    or full in registry._mcp_excluded_names
-                    or self.name in registry._mcp_excluded_servers
+                    full in active
+                    or (primary and eager)
+                    or (
+                        primary
+                        and registry.tool_allow is not None
+                        and registry.tool_is_allowed(full)
+                    )
                 ):
-                    continue
-                self._register_tool(tool, self._generation, registry=registry)
+                    self._register_tool(tool, self._generation, registry=registry)
 
     def _filter_tools(
         self,
@@ -171,4 +197,17 @@ class MCPDefinitionPublisher:
             warning = f"mcp · {self.name} {detail}"
             logger.warning(warning)
             notice(notice_sink, warning)
-        return [tool for tool in tools if server_config.allows_tool(tool.name)]
+        allowed: list[MCPTool] = []
+        for tool in tools:
+            if not server_config.allows_tool(tool.name):
+                continue
+            try:
+                wire_parameters(tool.input_schema)
+            except ValueError as exc:
+                # One unsendable schema would fail every provider request, so drop only this tool.
+                warning = f"mcp · {self.name} dropped tool {tool.name}: {exc}"
+                logger.warning(warning)
+                notice(notice_sink, warning)
+                continue
+            allowed.append(tool)
+        return allowed

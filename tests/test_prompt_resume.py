@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -14,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.processes import wait_path
 from zeta.core.project_context import ProjectContext, load_project_context
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import SessionOwnedError
@@ -32,11 +32,6 @@ from zeta.tools import ToolRegistry
 load_project_context = partial(
     load_project_context, registry=ProjectRegistryState(None)
 )
-
-
-class _UnavailableRegistry(ProjectRegistryState):
-    def __bool__(self) -> bool:
-        return False
 
 
 def _manager_with_prompt(
@@ -302,8 +297,9 @@ async def test_concurrent_resume_child_uses_one_fresh_profile_generation(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     profile = home / "agents" / "specialist.md"
-    profile.parent.mkdir(parents=True)
+    profile.parent.mkdir()
     profile.write_text(
         "---\nname: specialist\ndescription: version one specialist\n"
         "tools: [read]\n---\nv1 body\n",
@@ -618,13 +614,6 @@ while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     return subprocess.Popen([sys.executable, "-c", script], cwd=cwd)
 
 
-def _wait_for(path: Path) -> None:
-    deadline = time.monotonic() + 10
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert path.exists()
-
-
 def test_serve_style_switch_releases_runtime_lease_while_process_lives(
     tmp_path: Path,
 ) -> None:
@@ -643,7 +632,7 @@ def test_serve_style_switch_releases_runtime_lease_while_process_lives(
         close_before_ready=True,
     )
     try:
-        _wait_for(ready)
+        wait_path(ready, what="resume child ready")
         loader, calls = _numbered_default_contexts(tmp_path)
         resumed = _resume(manager, session_id, home, tmp_path, loader)
         assert child.poll() is None
@@ -670,7 +659,7 @@ def test_process_exit_releases_runtime_lease(tmp_path: Path) -> None:
         close_before_ready=False,
     )
     try:
-        _wait_for(ready)
+        wait_path(ready, what="resume child ready")
         loader, calls = _numbered_default_contexts(tmp_path)
         with pytest.raises(SessionOwnedError, match="active in another zeta process"):
             _resume(manager, session_id, home, tmp_path, loader)
@@ -985,10 +974,10 @@ def test_p06_8_prompt_resume_process_progress(tmp_path: Path) -> None:
                 str(signals),
             ]
         )
-        _wait_for(signals / "held")
+        wait_path(signals / "held", what="memory holder ready")
         go.set()
         (signals / "metadata").write_text("go")
-        _wait_for(signals / "metadata-done")
+        wait_path(signals / "metadata-done", what="metadata operation")
         assert (signals / "metadata-done").read_text() == "read", (
             "public metadata operation did not finish while memory was held"
         )
@@ -1002,3 +991,136 @@ def test_p06_8_prompt_resume_process_progress(tmp_path: Path) -> None:
     assert not resume.is_alive()
     assert holder is not None and holder.returncode == 0
     _assert_resumed_with(manager, session_id, outcome)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('branch', ['default', 'explicit', 'conservative', 'adopted'])
+def test_resume_source_mirror(tmp_path, branch):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.session_incarnation import current_owner
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+
+
+        manager, session_id = _manager_with_prompt(
+            env.home, tmp_path, system_prompt='stored prompt',
+            prompt_recipe='custom' if branch == 'conservative' else 'default',
+        )
+        opened = manager.open(session_id)
+        with opened.store as store:
+            metadata = opened.metadata
+
+            def rebuild(**kwargs):
+                assert branch != 'conservative'
+                return ProjectContext('new prompt', (), notices=('context · project memory unavailable: private fixture',))
+
+            options = {"manager": manager, "store": store, "home": env.home, "repo_root": tmp_path,
+                           "inbox_enabled": False, "context_loader": rebuild, "registry": manager.project_registry_state}
+            if branch == 'adopted':
+                resume_prompt(metadata, **options)
+            resume_prompt(metadata, capture_home=env.home,
+                          system_override='explicit prompt' if branch == 'explicit' else None, **options)
+            _WRITER.submit(lambda: None).result(hang_guard())
+            owner = current_owner(env.home, session_id)
+            assert owner is not None
+            rows = iter_operations(env.home, owner)
+            assert rows, env.server.health_snapshot
+            row, = [row for row in rows if row['operation_kind'] == 'session']
+            assert row['terminal_kind'] == 'success'
+            decisions = [record['scalar'] for record in row['records'] if record['subtype'] == 'resume']
+            expected = {
+                'default': [None, 'memory_unavailable', 'legacy_skill_index'],
+                'explicit': [None, 'memory_unavailable', 'legacy_skill_index'],
+                'conservative': [None, 'legacy_skill_index'],
+                'adopted': [None],
+            }[branch]
+            assert [(record['resume_branch'], record.get('resume_notice')) for record in decisions] == [
+                (branch, notice) for notice in expected
+            ]
+            assert 'private fixture' not in str(row)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('ignored', {'repo_instructions_ignored'}),
+    ('changed', {'project_instructions_changed'}),
+    ('removed', {'project_instructions_removed'}),
+    ('instruction_budget', {'instruction_budget'}),
+    ('memory_budget', {'memory_budget'}),
+    ('seed_failed', {'identity_seed_failed'}),
+    ('memory_unavailable', {'memory_unavailable'}),
+])
+def test_resume_actual_notice_owners_at_receiver(tmp_path, monkeypatch, case, expected):
+    from dataclasses import replace
+
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.core import project_context
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        manager = SessionManager(env.home)
+        try:
+            registry = manager.project_registry
+            assert registry is not None
+            project = registry.create_project('demo', 'scope', repo)
+            if case == 'ignored':
+                project = replace(project, repo_agents='ignore')
+            private_instructions = env.home / 'projects' / project.project_id / 'AGENTS.md'
+            private_instructions.parent.mkdir(parents=True, exist_ok=True)
+            if case == 'changed':
+                private_instructions.write_text('updated')
+            if case == 'instruction_budget':
+                (repo / 'AGENTS.md').write_text('optional instructions')
+            if case in {'ignored', 'changed', 'removed', 'seed_failed', 'memory_budget'}:
+                registry.initialize_memory(project.project_id)
+            if case == 'memory_unavailable':
+                def unavailable(*args, **kwargs):
+                    raise OSError('private memory failure')
+
+                monkeypatch.setattr(type(registry.memory_transactions), 'read', unavailable)
+            if case == 'seed_failed':
+                (env.home / 'AGENTS.md').unlink(missing_ok=True)
+
+                def deny_identity_seed(*args, **kwargs):
+                    raise PermissionError('private identity failure')
+
+                monkeypatch.setattr(project_context.os, 'link', deny_identity_seed)
+            opened = manager.create(
+                provider='codex', model='offline', cwd=repo, system_prompt='stored prompt',
+                prompt_recipe='default', auto_project=False,
+                context_files=[str(private_instructions)] if case in {'changed', 'removed'} else [],
+            )
+            opened.store.close()
+            opened = manager.open(opened.metadata.session_id)
+            with opened.store as store:
+                recorder = ObservationRecorder.capture(env.home, opened.metadata.session_id)
+                assert recorder is not None
+                resumed = resume_prompt(
+                    opened.metadata, manager=manager, store=store, home=env.home,
+                    repo_root=repo, inbox_enabled=False, cwd_project=project,
+                    session_project=project if case in {'memory_budget', 'memory_unavailable'} else None,
+                    registry=manager.project_registry_state, capture_home=env.home,
+                    context_loader=partial(project_context.load_project_context,
+                                           byte_cap=0 if case.endswith('_budget') else 65536),
+                )
+                assert resumed.context.notices
+                _WRITER.submit(lambda: None).result(hang_guard())
+                row, = iter_operations(env.home, recorder.owner)
+                assert row['terminal_kind'] == 'success'
+                observed = {r['scalar']['resume_notice'] for r in row['records'] if r['subtype'] == 'resume'}
+                assert observed == {None, *expected}, resumed.context.notices
+                assert not any(notice in str(row) for notice in resumed.context.notices)
+        finally:
+            manager._release_storage_lease()

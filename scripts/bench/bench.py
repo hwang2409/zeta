@@ -3,7 +3,7 @@
 
 Not a CI benchmark. It records operation scale and a load reading beside every
 timed sample. All copies live in one per-run sandbox (see sandbox.py) that is
-removed on exit unless --keep is used. Every copied session is pinned to the
+removed on exit. Every copied session is pinned to the
 local provider stub and a network guard refuses non-local hosts. Every zeta
 process and the in-process probes import the tree named by --tree.
 """
@@ -33,11 +33,13 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
-import httpx
+from replay_attestation import ReplayAttestationError, validate_replay_home
 
 HERE = Path(__file__).resolve().parents[2]
-PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
-SOURCE_HOME = Path.home() / ".zeta"
+DEFAULTS = {
+    "phoebe": "7897c1aed2e5444caba907f462306b10",
+    "orchestrator": "86e3d775a40b42ceaa76ca571e27ff1b",
+}
 PROMPT = " \u203a ".encode()  # the composer prompt the TUI tests wait for
 ANSI = re.compile(
     rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]"
@@ -64,9 +66,41 @@ if _prefix:
 """
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--session", action="append", metavar="ID_OR_PATH", help="retained session id/path, or fresh (default)")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(epilog=(
+        "telemetry-v1 runs only through replay_session.py. Prepare one new receipt "
+        "per run, and give all runs the same intended summary path. For each of "
+        "two sessions use orders 1–10: off/on, on/off, off/on, on/off, off/on. "
+        "Score two preflights and all 20 terminal JSON receipts together; no exclusions."
+    ))
+    parser.add_argument(
+        "--replay-home",
+        action="store_true",
+        help="validate a wrapper-attested replay ZETA_HOME without copying",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--score-telemetry-pairs", action="store_true")
+    mode.add_argument("--preflight-telemetry-v1", action="store_true")
+    mode.add_argument("--workload", choices=["telemetry-v1"])
+    parser.add_argument("--preflight", type=Path, action="append", help="passed preflight JSON input")
+    parser.add_argument("--telemetry", choices=["off", "on"])
+    for name in ("run-id", "pair-id", "sample-id"):
+        parser.add_argument(f"--{name}")
+    parser.add_argument("--order", type=int, help="execution position 1–10 within a session")
+    parser.add_argument("--receipt", type=Path, action="append")
+    parser.add_argument("--output", type=Path, help="new paired-summary path")
+    parser.add_argument(
+        "--session-id",
+        help="attested session ID to open in --replay-home mode",
+    )
+    parser.add_argument(
+        "--head",
+        help="exact 40-char git HEAD commit SHA required in --replay-home mode",
+    )
+    parser.add_argument(
+        "--session", action="append", metavar="NAME_OR_ID",
+        help=f"fresh, {', '.join(DEFAULTS)}, or a retained session ID",
+    )
     parser.add_argument(
         "--probe",
         action="append",
@@ -80,13 +114,20 @@ def parse_args() -> argparse.Namespace:
         help="eviction only: known context window (at least 8192 tokens); repeat to replace the default matrix",
     )
     parser.add_argument("--idle-seconds", type=int, default=60)
-    parser.add_argument("--keep", action="store_true")
     parser.add_argument(
         "--serve-traffic-only",
         action="store_true",
         help="serve probe: one lifetime per session and no timed samples",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.replay_home:
+        if not args.session_id:
+            parser.error("--replay-home requires --session-id")
+        if not args.head:
+            parser.error("--replay-home requires --head")
+        if args.session or args.probe:
+            parser.error("--replay-home cannot be combined with exploratory --session or --probe")
+    _validate_evidence_mode(parser, args)
     windows: dict[str, int] = {}
     if args.eviction_window and args.probe != ["eviction"]:
         parser.error("--eviction-window requires --probe eviction alone")
@@ -107,57 +148,140 @@ def parse_args() -> argparse.Namespace:
     args.eviction_window = windows
     names = args.session or ["fresh"]
     if "eviction" in (args.probe or ()) and (
-        args.probe != ["eviction"] or len(names) != 1 or names[0] == "fresh" or args.keep
+        args.probe != ["eviction"] or len(names) != 1 or names[0] == "fresh"
     ):
-        parser.error("eviction needs one retained --session, no other probes, and no --keep")
+        parser.error("eviction needs one retained --session and no other probes")
     return args
 
 
-ARGS = parse_args()
-TREE_SRC = ARGS.tree.resolve() / "src"
-if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
-    # Re-exec so the in-process probes import the measured tree, not an editable install.
-    env = {**os.environ, "ZETA_BENCH_TREE": str(TREE_SRC), "PYTHONPATH": str(TREE_SRC)}
-    os.execve(sys.executable, [sys.executable, *sys.argv], env)
+def _validate_evidence_mode(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    run_options = (args.telemetry, args.run_id, args.pair_id, args.sample_id, args.order)
+    run_option_count = sum(value is not None for value in run_options)
+    receipt_count = len(args.receipt or [])
+    preflight_count = len(args.preflight or [])
+    checks: tuple[tuple[bool, str], ...]
+    if args.score_telemetry_pairs:
+        checks = (
+            (any((args.replay_home, args.workload, args.session, args.probe, run_option_count)),
+             "scoring reads receipts only"),
+            (not all((args.head, receipt_count, args.output, preflight_count == 2)),
+             "scoring requires --head, two --preflight inputs, --receipt and --output"),
+        )
+    elif args.preflight_telemetry_v1:
+        checks = ((
+            any((not args.replay_home, preflight_count, args.output, args.serve_traffic_only,
+                 run_option_count, receipt_count != 1)),
+            "preflight requires attested replay and one --receipt, with no run or summary options",
+        ),)
+    elif args.workload:
+        checks = (
+            (not args.replay_home or run_option_count != len(run_options),
+             "workload requires attested replay, telemetry, run/pair/sample ids and order"),
+            (not all((receipt_count == 1, preflight_count == 1, args.output)),
+             "workload requires one --preflight, one --receipt and the intended --output"),
+        )
+    else:
+        checks = ((
+            any((receipt_count, preflight_count, args.output, run_option_count)),
+            "evidence flags require workload or scoring mode",
+        ),)
+    for invalid, error in checks:
+        if invalid:
+            parser.error(error)
 
-from sandbox import (
-    CP_CLONE,
-    STUB_MODEL,
-    STUB_PROVIDER,
-    Sandbox,
-    StubOllama,
-    load1,
-    pin_stub_provider,
-    replay_files,
-    require_copy_space,
-    retained_session,
-    summary,
-    timed,
-)
 
-import zeta
-from zeta.config.settings import validate_home_settings
-from zeta.context_eviction import EVICTION_KIND
-from zeta.context_eviction._fact_floor import FACT_FLOOR_CHAR_CAP
-from zeta.core.context import ContextAssembler
-from zeta.core.session import SessionManager
-from zeta.protocol.types import (
-    Message,
-    MessageOrigin,
-    MessageRole,
-    TextContent,
-    ToolCall,
-    ToolResult,
-    ToolUseContent,
-    with_message_origin,
-)
-from zeta.providers.ollama import OllamaBackend
-from zeta.runtime.backend_state import prepare_session_budget
-from zeta.runtime.project_registry_state import ProjectRegistryState
-from zeta.server import ZetaServer
-from zeta.storage_format import advance
+# Populated only by exploratory mode; --replay-home never imports sandbox/copy helpers.
+ARGS: Any = None
+SOURCE_HOME: Path
+PROFILE_DIR: Path
+TREE_SRC: Path = HERE / "src"
+STUB_MODEL: Any = None
+STUB_PROVIDER: Any = None
+Sandbox: Any = None
+StubOllama: Any = None
+copy_replay_home: Any = None
+load1: Any = None
+pin_stub_provider: Any = None
+summary: Any = None
+timed: Any = None
+zeta: Any = None
+ContextAssembler: Any = None
+SessionManager: Any = None
+ZetaServer: Any = None
+advance: Any = None
 
-assert Path(zeta.__file__).resolve().is_relative_to(TREE_SRC), zeta.__file__
+
+def _init_exploratory(args: argparse.Namespace) -> None:
+    global ARGS, PROFILE_DIR, SOURCE_HOME, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
+    global copy_replay_home, load1, pin_stub_provider, summary, timed
+    global zeta, ContextAssembler, SessionManager, ZetaServer, advance
+
+    ARGS = args
+    SOURCE_HOME = Path.home() / ".zeta"
+    PROFILE_DIR = SOURCE_HOME / "scratch/perf/profiles"
+    TREE_SRC = args.tree.resolve() / "src"
+    if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
+        # Re-exec so the in-process probes import the measured tree, not an editable install.
+        env = {**os.environ, "ZETA_BENCH_TREE": str(TREE_SRC), "PYTHONPATH": str(TREE_SRC)}
+        os.execve(sys.executable, [sys.executable, *sys.argv], env)
+
+    import sandbox as _sandbox_mod
+
+    import zeta as _zeta
+    from zeta.core.context import ContextAssembler as _context_assembler
+    from zeta.core.session import SessionManager as _session_manager
+    from zeta.server import ZetaServer as _zeta_server
+    from zeta.storage_format import advance as _advance
+
+    assert Path(_zeta.__file__).resolve().is_relative_to(TREE_SRC), _zeta.__file__
+    STUB_MODEL = _sandbox_mod.STUB_MODEL
+    STUB_PROVIDER = _sandbox_mod.STUB_PROVIDER
+    Sandbox = _sandbox_mod.Sandbox
+    StubOllama = _sandbox_mod.StubOllama
+    copy_replay_home = _sandbox_mod.copy_replay_home
+    load1 = _sandbox_mod.load1
+    pin_stub_provider = _sandbox_mod.pin_stub_provider
+    summary = _sandbox_mod.summary
+    timed = _sandbox_mod.timed
+    zeta = _zeta
+    ContextAssembler = _context_assembler
+    SessionManager = _session_manager
+    ZetaServer = _zeta_server
+    advance = _advance
+
+
+def run_replay_home(args: argparse.Namespace) -> int:
+    """Validate wrapper-issued replay attestation before any production open."""
+    try:
+        attestation = validate_replay_home(
+            session_id=args.session_id,
+            requested_head=args.head,
+            worktree=args.tree,
+        )
+    except ReplayAttestationError as exc:
+        print(f"replay-home refused: {exc}", file=sys.stderr)
+        return 1
+
+    from zeta.core.session import SessionManager as ReplaySessionManager
+
+    opened = ReplaySessionManager(attestation.home).open(
+        attestation.session_id, _read_only=True
+    )
+    opened.store.close()
+    print(
+        json.dumps(
+            {
+                "status": "attested",
+                "run_id": attestation.run_id,
+                "session_id": attestation.session_id,
+                "head": attestation.head,
+                "zeta_file": str(attestation.zeta_file),
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+    return 0
 
 
 def load() -> tuple[float, float, float]:
@@ -188,42 +312,13 @@ def conversation_stats(session: Path) -> tuple[int, int]:
     return rows, path.stat().st_size
 
 
-def clone(source: Path, destination: Path) -> Path:
-    destination.mkdir(parents=True, exist_ok=True)
-    target = destination / source.name
-    require_copy_space(destination)
-    subprocess.run([*CP_CLONE, str(source), str(target)], check=True)
-    return target
-
-
-def make_home(path: Path, sessions: list[Path]) -> Path:
-    """Build a sandbox home with the same identity, skills, and project memory."""
-    (path / "sessions").mkdir(parents=True)
-    advance(path, expected_epoch=0)
-    for name in ("AGENTS.md", "skills", "agents"):
-        if (SOURCE_HOME / name).exists():
-            clone(SOURCE_HOME / name, path)
-    # No mcp.json: MCP servers would be real external processes.
-    (path / "settings.toml").write_text(
-        'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'
-    )
-    for source in sessions:
-        # Metadata comes from the copy, never the live source.
-        project = pin_stub_provider(clone(source, path / "sessions")).get("project_id")
-        if project and not (path / "projects" / project).exists():
-            clone(SOURCE_HOME / "projects" / project, path / "projects")
-    return path
-
-
-def truncate(source: Path, destination: Path, fraction: float) -> Path:
-    target = clone(source, destination)
+def truncate(target: Path, fraction: float) -> None:
     conversation = target / "conversation.jsonl"
     lines = conversation.read_bytes().splitlines(keepends=True)
     conversation.write_bytes(b"".join(lines[: max(1, int(len(lines) * fraction))]))
     # Derived indexes and reconciliation ledgers must not describe removed rows.
     for path in target.rglob("*.sqlite*"):
         path.unlink(missing_ok=True)
-    return target
 
 
 def store_probe(home: Path, sid: str, name: str, repeats: int = 10) -> dict[str, Any]:
@@ -272,6 +367,23 @@ def context_probe(home: Path, sid: str) -> dict[str, Any]:
 
 
 async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list[dict[str, Any]]:
+    import httpx
+
+    from zeta.context_eviction import EVICTION_KIND
+    from zeta.context_eviction._fact_floor import FACT_FLOOR_CHAR_CAP
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        ToolCall,
+        ToolResult,
+        ToolUseContent,
+        with_message_origin,
+    )
+    from zeta.providers.ollama import OllamaBackend
+    from zeta.runtime.project_registry_state import ProjectRegistryState
+
     # This is a top-level transcript replay, not a project or child-link repair.
     opened = await asyncio.to_thread(
         lambda: SessionManager(home, project_registry_state=ProjectRegistryState(None)).open(sid)
@@ -333,10 +445,37 @@ async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list
         return reports
 
 
-def eviction_replay(source: Path, windows: dict[str, int]) -> dict[str, Any]:
+def _source_fingerprint(sid: str) -> dict[str, Any]:
+    """Fingerprint the top-level files production opens, refusing links like the copy does."""
+    import hashlib
+
+    from sandbox import _directory, _regular_file
+
+    files = {}
+    with _directory(SOURCE_HOME) as root, _directory("sessions", root) as sessions, _directory(sid, sessions) as folder:
+        for name in ("meta.json", "conversation.jsonl", "session_state.json"):
+            try:
+                handle = _regular_file(folder, name)
+            except FileNotFoundError:
+                if name != "session_state.json":
+                    raise
+                continue
+            with handle:
+                info = os.fstat(handle.fileno())
+                files[name] = {
+                    "device": info.st_dev, "inode": info.st_ino, "bytes": info.st_size,
+                    "mtime_ns": info.st_mtime_ns, "sha256": hashlib.file_digest(handle, "sha256").hexdigest(),
+                }
+    return files
+
+
+def eviction_replay(sid: str, windows: dict[str, int]) -> dict[str, Any]:
+    from zeta.config.settings import validate_home_settings
+    from zeta.runtime.backend_state import prepare_session_budget
+
     revision = subprocess.check_output(["git", "-C", str(TREE_SRC.parent), "rev-parse", "HEAD"], text=True).strip()
-    original = replay_files(source)
-    result: dict[str, Any] = {"revision": revision, "zeta_file": zeta.__file__, "session": source.name,
+    original = _source_fingerprint(sid)
+    result: dict[str, Any] = {"revision": revision, "zeta_file": zeta.__file__, "session": sid,
                               "source_files": original, "budgets": {}}
     try:
         with Sandbox("sandbox-eviction") as box:
@@ -362,13 +501,9 @@ catalog = "openrouter"
             )
             for label, provider, model, expected in matrix:
                 home = box.root / "home"
-                (home / "sessions").mkdir(parents=True)
+                # Only the top-level session: eviction replay never opens child trees.
+                copy_replay_home(SOURCE_HOME, home, [sid], children=False)
                 box.use_home(home)
-                advance(home, expected_epoch=0)
-                copied = replay_files(source, home / "sessions" / source.name)
-                free = {name: record.pop("free_before_copy") for name, record in copied.items()}
-                if copied != original:
-                    raise OSError("retained source changed before replay")
                 budget, _, metadata = prepare_session_budget(
                     home, settings.openai_endpoints, provider, model,
                     override=expected if provider == "codex" else None,
@@ -378,14 +513,13 @@ catalog = "openrouter"
                     raise RuntimeError(f"unexpected {label} replay budget: {budget} (metadata window: {window})")
                 result["budgets"][label] = {
                     "token_budget": budget, "metadata_window": window,
-                    "free_before_copy": free,
-                    "cycles": asyncio.run(evict_cycles(home, source.name, budget, box.stub_url)),
+                    "cycles": asyncio.run(evict_cycles(home, sid, budget, box.stub_url)),
                 }
                 shutil.rmtree(home)
         if box.root.exists():
             raise OSError("replay sandbox was not removed")
     finally:
-        if replay_files(source) != original:
+        if _source_fingerprint(sid) != original:
             raise OSError("retained source changed during replay")
     return result | {"source_unchanged": True, "sandbox_removed": True}
 
@@ -536,7 +670,7 @@ class Tui:
                 home,
                 TERM="xterm-256color",
                 COLORTERM="truecolor",
-                PYTHONPATH=f"{box.site}{os.pathsep}{TREE_SRC}",
+                PYTHONPATH=f"{box.site}{os.pathsep}{box.tree_src if hasattr(box, 'tree_src') else TREE_SRC}",
             ).items()
             if k
             not in {
@@ -554,6 +688,7 @@ class Tui:
         # zeta has no __main__, so run the console-script entry point. spawn's setsid plus
         # TIOCSCTTY makes the pty the controlling tty; macOS does not do that on open.
         launcher = "import fcntl, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); from zeta.cli.main import main; sys.exit(main())"
+        launcher = getattr(box, "tui_launcher", launcher)
         argv = [
             sys.executable,
             "-c",
@@ -569,10 +704,15 @@ class Tui:
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         self.started = time.perf_counter_ns()
-        self.process = box.spawn(
-            argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd
-        )
-        os.close(slave)
+        try:
+            self.process = box.spawn(
+                argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd
+            )
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.master, selectors.EVENT_READ)
         self.last_byte = self.started
@@ -682,16 +822,24 @@ class Tui:
             "first_byte_ms": (self.chunks[start][0] - sent) / 1e6,
             "render_ms": (shown - sent) / 1e6,
             "bytes": len(self.output) - offset,
-            "load": load1(),
+            "load": self.box.load1() if hasattr(self.box, "load1") else load1(),
         }
 
-    def keys(self, count: int, gap: float = 0.05) -> dict[str, Any]:
+    def keys(self, count: int, gap: float = 0.05, *, raw: bool = False) -> dict[str, Any]:
         samples = []
-        for _ in range(count):
+        origin = time.monotonic()
+        for index in range(count):
+            if raw:
+                while (remaining := origin + index * gap - time.monotonic()) > 0:
+                    if self.read(remaining) < 0:
+                        return {"raw": samples}
             sample = self.key()
             if sample is not None:
                 samples.append(sample)
-            self.quiet(gap, timeout=gap * 20)
+            if not raw:
+                self.quiet(gap, timeout=gap * 20)
+        if raw:
+            return {"raw": samples}
         return {
             "render": summary([(s["render_ms"], s["load"]) for s in samples]),
             "first_byte": summary([(s["first_byte_ms"], s["load"]) for s in samples]),
@@ -703,7 +851,7 @@ class Tui:
         }
 
     def clear_composer(self) -> None:
-        os.write(self.master, b"\x15")  # ctrl-u
+        os.write(self.master, b"\x03")  # Ctrl-C resets the composer.
         self.quiet(0.2, timeout=5)
 
     def signal(self, sig: int) -> None:
@@ -935,13 +1083,10 @@ def scaling_probe(box: Sandbox, home: Path, sid: str, name: str) -> dict[str, An
     curves = {}
     for fraction in (0.1, 0.5, 1.0):
         scaled_home = box.root / f"scaled-{name}-{fraction}"
-        (scaled_home / "sessions").mkdir(parents=True)
         try:
-            advance(scaled_home, expected_epoch=0)
-            # Cut the sandbox copy, never the live source.
-            scaled = truncate(
-                home / "sessions" / sid, scaled_home / "sessions", fraction
-            )
+            copy_replay_home(home, scaled_home, [sid])
+            scaled = scaled_home / "sessions" / sid
+            truncate(scaled, fraction)
             scaled_rows, scaled_bytes = conversation_stats(scaled)
             store = store_probe(scaled_home, sid, f"{name}-{fraction}")
         finally:
@@ -978,10 +1123,19 @@ PROBES: dict[str, Callable[..., dict[str, Any]]] = {
 
 def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, Any]]:
     """Copy the named sessions (and create `fresh`) in the sandbox; return sid and cwd."""
-    sources = {name: retained_session(name) for name in names if name != "fresh"}
-    if len({path.name for path in sources.values()}) != len(sources):
-        raise ValueError("retained sessions must have distinct directory names")
-    home = make_home(box.root / "home", list(sources.values()))
+    home = box.root / "home"
+    retained = [DEFAULTS.get(n, n) for n in names if n != "fresh"]
+    if retained:
+        copy_replay_home(SOURCE_HOME, home, retained)
+        for sid in retained:
+            pin_stub_provider(home / "sessions" / sid)
+    else:
+        home.mkdir(mode=0o700)
+        (home / "sessions").mkdir()
+        advance(home, expected_epoch=0)
+    (home / "settings.toml").write_text(
+        'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'
+    )
     sessions: dict[str, tuple[str, Path]] = {}
     for name in names:
         if name == "fresh":
@@ -991,20 +1145,41 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
             sessions[name] = (opened.metadata.session_id, HERE)
             opened.store.close()
         else:
-            sid = sources[name].name
+            sid = DEFAULTS.get(name, name)
             meta = json.loads((home / "sessions" / sid / "meta.json").read_text())
             sessions[sid] = (sid, Path(meta["cwd"]))
     return home, sessions
 
 
-def main() -> None:
-    names = ARGS.session or ["fresh"]
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.score_telemetry_pairs:
+        from replay_receipts import score
+
+        try:
+            return score(args.receipt, args.preflight, args.output, args.head)
+        except (OSError, ValueError):
+            print("scorer refused: publication / publication_failed", file=sys.stderr)
+            return 1
+    if args.preflight_telemetry_v1:
+        from replay_workload import preflight
+
+        return preflight(args)
+    if args.workload:
+        from replay_workload import run
+
+        return run(args, list(sys.argv if argv is None else [str(Path(__file__)), *argv]), Tui)
+    if args.replay_home:
+        return run_replay_home(args)
+    _init_exploratory(args)
+    names = ARGS.session or ["fresh", "phoebe", "orchestrator"]
     if ARGS.probe == ["eviction"]:
-        print(json.dumps(eviction_replay(retained_session(names[0]), ARGS.eviction_window), indent=2))
-        return
+        sid = DEFAULTS.get(names[0], names[0])
+        print(json.dumps(eviction_replay(sid, ARGS.eviction_window), indent=2))
+        return 0
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    with Sandbox("sandbox-bench", keep=ARGS.keep) as box:
+    with Sandbox("sandbox-bench") as box:
         box.write_sitecustomize(SITECUSTOMIZE)
         child_zeta = subprocess.run(
             [sys.executable, "-c", "import zeta; print(zeta.__file__)"],
@@ -1040,7 +1215,8 @@ def main() -> None:
             print(json.dumps({name: result}, indent=2), flush=True)
         meta = {k: results[k] for k in ("generated_at", "zeta_file", "child_zeta_file")}
         print(json.dumps({"meta": meta}), flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

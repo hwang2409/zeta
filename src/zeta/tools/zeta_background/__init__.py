@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from ...core.approval import ApprovedCwdExecution
+from ...core.delivery_tool_policy import current_policy_bounds
 from ...protocol.types import StructuredToolResult
 from .._shared.shell_cwd import bind_shell_cwd_async
+from ..code import output_budget
 from ..registry import ToolExecutionContext, ToolRegistry, _success_result, text_block
 
 _COMPLETION_GUIDANCE = (
@@ -50,6 +52,7 @@ async def _run_background(
         start_cwd,
         cwd_fd=cwd_fd,
         environment=environment,
+        policy_bounds=current_policy_bounds(registry.delivery_policy),
     )
     return _result(
         f"started background task {task_id} (pid {pid})\n{_COMPLETION_GUIDANCE}",
@@ -60,10 +63,12 @@ async def _run_background(
 async def _task_output(
     registry: ToolRegistry,
     arguments: dict[str, Any],
+    *,
+    execution_context: ToolExecutionContext | None = None,
 ) -> StructuredToolResult:
     task_id = arguments["task_id"]
     since = arguments.get("since")
-    output_limit = registry.max_output_chars
+    budget = output_limit = output_budget(registry, execution_context)
     for _ in range(8):
         result = await registry.background_tasks.output(
             task_id,
@@ -93,7 +98,7 @@ async def _task_output(
         if result["running"] and not output and not result["has_more"]:
             result["no_new_output"] = True
             content = f"{content.rstrip()}\nNo new output. {_COMPLETION_GUIDANCE}"
-        overflow = len(content) - registry.max_output_chars
+        overflow = len(content) - budget
         if overflow <= 0:
             break
         next_limit = max(0, output_limit - overflow)
@@ -217,7 +222,7 @@ def register(registry: ToolRegistry) -> None:
         "task_kill",
         _task_kill,
         binding="shared",
-        description="Terminate a background task process group.",
+        description="Terminate a background task's original process group, not detached descendants.",
         parameters={
             "type": "object",
             "properties": {

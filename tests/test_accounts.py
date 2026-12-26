@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import fcntl
 import hashlib
 import inspect
@@ -15,7 +14,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -39,17 +38,26 @@ from tests.support.account_processes import (
     crash_logout,
     hold_account_credential_lock,
     hold_provider_login_lock,
+    holder_refreshed_token,
+    jwt_token,
+    refresh_for_turn_holder,
 )
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import isolated_logins, reject_provider_token_exchange
-from tests.support.owned import await_or_fail
-from tests.support.processes import child_handshake, reap_process
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.processes import (
+    child_handshake,
+    join_spawned,
+    reap_process,
+    wait_ready,
+)
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
     AccountError,
     AccountId,
+    AccountLockBusyError,
     AccountLoopThreadLockError,
     AccountStore,
     SessionAccountContext,
@@ -162,12 +170,15 @@ def _refresh_account_token(
     release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
-    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
+    # The holder must survive process scheduling while the waiter crosses its virtual bound.
+    holder_guard = 60.0
+    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = holder_guard
     credential = named_account_credentials(home, account.provider, account.name)
 
     async def refresh(*_args: object) -> OAuthTokens:
         started.set()
-        await asyncio.wait_for(asyncio.to_thread(release.wait), timeout=10)
+        if not await asyncio.to_thread(release.wait, timeout=holder_guard):
+            raise TimeoutError("refresh holder was not released")
         return OAuthTokens("refreshed-access", "rotated-refresh", 9_999_999_999.0)
 
     credential.refresh = refresh  # type: ignore[method-assign]
@@ -185,10 +196,12 @@ def _refresh_account_token(
 def _wait_for_refreshed_account_token(
     home: str,
     account: AccountId,
+    started: multiprocessing.synchronize.Event,
     old_bound_crossed: multiprocessing.synchronize.Event,
     holder_release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
+    started.set()
     account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
     calls = 0
 
@@ -213,10 +226,10 @@ def _wait_for_refreshed_account_token(
     credential.refresh = unexpected_refresh  # type: ignore[method-assign]
 
     async def access() -> str:
+        lock_timeout = account_store.credential_wait_timeout_seconds()
+        assert lock_timeout == 10.0
         async with httpx.AsyncClient() as client:
-            return await credential.access_token(
-                client, lock_timeout=account_store.credential_wait_timeout_seconds()
-            )
+            return await credential.access_token(client, lock_timeout=lock_timeout)
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -252,6 +265,7 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     context = multiprocessing.get_context("spawn")
     refresh_started = context.Event()
+    waiter_started = context.Event()
     old_bound_crossed = context.Event()
     release = context.Event()
     holder_result = context.Queue()
@@ -262,20 +276,30 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     waiter = context.Process(
         target=_wait_for_refreshed_account_token,
-        args=(str(tmp_path), account, old_bound_crossed, release, waiter_result),
+        args=(str(tmp_path), account, waiter_started, old_bound_crossed, release, waiter_result),
     )
     holder.start()
     try:
-        assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            refresh_started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         waiter.start()
-        assert old_bound_crossed.wait(timeout=5), "waiter did not cross the old bound"
+        # Spawn startup gets a hang guard; only the post-startup behavior is bounded short.
+        wait_ready(
+            waiter_started, what="waiter did not start", timeout=hang_guard(20), process=waiter
+        )
+        crossed = old_bound_crossed.wait(timeout=5)
         release.set()
-        waiter.join(timeout=10)
         holder.join(timeout=10)
-        assert waiter.exitcode == 0
         assert holder.exitcode == 0
+        assert holder_result.get(timeout=1) == ("ok", "refreshed-access"), "holder refresh failed"
+        assert crossed, "waiter did not cross the old bound"
+        waiter.join(timeout=10)
+        assert waiter.exitcode == 0
         assert waiter_result.get(timeout=1) == ("ok", "refreshed-access")
-        assert holder_result.get(timeout=1) == ("ok", "refreshed-access")
     finally:
         release.set()
         for process in (waiter, holder):
@@ -400,45 +424,6 @@ def _run_contended_codex_turn(
         )
 
     asyncio.run(run())
-
-
-def _holder_refreshed_token() -> str:
-    return _jwt_token(
-        {
-            "exp": 4_000_000_000,
-            "https://api.openai.com/auth": {"chatgpt_account_id": "holder"},
-        }
-    )
-
-
-def _refresh_for_turn_holder(
-    home: str,
-    started: multiprocessing.synchronize.Event,
-    release: multiprocessing.synchronize.Event,
-    done: multiprocessing.synchronize.Event,
-    result: multiprocessing.queues.Queue,
-) -> None:
-    # production refresh bound; the turn's virtual clock decides when this refresh ends
-    credential = named_account_credentials(home, "codex", "work")
-
-    async def refresh(*_args: object) -> OAuthTokens:
-        started.set()
-        if not await asyncio.to_thread(release.wait, 60):
-            raise TimeoutError("holder refresh was not released")
-        return OAuthTokens(_holder_refreshed_token(), "holder-refresh", 4_000_000_000)
-
-    credential.refresh = refresh  # type: ignore[method-assign]
-
-    async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
-
-    try:
-        result.put(("ok", asyncio.run(access())))
-    except Exception as exc:  # noqa: BLE001 - return child failure to the parent
-        result.put(("error", type(exc).__name__, str(exc)))
-    finally:
-        done.set()
 
 
 def _run_virtual_clock_codex_turn(
@@ -585,7 +570,7 @@ def test_codex_turn_retries_real_account_lock_contention(tmp_path: Path) -> None
     account = AccountId("codex", "work")
     named_account_credentials(tmp_path, account.provider, account.name).save(
         OAuthTokens(
-            _jwt_token(
+            jwt_token(
                 {
                     "exp": 4_000_000_000,
                     "https://api.openai.com/auth": {
@@ -671,8 +656,8 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
     holder_result = context.Queue()
     turn_result = context.Queue()
     holder = context.Process(
-        target=_refresh_for_turn_holder,
-        args=(str(tmp_path), started, release, done, holder_result),
+        target=refresh_for_turn_holder,
+        args=(str(tmp_path), started, release, done, holder_result, hang_guard(60)),
     )
     turn = context.Process(
         target=_run_virtual_clock_codex_turn,
@@ -688,10 +673,17 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
     )
     holder.start()
     try:
-        assert started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         before = (lock_path.stat(), lock_path.read_bytes())
         turn.start()
-        first = turn_result.get(timeout=60)
+        first = wait_ready(
+            turn_result, what="turn sent no first result", timeout=hang_guard(60), process=turn
+        )
         assert first[0] == "retry", "the turn waited out the holder with no lock notice"
         assert first[1]["kind"] == "account_lock_wait"
         turn_wait = oauth_module.ACCOUNT_LOCK_TURN_WAIT_SECONDS
@@ -716,15 +708,18 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             os.close(probe)
         checked.set()
         retries = [first]
-        while (message := turn_result.get(timeout=60))[0] == "retry":
+        while (
+            message := wait_ready(
+                turn_result, what="turn sent no result", timeout=hang_guard(60), process=turn
+            )
+        )[0] == "retry":
             retries.append(message)
         _, event_types, error_codes, card_at, bearers = message
-        turn.join(timeout=20)
-        assert turn.exitcode == 0
+        assert join_spawned(turn, what="lock-notice turn", timeout=hang_guard(20)) == 0
         if holder_finishes:
             assert error_codes == []
             assert event_types[-4:] == ["message_update", "message_end", "turn_end", "agent_end"]
-            assert bearers == [f"Bearer {_holder_refreshed_token()}"]
+            assert bearers == [f"Bearer {holder_refreshed_token()}"]
             assert card_at < MAX_ACCOUNT_LOCK_RETRY_SECONDS
         else:
             assert error_codes == ["account_lock_timeout"]
@@ -734,13 +729,12 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             assert len(retries) < MAX_ACCOUNT_LOCK_ATTEMPTS
             assert holder.is_alive() and not done.is_set()
             release.set()
-        holder.join(timeout=20)
-        assert holder.exitcode == 0
-        assert holder_result.get(timeout=1) == ("ok", _holder_refreshed_token())
+        assert join_spawned(holder, what="refresh holder", timeout=hang_guard(20)) == 0
+        assert holder_result.get(timeout=hang_guard(10)) == ("ok", holder_refreshed_token())
         stored = json.loads(
             named_account_credentials(tmp_path, "codex", "work").path.read_text()
         )
-        assert stored["access_token"] == _holder_refreshed_token()
+        assert stored["access_token"] == holder_refreshed_token()
     finally:
         release.set()
         checked.set()
@@ -755,6 +749,43 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             queue.join_thread()
 
 
+def _park_lock_wait_after_busy_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[threading.Event, threading.Event]:
+    """Park the worker inside the real ``_bounded_guard`` after a real busy attempt.
+
+    Returns ``(waiting, checked)``. ``waiting`` is set when a real lock attempt
+    raised ``AccountLockBusyError``; the worker then stays parked inside the
+    bounded wait until the test sets ``checked``, so the bounded timeout cannot
+    end the operation before the loop-side checks ran on a slow runner. The
+    test sets ``checked`` after those checks and again in ``finally``. The park
+    is bounded by a hang guard only.
+    """
+
+    waiting = threading.Event()
+    checked = threading.Event()
+    original_bounded_guard = account_store._bounded_guard
+
+    def observe_lock_wait(guard, timeout):
+        @contextmanager
+        def busy_attempt():
+            with ExitStack() as stack:
+                try:
+                    home_fd = stack.enter_context(guard())
+                except AccountLockBusyError:
+                    waiting.set()
+                    checked.wait(hang_guard(10))
+                    raise
+                yield home_fd
+
+        return original_bounded_guard(busy_attempt, timeout)
+
+    # test-contract: seam parks the existing worker-thread lock boundary after
+    # a real busy attempt; the real bounded guard then times out.
+    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    return waiting, checked
+
+
 @pytest.mark.asyncio
 async def test_access_token_times_out_when_another_process_holds_registry_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -764,26 +795,7 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
     await asyncio.to_thread(credential.save, tokens())
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(account_store, "ACCOUNT_LOCK_TURN_WAIT_SECONDS", 0.05)
-    lock_waiting = threading.Event()
-    progress_seen = threading.Event()
-    original_bounded_guard = account_store._bounded_guard
-
-    def observe_lock_wait(guard, timeout):
-        def first_attempt_waits_for_loop():
-            if not lock_waiting.is_set():
-                lock_waiting.set()
-                # park the worker thread inside the real bounded wait until the
-                # loop has run mark_progress, so the operation cannot finish
-                # before the loop has demonstrably progressed while the other
-                # process holds the registry lock. hang guard only.
-                progress_seen.wait(10)
-            return guard()
-
-        return original_bounded_guard(first_attempt_waits_for_loop, timeout)
-
-    # test-contract: seam parks the worker-thread registry lock boundary until
-    # the loop runs, then lets the real bounded guard time out.
-    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    lock_waiting, lock_wait_checked = _park_lock_wait_after_busy_attempt(monkeypatch)
     async with _registry_lock_holder(tmp_path):
         operation: asyncio.Task[str] | None = None
         progress_future: asyncio.Future[None] | None = None
@@ -804,9 +816,6 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
                         and not progress_future.done()
                     ):
                         progress_future.set_result(None)
-                    # release the parked worker thread even if the operation has
-                    # already finished, so no thread stays blocked.
-                    progress_seen.set()
 
                 loop.call_soon(mark_progress)
                 done, _ = await await_or_fail(
@@ -821,11 +830,12 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
                     "registry lock wait completed without event-loop progress"
                 )
                 assert not operation.done()
+                lock_wait_checked.set()
                 with pytest.raises(AccountCredentialLockTimeoutError):
                     await await_or_fail(operation, what="access token")
         finally:
             # unpark the worker thread before draining, so cancel/drain cannot hang.
-            progress_seen.set()
+            lock_wait_checked.set()
             if progress_future is not None and not progress_future.done():
                 progress_future.cancel()
             if operation is not None and not operation.done():
@@ -899,24 +909,12 @@ async def test_credential_store_while_async_guard_holds_lifecycle_lock_does_not_
     credential = named_account_credentials(tmp_path, "codex")
     await asyncio.to_thread(credential.save, tokens())
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
-    lock_waiting = threading.Event()
-    original_bounded_guard = account_store._bounded_guard
-
-    observe_waiting = False
-
-    def observe_lock_wait(guard, timeout):
-        if observe_waiting:
-            lock_waiting.set()
-        return original_bounded_guard(guard, timeout)
-
-    # test-contract: seam observes the existing worker-thread lock boundary.
-    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    lock_waiting, lock_wait_checked = _park_lock_wait_after_busy_attempt(monkeypatch)
 
     operation: asyncio.Task[object] | None = None
     progress_future: asyncio.Future[None] | None = None
     try:
         async with credential._async_guard(registry=False, timeout=30):
-            observe_waiting = True
             operation = asyncio.create_task(
                 asyncio.to_thread(credential_store, "codex", home=tmp_path)
             )
@@ -949,9 +947,11 @@ async def test_credential_store_while_async_guard_holds_lifecycle_lock_does_not_
                 "credential store lock wait completed without event-loop progress"
             )
             assert not operation.done()
+            lock_wait_checked.set()
             with pytest.raises(AccountError):
                 await await_or_fail(operation, what="credential store")
     finally:
+        lock_wait_checked.set()
         if progress_future is not None and not progress_future.done():
             progress_future.cancel()
         if operation is not None and not operation.done():
@@ -987,7 +987,7 @@ def test_resolve_account_does_not_migrate(
     # test-contract: seam isolates migration from TUI construction
     monkeypatch.setattr(tui_bootstrap, "_create_app_with_root", lambda *_args: sentinel)
 
-    assert tui_bootstrap.create_app(SimpleNamespace(no_session=False)) is sentinel
+    assert tui_bootstrap.create_app(SimpleNamespace(no_session=False, provider="codex")) is sentinel
     assert calls == 1
     assert not legacy.exists()
 
@@ -1009,13 +1009,6 @@ async def test_blocking_account_lock_on_loop_thread_raises(tmp_path: Path) -> No
 
 def tokens() -> OAuthTokens:
     return OAuthTokens(_SENTINEL, "refresh-secret", 9_999_999_999.0)
-
-
-def _jwt_token(claims: dict[str, object]) -> str:
-    def segment(value: dict[str, object]) -> str:
-        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-
-    return ".".join((segment({"alg": "none"}), segment(claims), "signature"))
 
 
 def test_no_writable_credential_store_outside_account_credentials() -> None:
@@ -1430,7 +1423,7 @@ def test_concurrent_migration_in_two_processes_keeps_one_login(tmp_path: Path) -
         process.start()
     start.set()
     for process in processes:
-        process.join(timeout=10)
+        join_spawned(process, what="migration process")
         assert process.exitcode == 0
 
     store = AccountStore(tmp_path)
@@ -1477,6 +1470,23 @@ def test_migration_does_not_lose_a_legacy_login_that_expires_later_than_migrated
 
     assert json.loads(destination.read_text()) == newer.to_dict()
     assert not legacy.exists()
+
+
+def test_migration_keeps_a_corrupt_legacy_login_and_migrates_the_other_provider(
+    tmp_path: Path,
+) -> None:
+    codex_legacy = _write_legacy(tmp_path, "codex")
+    corrupt = tmp_path / "anthropic-oauth.json"
+    corrupt.write_text("{corrupt")
+    store = AccountStore(tmp_path)
+
+    warning = f"kept {corrupt}: it is not a valid OAuth login; move it aside or delete it, then restart zeta"
+    assert store.migrate() == (warning,)
+
+    assert corrupt.read_text() == "{corrupt"
+    assert not codex_legacy.exists()
+    assert json.loads(store.credential_path(AccountId("codex", "default")).read_text()) == tokens().to_dict()
+    assert store.migrate() == (warning,)
 
 
 # in-process: a headless start would try a network refresh of the 0-expiry account token
@@ -1548,8 +1558,8 @@ def test_concurrent_login_is_rejected_per_provider(tmp_path: Path) -> None:
         target=_login_lock_worker, args=(str(tmp_path), ready, release)
     )
     process.start()
-    assert ready.wait(timeout=10)
     try:
+        wait_ready(ready, what="login lock holder")
         with (
             pytest.raises(AccountError, match="login.*already in progress"),
             AccountStore(tmp_path).provider_login_lock("anthropic"),
@@ -1636,9 +1646,9 @@ def test_cli_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
     monkeypatch.setenv("ZETA_HOME", str(home))
     try:
+        wait_ready(ready, what="provider login lock holder")
         assert cli_main.main(["login", "anthropic", "--account", "work"]) == 1
         assert capsys.readouterr().err == (
             "login failed: a login for this provider is already in progress; "
@@ -1707,6 +1717,82 @@ def test_named_login_registers_account(
         json.loads(store.credential_path(AccountId("anthropic", "work")).read_text())
         == tokens().to_dict()
     )
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_login_warns_on_same_identity_and_never_prints_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    same: bool,
+) -> None:
+    email, workspace = "same.person@example.test", "Same Org"
+    named_account_credentials(tmp_path, "anthropic", "default").save(
+        OAuthTokens("token-default", "refresh", 9_999_999_999.0, email, workspace)
+    )
+    new_email = email if same else "other.person@example.test"
+
+    async def complete_login(provider, _pkce_values):
+        new = OAuthTokens("token-new", "refresh", 9_999_999_999.0, new_email, workspace)
+        await asyncio.to_thread(provider.credential_store.save, new)
+
+    monkeypatch.setattr(cli_main, "env_home", lambda: tmp_path)
+    monkeypatch.setattr(cli_main, "run_login", complete_login)
+    args = SimpleNamespace(provider="anthropic", account="default2", replace=False)
+
+    assert cli_main._handle_login(args) == 0
+
+    captured = capsys.readouterr()
+    if same:
+        assert captured.err == (
+            "warning: anthropic:default2 signs in to the same provider account as "
+            "anthropic:default; they share one usage limit, so switching between them "
+            "does not help\n"
+        )
+    else:
+        assert captured.err == ""
+    for secret in (email, new_email, workspace):
+        assert secret not in captured.out + captured.err
+    assert AccountId("anthropic", "default2") in AccountStore(tmp_path).list()
+
+
+@pytest.mark.asyncio
+async def test_tui_login_shows_the_same_identity_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zeta.tui.slash_handlers as tui_slash_handlers
+
+    home = tmp_path / "home"
+    email, workspace = "same.person@example.test", "Same Org"
+    await asyncio.to_thread(
+        named_account_credentials(home, "anthropic", "default").save,
+        OAuthTokens("token-default", "refresh", 9_999_999_999.0, email, workspace),
+    )
+
+    def login(home_arg, provider, label):
+        named_account_credentials(home_arg, provider, label).save(
+            OAuthTokens("token-new", "refresh", 9_999_999_999.0, email, workspace)
+        )
+
+    monkeypatch.setattr(tui_slash_handlers, "login_named_account", login)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    context = await asyncio.to_thread(SessionAccountContext.load, home, manager, opened.metadata)
+    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
+    loop.account_context = context
+    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
+    app._presenter.print_unit = lambda _renderable: None
+    try:
+        result = await app._slash_commands.dispatch_async(app, "/accounts login anthropic Work")
+        assert result == (
+            "logged in as anthropic:work\nwarning: anthropic:work signs in to the same provider "
+            "account as anthropic:default; they share one usage limit, so switching between "
+            "them does not help"
+        )
+        assert email not in result and workspace not in result
+    finally:
+        await app.close()
+        opened.store.close()
 
 
 def test_default_set_and_read_back(tmp_path: Path) -> None:
@@ -2212,7 +2298,36 @@ def test_new_session_pins_global_default_in_meta(tmp_path: Path) -> None:
     opened.store.close()
 
 
-def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) -> None:
+def test_failed_selection_record_leaves_session_unpinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    account = AccountId("codex", "work")
+    named_account_credentials(home, "codex", "work").save(tokens())
+    AccountStore(home).set_default(account)
+    manager = SessionManager(home)
+    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
+    try:
+        resolver = SessionAccountContext.load(home, manager, opened.metadata)
+        record = manager.record_account_selection
+
+        def fail_once(*args: object, **kwargs: object) -> None:
+            monkeypatch.setattr(manager, "record_account_selection", record)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(manager, "record_account_selection", fail_once)
+        with pytest.raises(OSError, match="disk full"):
+            resolver.resolve("codex")
+
+        assert resolver.resolve("codex") == account
+        assert manager.read_metadata(opened.metadata.session_id).selected_accounts == {
+            "codex": "codex:work"
+        }
+    finally:
+        opened.store.close()
+
+
+def test_resumed_session_without_selection_pins_default_at_resolve(tmp_path: Path) -> None:
     home = tmp_path / "home"
     manager = SessionManager(home)
     opened = manager.create(provider="codex", model="gpt-5.6-luna", cwd=tmp_path)
@@ -2231,7 +2346,7 @@ def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) 
     resumed.store.close()
 
 
-def test_session_with_missing_pinned_account_fails_naming_accounts(
+def test_session_with_missing_pinned_account_names_the_login_command(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
@@ -2241,9 +2356,66 @@ def test_session_with_missing_pinned_account_fails_naming_accounts(
         opened.metadata, AccountId("codex", "deleted"), boundary=0
     )
 
-    with pytest.raises(AccountError, match=r"codex:deleted.*?/accounts"):
-        SessionAccountContext.load(home, manager, opened.metadata)
+    resolver = SessionAccountContext.load(home, manager, opened.metadata)
+
+    # Resume fails before the session opens, so the advice must be a shell command.
+    with pytest.raises(AccountError, match=r"codex:deleted.*`zeta accounts login codex deleted`"):
+        resolver.backend_kwargs("codex")
     opened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_forced_resume_away_from_stale_pin_opens_and_saves_the_switch(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    account = AccountId("codex", "work")
+    await asyncio.to_thread(
+        named_account_credentials(home, "codex", "work").save, tokens()
+    )
+    manager = SessionManager(home)
+    # A claude session whose anthropic account was removed, resumed with codex.
+    opened = await asyncio.to_thread(
+        manager.create, provider="claude", model="claude-sonnet-4-6", cwd=tmp_path
+    )
+    try:
+        await asyncio.to_thread(
+            manager.record_account_selection,
+            opened.metadata,
+            AccountId("anthropic", "deleted"),
+            boundary=0,
+        )
+        resolver = await asyncio.to_thread(
+            SessionAccountContext.load, home, manager, opened.metadata
+        )
+        kwargs = await asyncio.to_thread(resolver.backend_kwargs, "codex")
+        assert kwargs["account"] == account
+        loop = SimpleNamespace(backend=None)
+        loop.current_backend_state = lambda: loop.backend
+        loop.prepare_backend_state = lambda backend: backend
+        loop.apply_backend_state = lambda backend: setattr(loop, "backend", backend)
+
+        # The first successful turn of a forced resume saves the forced provider.
+        saved = await resolver.switch_model(
+            loop,
+            prepare=lambda metadata: manager._apply_session_settings(
+                metadata,
+                model="gpt-5.6-luna",
+                approval_mode=metadata.approval_mode or "ask",
+                budget=metadata.compaction_budget,
+                provider="codex",
+                model_fallback=metadata.model_fallback,
+            ),
+            build_backend=lambda _metadata: None,
+        )
+
+        assert (saved.provider, saved.model) == ("codex", "gpt-5.6-luna")
+        # The stale pin stays and fails loudly only when anthropic is used.
+        assert saved.selected_accounts["anthropic"] == "anthropic:deleted"
+        with pytest.raises(AccountError, match="zeta accounts login anthropic deleted"):
+            await asyncio.to_thread(resolver.resolve, "claude")
+    finally:
+        await asyncio.to_thread(opened.store.close)
 
 
 @pytest.mark.asyncio
@@ -2273,6 +2445,9 @@ async def test_switch_changes_only_current_session_not_other_sessions_or_live_ch
     other_resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, other.metadata
     )
+    # Composition resolves the active provider right after load, which pins it.
+    await asyncio.to_thread(current_resolver.resolve, "codex")
+    await asyncio.to_thread(other_resolver.resolve, "codex")
     child_accounts = current_resolver.snapshot()
     loop = SimpleNamespace(backend=None)
     loop.current_backend_state = lambda: loop.backend
@@ -2621,10 +2796,7 @@ def _run_killed_logout(home: Path, account: AccountId, point: str) -> None:
     context = multiprocessing.get_context("spawn")
     process = context.Process(target=crash_logout, args=(str(home), account, point))
     process.start()
-    process.join(timeout=5)
-    if process.is_alive():
-        process.kill()
-        process.join(timeout=5)
+    join_spawned(process, what=f"logout killed at {point}")
     assert process.exitcode == -signal.SIGKILL
     process.close()
 
@@ -2838,6 +3010,15 @@ async def test_tui_accounts_login_renders_the_registry_refusal(
         opened.store.close()
 
 
+def test_login_failure_names_the_storage_error() -> None:
+    from zeta.accounts.login import login_failure_message
+    from zeta.storage_format import StorageFormatError
+
+    message = login_failure_message(StorageFormatError("stored JSON is invalid: accounts.json"))
+
+    assert message == "login failed: stored JSON is invalid: accounts.json"
+
+
 def test_cli_login_with_unreadable_registry_is_refused_before_the_browser(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2920,7 +3101,7 @@ def test_migrate_never_sweeps_registered_account_during_login(
 
     thread = threading.Thread(target=migrate)
     try:
-        assert ready.wait(timeout=10)
+        wait_ready(ready, what="account credential lock holder")
         thread.start()
         assert migration_waiting.wait(timeout=10)
         assert not migration_done.is_set()
@@ -2994,7 +3175,7 @@ def test_logout_refuses_account_pinned_by_live_child(tmp_path: Path) -> None:
     child = ConversationStore(opened.store.session_dir / "agents", session_id="1")
     child.activate_runtime_lease()
     child.start_agent_lifecycle(
-        handle=f"{opened.metadata.session_id}:1",
+        model="offline", handle=f"{opened.metadata.session_id}:1",
         started_at="2026-01-01T00:00:00Z",
         depth=1,
         agent_type="worker",
@@ -3039,7 +3220,7 @@ def test_logout_cannot_race_live_child_pin_publication(
         try:
             with store.pin_guard({"codex": account}):
                 child.start_agent_lifecycle(
-                    handle=f"{opened.metadata.session_id}:1",
+                    model="offline", handle=f"{opened.metadata.session_id}:1",
                     started_at="2026-01-01T00:00:00Z",
                     depth=1,
                     agent_type="worker",
@@ -3310,6 +3491,23 @@ def test_save_keeps_email_when_replacement_has_no_email(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("label", ["work", "default"])
+@pytest.mark.parametrize("identity", [{}, {"email": "new@example.com", "workspace": "Work"}], ids=("merge", "complete"))
+def test_save_replaces_a_corrupt_credential(tmp_path: Path, identity: dict[str, str], label: str) -> None:
+    credential = named_account_credentials(tmp_path, "codex", label)
+    credential.save(OAuthTokens("old-access", "old-refresh", 9_999_999_999.0, email="old@example.com"))
+    store = AccountStore(tmp_path)
+    path = store.credential_path(AccountId("codex", label))
+    path.write_text("{not json")
+    replacement = OAuthTokens("new-access", "new-refresh", 9_999_999_999.0, **identity)
+
+    store.migrate()  # login and TUI startup migrate first
+    credential.save(replacement)
+
+    assert credential.read() == replacement
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_save_replaces_email_when_replacement_has_one(tmp_path: Path) -> None:
     credential = named_account_credentials(tmp_path, "codex", "work")
     credential.save(
@@ -3444,7 +3642,7 @@ def test_missing_credentials_are_derived_availability_not_migration_failure(
 
 
 def test_codex_email_from_access_token_profile_claim(tmp_path: Path) -> None:
-    access_token = _jwt_token(
+    access_token = jwt_token(
         {"https://api.openai.com/profile": {"email": "henry@example.com"}}
     )
     credential = named_account_credentials(tmp_path, "codex")
@@ -3475,7 +3673,7 @@ def test_list_shows_email_metadata_when_present_offline(tmp_path: Path) -> None:
             "access_token": "access",
             "refresh_token": "refresh",
             "expires_at": 9_999_999_999,
-            "id_token": _jwt_token({"email": "codex@example.com"}),
+            "id_token": jwt_token({"email": "codex@example.com"}),
         },
         error_type=RuntimeError,
     )
@@ -3511,3 +3709,25 @@ def test_login_prompts_for_label_and_rejects_duplicate(
     assert cli_main.main(["accounts", "login", "codex"]) == 1
     assert called == ["work"]
     assert "already exists" in capsys.readouterr().err
+
+
+def test_stored_google_entries_are_skipped_on_load(tmp_path: Path) -> None:
+    work = AccountId("codex", "work")
+    named_account_credentials(tmp_path, "codex", "work").save(tokens())
+    value = json.loads((tmp_path / "accounts.json").read_text())
+    value["accounts"]["google:old"] = {**value["accounts"]["codex:work"], "provider": "google", "name": "old"}
+    value["defaults"]["google"] = "google:old"
+    value["labels"]["google:old"] = "legacy"
+    (tmp_path / "accounts.json").write_text(json.dumps(value))
+    google_credential = tmp_path / "accounts" / "google" / "old" / "oauth.json"
+    google_credential.parent.mkdir(parents=True)
+    google_credential.write_text('{"provider_state": {"version": 1}}')
+
+    store = AccountStore(tmp_path)
+    store.migrate()
+
+    assert store.list() == [work]
+    assert store.default("codex") == work
+    with pytest.raises(ValueError):
+        AccountId("google", "old")
+    assert google_credential.read_text() == '{"provider_state": {"version": 1}}'

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import errno
 import fcntl
 import logging
@@ -13,6 +14,7 @@ from functools import partial
 from pathlib import Path
 
 from ..core.fsio import write_all
+from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created
 from .blocking_io import mcp_blocking_io
 from .fs import ensure_directory_below_existing_root
@@ -42,19 +44,15 @@ def _fit_stderr_data(data: bytes, available: int) -> bytes:
     candidate = data[: max(available, 0)]
     newline = candidate.rfind(b"\n")
     if newline >= 0:
-        candidate = candidate[: newline + 1]
-    else:
-        if available <= 0:
-            return b""
-        candidate = candidate[: available - 1] + b"\n"
-    while candidate:
-        try:
-            candidate.decode("utf-8")
-        except UnicodeDecodeError:
-            candidate = candidate[:-2] + candidate[-1:]
-        else:
-            break
-    return candidate
+        return candidate[: newline + 1]
+    if available <= 0:
+        return b""
+    candidate = candidate[: available - 1]
+    # Drop only a split multibyte character at the cut (at most 3 bytes).
+    decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+    decoder.decode(candidate)
+    partial_tail = decoder.getstate()[0]
+    return candidate[: len(candidate) - len(partial_tail)] + b"\n"
 
 
 class RotatingStderrLog:
@@ -69,7 +67,12 @@ class RotatingStderrLog:
 
     @classmethod
     async def prepare(cls, path: Path) -> RotatingStderrLog:
-        return await asyncio.to_thread(cls._prepare, path)
+        # a cancelled waiter (serve close during connect) must not drop the open log
+        return await run_owned_thread_call(
+            partial(cls._prepare, path),
+            lambda log: _close_fds(*log._take_fds()),
+            close_is_thread_safe=True,
+        )
 
     @classmethod
     def _prepare(cls, path: Path) -> RotatingStderrLog:
@@ -166,10 +169,14 @@ class RotatingStderrLog:
                 await self.close()
 
     async def close(self) -> None:
-        directory_fd, self._directory_fd = self._directory_fd, -1
-        lock_fd, self._lock_fd = self._lock_fd, -1
+        directory_fd, lock_fd = self._take_fds()
         if directory_fd >= 0 or lock_fd >= 0:
             await mcp_blocking_io(partial(_close_fds, directory_fd, lock_fd))
+
+    def _take_fds(self) -> tuple[int, int]:
+        directory_fd, self._directory_fd = self._directory_fd, -1
+        lock_fd, self._lock_fd = self._lock_fd, -1
+        return directory_fd, lock_fd
 
     def _append(self, data: bytes, dropped_bytes: int = 0) -> int | None:
         try:
@@ -177,7 +184,8 @@ class RotatingStderrLog:
                 marker = _loss_marker(dropped_bytes) if dropped_bytes else b""
                 fd = self._open_log(0, create=True)
                 try:
-                    if os.fstat(fd).st_size + len(marker) > MCP_STDERR_LOG_FILE_BYTES:
+                    size = os.fstat(fd).st_size
+                    if size and size + len(marker) + len(data) > MCP_STDERR_LOG_FILE_BYTES:
                         os.close(fd)
                         fd = -1
                         self._rotate()

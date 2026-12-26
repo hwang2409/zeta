@@ -23,6 +23,7 @@ _AUTOMATIC_MEMORY_FRAME = (
 )
 _MODE_ORDER = {"always": 0, "recent": 1}
 _CURRENT_KIND_ORDER = {"commitments": 0, "decisions": 1, "state": 2}
+_RECENT_SHARE_PERCENT = 25
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +114,8 @@ def _render(
             f"{key}: {count}" for key, count in omitted.items() if count
         )
         header.append(
-            f"omitted entries: {omitted_count} ({details}); read them with the read-only `project` tool"
+            f"omitted entries: {omitted_count} ({details}); read them with the read-only "
+            "`project` tool (`kind`: a key above; `offset`: the `next_offset` it returns)"
         )
     body = "\n\n".join(sections)
     return "\n".join(header) + "\n" + (body + "\n" if body else "") + _PROJECT_MEMORY_END
@@ -128,8 +130,10 @@ def render_entry_memory(
     """Render active prompt-eligible entries without slicing an entry.
 
     The cap includes the outer envelope, automatic-note frames, headings, and
-    omission report. Entries beyond a kind limit and lower-ranked entries that
-    do not fit are reported by kind.
+    omission report. Recent kinds first fill a reserved quarter of the cap in
+    priority order; every remaining entry then competes in the full priority
+    order for the rest. Entries beyond a kind limit and entries that do not fit
+    are reported by kind.
     """
 
     kinds = tuple(
@@ -138,6 +142,7 @@ def render_entry_memory(
             key=_kind_order,
         )
     )
+    kind_modes = {kind.key: kind.prompt_mode for kind in kinds}
     eligible: list[MemoryEntry] = []
     omitted_for_limit: dict[str, int] = {}
     for kind in kinds:
@@ -153,21 +158,34 @@ def render_entry_memory(
         eligible.extend(entries[: kind.prompt_max_entries])
         omitted_for_limit[kind.key] = max(0, len(entries) - kind.prompt_max_entries)
 
-    def candidate(count: int) -> tuple[str, dict[str, int]]:
+    def candidate(admitted: list[MemoryEntry]) -> tuple[str, dict[str, int]]:
         omitted = dict(omitted_for_limit)
-        for entry in eligible[count:]:
-            omitted[entry.kind] = omitted.get(entry.kind, 0) + 1
-        return _render(state, kinds, tuple(eligible[:count]), omitted), omitted
+        chosen = {entry.id for entry in admitted}
+        for entry in eligible:
+            if entry.id not in chosen:
+                omitted[entry.kind] = omitted.get(entry.kind, 0) + 1
+        return _render(state, kinds, tuple(admitted), omitted), omitted
 
-    low, high = 0, len(eligible)
-    while low < high:
-        middle = (low + high + 1) // 2
-        block, _ = candidate(middle)
-        if len(block.encode("utf-8")) <= byte_cap:
-            low = middle
-        else:
-            high = middle - 1
-    block, omitted = candidate(low)
+    def longest_prefix(base: list[MemoryEntry], ranked: list[MemoryEntry], cap: int) -> list[MemoryEntry]:
+        low, high = 0, len(ranked)
+        while low < high:
+            middle = (low + high + 1) // 2
+            block, _ = candidate(base + ranked[:middle])
+            if len(block.encode("utf-8")) <= cap:
+                low = middle
+            else:
+                high = middle - 1
+        return base + ranked[:low]
+
+    # Recent kinds (current state, backlog) get a reserved share first, so the
+    # always kinds, which never expire, cannot fill the whole cap on their own.
+    recent = [entry for entry in eligible if kind_modes[entry.kind] == "recent"]
+    reserved = longest_prefix([], recent, byte_cap * _RECENT_SHARE_PERCENT // 100)
+    reserved_ids = {entry.id for entry in reserved}
+    admitted = longest_prefix(
+        reserved, [entry for entry in eligible if entry.id not in reserved_ids], byte_cap
+    )
+    block, omitted = candidate(admitted)
     if len(block.encode("utf-8")) > byte_cap:
         # The project ID and omission report can exceed a caller-supplied tiny
         # test cap. Keep the valid complete envelope; the production cap always

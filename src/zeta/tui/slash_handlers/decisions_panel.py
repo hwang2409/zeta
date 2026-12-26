@@ -17,7 +17,7 @@ from pathlib import Path
 
 from prompt_toolkit.document import Document
 
-from ...attention_decisions import format_open_decisions
+from ...attention_decisions import format_closed_decisions, format_open_decisions
 from ...attention_records import Broken, broken_record_refusal
 from ...protocol.types import StreamEvent, StreamEventType
 from ...runtime.project_registry_state import (
@@ -59,7 +59,7 @@ def _scan_decisions(
     loop: asyncio.AbstractEventLoop,
     work: asyncio.Future[tuple],
 ) -> None:
-    from ...attention_decisions import open_decisions
+    from ...attention_decisions import closed_by_reply, open_decisions
 
     attention_dir = home / "sessions" / session_id / "attention"
 
@@ -82,7 +82,10 @@ def _scan_decisions(
     try:
         for attempt in range(_SCAN_RETRY_LIMIT + 1):
             signature_before = signature()
-            result = open_decisions(home, session_id, registry_state)
+            result = (
+                open_decisions(home, session_id, registry_state),
+                closed_by_reply(home, session_id),
+            )
             # Keep the projection and its validation on the worker.
             if signature() == signature_before or attempt == _SCAN_RETRY_LIMIT:
                 break
@@ -182,6 +185,8 @@ class DecisionsMixin:
         self._decisions_panel_control = OverlayControl()
         self._decisions_panel_open = False
         self._decisions_count = 0
+        self._decisions_elsewhere_count = 0
+        self._decisions_fyi_count = 0
         self._decisions_staged_count = 0
         self._decisions_error: str | None = None
         self._decisions_scan_task: asyncio.Task[None] | None = None
@@ -202,6 +207,14 @@ class DecisionsMixin:
     @property
     def decisions_count(self) -> int:
         return self._decisions_count
+
+    @property
+    def decisions_elsewhere_count(self) -> int:
+        return self._decisions_elsewhere_count
+
+    @property
+    def decisions_fyi_count(self) -> int:
+        return self._decisions_fyi_count
 
     @property
     def decisions_error(self) -> str | None:
@@ -232,7 +245,9 @@ class DecisionsMixin:
         parts = args.split(maxsplit=2)
         if not parts or parts[0] not in {"reply", "dismiss"}:
             await DecisionsMixin._recover_decisions(self, self._decisions_session_id)
-        items = await DecisionsMixin._read_decisions(self, _SCAN_TIMEOUT)
+        items, closed = await DecisionsMixin._read_decisions(self, _SCAN_TIMEOUT)
+        if command == "closed":
+            return format_closed_decisions(closed)
         if parts and parts[0] in {"reply", "dismiss"}:
             if len(parts) < 2:
                 return "usage: /decisions reply <id> <text> or /decisions dismiss <id>"
@@ -281,6 +296,11 @@ class DecisionsMixin:
             and event.tool_call.name == "resolve_attention"
             and event.tool_result is not None
             and not event.tool_result.is_error
+        ) or (
+            # A close-hook notice carries no event name live; any harness notice
+            # costs one coalesced off-loop scan.
+            event.type is StreamEventType.AGENT_NOTIFICATION
+            and event.data.get("kind") == "harness_notice"
         ):
             self.request_decisions_refresh()
 
@@ -340,14 +360,16 @@ class DecisionsMixin:
     async def _decisions_tick(self) -> None:
         generation = self._advance_decisions_generation()
         try:
-            items = await self._read_decisions(_SCAN_TIMEOUT, generation)
+            items, closed = await self._read_decisions(_SCAN_TIMEOUT, generation)
         except TimeoutError as exc:
             self._set_decisions_error(exc)
-            items = await self._read_decisions(timeout=None, generation=generation)
+            items, closed = await self._read_decisions(timeout=None, generation=generation)
         action_items = {
             (item.session_id, item.record.id) for item in items
             if not isinstance(item.record, Broken) and not item.is_fyi
         }
+        elsewhere = {(item.session_id, item.record.id) for item in items if item.other_project}
+        here = action_items - elsewhere
         staged = await asyncio.to_thread(
             lambda: {
                 item_id: reply
@@ -356,15 +378,27 @@ class DecisionsMixin:
                 if (owner, item_id) in action_items
             }
         )
-        changed = (len(action_items), len(staged)) != (
+        counts = (
+            len(here),
+            len(elsewhere),
+            sum(item.is_fyi for item in items),
+            sum(item_id in staged for _, item_id in here),
+        )
+        changed = counts != (
             self._decisions_count,
+            self._decisions_elsewhere_count,
+            self._decisions_fyi_count,
             self._decisions_staged_count,
         ) or self._decisions_error is not None
-        self._decisions_count = len(action_items)
-        self._decisions_staged_count = len(staged)
+        (
+            self._decisions_count,
+            self._decisions_elsewhere_count,
+            self._decisions_fyi_count,
+            self._decisions_staged_count,
+        ) = counts
         self._decisions_error = None
         if self._decisions_panel_open:
-            self._decisions_panel.set_items(items, staged)
+            self._decisions_panel.set_items(items, staged, closed=closed)
             self._decisions_panel_control.set_lines(
                 self._decisions_panel.render_lines(loading=self.overlay_loading),
                 keep_offset=True,
@@ -454,7 +488,7 @@ class DecisionsMixin:
 
     async def _flush_staged_decisions(self) -> None:
         try:
-            for session_id in self._decisions_session_ids():
+            for session_id in self._decisions_panel.session_ids():
                 outcome = await self._run_attention_operation(
                     self._attention_replies(session_id).flush,
                     self.loop.store.session_id,
@@ -467,9 +501,6 @@ class DecisionsMixin:
         for item in outcome.items:
             if item.status == "broken":
                 self._print_system(f"decision not delivered: {item.detail}")
-
-    def _decisions_session_ids(self) -> tuple[str, ...]:
-        return tuple({item.session_id for item in self._decisions_panel.items})
 
     # -- keyboard -----------------------------------------------------------
 
@@ -619,11 +650,10 @@ class DecisionsMixin:
         self.close_decisions_panel()
 
         async def run() -> None:
-            from ...attention_forks import create_discussion_fork
+            from ...attention_forks import create_discussion_fork_async
 
             try:
-                fork_id = await asyncio.to_thread(
-                    create_discussion_fork,
+                fork_id = await create_discussion_fork_async(
                     self._home,
                     source_id,
                     attention_id,

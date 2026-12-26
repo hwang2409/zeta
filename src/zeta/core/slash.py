@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..models.catalog import openai_model_metadata
 from ..protocol.types import (
@@ -22,30 +20,27 @@ from ..protocol.types import (
     TextContent,
 )
 from ..runtime.project_registry_state import ProjectRegistryState
-from ..skills import (
-    SkillCatalog,
-)
+from ..skills import SkillCatalog
+from . import session_tree_budget as _budget
 from .checkpoints import active_branch
 from .commands.custom_commands import (
     CustomCommand,
     load_custom_commands,
 )
+from .commands.permissions import PermissionsInput, PermissionsResult, run_permissions
 from .commands.slash_registry import (
     ServeSlash,
     SlashCommand,
     SlashCommandRegistry,
-    SlashHandler,
     SlashLock,
     SlashSurface,
     always,
+    delegate,
     never,
 )
-from .project_context import (
-    discover_project_root,
-    project_instructions_command,
-)
+from .project_context import discover_project_root, project_instructions_command
 from .store import ConversationEntry
-from .store._rows import TranscriptRows
+from .store._rows import TranscriptRows, compaction_tokens_saved
 
 
 class UsageCounterSource(Protocol):
@@ -347,6 +342,19 @@ def render_context_gauge(
     return f"[{'#' * filled}{'-' * (width - filled)}] {percent}%"
 
 
+def compaction_row_text(marker: ConversationEntry) -> str | None:
+    """The one row a compaction marker shows: live, after /compact, and on reload.
+
+    A marker that saved no tokens shows no row (None): it changed nothing the user can see.
+    """
+
+    row = f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
+    saved = compaction_tokens_saved(marker)
+    if saved == 0:
+        return None
+    return row if saved is None else f"{row} · {saved} tokens saved"
+
+
 def compaction_summary(
     marker: ConversationEntry,
     entries: Sequence[ConversationEntry],
@@ -355,6 +363,12 @@ def compaction_summary(
 ) -> CompactionSummary:
     """Build display data from one durable compaction marker."""
 
+    evicted = (marker.data.get("telemetry") or {}).get("items_evicted")
+    saved = compaction_tokens_saved(marker)
+    if type(evicted) is int and saved is not None:
+        # An eviction marker replaces the whole earlier view, so its source
+        # range says nothing about this step. Its own accounting does.
+        return CompactionSummary(turn=turn, entries_folded=evicted, tokens_saved=saved)
     source_messages, entries_folded = _compaction_source(marker, entries)
     marker_message, summary = _compaction_replacements(marker)
     source_tokens = sum(token_counter(message) for message in source_messages)
@@ -551,17 +565,23 @@ class SlashStatus:
     compaction_history: tuple[CompactionSummary, ...] = ()
     model_window: int | None = None
     mcp_summary: str = "mcp: 0 mounted, 0 failed"
-    automatic_memory_failure: str | None = None
+    automatic_memory: str = "off"
     transcript_index_failure: str | None = None
     project_context_health: str | None = None
     relay_status: str | None = None
-    relay_authority: str = "information"
+    relay_assignment_senders: tuple[str, ...] = ()
     explicit_finish: bool = False
     connection_setup_counts: tuple[Mapping[str, object], ...] = ()
     max_agent_depth: int = 3
     unavailable_accounts: tuple[str, ...] = ()
+    enforce_approvals: bool = False
+    approval_mode: str = "ask"
     otel_status: str = "off"
     otel_receiver: str | None = None
+    otel_live: Mapping[str, Any] | None = None
+    codex_proxy_configured: bool | None = None
+    parent_status: bool = False
+    session_tree_budget: _budget.BudgetSnapshot | _budget.BudgetWindowSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,6 +592,7 @@ class SlashStatusSnapshot:
     transcript_entries: tuple[ConversationEntry, ...] | TranscriptRows
     token_counter: Callable[[Message], int]
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
+    telemetry_home: Path | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
@@ -596,7 +617,10 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     )
 
 
-type _SlashOutcome = str | ModelInputEnvelope | SlashPromptError
+class _TelemetryWork(Protocol):
+    """Prepared telemetry work for the slash worker thread."""
+
+    def run(self) -> object: ...
 
 
 class SlashSession(Protocol):
@@ -617,6 +641,10 @@ class SlashSession(Protocol):
 
     def open_status_card(self, status: SlashStatus) -> None: ...
 
+    def prepare_slash_telemetry(self, args: str) -> _TelemetryWork: ...
+
+    def publish_slash_telemetry(self, output: object) -> str: ...
+
     async def slash_mcp(self, args: str) -> str | ModelInputEnvelope: ...
 
     async def slash_approve(self, args: str) -> str: ...
@@ -629,7 +657,9 @@ class SlashSession(Protocol):
 
     def slash_restart(self, args: str) -> str: ...
 
-    def slash_permissions(self, args: str) -> str: ...
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput: ...
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str: ...
 
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str: ...
 
@@ -645,7 +675,7 @@ class SlashSession(Protocol):
 
     async def slash_compact(self) -> str: ...
 
-    def slash_checkpoint(self, args: str) -> str: ...
+    async def slash_checkpoint(self, args: str) -> str: ...
 
     def slash_fork(self, args: str) -> str | Awaitable[str]: ...
 
@@ -665,9 +695,9 @@ class SlashSession(Protocol):
 
     def slash_tools(self, args: str) -> str: ...
 
-    def slash_undo(self, args: str) -> str: ...
+    async def slash_undo(self, args: str) -> str: ...
 
-    def slash_redo(self, args: str) -> str: ...
+    async def slash_redo(self, args: str) -> str: ...
 
     def slash_new(self, args: str) -> str: ...
 
@@ -689,9 +719,171 @@ class SlashSession(Protocol):
 
     async def slash_relay_authority(self, args: str) -> str: ...
 
+    async def slash_resident_budget(self, args: str) -> str: ...
+
+    async def slash_resident_health(self, args: str) -> str: ...
+
     def slash_theme(self, args: str) -> str: ...
 
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
+
+
+def _display_health_value(key: str, value: Any) -> str:
+    from datetime import UTC, datetime
+
+    if value is None:
+        return "unavailable"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if key == "uptime_ns" or key.endswith("_age_ns"):
+        return f"{value / 1e9:.2f} s"
+    if key == "raw_retained_ns":
+        return f"{value / 3.6e12:.2f} h"
+    if key.endswith("_ns"):
+        return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
+    return str(value)
+
+
+def _format_observation_counts(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    return [f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}" for row in rows] or [
+        "  observations: none recorded"
+    ]
+
+
+def _display_volume_stat(value: Any) -> str:
+    return "unavailable" if value is None else str(value)
+
+
+def _format_volume_retained(label: str, comp: Mapping[str, Any]) -> str:
+    return (
+        f"  {label}: start={_display_volume_stat(comp.get('start'))} "
+        f"end={_display_volume_stat(comp.get('end'))} "
+        f"peak={_display_volume_stat(comp.get('peak'))} "
+        f"net change={_display_volume_stat(comp.get('net_change'))} "
+        f"peak excursion={_display_volume_stat(comp.get('peak_excursion'))}"
+    )
+
+
+def _format_volume_7d(volume: Mapping[str, Any] | None) -> list[str]:
+    if volume is None:
+        return ["  volume 7d: unavailable"]
+    window_start = _display_health_value("window_start_ns", volume.get("window_start_ns"))
+    window_end = _display_health_value("window_end_ns", volume.get("window_end_ns"))
+    last_sample = _display_health_value("last_sample_ns", volume.get("last_sample_ns"))
+    first_full = _display_health_value(
+        "first_fully_covered_hour_ns", volume.get("first_fully_covered_hour_ns"),
+    )
+    summary = volume["summary"]
+    acc = summary["accepted_observations"]
+    uniq = summary["new_unique_blob_bytes"]
+    canon = summary["canonical_bytes"]
+    comp = summary["logical_compressed_bytes"]
+    wire = summary["wire_bytes"]
+    lines = [
+        (
+            f"  volume 7d state: {volume['state']} "
+            f"(covered {volume['covered_days']}/7 days, {volume['covered_hours']}/168 hours; "
+            f"uncovered {volume['uncovered_days']} days, {volume['uncovered_hours']} hours)"
+        ),
+        f"  volume 7d window: {window_start} .. {window_end}",
+        f"  volume 7d last sample: {last_sample}",
+        f"  volume 7d first full hour: {first_full}",
+        (
+            f"  volume 7d accepted observations: total={acc['total']} "
+            f"low={_display_volume_stat(acc['low'])} "
+            f"p50={_display_volume_stat(acc['p50'])} "
+            f"p95={_display_volume_stat(acc['p95'])}"
+        ),
+        (
+            f"  volume 7d canonical bytes: known={canon['known_bytes']} "
+            f"({canon['known_observations']} known, {canon['unknown_observations']} unknown) "
+            f"low={_display_volume_stat(canon['low'])} "
+            f"p50={_display_volume_stat(canon['p50'])} "
+            f"p95={_display_volume_stat(canon['p95'])}"
+        ),
+        (
+            f"  volume 7d logical compressed bytes: known={comp['known_bytes']} "
+            f"({comp['known_observations']} known, {comp['unknown_observations']} unknown) "
+            f"low={_display_volume_stat(comp['low'])} "
+            f"p50={_display_volume_stat(comp['p50'])} "
+            f"p95={_display_volume_stat(comp['p95'])}"
+        ),
+        (
+            f"  volume 7d new unique blob bytes: total={uniq['total']} "
+            f"low={_display_volume_stat(uniq['low'])} "
+            f"p50={_display_volume_stat(uniq['p50'])} "
+            f"p95={_display_volume_stat(uniq['p95'])}"
+        ),
+        (
+            f"  volume 7d wire bytes: known={wire['known_bytes']} "
+            f"({wire['known_observations']} known, {wire['unknown_observations']} unknown) "
+            f"low={_display_volume_stat(wire['low'])} "
+            f"p50={_display_volume_stat(wire['p50'])} "
+            f"p95={_display_volume_stat(wire['p95'])}"
+        ),
+    ]
+    retained = volume["retained"]
+    for name in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes"):
+        lines.append(_format_volume_retained(f"volume 7d retained {name.replace('_', ' ')}", retained[name]))
+    partial = volume["current_partial"]
+    if partial is None:
+        lines.append("  volume 7d current partial: unavailable")
+        return lines
+    p_content = partial["content"]
+    through = _display_health_value("covered_through_ns", partial["covered_through_ns"])
+    lines.append(
+        f"  volume 7d current partial: through {through} ({partial['covered_hours']}h covered), "
+        f"accepted={p_content['accepted_observations']}, "
+        f"canonical={p_content['canonical_bytes_known']} "
+        f"({p_content['canonical_observations_known']} known, {p_content['canonical_observations_unknown']} unknown), "
+        f"compressed={p_content['logical_compressed_bytes_known']} "
+        f"({p_content['compressed_observations_known']} known, {p_content['compressed_observations_unknown']} unknown), "
+        f"unique={p_content['new_unique_blob_bytes']}, "
+        f"wire={p_content['known_wire_bytes']} "
+        f"({p_content['wire_observations_known']} known, {p_content['wire_observations_unknown']} unknown)"
+    )
+    lines.append(
+        _format_volume_retained(
+            "volume 7d current partial retained used bytes", partial["retained"]["used_bytes"],
+        )
+    )
+    return lines
+
+
+def _format_health_section(section: str, values: Mapping[str, Any] | None, *, prefix: str = "otel") -> list[str]:
+    heading = f"{prefix} {section} health:"
+    if values is None:
+        return [f"{heading} unavailable"]
+    lines = [heading]
+    for key, value in values.items():
+        if key == "observations":
+            lines.extend(_format_observation_counts(value))
+        elif key == "volume_7d":
+            lines.extend(_format_volume_7d(value))
+        else:
+            label = key.removesuffix("_ns").replace("_", " ")
+            if key == "capacity_warning" and value is None and values.get("capacity_state") is not None:
+                display = "none"
+            else:
+                display = _display_health_value(key, value)
+            lines.append(f"  {label}: {display}")
+    return lines
+
+
+def _format_otel_health(live: Mapping[str, Any] | None, *, parent: bool = False) -> list[str]:
+    if live is None:
+        return []
+    prefix = "parent otel" if parent else "otel"
+    last_export = _display_health_value("last_export_ns", live["last_export_ns"])
+    return [
+        f"{prefix} receiver state: {live['receiver'] or 'unavailable'}",
+        f"{prefix} last export: {live['last_export'] or 'unavailable'} · {last_export}",
+        *(
+            line
+            for section, values in live["health"].items()
+            for line in _format_health_section(section, values, prefix=prefix)
+        ),
+    ]
 
 
 def _format_status(status: SlashStatus) -> str:
@@ -742,7 +934,11 @@ def _format_status(status: SlashStatus) -> str:
         and status.model_window is not None
         else "unknown"
     )
+    proxy = status.codex_proxy_configured
+    proxy_label = "parent codex_proxy" if status.parent_status else "codex_proxy"
+    proxy_text = "configured; absolute path, SHA-256, exact version, explicit account; restart required" if proxy else "not configured"
     lines = [
+        *(() if proxy is None else (f"{proxy_label}: {proxy_text}",)),
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
         f"model: {status.model}",
@@ -766,6 +962,8 @@ def _format_status(status: SlashStatus) -> str:
         f"compaction_marker_count: {status.compaction_marker_count}",
         f"checkpoint_count: {status.checkpoint_count}",
         "unavailable_accounts: " + (", ".join(status.unavailable_accounts) or "none"),
+        f"approval_mode: {status.approval_mode}",
+        f"approval_policy_lock: {'on' if status.enforce_approvals else 'off'}",
         f"live_pending_approvals: {len(status.pending_approvals)} ({pending})",
         status.mcp_summary,
         "usage:",
@@ -774,18 +972,15 @@ def _format_status(status: SlashStatus) -> str:
         f"  cache_read_tokens: {cache_read}",
         f"  cache_write_tokens: {cache_write}",
         f"  cache_hit_rate: {cache_hit_rate}",
-        f"  child_cache_read_tokens: {status.child_cache_read_input_tokens}",
-        f"  child_cache_write_tokens: {status.child_cache_creation_input_tokens}",
-        f"  child_uncached_input_tokens: {status.child_uncached_input_tokens}",
-        f"  child_output_tokens: {status.child_output_tokens_this_session}",
-        f"  child_cache_hit_rate: {child_hit_rate}",
+        *(() if not child_tokens else (
+            f"  child_cache_read_tokens: {status.child_cache_read_input_tokens}",
+            f"  child_cache_write_tokens: {status.child_cache_creation_input_tokens}",
+            f"  child_uncached_input_tokens: {status.child_uncached_input_tokens}",
+            f"  child_output_tokens: {status.child_output_tokens_this_session}",
+            f"  child_cache_hit_rate: {child_hit_rate}",
+        )),
         f"  cache_hit_trend: {trend_text}{' (parent turns only)' if child_tokens else ''}",
         f"  estimated_cost_usd: {cost_text}{' (parent only)' if child_tokens else ''}",
-        f"prompt_cache_read: {cache_read}",
-        f"prompt_cache_write: {cache_write}",
-        f"prompt_cache_uncached_input: {uncached}",
-        f"prompt_cache_hit_rate: {cache_hit_rate}",
-        f"output_tokens_this_session: {status.output_tokens_this_session + status.child_output_tokens_this_session}",
         "context:",
         f"  window: {window_text}",
         f"  fill: {context_gauge}",
@@ -802,14 +997,14 @@ def _format_status(status: SlashStatus) -> str:
         [
             "context_files: " + (", ".join(status.context_files) or "none"),
             "hooks: " + (", ".join(status.hooks) or "none"),
-            "automatic_memory_failure: " + (status.automatic_memory_failure or "none"),
+            "automatic_memory: " + status.automatic_memory,
             "transcript_index_failure: " + (status.transcript_index_failure or "none"),
             f"project_context_health: {status.project_context_health or 'healthy'}",
         ]
     )
     if status.relay_status is not None:
         lines.append(f"relay: {status.relay_status}")
-    lines.append(f"relay authority: {status.relay_authority}")
+    lines.append("relay_assignment_senders: " + (", ".join(status.relay_assignment_senders) or "none"))
     if status.todo_counts is not None:
         pending, in_progress, completed, canceled = status.todo_counts
         lines.append(
@@ -817,6 +1012,9 @@ def _format_status(status: SlashStatus) -> str:
             f"pending={pending}, in_progress={in_progress}, completed={completed}, "
             f"canceled={canceled}"
         )
+    lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
+    if (budget := status.session_tree_budget) is not None:
+        lines.extend(_budget.format_budget_status_lines(budget, parent_status=status.parent_status))
     return "\n".join(lines)
 
 
@@ -850,16 +1048,6 @@ def _format_estimated_cost(status: SlashStatus) -> str:
     return f"${total:.6f}"
 
 
-def _delegate(method: str, *, strip: bool = False) -> SlashHandler:
-    """Await one session method; TUI methods are sync, serve methods async."""
-
-    async def handler(session: SlashSession, args: str) -> _SlashOutcome:
-        result = getattr(session, method)(args.strip() if strip else args)
-        return await result if inspect.isawaitable(result) else result
-
-    return handler
-
-
 def _prepare_status(
     session: SlashSession, args: str
 ) -> tuple[bool, SlashStatusSnapshot]:
@@ -868,7 +1056,13 @@ def _prepare_status(
 
 def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, SlashStatus]:
     card, snapshot = inputs
-    return card, build_slash_status(snapshot)
+    status = build_slash_status(snapshot)
+    if snapshot.telemetry_home is not None and status.otel_live is not None:
+        from ..telemetry.health import freeze_live
+        from ..telemetry.receiver.reader import tui_health
+
+        status = replace(status, otel_live=freeze_live(tui_health(snapshot.telemetry_home, status.otel_live)))
+    return card, status
 
 
 def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> str:
@@ -877,6 +1071,18 @@ def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> 
         session.open_status_card(status)
         return ""
     return _format_status(status)
+
+
+def _prepare_telemetry(session: SlashSession, args: str) -> _TelemetryWork:
+    return session.prepare_slash_telemetry(args)
+
+
+def _run_telemetry(inputs: _TelemetryWork) -> object:
+    return inputs.run()
+
+
+def _publish_telemetry(session: SlashSession, output: object) -> str:
+    return session.publish_slash_telemetry(output)
 
 
 def _run_init(
@@ -898,8 +1104,12 @@ def _run_keys(_session: SlashSession, _args: str) -> str:
     return """ctrl+r search prompt history
 ctrl+f find transcript messages
 ctrl+up/down jump between user messages
-pageup/pagedown scroll transcript
-enter submit · ctrl+j insert newline
+pageup/pagedown scroll transcript · end jump to the bottom
+click a card header to fold or open it · ctrl+x ctrl+o the lowest card on screen
+ctrl+x ctrl+w open all cards, or fold all when all are open
+enter send · while a turn runs: enter queues, shift+enter steers
+ctrl+j or alt+enter insert newline
+shift+enter needs a terminal that reports it; in tmux: set -s extended-keys on
 esc cancel popup · tab toggle finder preview"""
 
 
@@ -946,7 +1156,7 @@ def _mcp_mutates(args: str) -> bool:
 
 
 def _decisions_mutates(args: str) -> bool:
-    return args.strip().partition(" ")[0] in {"dismiss", "reply"}
+    return args.strip() not in {"", "action", "fyi", "closed"}
 
 
 def create_slash_registry(
@@ -1014,7 +1224,7 @@ def _register_builtins(
     registry.register(
         safe(
             "mcp",
-            _delegate("slash_mcp", strip=True),
+            delegate("slash_mcp", strip=True),
             "show MCP server status",
             serve=ServeSlash(mutates=_mcp_mutates, runs_while_busy=never),
             reason=native,
@@ -1023,7 +1233,7 @@ def _register_builtins(
     registry.register(
         safe(
             "model",
-            _delegate("slash_model", strip=True),
+            delegate("slash_model", strip=True),
             "pick a model or switch to one: /model [name]",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=loop_owned,
@@ -1032,7 +1242,7 @@ def _register_builtins(
     registry.register(
         safe(
             "vim",
-            _delegate("slash_vim", strip=True),
+            delegate("slash_vim", strip=True),
             "show or change vim mode",
             serve=ServeSlash(mutates=_vim_mutates, runs_while_busy=_no_args),
             reason=loop_owned,
@@ -1041,7 +1251,7 @@ def _register_builtins(
     registry.register(
         safe(
             "plan",
-            _delegate("slash_plan", strip=True),
+            delegate("slash_plan", strip=True),
             "show or change plan mode",
             serve=ServeSlash(),
             reason=loop_owned,
@@ -1050,7 +1260,7 @@ def _register_builtins(
     registry.register(
         safe(
             "implement",
-            _delegate("slash_implement", strip=True),
+            delegate("slash_implement", strip=True),
             "implement the proposed plan",
             serve=ServeSlash(),
             reason=loop_owned,
@@ -1085,7 +1295,7 @@ def _register_builtins(
         )
     )
     registry.register(
-        safe("paste", _delegate("slash_paste"), "paste an image", reason=native)
+        safe("paste", delegate("slash_paste"), "paste an image", reason=native)
     )
     registry.register(
         safe(
@@ -1097,20 +1307,20 @@ def _register_builtins(
         )
     )
     for name, method, description, reason in (
-        ("checkpoint", "slash_checkpoint", "save a checkpoint", pending),
-        ("fork", "slash_fork", "fork from a prior user message or checkpoint", pending),
-        ("tree", "slash_tree", "list branches or switch to one", pending),
+        ("checkpoint", "slash_checkpoint", "save a checkpoint", native),
+        ("fork", "slash_fork", "fork from a prior user message or checkpoint", native),
+        ("tree", "slash_tree", "list branches or switch to one", native),
         ("tools", "slash_tools", "list tools or trust project tools", pending),
-        ("undo", "slash_undo", "restore the previous workspace snapshot", pending),
-        ("redo", "slash_redo", "restore the next workspace snapshot", pending),
+        ("undo", "slash_undo", "restore the previous workspace snapshot", native),
+        ("redo", "slash_redo", "restore the next workspace snapshot", native),
         ("new", "slash_new", "start a fresh session in this window", loop_owned),
         ("name", "slash_name", "name the current session for the picker", loop_owned),
     ):
-        registry.register(safe(name, _delegate(method), description, reason=reason))
+        registry.register(safe(name, delegate(method), description, reason=reason))
     registry.register(
         safe(
             "project",
-            _delegate("slash_project"),
+            delegate("slash_project"),
             "show or initialize the current project",
             serve=ServeSlash(mutates=_project_mutates, runs_while_busy=_no_args),
             reason=native,
@@ -1119,8 +1329,8 @@ def _register_builtins(
     registry.register(
         safe(
             "inbox",
-            _delegate("slash_inbox"),
-            "list this project's inbox",
+            delegate("slash_inbox"),
+            "list this project's inbox or send a message: /inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
             reason=native,
         )
@@ -1128,16 +1338,28 @@ def _register_builtins(
     registry.register(
         safe(
             "relay-authority",
-            _delegate("slash_relay_authority"),
-            "authorize or revoke relay requests for this session (on or off)",
-            serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
+            delegate("slash_relay_authority"),
+            "show, set, or clear trusted relay assignment senders: /relay-authority [set <address>...|clear]",
+            serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="relay_assignment_senders_v1"),
             reason=native,
         )
     )
+    registry.register(safe(
+        "resident-budget", delegate("slash_resident_budget"),
+        "show or enable the resident assignment budget: /resident-budget [enable]",
+        serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="resident_health_v1"),
+        reason=native,
+    ))
+    registry.register(safe(
+        "resident-health", delegate("slash_resident_health"),
+        "inspect resident session health: /resident-health <full-session-id>",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="resident_health_v1"),
+        reason=native,
+    ))
     registry.register(
         safe(
             "memory",
-            _delegate("slash_memory"),
+            delegate("slash_memory"),
             "show, retry, or undo automatic memory updates",
             serve=ServeSlash(
                 mutates=_memory_mutates, runs_while_busy=_memory_read_only
@@ -1148,7 +1370,7 @@ def _register_builtins(
     registry.register(
         safe(
             "repair-transcript",
-            _delegate("slash_repair_transcript"),
+            delegate("slash_repair_transcript"),
             "repair one corrupt transcript: /repair-transcript <session> confirm",
             serve=ServeSlash(mutates=always),
             reason=native,
@@ -1159,7 +1381,7 @@ def _register_builtins(
         ("runs", "slash_runs", "list live agent runs", pending),
         ("tasks", "slash_tasks", "inspect background processes", loop_owned),
     ):
-        registry.register(safe(name, _delegate(method), description, reason=reason))
+        registry.register(safe(name, delegate(method), description, reason=reason))
     for name, method, description in (
         ("pin", "slash_pin", "pin the attached root session"),
         ("unpin", "slash_unpin", "unpin the attached root session"),
@@ -1167,7 +1389,7 @@ def _register_builtins(
         registry.register(
             safe(
                 name,
-                _delegate(method, strip=True),
+                delegate(method, strip=True),
                 description,
                 serve=ServeSlash(mutates=always, runs_while_busy=_no_args),
                 reason=native,
@@ -1176,7 +1398,7 @@ def _register_builtins(
     registry.register(
         safe(
             "retention",
-            _delegate("slash_retention", strip=True),
+            delegate("slash_retention", strip=True),
             "show or change session retention: /retention [arm|disarm]",
             serve=ServeSlash(mutates=lambda args: args.strip() in {"arm", "disarm"}, runs_while_busy=_no_args),
             reason=native,
@@ -1185,26 +1407,43 @@ def _register_builtins(
     registry.register(
         safe(
             "decisions",
-            _delegate("slash_decisions"),
-            "read, reply, dismiss, or batch-reply to attention items",
-            serve=ServeSlash(mutates=_decisions_mutates),
+            delegate("slash_decisions"),
+            "read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed",
+            serve=ServeSlash(mutates=_decisions_mutates, runs_while_busy=lambda args: not _decisions_mutates(args)),
             reason=native,
         )
     )
     registry.register(
         safe(
             "send",
-            _delegate("slash_send"),
+            delegate("slash_send"),
             "send a follow-up to a run: /send <id> <message>",
             reason=native,
         )
     )
     if include_tui_only:
         registry.register(
-            safe("remote", _delegate("slash_remote"), "attach to a remote session", reason=native)
+            safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)
         )
         registry.register(
-            safe("detach", _delegate("slash_detach"), "return to the local session", reason=loop_owned)
+            safe("detach", delegate("slash_detach"), "return to the local session", reason=loop_owned)
+        )
+        registry.register(
+            safe(
+                "steer",
+                delegate("slash_steer"),
+                "steer the running turn with the oldest queued message",
+                reason=native,
+            )
+        )
+        registry.register(
+            SlashCommand.worker(
+                "telemetry",
+                _prepare_telemetry,
+                _run_telemetry,
+                _publish_telemetry,
+                "inspect retained scalar telemetry operations for this source root",
+            )
         )
     registry.register(
         safe(
@@ -1217,23 +1456,23 @@ def _register_builtins(
     )
     approval = "completes a pending approval decision; never waits for input"
     registry.register(
-        safe("approve", _delegate("slash_approve"), "/approve [key]", reason=approval)
+        safe("approve", delegate("slash_approve"), "/approve [key]", reason=approval)
     )
     registry.register(
         safe(
             "always",
-            _delegate("slash_always"),
+            delegate("slash_always"),
             "/always [key] — allow this tool/action for the running session",
             reason=approval,
         )
     )
     registry.register(
-        safe("deny", _delegate("slash_deny"), "/deny [key]", reason=approval)
+        safe("deny", delegate("slash_deny"), "/deny [key]", reason=approval)
     )
     registry.register(
         safe(
             "accounts",
-            _delegate("slash_accounts"),
+            delegate("slash_accounts"),
             "list, switch, or label accounts",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=native,
@@ -1242,17 +1481,18 @@ def _register_builtins(
     registry.register(
         safe(
             "restart",
-            _delegate("slash_restart"),
+            delegate("slash_restart"),
             "restart this session from the local checkout (reinstall after pyproject changes)",
             reason=loop_owned,
         )
     )
     registry.register(
-        safe(
+        SlashCommand.worker(
             "permissions",
-            _delegate("slash_permissions"),
-            "show rules; revoke a session grant: /permissions revoke <grant>; clear all: /permissions clear",
-            reason=loop_owned,
+            lambda session, args: session.prepare_slash_permissions(args),
+            run_permissions,
+            lambda session, result: session.publish_slash_permissions(result),
+            "show rules and home default; /permissions default <mode>; /permissions revoke <grant>; /permissions clear",
         )
     )
 

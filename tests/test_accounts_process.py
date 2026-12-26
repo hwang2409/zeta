@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.account_homes import build_account_home
+from tests.support.owned import hang_guard
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path
 from zeta.accounts import AccountId, AccountStore
@@ -18,7 +19,7 @@ from zeta.oauth import OAuthTokens
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
-_PROCESS_TIMEOUT = 30
+_PROCESS_TIMEOUT = hang_guard(30)
 
 
 def _entrypoint() -> Path:
@@ -102,10 +103,9 @@ def test_console_surfaces_refuse_only_the_active_missing_account(
 
     assert result.returncode == 2
     assert result.stdout == ""
-    assert result.stderr == (
-        "zeta: account codex:work is unavailable: credentials missing; "
-        "run 'zeta accounts login codex work --replace'\n"
-    )
+    assert "codex:work (unavailable)" in result.stderr
+    assert "zeta login codex --account work --replace" in result.stderr
+    assert "zeta accounts default codex:work" in result.stderr
 
 
 def test_console_lists_non_active_missing_accounts(
@@ -180,10 +180,11 @@ async def test_console_serve_refuses_a_session_with_missing_active_account(
                 {"provider": "codex"},
             )
         )[-1]
-        assert response["error"]["message"] == (
-            "account codex:work is unavailable: credentials missing; "
-            "run 'zeta accounts login codex work --replace'"
-        )
+        error = response["error"]
+        assert error["code"] == -32005
+        assert error["data"]["reason"] == "account_unavailable"
+        assert error["data"]["accounts"][0]["account"] == "codex:work"
+        assert not error["data"]["accounts"][0]["available"]
     finally:
         try:
             if writer is not None:
@@ -261,8 +262,8 @@ def _headless_start(home: Path) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize(
     ("registry", "warning"),
     [
-        (None, "accounts.json is missing; kept every account directory"),
-        (b"{not json\n", "accounts.json is unreadable; kept it and every account"),
+        (None, "accounts.json is missing but account directories exist"),
+        (b"{not json\n", "accounts.json is unreadable, malformed, or conflicting"),
     ],
     ids=("missing", "broken"),
 )
@@ -283,13 +284,8 @@ def test_start_without_a_loaded_registry_keeps_every_account_file(
     result = _headless_start(tmp_path)
 
     assert _account_files(tmp_path) == before, result.stderr
-    expected_warning = (
-        warning
-        if registry is None
-        else f"accounts.json is unreadable: {tmp_path / 'accounts.json'}; "
-        "kept it and every account directory"
-    )
-    assert expected_warning in result.stderr
+    assert result.returncode == 1
+    assert warning in result.stderr
     assert result.stderr.count("accounts.json is") == 1, result.stderr
     if registry is None:
         assert not (tmp_path / "accounts.json").exists()
@@ -335,7 +331,7 @@ _TOKEN_CHOICES = {
 @pytest.mark.parametrize("registry", [False, True], ids=("registry-missing", "registry-loaded"))
 @pytest.mark.parametrize("legacy_mtime_newer", [False, True], ids=("account-mtime-newer", "legacy-mtime-newer"))
 @pytest.mark.parametrize("choice", list(_TOKEN_CHOICES))
-def test_start_keeps_the_login_that_expires_later_and_never_trusts_mtime(
+def test_migration_keeps_the_login_that_expires_later_and_never_trusts_mtime(
     tmp_path: Path, choice: str, legacy_mtime_newer: bool, registry: bool
 ) -> None:
     legacy_value, account_value, kept = _TOKEN_CHOICES[choice]
@@ -361,7 +357,7 @@ def test_start_keeps_the_login_that_expires_later_and_never_trusts_mtime(
     account_bytes = destination.read_bytes() if account_value is not None else None
     legacy_bytes = legacy.read_bytes()
 
-    result = _headless_start(tmp_path)
+    warnings = store.migrate()
 
     warning = (
         f"kept {destination} and {legacy}: could not tell which login is newer; "
@@ -369,11 +365,11 @@ def test_start_keeps_the_login_that_expires_later_and_never_trusts_mtime(
     )
     if kept == "legacy":
         imported = OAuthTokens.from_mapping(legacy_value, error_type=RuntimeError)
-        assert json.loads(destination.read_text()) == imported.to_dict(), result.stderr
+        assert json.loads(destination.read_text()) == imported.to_dict(), warnings
     else:
-        assert destination.read_bytes() == account_bytes, result.stderr
-    assert legacy.exists() is (kept == "both"), result.stderr
-    assert result.stderr.count(warning) == (kept == "both"), result.stderr
+        assert destination.read_bytes() == account_bytes, warnings
+    assert legacy.exists() is (kept == "both"), warnings
+    assert warnings.count(warning) == (kept == "both"), warnings
     if kept == "both":
         assert legacy.read_bytes() == legacy_bytes
         if registry:

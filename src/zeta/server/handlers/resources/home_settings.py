@@ -1,12 +1,10 @@
 """Wire adapter for the existing home settings owner.
 
-``home_settings_v1`` shipped on main before the shared resource codes; its replies stay exactly
-main's (its own error descriptors, owner ``data`` such as ``current_revision`` and ``detail``).
+``home_settings_v1`` shipped on main before the shared resource codes; it retains its original
+error descriptors and owner ``data`` such as ``current_revision`` and ``detail``.
 """
 
 from __future__ import annotations
-
-from typing import Any
 
 from ...resource_protocol import (
     Access,
@@ -19,7 +17,7 @@ from ...resource_protocol import (
 FEATURE = "home_settings_v1"
 
 
-def _error(exc) -> Exception:
+def home_settings_error(exc) -> Exception:
     from ...protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
 
     match exc.code:
@@ -41,23 +39,16 @@ def _error(exc) -> Exception:
     return ProtocolError(descriptor, descriptor.meaning, exc.data or None)
 
 
-async def _run(client, call):
+async def home_settings_get(client, request_id, params, controller):
     from ....config.home_settings import HomeSettingsError
 
-    def run():
-        try:
-            return call()
-        except HomeSettingsError as exc:
-            raise _error(exc) from None
-
-    return await client.connections.run_blocking(run)
-
-
-async def home_settings_get(client, request_id, params, controller):
-    from ....config import home_settings
-
     require_params(params)
-    return await _run(client, lambda: home_settings.get(client.server.home))
+    try:
+        result = await client.server.refresh_home_settings()
+    except HomeSettingsError as exc:
+        raise home_settings_error(exc) from None
+    result.pop("home_yolo", None)
+    return result
 
 
 async def home_settings_update(client, request_id, params, controller):
@@ -65,14 +56,19 @@ async def home_settings_update(client, request_id, params, controller):
 
     require_params(params, "expected_revision", "changes")
     require_revision(params["expected_revision"], prefix="sha256:")
+    revision, changes = params["expected_revision"], params["changes"]
     home = client.server.home
-
-    def update() -> dict[str, Any]:
-        result = home_settings.update(home, params["expected_revision"], params["changes"])
-        # serve configured telemetry once at startup, so v1 always reports serve and scans sessions
-        return {**result, "restart": restart_report(home, serve=True, changed=True)}
-
-    return await _run(client, update)
+    try:
+        home_settings.parse_changes(revision, changes)
+        result = await client.server.commit_home_settings(lambda: home_settings.update(home, revision, changes))
+    except home_settings.HomeSettingsError as exc:
+        raise home_settings_error(exc) from None
+    # Keep v1's telemetry restart reporting, including a telemetry no-op.
+    telemetry = result["applied_key"] == "telemetry.enabled"
+    report = await client.connections.run_blocking(
+        lambda: restart_report(home, serve=telemetry, changed=telemetry)
+    ) if telemetry else restart_report(home, serve=False, changed=False)
+    return {"revision": result["revision"], "settings": result["settings"], "restart": report}
 
 
 METHODS = (

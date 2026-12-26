@@ -17,7 +17,12 @@ import pytest
 import zeta.session_retention as retention_module
 import zeta.session_retention.activation as activation_module
 import zeta.session_retention.handshake as handshake_module
-from tests.support.retention_owner import _age_tree, _create_closed, _opened_lease
+from tests.support.retention_owner import (
+    _age_tree,
+    _create_closed,
+    _opened_lease,
+    _stopped_owner,
+)
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.session import SessionManager
 from zeta.core.session_execution.retention_access import acquire_after_retention_yield
@@ -29,6 +34,7 @@ from zeta.session_retention import (
     disarm_retention,
     read_retention_history,
     retention_authority,
+    retention_result,
 )
 from zeta.session_retention.activation import (
     Published,
@@ -132,12 +138,13 @@ async def test_epoch_11_owner_creates_handshake_files_once(tmp_path: Path) -> No
     initialize_storage_home(home)
     (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
     lease = await asyncio.to_thread(open_writer, home)
+    owner = make_retention_owner(home, lease, lambda: 30)
     try:
-        make_retention_owner(home, lease, lambda: 30)
         lock_dir = home / ".domain-locks"
         assert (lock_dir / domain_lock_name(RETENTION_HOME_ID, "planner-active")).is_file()
         assert (lock_dir / domain_lock_name(RETENTION_HOME_ID, "user-open-request")).is_file()
     finally:
+        await owner.stop()
         await asyncio.to_thread(lease.close)
 
 
@@ -270,14 +277,14 @@ def _gated_owner_episode(home, lease, days, during_window) -> object:
 
     RetentionPlanner.run_pass = gated
     try:
-        owner = make_retention_owner(home, lease, lambda: days[0])
-        thread = threading.Thread(target=lambda: outcome.update(result=owner._run_episode()))
-        thread.start()
-        assert decided.wait(10)
-        during_window()
-        release.set()
-        thread.join(10)
-        assert not thread.is_alive()
+        with _stopped_owner(make_retention_owner(home, lease, lambda: days[0])) as owner:
+            thread = threading.Thread(target=lambda: outcome.update(result=owner._run_episode()))
+            thread.start()
+            assert decided.wait(10)
+            during_window()
+            release.set()
+            thread.join(10)
+            assert not thread.is_alive()
     finally:
         release.set()
         RetentionPlanner.run_pass = original
@@ -316,9 +323,8 @@ def test_freshness_result_path_table(tmp_path: Path, mutation: str, result_path:
             assert read_retention_history(home)[-1]["mode"] == "armed"
         else:
             days[0] = 60
-            projections, failure = make_retention_owner(
-                home, lease, lambda: days[0]
-            )._run_episode()
+            with _stopped_owner(make_retention_owner(home, lease, lambda: days[0])) as owner:
+                projections, failure = owner._run_episode()
             assert failure is None and projections[-1].projection["days"] == 60
 
 
@@ -366,23 +372,23 @@ def test_stale_days_change_redecides_current_projection(
             return result
 
         RetentionPlanner.run_pass = gated
+        outcome: dict[str, object] = {}
         try:
-            owner = make_retention_owner(home, lease, lambda: days[0])
-            outcome: dict[str, object] = {}
+            with _stopped_owner(make_retention_owner(home, lease, lambda: days[0])) as owner:
 
-            def run_owner() -> None:
-                try:
-                    outcome["result"] = owner._run_episode()
-                except StorageFormatError as exc:
-                    outcome["error"] = exc
+                def run_owner() -> None:
+                    try:
+                        outcome["result"] = owner._run_episode()
+                    except StorageFormatError as exc:
+                        outcome["error"] = exc
 
-            thread = threading.Thread(target=run_owner)
-            thread.start()
-            assert decided.wait(10)
-            days[0] = 60
-            release.set()
-            thread.join(10)
-            assert not thread.is_alive()
+                thread = threading.Thread(target=run_owner)
+                thread.start()
+                assert decided.wait(10)
+                days[0] = 60
+                release.set()
+                thread.join(10)
+                assert not thread.is_alive()
         finally:
             release.set()
             RetentionPlanner.run_pass = original
@@ -404,6 +410,7 @@ async def test_owner_drops_prepared_preview_after_concurrent_arm(
     initialize_storage_home(home)
     (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
     lease = await asyncio.to_thread(open_writer, home)
+    owner = None
     try:
         def seed_preview():
             with RetentionPlanner(home, lease) as planner:
@@ -437,6 +444,8 @@ async def test_owner_drops_prepared_preview_after_concurrent_arm(
         assert (home / "retention-state.json").read_bytes() == before
         assert read_retention_history(home)[-1]["mode"] == "armed"
     finally:
+        if owner is not None:
+            await owner.stop()
         await asyncio.to_thread(lease.close)
 
 
@@ -447,8 +456,8 @@ async def test_owner_corrupt_history_survives_and_records_error(tmp_path: Path) 
     (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
     (home / "retention-history.jsonl").write_text("not json\n")
     lease = await asyncio.to_thread(open_writer, home)
+    owner = make_retention_owner(home, lease, lambda: 30)
     try:
-        owner = make_retention_owner(home, lease, lambda: 30)
         projections, failure = await asyncio.to_thread(owner._run_episode)
         assert not projections
         assert failure is not None
@@ -460,6 +469,7 @@ async def test_owner_corrupt_history_survives_and_records_error(tmp_path: Path) 
         await owner.stop()
         assert '"mode":"none"' in (home / "retention-history.jsonl").read_text()
     finally:
+        await owner.stop()
         await asyncio.to_thread(lease.close)
 
 
@@ -468,6 +478,9 @@ async def test_owner_publish_failure_does_not_stop_owner(tmp_path: Path) -> None
     home = tmp_path / "home"
     initialize_storage_home(home)
     (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
+    # one old session, so the preview has a card to publish
+    session_id = await asyncio.to_thread(_create_closed, SessionManager(home), [], name="old")
+    _age_tree(home / "sessions" / session_id, days=100)
     lease = await asyncio.to_thread(open_writer, home)
     try:
         owner = make_retention_owner(home, lease, lambda: 30)
@@ -960,17 +973,23 @@ async def test_armed_days_change_previews_before_deletion(tmp_path: Path) -> Non
     try:
         clock = lambda: time.time_ns() + 365 * 86_400 * 1_000_000_000
         owner = make_retention_owner(home, lease, lambda: 30, now_ns=clock)
-        first, failure = await asyncio.to_thread(owner._run_episode)
+        try:
+            first, failure = await asyncio.to_thread(owner._run_episode)
+        finally:
+            await owner.stop()
         assert failure is None and any(item.complete for item in first)
         assert (await asyncio.to_thread(retention_authority, home, lease, days=lambda: 30)).applied
         current_days = [60]
         owner = make_retention_owner(home, lease, lambda: current_days[0], now_ns=clock)
-        projections, failure = await asyncio.to_thread(owner._run_episode)
+        try:
+            projections, failure = await asyncio.to_thread(owner._run_episode)
+        finally:
+            await owner.stop()
         assert failure is None
         assert any(item["mode"] == "preview" and item.complete and item["days"] == 60 for item in projections)
         assert (home / "sessions" / opened).exists()
-        assert (home / "retention-arm.json").exists()
-        await owner.stop()
+        # the arm covered 30 days only; deleting at 60 needs a new arm of the 60-day preview
+        assert not (home / "retention-arm.json").exists()
     finally:
         await asyncio.to_thread(lease.close)
 
@@ -988,18 +1007,22 @@ async def test_inactive_owner_preserves_authority_until_session_exists(tmp_path:
 
         await asyncio.to_thread(seed)
         owner = make_retention_owner(home, lease, lambda: 0, session_available=False)
-        projections, failure = await asyncio.to_thread(owner._run_episode)
-        assert failure is None and projections == []
-        assert (home / "retention-arm.json").exists()
-        assert (home / "retention-state.json").exists()
-        owner.set_session_available()
-        projections, failure = await asyncio.to_thread(owner._run_episode)
-        assert failure is None and projections
-        assert not (home / "retention-arm.json").exists()
+        try:
+            projections, failure = await asyncio.to_thread(owner._run_episode)
+            assert failure is None and projections == []
+            assert (home / "retention-arm.json").exists()
+            assert (home / "retention-state.json").exists()
+            owner.set_session_available()
+            projections, failure = await asyncio.to_thread(owner._run_episode)
+            assert failure is None and projections
+            assert not (home / "retention-arm.json").exists()
+        finally:
+            await owner.stop()
     finally:
         await asyncio.to_thread(lease.close)
 
 
+@pytest.mark.platform
 @pytest.mark.asyncio
 async def test_started_owner_guards_public_loop_session_open(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
@@ -1028,7 +1051,7 @@ async def test_started_owner_guards_public_loop_session_open(tmp_path: Path, mon
         await asyncio.wait_for(asyncio.to_thread(entered.wait, 10), 10)
         with pytest.raises(
             RuntimeError,
-            match="retention lock requested on an asyncio event-loop thread; use asyncio.to_thread",
+            match="lock requested on an asyncio event-loop thread",
         ):
             manager.open(session_id)
     finally:
@@ -1044,11 +1067,30 @@ def test_owner_without_days_source_publishes_settings_days(tmp_path: Path) -> No
     home = tmp_path / "home"
     initialize_storage_home(home)
     (home / "settings.toml").write_text("[retention]\ndays = 45\n")
-    with _opened_lease(home) as lease:
-        projections, failure = make_retention_owner(home, lease)._run_episode()
+    with _opened_lease(home) as lease, _stopped_owner(make_retention_owner(home, lease)) as owner:
+        projections, failure = owner._run_episode()
     assert failure is None
     assert projections[-1].projection["days"] == 45
     assert read_retention_history(home)[-1]["days"] == 45
+
+
+@pytest.mark.parametrize(
+    ("fields", "shown"),
+    [
+        ({"count": 0, "skip_counts": {"session is open or in use": 1}}, False),
+        ({"root_ids": ("a", "b")}, True),
+        ({"count": 0, "errors": ("history unreadable",)}, True),
+        ({"count": 0, "disable_pending": True}, True),
+    ],
+    ids=("empty-hidden", "sessions-shown", "error-shown", "disable-pending-shown"),
+)
+def test_owner_card_gate_hides_only_an_empty_clean_preview(fields: dict, shown: bool) -> None:
+    # the TUI and serve both receive the owner's cards through this one gate
+    projection = retention_result(
+        timestamp="2026-12-08T00:00:00+00:00", mode="preview", days=30, preview_id="p", **fields,
+    )
+    owner = RetentionActivationOwner(lambda: None, lambda: 30)
+    assert owner._should_publish(projection) is shown
 
 
 def test_planner_active_is_never_free_while_the_planner_holds_a_session(
@@ -1093,10 +1135,11 @@ def test_planner_active_is_never_free_while_the_planner_holds_a_session(
     # test-contract: seam observe the instant planner-active is released
     monkeypatch.setattr(activation_module, "planner_active", observed_planner_active)
     try:
-        with _opened_lease(home) as lease:
-            owner = make_retention_owner(
+        with _opened_lease(home) as lease, _stopped_owner(
+            make_retention_owner(
                 home, lease, lambda: 30, bounds=RetentionBounds(entries_per_root=1)
             )
+        ) as owner:
             original_run_pass = owner._run_pass
 
             def user_open_arrives_after_pass(*args):

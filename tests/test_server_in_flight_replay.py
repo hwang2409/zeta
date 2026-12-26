@@ -30,7 +30,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
-from zeta.server.session_replay import REPLAY_SCOPE_MAX_RECORDS
+from zeta.server.session_replay import REPLAY_STREAM_MAX_RECORDS
 from zeta.server.session_replay.in_flight import IN_FLIGHT_MAX_PARTS, InFlightReply
 
 FEATURES = [
@@ -428,7 +428,7 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
     """Forced order: more deltas than a replay scope can hold arrive while the
     join reads history. They are in the in-flight frames, so the join must not
     hold them and run out of room (-32009)."""
-    deltas = [TextContent(f"{index:03d} ") for index in range(REPLAY_SCOPE_MAX_RECORDS + 16)]
+    deltas = [TextContent(f"{index:03d} ") for index in range(REPLAY_STREAM_MAX_RECORDS + 16)]
     backend = GatedBackend([
         ([TextContent("start "), HOLD, *deltas, HOLD, TextContent("end")],
          [TextContent("start " + "".join(d.text for d in deltas) + "end")]),

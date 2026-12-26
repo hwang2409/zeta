@@ -465,7 +465,7 @@ def _prepare_request(
             (isinstance(message, Mapping) and message.get("role") == "assistant")
             or _is_lossy_generated_row(safe)
         ):
-            raise ReconciliationError(
+            raise RequestTooLargeError(
                 "oversized non-generated transcript row requires lossless handling"
             )
         bounds = (

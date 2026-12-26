@@ -13,7 +13,8 @@ from .core.session_files import SessionError
 SESSION_NAME_MAX_LENGTH = 60
 _ANSI_SEQUENCE = re.compile(
     r"(?:\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~])"
-    r"|(?:\x1b\][^\x07]*(?:\x07|\x1b\\)|\x9d[^\x07]*(?:\x07|\x1b\\))"
+    # An OSC payload stops at the next escape, so the match cannot swallow the text that follows.
+    r"|(?:\x1b\][^\x07\x1b\x9d]*(?:\x07|\x1b\\)|\x9d[^\x07\x1b\x9d]*(?:\x07|\x1b\\))"
     r"|\x1b[ -/]*[@-~]"
 )
 _PREVIEW_CODEPOINT_LIMIT = 512

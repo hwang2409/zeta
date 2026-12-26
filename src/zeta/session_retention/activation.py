@@ -326,10 +326,14 @@ class RetentionActivationOwner:
 
     def _should_publish(self, projection: dict[str, object]) -> bool:
         """Publish only what changed since the last card, across episodes and restarts."""
+        # a partial preview, or a complete one with nothing to arm, needs no card
         if (
             projection.get("mode") == "preview"
-            and projection.get("preview_id") is None
             and not projection.get("errors")
+            and (
+                projection.get("preview_id") is None
+                or (projection.get("count") == 0 and not projection.get("disable_pending"))
+            )
         ):
             return False
         last = self._last_published

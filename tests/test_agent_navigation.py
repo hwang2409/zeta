@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.buffer import Buffer
@@ -20,16 +21,23 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
+from zeta.agent.child_stream import ChildStream
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core import agent_progress
 from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    FAILED_TURN_ERROR,
+    FAILED_TURN_MARKER,
+    MESSAGE_ORIGIN_METADATA,
+    ErrorInfo,
     Message,
+    MessageOrigin,
     MessageRole,
     StreamEvent,
     StreamEventType,
@@ -38,6 +46,7 @@ from zeta.protocol.types import (
     ToolCall,
     ToolResult,
     ToolUseContent,
+    harness_notice,
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -55,6 +64,7 @@ from zeta.tui.app import FullScreenPromptSession, TUIApp
 from zeta.tui.cards import agent as agent_runtime
 from zeta.tui.cards.agent_sync import AgentTodoSource
 from zeta.tui.checkpoints import render_replayed_message
+from zeta.tui.render import render_event
 from zeta.tui.todo import TodoWidget
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -161,6 +171,37 @@ def test_agent_metadata_cache_reads_only_changed_lifecycle(
     assert reads == [lifecycle]
     assert next(entry for entry in navigation.entries if entry.path == first).label == "changed"
     assert next(entry for entry in navigation.entries if entry.path == second).label == "second"
+
+
+def test_a_listed_child_takes_its_description_when_the_parent_marker_appears(
+    tmp_path: Path,
+) -> None:
+    # Child setup writes the child's own state before the parent's marker that names it.
+    root = ConversationStore(tmp_path / "sessions", session_id="root")
+    child = ConversationStore(root.session_dir / "agents", session_id="1")
+    child.mark_agent_parent("child-1", agent_type="general")
+    navigation = AgentNavigation(root)
+    try:
+        navigation._last_refresh_at = float("-inf")
+        assert navigation.refresh()
+        assert any("child 1 · general · running" in line for line in _list_lines(navigation))
+
+        root.register_agent_child(
+            ToolCall("child-1", "agent", {"prompt": "work"}),
+            child_session_path=str(child.session_dir),
+            description="quiet",
+            agent_type="general",
+        )
+        navigation._last_refresh_at = float("-inf")
+        navigation.refresh()
+
+        lines = _list_lines(navigation)
+        assert any("quiet · general · running" in line for line in lines), (
+            f"the parent marker's description did not replace the fallback label: {lines}"
+        )
+    finally:
+        child.close()
+        root.close()
 
 
 def test_agent_signature_avoids_per_child_stats_for_terminal_children(
@@ -279,7 +320,9 @@ def test_bound_navigation_recurs_and_repaints_only_on_agent_changes(
             lifecycle_reads.append(path)
         return original_read(path)
 
-    monkeypatch.setattr(agent_card.asyncio, "get_running_loop", Loop)
+    monkeypatch.setattr(
+        agent_card, "asyncio", SimpleNamespace(**{**vars(asyncio), "get_running_loop": Loop})
+    )
     # test-contract: seam counts lifecycle reads at the metadata json reader
     monkeypatch.setattr(agent_view_state, "_read_json", record_read)
     navigation.bind_layout(None, None, lambda: invalidations.append(None))
@@ -337,7 +380,9 @@ def test_unbind_navigation_cancels_recurring_refresh(
             callbacks.append(callback)
             return handle
 
-    monkeypatch.setattr(agent_card.asyncio, "get_running_loop", Loop)
+    monkeypatch.setattr(
+        agent_card, "asyncio", SimpleNamespace(**{**vars(asyncio), "get_running_loop": Loop})
+    )
     navigation = AgentNavigation(root)
     navigation.bind_layout(None, None, lambda: invalidations.append(None))
     navigation.unbind_layout()
@@ -941,7 +986,7 @@ def test_agent_list_refresh_shows_live_state(tmp_path: Path, monkeypatch: pytest
     ):
         try:
             child.start_agent_lifecycle(
-                handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                 depth=1, agent_type="worker", description="test child",
             )
             navigation = AgentNavigation(root)
@@ -966,7 +1011,7 @@ def test_agent_list_refresh_does_not_wait_for_progress_publication(
     ):
         try:
             child.start_agent_lifecycle(
-                handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                 depth=1, agent_type="worker", description="test child",
             )
             navigation = AgentNavigation(root)
@@ -1058,9 +1103,11 @@ def test_agent_list_selection_highlight_follows_focus(tmp_path: Path) -> None:
         for style, text in line
     )
 
+    # Down from the composer lands on the first row under the root row.
+    assert navigation.selected_index == 1
     navigation.focus_composer()
     unfocused = _list_fragments(navigation)
-    assert navigation.selected_index == 2
+    assert navigation.selected_index == 1
     assert all(
         style == "class:agent-list" and ">" not in text
         for line in unfocused
@@ -1371,7 +1418,7 @@ async def test_send_to_run_is_not_blocked_by_a_held_child_root_lock(tmp_path: Pa
     finally:
         fcntl.flock(root_fd, fcntl.LOCK_UN)
         os.close(root_fd)
-    assert result is None
+    assert isinstance(result, agent_runtime.FollowUpQueued)
     assert [
         entry.data["text"]
         for entry in await asyncio.to_thread(child.pending_prompts)
@@ -1628,22 +1675,25 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
 
     navigation = AgentNavigation(store)
 
+    # the root records no state; its row takes the live turn state (entry_state)
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Explore", "running"),
     ]
 
     navigation.selected_index = 1
     navigation.open_selected()
-    assert navigation._breadcrumb_labels == ["main", "Explore"]
+    assert "".join(text for _, text in navigation._breadcrumb_fragments()) == "main > Explore · model: default"
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Inspect", "running"),
     ]
 
     navigation.selected_index = 1
     navigation.open_selected()
-    assert navigation._breadcrumb_labels == ["main", "Explore", "Inspect"]
+    assert "".join(text for _, text in navigation._breadcrumb_fragments()) == (
+        "main > Explore · model: default > Inspect · model: default"
+    )
     assert navigation.current_path == grandchild
 
 
@@ -1767,6 +1817,7 @@ def test_child_replay_bounds_thoughts_and_text_before_rendering(tmp_path: Path) 
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered_lines = navigation.transcript_control.transcript.lines(120)
     rendered = "\n".join(rendered_lines)
 
@@ -1792,6 +1843,7 @@ def test_child_replay_caps_rendered_rows_at_multiple_widths(tmp_path: Path) -> N
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
 
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
@@ -1835,6 +1887,7 @@ def test_child_replay_caps_mixed_tool_rows_at_multiple_widths(tmp_path: Path) ->
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
         rendered = "\n".join(rendered_lines)
@@ -1868,6 +1921,7 @@ def test_child_replay_sanitizes_markdown_and_thought_controls() -> None:
         print_unit=presenter.print_unit,
         tool_calls={},
         include_thoughts=True,
+        entry_id="a1",
     )
     rendered = transcript.render(80)
 
@@ -1910,6 +1964,7 @@ def test_child_replay_uses_child_provider_metadata(
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered = Text.from_ansi(
         navigation.transcript_control.transcript.render(120)
     ).plain
@@ -1919,28 +1974,28 @@ def test_child_replay_uses_child_provider_metadata(
         assert "**child thought**" not in rendered
 
 
-def test_child_replay_renders_incomplete_tool_start(tmp_path: Path) -> None:
+def test_child_replay_renders_a_tool_start_only_after_the_call_started(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "sessions", session_id="root")
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
-    child_store.append_message(
-        Message(
-            MessageRole.ASSISTANT,
-            [ToolUseContent(ToolCall("pending-1", "read", {"path": "app.py"}))],
-        )
-    )
-
+    call = ToolCall("pending-1", "read", {"path": "app.py"})
+    child_store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    stream = ChildStream(str(child), "root:1")
     navigation = AgentNavigation(store)
-    navigation.open_selected()
-    rendered = Text.from_ansi(
-        navigation.transcript_control.transcript.render(120)
-    ).plain
+    try:
+        navigation.open_selected()
+        control = navigation.transcript_control
+        assert "read app.py" not in Text.from_ansi(control.transcript.render(120)).plain
 
-    assert "read app.py" in rendered
-    assert any(
-        type(unit).__name__ == "_ToolUnit"
-        for unit in navigation.transcript_control.transcript.units
-    )
+        stream.observe(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call))
+        control.render_live_text()
+        assert "read app.py" in Text.from_ansi(control.transcript.render(120)).plain
+        assert any(type(unit).__name__ == "_ToolUnit" for unit in control.transcript.units)
+    finally:
+        stream.close()
+        asyncio.run(navigation.close())
+        child_store.close()
+        store.close()
 
 
 def test_truncated_tool_result_keeps_card_and_sanitizes_output(tmp_path: Path) -> None:
@@ -1993,12 +2048,14 @@ def test_replay_defaults_keep_main_transcript_presentation() -> None:
         presenter=object(),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
     render_replayed_message(
         result,
-        presenter=object(),
+        presenter=SimpleNamespace(render_event=render_event),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
 
     plain = "\n".join(getattr(unit, "plain", "") for unit in units)
@@ -2434,6 +2491,55 @@ async def test_subagent_view_follows_tail_when_at_bottom(tmp_path: Path) -> None
     assert control.transcript.follow_tail
 
 
+@pytest.mark.asyncio
+async def test_subagent_view_renders_stored_non_message_rows_like_root(
+    tmp_path: Path,
+) -> None:
+    root = ConversationStore(tmp_path / "sessions", session_id="root")
+    child = _child(root, 1, description="Rows")
+    store = ConversationStore(child.parent, session_id=child.name)
+    try:
+        store.append_message(
+            Message(
+                MessageRole.USER,
+                [TextContent("do the work")],
+                metadata={MESSAGE_ORIGIN_METADATA: MessageOrigin.USER.value},
+            )
+        )
+        store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [],
+                metadata={
+                    FAILED_TURN_MARKER: True,
+                    FAILED_TURN_ERROR: ErrorInfo("auth_error", "login expired").to_dict(),
+                },
+            )
+        )
+        store.append_message(harness_notice("budget", "half the budget is used", event="budget"))
+        store.append_task_notification(task_id="t1", command="sleep 9", exit_code=0)
+        await store.append_turn_end_async("0" * 32, "user_stop")
+    finally:
+        store.close()
+        root.close()
+    control = agent_card.AgentTranscriptControl()
+    try:
+        load = control.activate(child)
+        assert load is not None
+        await await_or_fail(load, what="child transcript activation")
+        rendered = Text.from_ansi(control.transcript.render(120)).plain
+    finally:
+        await control.close()
+
+    assert "do the work" in rendered
+    assert "login expired" in rendered
+    # ctrl+y retries the root's turn, so the child card must not offer it.
+    assert "retry: ctrl+y" not in rendered
+    assert "[zeta] budget: half the budget is used" in rendered
+    assert "sleep 9" in rendered
+    assert "turn stopped by the user" in rendered
+
+
 def _replacement_transcript(
     tmp_path: Path, session_id: str, text: str
 ) -> bytes:
@@ -2632,7 +2738,7 @@ async def test_child_approval_surfaces_when_view_is_closed_or_open(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-1", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     child_instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(
@@ -2683,7 +2789,7 @@ async def test_child_approval_exits_navigation_in_full_screen(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-full-screen", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(
@@ -2797,3 +2903,37 @@ async def test_child_views_hold_only_the_viewed_childs_descriptors(tmp_path: Pat
         after_close = open_fds()
         store.close()
     assert after_close == before_navigation, "closing navigation left a child's descriptors open"
+
+
+def test_rebuilt_layout_follows_the_open_view(tmp_path: Path) -> None:
+    from prompt_toolkit.layout import HSplit, Layout, Window
+    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+
+    from zeta.tui.layout import TranscriptMargins
+
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        navigation = AgentNavigation(store)
+        navigation.current_path = store.session_dir / "agents" / "1"
+
+        def bind() -> tuple[Layout, list[object]]:
+            main = Window(FormattedTextControl("main", focusable=True))
+            buffer = Buffer()
+            margins = TranscriptMargins([Window(width=1), main, Window(width=1)])
+            content = HSplit([margins, Window(BufferControl(buffer))])
+            navigation.bind_transcript_layout(content, main)
+            layout = Layout(content)
+            navigation.bind_layout(layout, buffer, lambda: None)
+            return layout, margins.children
+
+        try:
+            layout, slot = bind()
+            assert slot[1] is navigation.view_container
+            assert layout.has_focus(navigation.transcript_window)
+            navigation.unbind_layout()
+            # A remote view over the child holds the slot; the child transcript is not in the layout.
+            remote = HSplit([Window(FormattedTextControl("remote", focusable=True))])
+            navigation.show_external_view(remote, object())
+            layout, slot = bind()
+            assert slot[1] is remote
+        finally:
+            navigation.unbind_layout()

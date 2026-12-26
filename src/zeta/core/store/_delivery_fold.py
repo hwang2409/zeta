@@ -18,31 +18,94 @@ installs the writer's fold on the ``replace_entries`` refresh route.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
 
 if TYPE_CHECKING:
     from ._incremental_validation import _ApprovalValidationOverlay
 
 
+_REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+
+
+def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
+    """Read ordered ids from the existing step-delivery receipt metadata."""
+    identity = metadata.get("zeta.step_delivery")
+    ids = identity.get("notification_ids") if isinstance(identity, Mapping) else None
+    if not isinstance(ids, list) or any(type(item) is not str for item in ids):
+        return ()
+    return tuple(dict.fromkeys(ids))
+
+
+@dataclass(frozen=True, slots=True)
+class StagedNotificationBatch:
+    message: Message
+    notification_ids: tuple[str, ...]
+    source: tuple[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class StagedNotificationBatches:
+    """Active receipt remainders, in newest-first publication order."""
+
+    newest_first: tuple[StagedNotificationBatch, ...] = ()
+
+    def staged(self, message: Message, active_ids: AbstractSet[str], source: tuple[str, int]) -> StagedNotificationBatches:
+        ids = tuple(
+            item for item in staged_notification_ids(message.metadata) if item in active_ids
+        )
+        if not ids:
+            return self
+        represented = frozenset(ids)
+        older = tuple(
+            batch for batch in self.newest_first
+            if not represented.issuperset(batch.notification_ids)
+        )
+        return StagedNotificationBatches((StagedNotificationBatch(message, ids, source), *older))
+
+    def acknowledged(self, notification_id: str) -> StagedNotificationBatches:
+        if not any(notification_id in batch.notification_ids for batch in self.newest_first):
+            return self
+        remaining: dict[tuple[str, ...], StagedNotificationBatch] = {}
+        for batch in self.newest_first:
+            ids = tuple(item for item in batch.notification_ids if item != notification_id)
+            if ids and ids not in remaining:
+                remaining[ids] = (
+                    batch if ids == batch.notification_ids
+                    else StagedNotificationBatch(batch.message, ids, batch.source)
+                )
+        return StagedNotificationBatches(tuple(remaining.values()))
+
+
 class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
     __slots__ = (
+        "_delivery_policy",
+        "_inbox_delivery",
         "_validated_message",
         "active_notifications",
+        "active_ordinary_updates",
         "active_prompts",
         "agent_call_ids",
         "agent_receipts",
         "child_questions",
+        "completed_inbox_message_ids",
         "completions_by_child",
-        "delivery_message",
+        "last_digest_at",
+        "last_digested_update_by_child",
         "last_message",
         "last_terminal_transition",
         "last_turn_end",
+        "latest_update_by_child",
         "notification_ids",
         "open_tool_calls",
         "presented",
@@ -51,6 +114,8 @@ class DeliveryFold:
         "question_cards",
         "queue_closed",
         "recoveries_by_id",
+        "report_status_by_child",
+        "staged_notification_batches",
         "tool_result_receipts",
         "tool_result_seqs",
     )
@@ -65,6 +130,11 @@ class DeliveryFold:
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
+        self.report_status_by_child: dict[str, str] = {}
+        self.active_ordinary_updates: dict[str, ConversationEntry] = {}
+        self.last_digest_at: datetime | None = None
+        self.last_digested_update_by_child: dict[str, str] = {}
+        self.latest_update_by_child: dict[str, str] = {}
         self.presented: set[str] = set()
         self.prompt_ids: set[str] = set()
         self.child_questions: dict[str, ConversationEntry] = {}
@@ -72,11 +142,14 @@ class DeliveryFold:
         self.active_prompts: dict[str, ConversationEntry] = {}
         self.prompt_messages: dict[str, Message] = {}
         self.queue_closed = False
-        self.delivery_message: Message | None = None
+        self.staged_notification_batches = StagedNotificationBatches()
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
+        self.completed_inbox_message_ids: frozenset[str] = frozenset()
+        self._inbox_delivery: ConversationEntry | None = None
         self.last_terminal_transition: ConversationEntry | None = None
         self._validated_message: Message | None = None
+        self._delivery_policy: PolicyRevision | None = None
 
     # An installed fold is immutable, so a copy is the same object. This removes
     # the per-command deep copy of the whole fold.
@@ -114,6 +187,11 @@ class DeliveryFold:
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
+        new.report_status_by_child = dict(self.report_status_by_child)
+        new.active_ordinary_updates = dict(self.active_ordinary_updates)
+        new.last_digest_at = self.last_digest_at
+        new.last_digested_update_by_child = dict(self.last_digested_update_by_child)
+        new.latest_update_by_child = dict(self.latest_update_by_child)
         new.presented = set(self.presented)
         new.prompt_ids = set(self.prompt_ids)
         new.child_questions = dict(self.child_questions)
@@ -121,11 +199,14 @@ class DeliveryFold:
         new.active_prompts = dict(self.active_prompts)
         new.prompt_messages = dict(self.prompt_messages)
         new.queue_closed = self.queue_closed
-        new.delivery_message = self.delivery_message
+        new.staged_notification_batches = self.staged_notification_batches
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
+        new.completed_inbox_message_ids = self.completed_inbox_message_ids
+        new._inbox_delivery = self._inbox_delivery
         new.last_terminal_transition = self.last_terminal_transition
         new._validated_message = None
+        new._delivery_policy = self._delivery_policy
         return new
 
     def apply(
@@ -142,8 +223,12 @@ class DeliveryFold:
         if approvals is not None:
             approvals.record(entry)
         entry_type = entry.type
-        if entry_type == "turn_end":
-            self.last_turn_end = entry
+        if entry_type == "client_delivery" and "outcome" in entry.data:
+            self._apply_client_delivery_policy(entry.data)
+        elif entry_type == "turn_end":
+            self._apply_turn_end(entry)
+        elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
+            self._inbox_delivery = entry
         elif entry_type == "message":
             self._apply_message(entry)
         elif entry_type in {"approval_request", "approval_resolution"}:
@@ -161,6 +246,11 @@ class DeliveryFold:
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
             del self.active_notifications[notification_id]
+            self.staged_notification_batches = self.staged_notification_batches.acknowledged(
+                notification_id
+            )
+            if (ordinary := self.active_ordinary_updates.pop(notification_id, None)) is not None:
+                self.last_digested_update_by_child[ordinary.data["child_instance_id"]] = ordinary.data["text"]
         elif entry_type == "notification_tui_presented":
             notification_id = entry.data.get("notification_id")
             if notification_id not in self.notification_ids:
@@ -194,6 +284,26 @@ class DeliveryFold:
         elif entry_type == "terminal_transition":
             self.last_terminal_transition = entry
 
+    def _apply_client_delivery_policy(self, data: Mapping[str, object]) -> None:
+        previous = self._delivery_policy
+        if "delivery_tool_policy" not in data:
+            if data["method"] == "send":
+                self._delivery_policy = None
+            return
+        try:
+            policy = PolicyRevision.from_stored(data["delivery_tool_policy"])
+            if data["method"] == "send":
+                policy.require_successor_of(None)
+            elif previous is None:
+                raise PolicyError
+            elif data["policy_request_digest"] == policy.policy_request_digest:
+                policy.require_successor_of(previous)
+            elif policy != previous:
+                raise PolicyError
+        except PolicyError as exc:
+            raise ConversationIntegrityError("invalid delivery policy chain") from exc
+        self._delivery_policy = policy
+
     def apply_validated(
         self,
         entry: ConversationEntry,
@@ -206,15 +316,35 @@ class DeliveryFold:
         finally:
             self._validated_message = None
 
+    def _apply_turn_end(self, entry: ConversationEntry) -> None:
+        self.last_turn_end = entry
+        delivery, self._inbox_delivery = self._inbox_delivery, None
+        # A torn append can retain the delivery row, but not commit it.
+        if (
+            delivery is not None and entry.parent_id == delivery.id
+            and entry.data["reason"] == "completed"
+            and entry.data["turn_id"] == delivery.data.get("turn_id")
+            and isinstance(ids := delivery.data.get("message_ids"), list)
+        ):
+            self.completed_inbox_message_ids |= frozenset(
+                message_id for message_id in ids if isinstance(message_id, str)
+            )
+
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])
         self.last_message = message
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:
             self.prompt_messages[prompt_id] = message
-        identity = message.metadata.get("zeta.step_delivery")
-        if isinstance(identity, dict) and identity.get("notification_ids"):
-            self.delivery_message = message
+        self.staged_notification_batches = self.staged_notification_batches.staged(
+            message, self.active_notifications.keys(), (entry.id, entry.seq)
+        )
+        if staged_notification_ids(message.metadata):
+            from ...agent._delivery_notifications import update_digest_prepared_at
+
+            prepared_at = update_digest_prepared_at(message)
+            if prepared_at is not None and (self.last_digest_at is None or prepared_at > self.last_digest_at):
+                self.last_digest_at = prepared_at
         tool_result = message.tool_result
         if tool_result is not None:
             self.tool_result_seqs[tool_result.tool_call_id] = entry.seq
@@ -259,6 +389,17 @@ class DeliveryFold:
             and type(child_id := entry.data.get("child_instance_id")) is str
         ):
             self.completions_by_child.setdefault(child_id, entry)
+        # The last explicit finish report per child, for agent_status: a
+        # resumed child that completed twice shows its latest report.
+        if (
+            type(handle) is str
+            and (report_status := entry.data.get("report_status")) in _REPORT_STATUSES
+        ):
+            self.report_status_by_child[handle] = report_status
+        if kind == "child_idle" and type(handle) is str:
+            self.latest_update_by_child[handle] = entry.data["text"]
+            if entry.data.get("display_only") is True:
+                self.active_ordinary_updates[entry.id] = entry
 
     @staticmethod
     def _agent_receipt(result: ToolResult) -> tuple[str, str] | None:

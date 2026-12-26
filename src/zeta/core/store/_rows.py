@@ -13,16 +13,19 @@ from pathlib import Path
 
 from ...agent.receipt import encode_json
 from ...protocol.types import Message, is_passive_harness_message
+from ...protocol.usage import provider_input_tokens
 from ..checkpoints import (
     ConversationEntry,
     ConversationIntegrityError,
     load_session_json,
 )
+from ..session_files import open_session_file
 from ._client_delivery import (
     CLIENT_DELIVERY_METADATA,
     CLIENT_DELIVERY_PAYLOAD_DIGEST_METADATA,
     without_client_delivery_marker,
 )
+from ._delivery_fold import staged_notification_ids
 
 _SENT_STATUS_EVENT = "project_inbox_sent_status"
 _MESSAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -46,6 +49,9 @@ class MessageFacts:
     message_preview: str | None
     projection_digest: str
     identity_digest: str
+    agent_notification_ids: tuple[str, ...] = ()
+    inbox_done_calls: tuple[str, ...] = ()
+    inbox_done_result: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +59,6 @@ class TranscriptRows:
     path: Path
     refs: tuple[RowRef, ...]
     source_identity: tuple[int, int]
-    relative_offsets: bool
 
     def read(self) -> tuple[ConversationEntry, ...]:
         fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -63,17 +68,9 @@ class TranscriptRows:
                 from ._history_index import StaleHistorySnapshot
 
                 raise StaleHistorySnapshot("conversation row source changed")
-            header_size = 0
-            if self.relative_offsets:
-                header = os.pread(fd, 4096, 0)
-                header_size = header.find(b"\n") + 1
-                if header_size <= 0:
-                    from ._history_index import StaleHistorySnapshot
-
-                    raise StaleHistorySnapshot("conversation header is incomplete")
             entries = []
             for ref in self.refs:
-                raw = os.pread(fd, ref.length, ref.offset + header_size)
+                raw = os.pread(fd, ref.length, ref.offset)
                 if len(raw) != ref.length:
                     from ._history_index import StaleHistorySnapshot
 
@@ -134,21 +131,18 @@ def context_calibration_record(entry: ConversationEntry) -> ContextCalibrationRe
     if not isinstance(metadata, Mapping):
         return None
     persisted = metadata.get("context_calibration_ratio")
-    if type(persisted) in {int, float}:
-        return ContextCalibrationRecord(ratio=float(persisted))
-    usage = metadata.get("provider_usage")
     estimate = metadata.get("context_estimate_tokens")
-    if not isinstance(usage, Mapping) or type(estimate) is not int:
+    if type(estimate) is not int:
+        estimate = None
+    if type(persisted) in {int, float}:
+        return ContextCalibrationRecord(ratio=float(persisted), estimate=estimate)
+    usage = metadata.get("provider_usage")
+    if not isinstance(usage, Mapping) or estimate is None:
         return None
-    values = [
-        usage.get("input_tokens", usage.get("prompt_tokens")),
-        usage.get("cache_read_input_tokens"),
-        usage.get("cache_creation_input_tokens"),
-    ]
-    actual_values = [value for value in values if type(value) is int and value >= 0]
+    actual = provider_input_tokens(usage)
     return (
-        ContextCalibrationRecord(estimate=estimate, actual=sum(actual_values))
-        if actual_values
+        ContextCalibrationRecord(estimate=estimate, actual=actual)
+        if actual is not None
         else None
     )
 
@@ -165,12 +159,58 @@ class StartupFactsMixin:
                 records.append(facts.calibration)
         return tuple(records)
 
+    def current_request_estimate(self) -> int | None:
+        """Return the context size shown to the user, in whole-request units
+        (tool schemas included): the newest stored request estimate minus what
+        each newer compaction marker saved. A newer marker without its own
+        accounting (a model summary) hides every older request: the newest
+        newer eviction's own after-count is then the only number, else None.
+        With no stored request, that after-count is also the only number."""
+        saved = 0
+        newest_after: int | None = None
+        for ref in reversed(self._resident_rows.branch_refs()):
+            if ref.type == "compaction":
+                marker = self._resident_rows.entry(ref)
+                marker_saved = compaction_tokens_saved(marker)
+                if marker_saved is None:
+                    return newest_after
+                if newest_after is None:
+                    newest_after = marker.data["telemetry"]["tokens_after"]
+                saved += marker_saved
+                continue
+            facts = ref.facts
+            if (
+                isinstance(facts, MessageFacts)
+                and facts.calibration is not None
+                and facts.calibration.estimate is not None
+            ):
+                return max(0, facts.calibration.estimate - saved)
+        return newest_after
+
+
+def compaction_tokens_saved(marker: ConversationEntry) -> int | None:
+    """Return the tokens one eviction marker saved, from its own accounting.
+
+    A marker that made the context larger saved 0. A marker without the
+    accounting (a model summary) returns None.
+    """
+    telemetry = marker.data.get("telemetry") or {}
+    before, after = telemetry.get("tokens_before"), telemetry.get("tokens_after")
+    if type(before) is not int or type(after) is not int:
+        return None
+    return max(0, before - after)
+
 
 def _message_identity_digest(message: Mapping[str, object]) -> str:
     return hashlib.sha256(encode_json(message)).hexdigest()
 
 
 def _message_projection_digest(message: Mapping[str, object]) -> str:
+    return hashlib.sha256(encode_json(_delivery_projection(message))).hexdigest()
+
+
+def _delivery_projection(message: Mapping[str, object]) -> Mapping[str, object]:
+    """Return `message` itself when it has no client-delivery marker."""
     metadata = message.get("metadata", {})
     projection: Mapping[str, object] = message
     if isinstance(metadata, Mapping) and CLIENT_DELIVERY_METADATA in metadata:
@@ -182,12 +222,24 @@ def _message_projection_digest(message: Mapping[str, object]) -> str:
             projection["metadata"] = projection_metadata
         else:
             projection.pop("metadata", None)
-    return hashlib.sha256(encode_json(projection)).hexdigest()
+    return projection
 
 
-def _message_facts(entry: ConversationEntry) -> MessageFacts:
+def _message_facts(
+    entry: ConversationEntry, message_json: bytes | None = None
+) -> MessageFacts:
+    """``message_json``, when given, is ``encode_json`` of the message already."""
     message = entry.data["message"]
-    projection_digest = _message_projection_digest(message)
+    identity_digest = hashlib.sha256(
+        encode_json(message) if message_json is None else message_json
+    ).hexdigest()
+    projection = _delivery_projection(message)
+    # Most messages carry no delivery marker: one encode serves both digests.
+    projection_digest = (
+        identity_digest
+        if projection is message
+        else hashlib.sha256(encode_json(projection)).hexdigest()
+    )
     is_user = message["role"] == "user"
     text = " ".join(
         block["text"].strip()
@@ -200,6 +252,21 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
         or metadata.get("zeta.pending_prompt_id")
         or metadata.get("zeta.step_delivery")
     )
+    inbox_done_calls = tuple(
+        call["id"] for block in message["content"]
+        if block["type"] == "tool_use"
+        and (call := block["tool_call"])["name"] == "inbox"
+        and call["arguments"].get("action") == "done"
+    )
+    result = message.get("tool_result") or {}
+    structured = result.get("structured_content")
+    done = structured.get("message") if isinstance(structured, Mapping) else None
+    inbox_done_result = (
+        (result["tool_call_id"], done["to_project"], done["id"])
+        if isinstance(done, Mapping) and not result.get("is_error")
+        and all(isinstance(done.get(key), str) and done[key] for key in ("to_project", "id", "done_at"))
+        else None
+    )
     return MessageFacts(
         context_calibration_record(entry),
         sent_message_receipts(entry),
@@ -209,13 +276,20 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
         is_user and not is_passive_harness_message(message),
         " ".join(text.split())[:80] if text else None,
         projection_digest,
-        _message_identity_digest(message),
+        identity_digest,
+        staged_notification_ids(metadata)
+        if isinstance(metadata, Mapping) and metadata.get("zeta_event") == "agent_notifications"
+        else (),
+        inbox_done_calls,
+        inbox_done_result,
     )
 
 
-def row_facts(entry: ConversationEntry) -> object | None:
+def row_facts(
+    entry: ConversationEntry, message_json: bytes | None = None
+) -> object | None:
     if entry.type == "message":
-        return _message_facts(entry)
+        return _message_facts(entry, message_json)
     if entry.type == "compaction":
         data = entry.data
         replaces = data.get("replaces")
@@ -233,6 +307,8 @@ def row_facts(entry: ConversationEntry) -> object | None:
         )
     if entry.type == "warning":
         return (entry.data.get("kind"),)
+    if entry.type == "child_run_started":
+        return (entry.data["run_id"],)
     if entry.type == "notification":
         data = entry.data
         return tuple(data.get(key) for key in ("kind", "task_id", "child_instance_id", "display_only"))
@@ -275,8 +351,28 @@ def decode_row_facts(raw: str | bytes) -> object:
             message_preview=value.get("message_preview"),
             projection_digest=projection_digest,
             identity_digest=identity_digest,
+            agent_notification_ids=tuple(value.get("agent_notification_ids", ())),
+            inbox_done_calls=tuple(value.get("inbox_done_calls", ())),
+            inbox_done_result=tuple(done) if (done := value.get("inbox_done_result")) is not None else None,
         )
     raise ConversationIntegrityError(f"unsupported warm row facts: {kind}")
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationEvidence:
+    notification_id: str
+    seq: int
+    kind: str
+    child_instance_id: str
+
+    @classmethod
+    def from_ref(cls, ref: RowRef) -> NotificationEvidence | None:
+        if ref.type != "notification" or not isinstance(ref.facts, tuple):
+            return None
+        kind, _, handle, _ = ref.facts
+        if isinstance(handle, str) and handle:
+            return cls(ref.id, ref.seq, kind or "agent_completion", handle)
+        return None
 
 
 class ResidentRows:
@@ -289,10 +385,11 @@ class ResidentRows:
         self.rows: list[RowRef] = []
         self._rows_by_id: dict[str, RowRef] = {}
         self._branch_refs: list[RowRef] = []
+        self._unresolved_notices: dict[str, NotificationEvidence] = {}
         self._context_refs: list[RowRef] = []
         self._context_required: set[int] = set()
         self._context_source_seqs: set[int] = set()
-        self._legacy_pinned_source_seqs: dict[str, int] = {}
+        self._coverage_end = 0
         self.payloads: dict[int, ConversationEntry] = {}
         self._payload_sizes: dict[int, int] = {}
         self._pinned: set[int] = set()
@@ -306,7 +403,6 @@ class ResidentRows:
         self._source_identity: tuple[int, int] | None = None
         self._source_generation = 0
         self._generation_reader: Callable[[], int] | None = None
-        self._relative_offsets = False
         self.extend(entries)
         self._rebuild_branch()
         self._rebalance_resident()
@@ -342,7 +438,6 @@ class ResidentRows:
         self._source_identity = None if identity is None else identity[:2]
         self._source_generation = generation
         self._generation_reader = generation_reader
-        self._rebalance_resident()
 
     def append(
         self,
@@ -357,6 +452,7 @@ class ResidentRows:
         )
         if linear:
             self._branch_refs.append(row)
+            self._index_notification(row)
         else:
             self._rebuild_branch()
         if row.type in {"message", "compaction"}:
@@ -364,26 +460,30 @@ class ResidentRows:
         if row.type == "compaction" or not linear:
             self._rebalance_resident()
         else:
+            # A linear non-marker row keeps every marker and its coverage, so only
+            # the new row and the row leaving the recent window change state.
             self._context_refs.append(row)
             self._pinned.add(row.seq)
             self._remove_lru(row.seq)
+            if len(self.rows) > self._RECENT_WINDOW:
+                self._leave_recent_window(self.rows[-self._RECENT_WINDOW - 1])
             self._trim_payload_cache()
 
     def append_loaded(
-        self, entry: ConversationEntry, *, offset: int, length: int
+        self, entry: ConversationEntry, *, offset: int, length: int,
+        message_json: bytes | None,
     ) -> None:
-        self._append_row(entry, offset=offset, length=length)
+        self._append_row(
+            entry, offset=offset, length=length, message_json=message_json
+        )
         self._trim_payload_cache()
 
     def _append_row(
-        self, entry: ConversationEntry, *, offset: int, length: int
+        self, entry: ConversationEntry, *, offset: int, length: int,
+        message_json: bytes | None = None,
     ) -> tuple[RowRef | None, RowRef]:
         previous = self.rows[-1] if self.rows else None
         size = length or len(encode_json(entry.to_dict())) + 1
-        if not self.rows and offset == 0:
-            self._relative_offsets = True
-        elif self._relative_offsets and previous is not None:
-            offset = previous.offset + previous.length
         row = RowRef(
             entry.seq,
             entry.id,
@@ -392,7 +492,7 @@ class ResidentRows:
             entry.type,
             offset,
             size,
-            row_facts(entry),
+            row_facts(entry, message_json),
         )
         self.rows.append(row)
         self._rows_by_id[row.id] = row
@@ -463,9 +563,10 @@ class ResidentRows:
         rows.rows = list(self.rows)
         rows._rows_by_id = dict(self._rows_by_id)
         rows._branch_refs = list(self._branch_refs)
+        rows._unresolved_notices = dict(self._unresolved_notices)
         rows._context_refs = list(self._context_refs)
         rows._context_source_seqs = set(self._context_source_seqs)
-        rows._legacy_pinned_source_seqs = dict(self._legacy_pinned_source_seqs)
+        rows._coverage_end = self._coverage_end
         rows.payloads = dict(self.payloads)
         rows._payload_sizes = dict(self._payload_sizes)
         rows._pinned = set(self._pinned)
@@ -477,7 +578,6 @@ class ResidentRows:
         rows._source_identity = self._source_identity
         rows._source_generation = self._source_generation
         rows._generation_reader = self._generation_reader
-        rows._relative_offsets = self._relative_offsets
         return rows
 
     def replace(self, entries: Iterable[ConversationEntry]) -> None:
@@ -503,14 +603,36 @@ class ResidentRows:
             branch.append(current)
             current = self._rows_by_id.get(current.parent_id) if current.parent_id else None
         self._branch_refs = list(reversed(branch))
+        self._unresolved_notices.clear()
+        for ref in self._branch_refs:
+            self._index_notification(ref)
         self._context_source_seqs = {
             ref.seq
             for ref in self._branch_refs
             if ref.type in {"message", "compaction"}
         }
 
+    def _index_notification(self, ref: RowRef) -> None:
+        if (evidence := NotificationEvidence.from_ref(ref)) is not None:
+            if evidence.kind in {"child_hold", "child_stall"}:
+                self._unresolved_notices[evidence.child_instance_id] = evidence
+            else:
+                self._unresolved_notices.pop(evidence.child_instance_id, None)
+
+    def unresolved_notices(self) -> tuple[NotificationEvidence, ...]:
+        return tuple(self._unresolved_notices.values())
+
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
+
+    def branch_length(self) -> int:
+        return len(self._branch_refs)
+
+    def notification_branch_snapshot(self, path: Path) -> TranscriptRows:
+        identity = self._source_identity
+        if identity is None and self._branch_refs:
+            raise ConversationIntegrityError("notification snapshot lacks transcript identity")
+        return TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0))
 
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)
@@ -524,72 +646,40 @@ class ResidentRows:
     def row_by_id(self, entry_id: str) -> RowRef | None:
         return self._rows_by_id.get(entry_id)
 
-    @property
-    def relative_offsets(self) -> bool:
-        return self._relative_offsets
-
     def context_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._context_refs)
 
     def context_source_seqs(self) -> set[int]:
         return self._context_source_seqs
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._legacy_pinned_source_seqs.get(marker_id)
-
     @staticmethod
     def _compaction_values(ref: RowRef) -> tuple[object, object, object, object]:
         return ref.facts if isinstance(ref.facts, tuple) and len(ref.facts) == 4 else (None,) * 4
 
-    def _resolve_legacy_pinned_sources(self, live_markers: Sequence[RowRef]) -> None:
-        live_marker_ids = {ref.id for ref in live_markers}
-        self._legacy_pinned_source_seqs = {
-            marker_id: seq
-            for marker_id, seq in self._legacy_pinned_source_seqs.items()
-            if marker_id in live_marker_ids
-        }
-        for marker in live_markers:
-            if marker.id in self._legacy_pinned_source_seqs:
-                continue
-            payload = self.payloads.get(marker.seq)
-            start, end, _, _ = self._compaction_values(marker)
-            pinned = None if payload is None else payload.data.get("pinned_message")
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not isinstance(pinned, dict)
-                or type(pinned.get("source_seq")) is int
-            ):
-                continue
-            try:
-                projection = without_client_delivery_marker(Message.from_dict(pinned))
-            except (KeyError, TypeError, ValueError):
-                continue
-            digest = _message_projection_digest(projection.to_dict())
-            match = next(
-                (
-                    ref.seq
-                    for ref in reversed(self._branch_refs)
-                    if start <= ref.seq <= end
-                    and isinstance(ref.facts, MessageFacts)
-                    and ref.facts.projection_digest == digest
-                ),
-                None,
-            )
-            if match is not None:
-                self._legacy_pinned_source_seqs[marker.id] = match
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        # Covered message payloads may not be resident when projecting a marker.
+        pinned = marker.data.get("pinned_message")
+        if not isinstance(pinned, dict):
+            return None
+        try:
+            projection = without_client_delivery_marker(Message.from_dict(pinned))
+        except (KeyError, TypeError, ValueError):
+            return None
+        stored_seq = projection.metadata.pop("source_seq", None)
+        digest = _message_projection_digest(projection.to_dict())
+        start, end = marker.data["source_seq_start"], marker.data["source_seq_end"]
+        matches = (
+            ref.seq
+            for ref in self._branch_refs
+            if start <= ref.seq <= end
+            and isinstance(ref.facts, MessageFacts)
+            and ref.facts.projection_digest == digest
+        )
+        return max(matches, key=lambda seq: (seq == stored_seq, seq), default=None)
 
     def _required_payloads(self) -> set[int]:
         required: set[int] = set()
-        context_required = {
-            ref.seq for ref in self.rows if ref.type not in self._BULK_TYPES
-        }
-        context_required.update(
-            ref.seq
-            for ref in self.rows
-            if isinstance(ref.facts, MessageFacts)
-            and (ref.facts.approval_request_ids or ref.facts.context_exception)
-        )
+        context_required = {ref.seq for ref in self.rows if self._keeps_context(ref)}
 
         markers = [ref for ref in self._branch_refs if ref.type == "compaction"]
         replaced = {
@@ -602,7 +692,6 @@ class ResidentRows:
             )
         }
         live_markers = [ref for ref in markers if ref.id not in replaced]
-        self._resolve_legacy_pinned_sources(live_markers)
         required.update(ref.seq for ref in live_markers)
         coverage_end = max(
             (
@@ -613,6 +702,7 @@ class ResidentRows:
             ),
             default=0,
         )
+        self._coverage_end = coverage_end
         context_required.update(ref.seq for ref in self._branch_refs if ref.seq > coverage_end)
         recent = self.rows[-self._RECENT_WINDOW :]
         required.update(
@@ -638,6 +728,30 @@ class ResidentRows:
                 self._payload_lru[seq] = size
                 self._payload_lru_bytes += size
         self._trim_payload_cache()
+
+    def _keeps_context(self, ref: RowRef) -> bool:
+        return ref.type not in self._BULK_TYPES or (
+            isinstance(ref.facts, MessageFacts)
+            and bool(ref.facts.approval_request_ids or ref.facts.context_exception)
+        )
+
+    def _leave_recent_window(self, ref: RowRef) -> None:
+        """Apply what a full rebalance changes for one row leaving the window."""
+        # A live marker stays pinned outside the window; a replaced one was never pinned.
+        if ref.type == "compaction" or ref.seq not in self._pinned:
+            return
+        self._pinned.discard(ref.seq)
+        if ref.seq in self.payloads:
+            self._payload_lru[ref.seq] = self._payload_sizes[ref.seq]
+            self._payload_lru_bytes += self._payload_sizes[ref.seq]
+        if ref.seq > self._coverage_end or self._keeps_context(ref):
+            return
+        # Every later context row is in the window, so the row is near the end.
+        refs = self._context_refs
+        for index in range(len(refs) - 1, max(-1, len(refs) - self._RECENT_WINDOW - 2), -1):
+            if refs[index] is ref:
+                del refs[index]
+                return
 
     def _remove_lru(self, seq: int) -> None:
         size = self._payload_lru.pop(seq, None)
@@ -672,7 +786,7 @@ class ResidentRows:
     def _open_source(self) -> int:
         if self._source_dir_fd is None:
             raise KeyError("row source is not bound")
-        fd = os.open("conversation.jsonl", os.O_RDONLY, dir_fd=self._source_dir_fd)
+        fd = open_session_file(self._source_dir_fd, "conversation.jsonl", os.O_RDONLY)
         info = os.fstat(fd)
         if self._source_identity is not None and (info.st_dev, info.st_ino) != self._source_identity:
             os.close(fd)
@@ -688,15 +802,7 @@ class ResidentRows:
         return fd
 
     def _raw(self, fd: int, ref: RowRef) -> bytes:
-        offset = ref.offset
-        if self._relative_offsets:
-            header = os.pread(fd, 4096, 0)
-            header_end = header.find(b"\n") + 1
-            if header_end <= 0:
-                from ._history_index import StaleHistorySnapshot
-                raise StaleHistorySnapshot("conversation header is incomplete")
-            offset += header_end
-        raw = os.pread(fd, ref.length, offset)
+        raw = os.pread(fd, ref.length, ref.offset)
         if len(raw) != ref.length:
             from ._history_index import StaleHistorySnapshot
             raise StaleHistorySnapshot("conversation row offset is stale")
@@ -727,7 +833,7 @@ class ResidentRows:
     def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> Sequence[ConversationEntry]:
         """Branch rows plus an unpublished tail, decoded only when indexed, so a
         history-index catch-up reads O(missed rows) instead of the whole branch."""
-        return _LazyBranch(self, self.rows, tail)
+        return _LazyBranch(self, self.rows, len(self.rows), tail)
 
     def stream_rows(
         self, refs: Iterable[RowRef], *, batch: int = 256
@@ -812,18 +918,24 @@ class ResidentRows:
 
 class _LazyBranch(Sequence[ConversationEntry]):
     def __init__(
-        self, rows: ResidentRows, refs: list[RowRef], tail: Sequence[ConversationEntry]
+        self,
+        rows: ResidentRows,
+        refs: list[RowRef],
+        count: int,
+        tail: Sequence[ConversationEntry],
     ) -> None:
-        self._rows, self._refs, self._tail = rows, refs, tail
+        # ``count`` pins the branch as of creation: a catch-up that runs after
+        # the append lock is released must not see rows appended since.
+        self._rows, self._refs, self._count, self._tail = rows, refs, count, tail
 
     def __len__(self) -> int:
-        return len(self._refs) + len(self._tail)
+        return self._count + len(self._tail)
 
     def __getitem__(self, index):
         if isinstance(index, slice):
             return [self[i] for i in range(len(self))[index]]
         if index < 0:
             index += len(self)
-        if index < len(self._refs):
+        if index < self._count:
             return self._rows.entry(self._refs[index])
-        return self._tail[index - len(self._refs)]
+        return self._tail[index - self._count]

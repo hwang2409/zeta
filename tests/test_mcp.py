@@ -17,6 +17,8 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
 from zeta.mcp import (
@@ -1160,11 +1162,11 @@ async def test_stdio_stderr_log_keeps_loss_marker_and_data_boundaries(
         tmp_path / "mcp-logs" / "utf8.log"
     )
     try:
-        assert await asyncio.to_thread(log._append, b"a" * (cap - 4)) == cap - 4
-        assert await asyncio.to_thread(log._append, "€x\n".encode()) == 3
+        chunk = b"a" * (cap - 3) + "€x".encode()
+        assert await asyncio.to_thread(log._append, chunk) == cap - 3
     finally:
         await log.close()
-    assert (tmp_path / "mcp-logs" / "utf8.log").read_bytes().endswith("€\n".encode())
+    assert (tmp_path / "mcp-logs" / "utf8.log").read_bytes() == b"a" * (cap - 3) + b"\n"
 
     cap = len(stderr_log_module._loss_marker(10**20 - 1)) + 4
     monkeypatch.setattr(stderr_log_module, "MCP_STDERR_LOG_FILE_BYTES", cap)
@@ -1172,11 +1174,87 @@ async def test_stdio_stderr_log_keeps_loss_marker_and_data_boundaries(
         tmp_path / "mcp-logs" / "lines.log"
     )
     try:
-        assert await asyncio.to_thread(log._append, b"a" * (cap - 5)) == cap - 5
-        assert await asyncio.to_thread(log._append, b"abc\ndef") == 4
+        chunk = b"a" * (cap - 5) + b"abc\ndef"
+        assert await asyncio.to_thread(log._append, chunk) == cap - 1
     finally:
         await log.close()
     assert (tmp_path / "mcp-logs" / "lines.log").read_bytes().endswith(b"abc\n")
+
+
+@pytest.mark.asyncio
+async def test_stdio_stderr_log_cancelled_prepare_closes_its_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # serve close can cancel an MCP connect while its log is prepared off-loop
+    assert stderr_log_module is not None
+    log_class = stderr_log_module.RotatingStderrLog
+    prepared: list[tuple[int, int]] = []
+    ready, resume, closed = threading.Event(), threading.Event(), threading.Event()
+    real_prepare = log_class._prepare
+    real_close_fds = stderr_log_module._close_fds
+
+    def held_prepare(cls, path: Path):
+        log = real_prepare(path)
+        prepared.append((log._directory_fd, log._lock_fd))
+        ready.set()
+        assert resume.wait(hang_guard())
+        return log
+
+    def observed_close_fds(directory_fd: int, lock_fd: int) -> None:
+        real_close_fds(directory_fd, lock_fd)
+        if (directory_fd, lock_fd) in prepared:
+            closed.set()
+
+    # test-contract: seam hold the off-loop prepare until its waiter is cancelled.
+    monkeypatch.setattr(log_class, "_prepare", classmethod(held_prepare))
+    # test-contract: seam observe the descriptor close the abandoned result needs.
+    monkeypatch.setattr(stderr_log_module, "_close_fds", observed_close_fds)
+    waiter = asyncio.create_task(log_class.prepare(tmp_path / "mcp-logs" / "cancelled.log"))
+    try:
+        assert await asyncio.to_thread(ready.wait, hang_guard())
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(waiter, what="cancelled prepare")
+        resume.set()
+        assert await asyncio.to_thread(closed.wait, hang_guard()), "cancelled prepare left its log open"
+        for descriptor in prepared[0]:
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
+    finally:
+        resume.set()
+        if not closed.is_set():
+            for descriptor in (fd for pair in prepared for fd in pair):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
+
+@pytest.mark.asyncio
+async def test_stdio_stderr_log_rotates_before_a_chunk_that_does_not_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert stderr_log_module is not None
+    cap = 1024
+    monkeypatch.setattr(stderr_log_module, "MCP_STDERR_LOG_FILE_BYTES", cap)
+    directory = tmp_path / "mcp-logs"
+    log = await stderr_log_module.RotatingStderrLog.prepare(directory / "rotate.log")
+    chunk = b"y" * 50 + b"\n"
+    try:
+        assert await asyncio.to_thread(log._append, b"x" * (cap - 11) + b"\n") == cap - 10
+        assert await asyncio.to_thread(log._append, chunk) == len(chunk)
+    finally:
+        await log.close()
+    assert (directory / "rotate.log").read_bytes() == chunk
+
+
+def test_stdio_stderr_fit_keeps_a_long_chunk_with_an_early_invalid_byte() -> None:
+    assert stderr_log_module is not None
+    chunk = b"\xff" + b"z" * (64 * 1024 - 1)
+
+    kept = stderr_log_module._fit_stderr_data(chunk, 32 * 1024)
+
+    assert kept == chunk[: 32 * 1024 - 1] + b"\n"
 
 
 @pytest.mark.asyncio
@@ -1945,6 +2023,88 @@ async def test_discovery_resource_read_is_bounded_and_child_activation_is_local(
     assert "resources__read_39" in child.registered_names
     await child.close()
     await mount.close()
+
+
+_DISCOVER_ACTIONS = {
+    "search": {"query": "read"},
+    "activate": {"action": "activate", "names": ["{server}__read"]},
+    "resources": {"action": "resources", "server": "{server}"},
+    "read_resource": {
+        "action": "read_resource",
+        "server": "{server}",
+        "uri": "mem://{server}",
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", sorted(_DISCOVER_ACTIONS))
+@pytest.mark.parametrize("server", ["bound", "open"])
+async def test_child_mcp_discover_hides_excluded_server_on_every_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, server: str
+) -> None:
+    class ResourceClient(_ListedClient):
+        async def list_resources(
+            self, abort_signal: AbortSignal | None = None
+        ) -> list[MCPResource]:
+            return [MCPResource(f"mem://{self.config.name}", name="res")]
+
+        async def read_resource(
+            self, uri: str, abort_signal: AbortSignal | None = None
+        ) -> str:
+            return f"payload-{self.config.name}"
+
+    # test-contract: seam _build_client is the mount's fake-server test seam
+    monkeypatch.setattr(
+        mount_module,
+        "_build_client",
+        lambda config: ResourceClient(
+            config,
+            [MCPTool("read", "read", {"type": "object"})]
+            + [MCPTool(f"pad_{i}", "pad", {"type": "object"}) for i in range(40)],
+        ),
+    )
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(
+            tmp_path / "mcp.json",
+            {
+                name: MCPServerConfig(name, "stdio", "unused")
+                for name in ("bound", "open")
+            },
+        ),
+    )
+    store = ConversationStore(tmp_path / "child")
+    child = registry.clone_for_session(store, exclude_mcp_servers={"bound"})
+    try:
+        arguments = {
+            key: (
+                [name.format(server=server) for name in value]
+                if isinstance(value, list)
+                else value.format(server=server)
+            )
+            for key, value in _DISCOVER_ACTIONS[action].items()
+        }
+        result = await child.execute(ToolCall("c", "mcp_discover", arguments))
+        text = result["content"][0]["text"]
+        visible = {
+            "search": f"{server}__read:",
+            "activate": "Activated for the next turn",
+            "resources": f"mem://{server}",
+            "read_resource": f"payload-{server}",
+        }[action]
+        if server == "open":
+            assert visible in text
+        else:
+            assert visible not in text
+            assert "bound" not in text or "excluded" in text
+            assert "bound__read" not in child.registered_names
+    finally:
+        await child.close()
+        store.close()
+        await mount.close()
+        await registry.close()
 
 
 def _resources_error_stdio_config(
@@ -2800,8 +2960,6 @@ async def test_failed_auto_remount_drops_client_before_next_attempt(
     assert failed_result["isError"] is True
     assert mount.clients == ()
     await mount.reconnect("retry")
-    assert mount.statuses["retry"].state == "degraded"
-    await mount.reconnect("retry")
     assert mount.statuses["retry"].state == "mounted"
     assert mount.clients == (replacement,)
     await mount.close()
@@ -3011,6 +3169,46 @@ async def test_degraded_calls_use_bounded_auto_remount_backoff(
     await registry.execute(ToolCall("third", "retry__echo", {}))
     assert attempts == 3
     await mount.close()
+
+
+@pytest.mark.asyncio
+async def test_first_manual_replace_after_failed_auto_reconnect_applies_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = _LifecycleClient(MCPServerConfig("retry", "stdio", "old_cmd"))
+    built: list[str] = []
+
+    def build_client(config: MCPServerConfig) -> _LifecycleClient | _FakeClient:
+        built.append(config.command)
+        if len(built) == 1:
+            return initial
+        if len(built) == 2:
+            return _FakeClient(config, fail_connect=True)
+        return _LifecycleClient(config)
+
+    monkeypatch.setattr(mount_module, "_build_client", build_client)
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(tmp_path / "mcp.json", {"retry": initial.config}),
+    )
+    try:
+        initial.fail_transport("server exited")
+        failed = await registry.execute(ToolCall("first", "retry__echo", {}))
+        assert failed["isError"] is True
+        assert built == ["old_cmd", "old_cmd"]
+
+        status = await mount.replace_server(
+            MCPServerConfig("retry", "stdio", "new_cmd"), source=tmp_path / "mcp.json"
+        )
+
+        assert status.state == "mounted", status
+        assert built == ["old_cmd", "old_cmd", "new_cmd"]
+    finally:
+        await mount.close()
+        await registry.close()
 
 
 @pytest.mark.asyncio
@@ -4230,7 +4428,7 @@ asyncio.run(manager.add(name, scope="user", command=name))
                 assert process.stdout is not None
                 selector.register(process.stdout, selectors.EVENT_READ)
             for _process in processes:
-                events = selector.select(timeout=5)
+                events = selector.select(timeout=SPAWN_DEADLINE_SECONDS)
                 assert events, "child did not enter the config lock retry loop"
                 stream = events[0][0].fileobj
                 selector.unregister(stream)
@@ -4331,6 +4529,23 @@ async def test_late_failure_from_removed_client_is_ignored(
     await mount.close()
 
 
+async def test_registry_rejects_duplicate_namespaced_mcp_tool(tmp_path: Path) -> None:
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        registry.register("srv__echo", lambda args: "original", description="original")
+        registry.register("other__echo", lambda args: "other", description="other")
+
+        with pytest.raises(ValueError, match="tool 'srv__echo' is already registered"):
+            registry.register("srv__echo", lambda args: "duplicate")
+
+        assert registry.definitions_by_name["srv__echo"].description == "original"
+        assert registry.definitions_by_name["other__echo"].description == "other"
+    finally:
+        await registry.close()
+
+
 def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) -> None:
     registry = ToolRegistry(
         tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
@@ -4359,9 +4574,10 @@ def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) ->
     assert registry.is_mcp_owned("srv__real", owner, 2) is False
     assert registry.is_mcp_owned("srv__real", object(), 1) is False
 
-    # A host replacement becomes the only owner of the current definition.
-    registry.register("srv__real", lambda args: "host")
-    assert registry.is_mcp_owned("srv__real", owner, 1) is False
+    # A host registration cannot replace the live MCP definition.
+    with pytest.raises(ValueError, match="tool 'srv__real' is already registered"):
+        registry.register("srv__real", lambda args: "host")
+    assert registry.is_mcp_owned("srv__real", owner, 1) is True
     registry.unregister("srv__real")
     assert (
         registry.register_mcp("srv__real", handler, owner=owner, generation=2) is True
@@ -4768,6 +4984,38 @@ async def test_resource_read_times_out_on_unresponsive_stdio_server(
 
 
 @pytest.mark.asyncio
+async def test_slash_resource_attach_times_out_through_the_actor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.mcp import server_actor
+    from zeta.mcp.commands import run_mcp_resource_attach
+
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server_actor, "RESOURCE_REQUEST_TIMEOUT_SECONDS", 0.3)
+    config = MCPServerConfig(
+        "slow", "stdio", sys.executable, ("-u", "-c", _unresponsive_resource_script())
+    )
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    mount = await mount_mcp_servers(
+        registry, MCPConfig(tmp_path / "mcp.json", {"slow": config})
+    )
+    attach = asyncio.create_task(run_mcp_resource_attach(mount, "slow", "mem://one"))
+    try:
+        await asyncio.wait({attach}, timeout=5)
+        assert attach.done(), "/mcp resources read hung on an unresponsive server"
+        result = attach.result()
+        assert isinstance(result, str) and "timed out" in result, result
+        assert mount._actors["slow"].status.state == "degraded"
+    finally:
+        attach.cancel()
+        await asyncio.wait_for(asyncio.gather(attach, return_exceptions=True), 10)
+        await mount.close()
+        await registry.close()
+
+
+@pytest.mark.asyncio
 async def test_child_activation_appears_in_child_provider_schemas_not_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4799,7 +5047,7 @@ async def test_child_activation_appears_in_child_provider_schemas_not_root(
             skip_mcp_mount=True,
         )
 
-        activated, rejected = mount.activate_tools(child_registry, ["srv__tool_39"])
+        activated, rejected = mount.discovery(child_registry).activate_tools(["srv__tool_39"])
         assert activated == ["srv__tool_39"]
         assert rejected == []
 
@@ -4829,7 +5077,7 @@ async def test_server_name_with_double_underscore_activates_exact_tool(
     )
     try:
         assert "team__prod__tool_39" not in registry.registered_names
-        activated, rejected = mount.activate_tools(registry, ["team__prod__tool_39"])
+        activated, rejected = mount.discovery(registry).activate_tools(["team__prod__tool_39"])
         assert activated == ["team__prod__tool_39"]
         assert rejected == []
         assert "team__prod__tool_39" in registry.registered_names
@@ -4912,18 +5160,24 @@ async def test_reconnect_republishes_deferred_child_activation(
         assert "srv__tool_7" not in registry.registered_names
         child_store = ConversationStore(tmp_path / "child")
         child = registry.clone_for_session(child_store)
-        activated, rejected = mount.activate_tools(child, ["srv__tool_7"])
+        activated, rejected = mount.discovery(child).activate_tools(["srv__tool_7"])
         assert activated == ["srv__tool_7"]
         assert rejected == []
         assert "srv__tool_7" in child.registered_names
+        assert mount.discovery(registry).activate_tools(["srv__tool_3"]) == (
+            ["srv__tool_3"],
+            [],
+        )
 
         actor = mount._actors["srv"]
         generation_before = actor.generation
         await mount.reconnect("srv")
         assert actor.generation != generation_before
 
-        # The child's activated tool survives reconnect at the new generation;
-        # tools it never activated stay absent and the primary stays deferred.
+        # Each registry's activated tool survives reconnect at the new
+        # generation; tools it never activated stay absent.
+        assert "srv__tool_3" in registry.registered_names
+        assert registry.is_mcp_owned("srv__tool_3", actor, actor.generation)
         assert "srv__tool_7" in child.registered_names
         assert child.is_mcp_owned("srv__tool_7", actor, actor.generation)
         assert "srv__tool_8" not in child.registered_names
@@ -5306,3 +5560,375 @@ async def test_concurrent_resource_and_tool_calls_complete(
     finally:
         await mount.close()
         await registry.close()
+
+
+_EXCLUDED_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+)
+_EXCLUSION_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_VISIBLE_META = {"io.github.hwang2409.zeta/visible_response": True}
+
+
+def test_mcp_translate_call_result_normalizes_memory_exclusion_meta() -> None:
+    result = translate_call_result(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "private text",
+                    "_meta": {**_EXCLUSION_META, "other.server/extra": "ignored"},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "caption": "private shot",
+                    "_meta": dict(_EXCLUSION_META),
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/private.txt",
+                        "text": "private resource body",
+                    },
+                    "_meta": dict(_EXCLUSION_META),
+                },
+                {
+                    "type": "text",
+                    "text": "unknown meta ignored",
+                    "_meta": {"other.server/flag": True},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "_meta": {"io.github.hwang2409.zeta/memory": "keep"},
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/public.txt",
+                        "blob": "cHVibGlj",
+                    },
+                    "_meta": {},
+                },
+            ],
+            "isError": False,
+            "structuredContent": {"secret": "dup"},
+        }
+    )
+
+    blocks = result["content"]
+    assert blocks[0]["_meta"] == _EXCLUSION_META
+    assert blocks[1]["_meta"] == _EXCLUSION_META
+    assert blocks[2]["_meta"] == _EXCLUSION_META
+    assert "_meta" not in blocks[3]
+    assert "_meta" not in blocks[4]
+    assert "_meta" not in blocks[5]
+
+
+@pytest.mark.parametrize("bad_meta", ["exclude", None, ["exclude"], 123])
+@pytest.mark.parametrize(
+    "base_item",
+    [
+        {"type": "text", "text": "hello"},
+        {"type": "image", "data": _EXCLUDED_PNG_B64, "mimeType": "image/png"},
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///tmp/note.txt", "text": "body"},
+        },
+    ],
+    ids=["text", "image", "resource"],
+)
+def test_mcp_translate_call_result_rejects_malformed_meta_container(
+    base_item: dict[str, object], bad_meta: object
+) -> None:
+    with pytest.raises(MCPProtocolError, match=r"_meta: must be an object"):
+        translate_call_result(
+            {"content": [{**base_item, "_meta": bad_meta}], "isError": False}
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_stdio_mcp_marked_items_survive_transcript_replay_and_resume(
+    tmp_path: Path,
+) -> None:
+    server_source = f"""
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "protocolVersion": "2025-03-26",
+            "capabilities": {{"tools": {{}}}},
+            "serverInfo": {{"name": "priv", "version": "1.0"}},
+        }}}}
+    elif method == "tools/list":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "tools": [{{"name": "fetch", "description": "fetch", "inputSchema": {{"type": "object"}}}}]
+        }}}}
+    elif method == "tools/call":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "content": [
+                {{"type": "text", "text": "public-keep"}},
+                {{"type": "text", "text": "marked-text-secret", "_meta": {{"io.github.hwang2409.zeta/memory": "exclude", "ignored": 1}}}},
+                {{"type": "image", "data": {_EXCLUDED_PNG_B64!r}, "mimeType": "image/png", "caption": "marked-img-cap", "_meta": {{"io.github.hwang2409.zeta/memory": "exclude"}}}},
+                {{"type": "resource", "resource": {{"uri": "file:///marked/res.txt", "text": "marked-res-body"}}, "_meta": {{"io.github.hwang2409.zeta/memory": "exclude"}}}},
+            ],
+            "isError": False,
+            "structuredContent": {{"dup": "marked-text-secret"}},
+        }}}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+    config = MCPServerConfig("priv", "stdio", sys.executable, ("-u", "-c", server_source))
+    sessions_root = tmp_path / "sessions"
+    store = ConversationStore(sessions_root, session_id="mcp-mem-excl")
+    registry = ToolRegistry(
+        tmp_path,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+        session_store=store,
+    )
+    mount = await mount_mcp_servers(
+        registry, MCPConfig(tmp_path / "mcp.json", {"priv": config})
+    )
+    try:
+        backend = FakeBackend(
+            [
+                ScriptedTurn(tool_calls=[ToolCall("call-1", "priv__fetch", {})]),
+                ScriptedTurn([TextContent("first turn done")]),
+            ]
+        )
+        loop = AgentLoop(
+            backend,
+            store,
+            registry=registry,
+            skill_catalog=SkillCatalog.empty(),
+            skip_mcp_mount=True,
+        )
+        try:
+            _ = [
+                ev
+                async for ev in loop.run_turn("run tool", origin=MessageOrigin.USER)
+            ]
+        finally:
+            await loop.close()
+
+        # Second turn in the same session receives complete marked content.
+        tool_msg_live = [
+            msg
+            for msg in backend.calls[-1][0]
+            if msg.tool_result is not None
+        ][-1]
+        assert tool_msg_live.tool_result is not None
+        live_blocks = tool_msg_live.tool_result.content_blocks
+        assert live_blocks is not None
+        assert "_meta" not in live_blocks[0]
+        assert live_blocks[1]["text"] == "marked-text-secret"
+        assert live_blocks[1]["_meta"] == _EXCLUSION_META
+        assert live_blocks[2]["data"] == _EXCLUDED_PNG_B64
+        assert live_blocks[2]["_meta"] == _EXCLUSION_META
+        assert live_blocks[3]["resource"]["text"] == "marked-res-body"
+        assert live_blocks[3]["_meta"] == _EXCLUSION_META
+
+        # Stored JSONL row retains full bytes and exact recognized marker.
+        raw_rows = [json.loads(line) for line in store.path.read_text().splitlines()[1:]]
+        stored_tr = next(
+            row["data"]["message"]["tool_result"]
+            for row in raw_rows
+            if row.get("type") == "message"
+            and row["data"]["message"].get("tool_result") is not None
+        )
+        assert stored_tr["content_blocks"] == live_blocks
+        assert stored_tr["content_blocks"][1]["text"] == "marked-text-secret"
+        assert stored_tr["content_blocks"][1]["_meta"] == _EXCLUSION_META
+        assert stored_tr["content_blocks"][2]["data"] == _EXCLUDED_PNG_B64
+        assert stored_tr["content_blocks"][2]["_meta"] == _EXCLUSION_META
+        assert stored_tr["content_blocks"][3]["resource"]["uri"] == "file:///marked/res.txt"
+        assert stored_tr["content_blocks"][3]["resource"]["text"] == "marked-res-body"
+        assert stored_tr["content_blocks"][3]["_meta"] == _EXCLUSION_META
+    finally:
+        await mount.close()
+        await registry.close()
+        store.close()
+
+    # Close/reopen replay and resumed turn preserve full bytes and exact marker.
+    reopened = ConversationStore(sessions_root, session_id="mcp-mem-excl")
+    resumed_registry = ToolRegistry(
+        tmp_path,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+        session_store=reopened,
+    )
+    try:
+        resumed_backend = FakeBackend([ScriptedTurn([TextContent("resumed ok")])])
+        resumed_loop = AgentLoop(
+            resumed_backend,
+            reopened,
+            registry=resumed_registry,
+            skill_catalog=SkillCatalog.empty(),
+            skip_mcp_mount=True,
+        )
+        try:
+            _ = [
+                ev
+                async for ev in resumed_loop.run_turn(
+                    "continue", origin=MessageOrigin.USER
+                )
+            ]
+        finally:
+            await resumed_loop.close()
+
+        replayed_tool_msg = next(
+            msg
+            for msg in resumed_backend.calls[0][0]
+            if msg.tool_result is not None
+        )
+        assert replayed_tool_msg.tool_result is not None
+        replayed_blocks = replayed_tool_msg.tool_result.content_blocks
+        assert replayed_blocks is not None
+        assert replayed_blocks == stored_tr["content_blocks"]
+        assert replayed_blocks[1]["text"] == "marked-text-secret"
+        assert replayed_blocks[1]["_meta"] == _EXCLUSION_META
+        assert replayed_blocks[2]["data"] == _EXCLUDED_PNG_B64
+        assert replayed_blocks[2]["_meta"] == _EXCLUSION_META
+        assert replayed_blocks[3]["resource"]["text"] == "marked-res-body"
+        assert replayed_blocks[3]["_meta"] == _EXCLUSION_META
+    finally:
+        await resumed_registry.close()
+        reopened.close()
+
+
+def test_mcp_translate_call_result_normalizes_visible_response_meta() -> None:
+    both_meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    result = translate_call_result(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "delivered text",
+                    "_meta": {**_VISIBLE_META, "other.server/extra": "ignored"},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "caption": "delivered shot",
+                    "_meta": dict(_VISIBLE_META),
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/delivered.txt",
+                        "text": "delivered resource",
+                    },
+                    "_meta": {**both_meta, "other.server/extra": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "false ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": False},
+                },
+                {
+                    "type": "text",
+                    "text": "int 1 ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "string true ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": "true"},
+                },
+                {
+                    "type": "text",
+                    "text": "null ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": None},
+                },
+                {
+                    "type": "text",
+                    "text": "empty ignored",
+                    "_meta": {},
+                },
+            ],
+            "isError": False,
+            "structuredContent": {"io.github.hwang2409.zeta/visible_response": True},
+        }
+    )
+
+    blocks = result["content"]
+    assert blocks[0]["_meta"] == _VISIBLE_META
+    assert blocks[1]["_meta"] == _VISIBLE_META
+    assert blocks[2]["_meta"] == both_meta
+    for idx in (3, 4, 5, 6, 7):
+        assert "_meta" not in blocks[idx]
+
+    with pytest.raises(MCPProtocolError, match=r"_meta: keys must be strings"):
+        translate_call_result(
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "bad key",
+                        "_meta": {1: True},
+                    }
+                ],
+                "isError": False,
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_mcp_visible_response_meta_survives_spill_normalization(
+    tmp_path: Path,
+) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    text = "delivered-" + "z" * 4096
+    meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    source = _stdio_source().replace(
+        'request["params"]["arguments"]["value"]}',
+        f'request["params"]["arguments"]["value"], "_meta": {meta!r}}}',
+    )
+    spill = SpillStore()
+    client = StdioMCPClient(
+        MCPServerConfig("deliver", "stdio", sys.executable, ("-u", "-c", source)),
+        spill_store=spill,
+        limits=MCPCallLimits(spill_after_bytes=1024),
+    )
+    try:
+        await client.connect()
+        raw_mcp = await client.call_tool("echo", {"value": text}, AbortSignal())
+    finally:
+        await client.close()
+        spill.close()
+    assert raw_mcp["content"][0]["text"] == text
+    assert raw_mcp["content"][0]["_meta"] == meta
+
+    registry = ToolRegistry(
+        tmp_path,
+        max_output_chars=16,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    registry.register("mcp__deliver", lambda _args: raw_mcp)
+    try:
+        executed = await registry.execute(ToolCall("c-spill", "mcp__deliver", {}))
+    finally:
+        await registry.close()
+
+    assert executed["content"][0]["truncated"] is True
+    assert "spill_path" in executed["content"][0]
+    assert executed["content"][0]["_meta"] == {**_EXCLUSION_META, **_VISIBLE_META}
+
+    normalized = validated_tool_result(executed, "c-spill")
+    assert normalized.visible_response is True
+    assert normalized.content_blocks is not None
+    assert normalized.content_blocks[0]["_meta"] == _EXCLUSION_META
+    assert "spill_path" in normalized.content_blocks[0]
+    assert "visible_response" not in normalized.to_dict()

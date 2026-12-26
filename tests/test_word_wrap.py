@@ -3,9 +3,11 @@ from __future__ import annotations
 from inspect import signature
 
 import prompt_toolkit
+import pytest
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import UIContent
+from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.screen import Screen, WritePosition
 
 from zeta.tui.key_bindings import FullScreenPromptSession
@@ -14,6 +16,23 @@ from zeta.tui.word_wrap import (
     _build_wrap_plan,
     _word_wrap_height,
 )
+
+
+@pytest.mark.parametrize(("width", "height"), [(0, 1), (1, 0)])
+def test_zero_size_render_installs_no_mouse_handlers(width: int, height: int) -> None:
+    window = WordWrapWindow(wrap_lines=True)
+    mouse_handlers = MouseHandlers()
+
+    assert window.write_to_screen(
+        Screen(),
+        mouse_handlers,
+        WritePosition(xpos=0, ypos=0, width=width, height=height),
+        parent_style="",
+        erase_bg=False,
+        z_index=None,
+    ) is None
+
+    assert not mouse_handlers.mouse_handlers
 
 
 def _render(
@@ -26,6 +45,7 @@ def _render(
     )
     screen = Screen(initial_width=width, initial_height=height)
     window = WordWrapWindow(wrap_lines=True)
+    window._soft_wrap_mouse_targets = []
     _, rowcol_to_yx = window._copy_body(
         content,
         screen,
@@ -126,6 +146,7 @@ def test_cursor_mapping_includes_continuation_prefix() -> None:
     )
     screen = Screen(initial_width=8, initial_height=4)
     window = WordWrapWindow(wrap_lines=True)
+    window._soft_wrap_mouse_targets = []
     _, rowcol_to_yx = window._copy_body(
         content,
         screen,
@@ -162,6 +183,7 @@ def test_cursor_row_height_uses_full_wrap_plan() -> None:
     assert window.vertical_scroll_2 == 1
 
     screen = Screen(initial_width=8, initial_height=1)
+    window._soft_wrap_mouse_targets = []
     _, rowcol_to_yx = window._copy_body(
         content,
         screen,
@@ -200,6 +222,7 @@ def test_multiline_end_cells_keep_wrap_height_scroll_and_click_mapping_stable() 
         ]
         window._scroll_when_linewrapping(content, width=8, height=2)
         screen = Screen(initial_width=8, initial_height=4)
+        window._soft_wrap_mouse_targets = []
         visible_line_to_row_col, rowcol_to_yx = window._copy_body(
             content,
             screen,

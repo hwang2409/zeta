@@ -224,11 +224,11 @@ def test_full_screen_layout_moves_the_menu_out_of_the_composer(tmp_path: Path) -
 
     root = session.layout.container.children[0]
     assert isinstance(root, FloatContainer)
-    # The status card, the /tasks panel, the decisions popup, and the message
-    # finder and hidden API-key prompt are installed alongside the command
-    # menu and stay hidden until they open.
+    # The status card, the /tasks panel, the decisions popup, the telemetry
+    # overlay, the message finder, and the hidden API-key prompt are installed
+    # alongside the command menu and stay hidden until they open.
     assert type(root.floats[0].content) is CompletionsMenu
-    assert len(root.floats) == 6
+    assert len(root.floats) == 7
     assert _completion_menus(root.content) == []
     menu = root.floats[0]
     assert isinstance(menu, CommandMenuFloat)

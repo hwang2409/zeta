@@ -27,6 +27,7 @@ class ConversationIntegrityError(ValueError):
 
 
 MAX_SESSION_JSON_DEPTH = 64
+_OPENER_PREFILTER_MAX_BYTES = 2048
 CONVERSATION_ENTRY_TYPES = frozenset(CONVERSATION_ENTRY_SPECS)
 
 
@@ -42,15 +43,31 @@ def load_session_json(source: Path | bytes) -> Any:
             ):
                 source = read_session_file(directory_fd, path.name)
         value = json.loads(source)
-        pending = [(value, 0)]
-        while pending:
-            item, depth = pending.pop()
-            if isinstance(item, (dict, list)):
-                depth += 1
-                if depth > MAX_SESSION_JSON_DEPTH:
-                    raise ValueError(f"JSON depth exceeds {MAX_SESSION_JSON_DEPTH}")
-                children = item.values() if isinstance(item, dict) else item
-                pending.extend((child, depth) for child in children)
+        # Depth cannot exceed total container openers in the JSON bytes (in
+        # every UTF-8/16/32 encoding json.loads accepts, '[' and '{' still
+        # contain bytes 0x5B / 0x7B). Cap by byte length so large shallow
+        # rows skip scanning megabytes of string text and take the cheap walk.
+        if (
+            type(source) is bytes
+            and len(source) <= _OPENER_PREFILTER_MAX_BYTES
+            and source.count(b"[") + source.count(b"{") <= MAX_SESSION_JSON_DEPTH
+        ):
+            return value
+        # One level of containers at a time: json.loads makes only exact
+        # dicts and lists, and scalars never add depth, so only containers
+        # are visited.
+        level = [value] if type(value) is dict or type(value) is list else []
+        depth = 0
+        while level:
+            depth += 1
+            if depth > MAX_SESSION_JSON_DEPTH:
+                raise ValueError(f"JSON depth exceeds {MAX_SESSION_JSON_DEPTH}")
+            level = [
+                child
+                for item in level
+                for child in (item.values() if type(item) is dict else item)
+                if type(child) is dict or type(child) is list
+            ]
         return value
     except (OSError, ValueError, RecursionError) as exc:
         location = str(source) if isinstance(source, Path) else "conversation row"
@@ -170,6 +187,13 @@ class BranchInfo:
     preview: str
     message_count: int
     is_current: bool
+    checkpoints: tuple[str, ...]
+
+
+def _fork_label_text(text: str) -> str:
+    """Cut a fork label to 48 characters and mark the cut with an ellipsis."""
+
+    return text if len(text) <= 48 else text[:47].rstrip() + "…"
 
 
 def _message_preview(entry: ConversationEntry) -> str | None:
@@ -242,6 +266,13 @@ def list_branches_from_entries(
             for candidate in chain
             if candidate.type == "message"
         )
+        checkpoints = tuple(
+            candidate.facts[0]
+            if getattr(candidate, "facts", None) is not None
+            else candidate.data["label"]
+            for candidate in chain
+            if candidate.type == "checkpoint"
+        )
         branches.append(
             BranchInfo(
                 head=ForkPoint(entry.seq, entry.id),
@@ -253,6 +284,7 @@ def list_branches_from_entries(
                 preview=preview,
                 message_count=message_count,
                 is_current=(entry.id == active_head_id),
+                checkpoints=checkpoints,
             )
         )
     branches.sort(key=lambda info: info.head.seq)
@@ -299,13 +331,20 @@ class CheckpointForkMixin:
             )
 
     def append_checkpoint(self, label: str | None = None) -> ConversationEntry:
-        """Append a checkpoint at the active turn boundary."""
+        """Append a checkpoint at the branch tip.
+
+        An unanswered user message at the tip is a valid checkpoint (a fork
+        back to it leaves the prompt for the next turn, as a message fork
+        does); an open tool call is not, because a fork back to it would
+        leave a tool call with no result.
+        """
 
         with self._append_lock():
             self._load()
-            if not self.is_turn_boundary():
+            self._load_session_state_file()  # another store instance may have changed todo_dismissed
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot create a checkpoint while a turn is in flight"
+                    "cannot create a checkpoint while a tool call is pending"
                 )
             resolved_label = label.strip() if label is not None else ""
             if not resolved_label:
@@ -321,20 +360,40 @@ class CheckpointForkMixin:
             )
             return self._snapshot_entry(entry)
 
-    def append_fork(self, selector: str) -> ConversationEntry:
-        """Append a fork entry whose parent is an active checkpoint."""
+    def resolve_checkpoint(self, selector: str) -> ConversationEntry:
+        """Return the active checkpoint ``/fork <selector>`` would fork from."""
 
         if not selector.strip():
             raise ValueError("fork requires a checkpoint label or sequence")
+        selector = selector.strip()
+        branch = self.relation_payloads({"checkpoint"})
+        try:
+            return self._resolve_checkpoint(selector, branch)
+        except ValueError:
+            # /fork reaches only the active branch; a miss here may still exist on another.
+            on_branch = any(
+                _names_checkpoint(entry.seq, entry.data["label"], selector)
+                for entry in branch
+            )
+            elsewhere = any(
+                ref.type == "checkpoint" and _names_checkpoint(ref.seq, ref.facts[0], selector)
+                for ref in self._resident_rows.rows
+            )
+            if on_branch or not elsewhere:
+                raise
+        raise ValueError(f"checkpoint {selector!r} is on another branch; see /tree")
+
+    def append_fork(self, selector: str) -> ConversationEntry:
+        """Append a fork entry whose parent is an active checkpoint."""
+
         with self._append_lock():
             self._load()
-            if not self.is_turn_boundary():
+            self._load_session_state_file()  # another store instance may have changed session_state
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot fork while a turn is in flight"
+                    "cannot fork while a tool call is pending"
                 )
-            checkpoint = self._resolve_checkpoint(
-                selector.strip(), self.relation_payloads({"checkpoint"})
-            )
+            checkpoint = self.resolve_checkpoint(selector)
             entry = self._append_row_unlocked(
                 "fork",
                 {
@@ -348,21 +407,6 @@ class CheckpointForkMixin:
             self._todo_dismissed = checkpoint.data.get("todo_dismissed", False)
             self._write_session_state(self.bash_cwd, self._todo_items)
             return self._snapshot_entry(entry)
-
-    def is_turn_boundary(self) -> bool:
-        """Return whether the active branch ends between complete turns."""
-
-        last = self.last_message_ref()
-        if last is None:
-            return True
-        message = Message.from_dict(self.entry(last).data["message"])
-        return (
-            message.role is not MessageRole.USER
-            and not self._delivery_fold.open_tool_calls
-        )
-
-    def turn_in_flight(self) -> bool:
-        return not self.is_turn_boundary()
 
     def has_outstanding_tool_calls(self) -> bool:
         """Return whether any tool_call lacks a matching tool_result (O(1))."""
@@ -484,6 +528,7 @@ class CheckpointForkMixin:
             raise ValueError("branch switch requires a head entry id")
         with self._append_lock():
             self._load()
+            self._load_session_state_file()  # another store instance may have changed session_state
             refs = self.resident_refs()
             refs_by_id = {ref.id: ref for ref in refs}
             source_ref = refs_by_id.get(head_entry_id)
@@ -555,7 +600,7 @@ class CheckpointForkMixin:
             if isinstance(block, TextContent) and block.text.strip()
         )
         if text:
-            return " ".join(text.split())[:48]
+            return _fork_label_text(" ".join(text.split()))
         return f"message seq {entry.seq}"
 
     @staticmethod
@@ -565,7 +610,7 @@ class CheckpointForkMixin:
             if getattr(walker.facts, "is_user", False):
                 text = getattr(walker.facts, "message_preview", None)
                 if text:
-                    return text[:48]
+                    return _fork_label_text(text)
             walker = by_id.get(walker.parent_id) if walker.parent_id else None
         return f"branch seq {head.seq}"
 
@@ -592,3 +637,9 @@ class CheckpointForkMixin:
         if label_matches:
             return label_matches[0]
         raise ValueError(f"checkpoint not found: {selector!r}")
+
+
+def _names_checkpoint(seq: int, label: object, selector: str) -> bool:
+    if CheckpointForkMixin._is_numeric_selector(selector):
+        return seq == int(selector)
+    return label == selector

@@ -10,8 +10,9 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -19,7 +20,12 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_question,
+    seed_completion,
+)
+from tests.test_session_state_marker_writes import _resume
 from zeta import storage_format
 from zeta.core import agent_state, transcript_recovery
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
@@ -37,12 +43,18 @@ from zeta.core.store import (
 )
 from zeta.core.store._delivery_fold import DeliveryFold
 from zeta.core.store._history_index import (
+    HistoryIndex,
     HistoryIndexError,
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
 )
+from zeta.core.store._pending_prompts import PendingPromptsClosedError
 from zeta.core.store._rows import ResidentRows
-from zeta.core.store._step_delivery import PromptInput
+from zeta.core.store._step_delivery import (
+    NotificationInput,
+    PromptInput,
+    TerminalTargetSealedError,
+)
 from zeta.core.store._validation import (
     NOTIFICATION_KINDS,
     NOTIFICATION_VALIDATORS,
@@ -103,6 +115,40 @@ def test_history_index_tracks_durable_rows_and_reopens(tmp_path: Path) -> None:
         ] == ["0", "1", "2"]
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("append", ["append_message", "append_many"])
+def test_plain_append_lands_while_the_durable_writer_appends_before_every_lock(
+    tmp_path: Path, append: str,
+) -> None:
+    # ZETA-586: a resident append read its generation before the log lock; a durable-writer row
+    # in that window made each attempt conflict, and 3 conflicts failed a background spawn.
+    store = ConversationStore(tmp_path, session_id="external-appends")
+    writer = store._new_persistent_durable_writer()
+    real_lock = store._append_lock
+    external: list[str] = []
+
+    def lock_after_external_append(*args, **kwargs):
+        if len(external) < 5:
+            external.append(f"external {len(external)}")
+            writer.append_message(message(MessageRole.USER, external[-1]))
+        return real_lock(*args, **kwargs)
+
+    try:
+        store._append_lock = lock_after_external_append
+        if append == "append_message":
+            store.append_message(message(MessageRole.USER, "resident"))
+        else:
+            store.append_many([("message", {"message": message(MessageRole.USER, "resident").to_dict()})])
+        del store._append_lock
+        texts = [entry.data["message"]["content"][0]["text"] for entry in resident_entries(store)]
+        assert texts == [*external, "resident"]
+        assert len(external) == 1
+    finally:
+        writer.close()
+        store.close()
+    with ConversationStore(tmp_path, session_id="external-appends") as reopened:
+        assert [entry.data["message"]["content"][0]["text"] for entry in resident_entries(reopened)] == texts
 
 
 @pytest.mark.parametrize("legacy_mode", [False, True], ids=["new", "reopen"])
@@ -313,6 +359,22 @@ def test_warm_message_transcript_opens_from_compact_index(
     assert physical_reads == 2
 
 
+def test_warm_open_folds_only_active_branch_like_cold_open(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path, session_id="warm-branch") as store:
+        first = store.append_message(message(MessageRole.ASSISTANT, "m1"))
+        store.append_message(message(MessageRole.ASSISTANT, "m2"))
+        store.append_compaction_marker("summary", 1, 1, parent_id=first.id)
+
+    with ConversationStore(tmp_path, session_id="warm-branch") as warm:
+        warm_last = warm.delivery_fold.last_message
+    (store.session_dir / "history-index.sqlite3").unlink()
+    with ConversationStore(tmp_path, session_id="warm-branch") as cold:
+        cold_last = cold.delivery_fold.last_message
+
+    assert cold_last is not None and cold_last.content[0].text == "m1"
+    assert warm_last is not None and warm_last.content[0].text == "m1"
+
+
 @pytest.mark.parametrize(
     "mutation, expected_messages",
     [
@@ -451,7 +513,8 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         called = True
         raise AssertionError("sqlite ran on the event-loop thread")
 
-    monkeypatch.setattr(index, "apply_committed", reject_loop_sqlite)
+    # test-contract: seam the one sidecar write must never run on the loop thread
+    monkeypatch.setattr(index, "_apply_unlocked", reject_loop_sqlite)
     index._available = True
     try:
         store.append_many([("warning", {"message": "committed"})])
@@ -461,6 +524,37 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         assert index.available
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_during_async_commit_indexes_the_locked_log(tmp_path: Path) -> None:
+    # CORE-005: a rebuild in the window after a durable write but before the
+    # owner installs it must index the log it locked, not the owner's stale rows.
+    from zeta.core.store._history_rebuild import rebuild_history_index
+
+    store = ConversationStore(tmp_path, session_id="rebuild-in-commit")
+    try:
+        await store.append_message_async(message(MessageRole.ASSISTANT, "msg1"))
+
+        async def rebuild_before_install() -> None:
+            await asyncio.wait_for(asyncio.to_thread(rebuild_history_index, store), 10)
+
+        # test-contract: seam runs the background rebuild between durable write and install
+        store._before_committed_install = rebuild_before_install
+        try:
+            await store.append_message_async(message(MessageRole.ASSISTANT, "msg2"))
+        finally:
+            del store._before_committed_install
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path, session_id="rebuild-in-commit", _must_exist=True)
+    try:
+        assert [m.content[0].text for m in branch_messages(reopened)] == ["msg1", "msg2"]
+        reopened.append_message(message(MessageRole.ASSISTANT, "msg3"))
+        assert [entry.seq for entry in branch_entries(reopened)] == [1, 2, 3]
+    finally:
+        reopened.close()
 
 
 def _index_tables(store: ConversationStore) -> dict[str, list[tuple[object, ...]]]:
@@ -495,6 +589,63 @@ def _index_answers(store: ConversationStore) -> tuple[object, ...]:
         store.tui_history_search("needle"),
         store.tui_tool_call_dependency("call-1", 10_000),
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("tui_history_index_page", ({"offset": 0, "end": 1},)),
+        ("tui_history_search", ("needle",)),
+        ("tui_user_dependency", (10_000,)),
+        ("tui_tool_call_dependency", ("call-1", 10_000)),
+    ],
+    ids=["page", "search", "user-dependency", "tool-call-dependency"],
+)
+@pytest.mark.parametrize("failure", ["sqlite", "os", "decode"])
+def test_tui_index_recovers_from_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple, failure: str
+) -> None:
+    store = ConversationStore(tmp_path, session_id="tui-index-recovery")
+    try:
+        store.append_message(message(MessageRole.USER, "needle"))
+        call = ToolCall("call-1", "read", {"path": "needle.txt"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult("call-1", "body"))
+        )
+        read = getattr(store, method)
+        expected = read(*args)
+        assert expected
+
+        if failure == "os":
+            connect = sqlite3.connect
+            needs_writer = True
+
+            def connect_after_write(database, **kwargs):
+                nonlocal needs_writer
+                if kwargs.get("uri") and needs_writer:
+                    raise OSError("index read open failed")
+                needs_writer = False
+                return connect(database, **kwargs)
+
+            monkeypatch.setattr(sqlite3, "connect", connect_after_write)
+        else:
+            connection = sqlite3.connect(tmp_path / store.session_id / "history-index.sqlite3")
+            try:
+                with connection:
+                    connection.execute(
+                        "DROP TABLE meta" if failure == "sqlite"
+                        else "UPDATE meta SET value='{' WHERE key='facts'"
+                    )
+            finally:
+                connection.close()
+
+        try:
+            assert read(*args) == expected
+        except (sqlite3.Error, OSError, json.JSONDecodeError) as exc:
+            pytest.fail(f"{method} leaked {type(exc).__name__}: {exc}")
+    finally:
+        store.close()
 
 
 async def _assert_matches_full_rebuild(tmp_path: Path, session_id: str) -> None:
@@ -588,6 +739,109 @@ async def test_off_loop_append_catches_up_on_loop_rows_like_a_full_rebuild(
 
 
 @pytest.mark.asyncio
+async def test_close_catches_up_rows_an_on_loop_append_left_out_of_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = "history-index-close-catch-up"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "indexed")), 10
+        )
+        # A tool result is appended synchronously on the loop, so the index skips it.
+        store.append_message(message(MessageRole.ASSISTANT, "last row"))
+        assert not store._history_index.available
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = ConversationStore(
+        tmp_path, session_id=session_id, _must_exist=True, _read_only=True
+    )
+    try:
+        assert observer._history_index.warm_snapshot(
+            os.stat(tmp_path / session_id / "conversation.jsonl")
+        ) is not None, "close left the history index behind the transcript"
+    finally:
+        observer.close()
+
+    rebuilt: list[int] = []
+    original_rebuild = HistoryIndex._rebuild
+
+    def counting_rebuild(self, facts, refs, rows):
+        rebuilt.append(len(refs))
+        return original_rebuild(self, facts, refs, rows)
+
+    # test-contract: complexity a reopen after close must not rebuild the index
+    monkeypatch.setattr(HistoryIndex, "_rebuild", counting_rebuild)
+    reopened = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+        ),
+        10,
+    )
+    try:
+        assert rebuilt == []
+        assert reopened._history_index.available
+    finally:
+        reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_close_never_indexes_rows_another_writer_appended_after_the_last_load(
+    tmp_path: Path,
+) -> None:
+    session_id = "history-index-close-foreign"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "mine")), 10
+        )
+        other = await asyncio.wait_for(
+            asyncio.to_thread(
+                ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+            ),
+            10,
+        )
+        try:
+            # Both appends run on the loop, so neither writer updates the index.
+            store.append_message(message(MessageRole.ASSISTANT, "mine on loop"))
+            other.append_message(message(MessageRole.USER, "theirs"))
+            # This store closes while its resident rows lack "theirs".
+            await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+        finally:
+            # A writer that exits without its own catch-up, like a killed process.
+            other.close()
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore,
+            tmp_path,
+            session_id=session_id,
+            _must_exist=True,
+            _read_only=True,
+        ),
+        10,
+    )
+    try:
+        texts = [
+            entry.data["message"]["content"][0]["text"]
+            for entry in resident_entries(observer)
+            if entry.type == "message"
+        ]
+        assert texts == ["mine", "mine on loop", "theirs"]
+    finally:
+        observer.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
 async def test_off_loop_catch_up_rebuilds_after_a_concurrent_writer(
     tmp_path: Path,
 ) -> None:
@@ -636,7 +890,8 @@ def test_history_index_failure_never_turns_a_committed_append_into_failure(
     def fail_after_transcript(*args: object, **kwargs: object) -> None:
         raise RuntimeError("forced derived index failure")
 
-    monkeypatch.setattr(index, "apply_committed", fail_after_transcript)
+    # test-contract: seam force the derived sidecar write to fail after the row is durable
+    monkeypatch.setattr(index, "_apply_unlocked", fail_after_transcript)
     try:
         committed = store.append_many([("warning", {"message": "committed"})])
         assert len(committed) == 1
@@ -738,11 +993,14 @@ def test_history_index_close_waits_for_an_inflight_page(
 
         class BlockedConnection:
             def execute(self, sql: str, *args: object) -> Result:
-                if "FROM entries" in sql:
+                if sql in {"BEGIN", "SELECT owner_row_id, facts FROM association_owners LIMIT 0"}:
                     return Result([])
+                if sql == "SELECT value FROM meta WHERE key='facts'":
+                    return Result([(json.dumps({**facts, "schema_version": index.SCHEMA_VERSION}),)])
+                assert "FROM entries" in sql and "history_group>=?" in sql
                 entered.set()
                 assert release.wait(timeout=10)
-                return Result([(json.dumps(facts),)])
+                return Result([])
 
             def close(self) -> None:
                 return None
@@ -953,6 +1211,7 @@ def _notification_kwargs(**fields: object) -> dict[str, object]:
     return values
 
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.owned import await_or_fail
 
 
@@ -962,7 +1221,7 @@ def test_append_rejects_invalid_killed_task_fields(
 ) -> None:
     store = ConversationStore(tmp_path)
     with pytest.raises(ValueError, match="killed task fields"):
-        store.append_agent_notification(
+        seed_completion(store,
             "parent:1",
             child_session_path="/child",
             description="child",
@@ -970,24 +1229,6 @@ def test_append_rejects_invalid_killed_task_fields(
             text="done",
             **_notification_kwargs(**fields),
         )
-
-
-def test_append_agent_notification_rejects_oversized_text_without_writing(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path)
-    before = store.path.read_bytes() if store.path.exists() else b""
-
-    with pytest.raises(ValueError, match="invalid agent notification"):
-        store.append_agent_notification(
-            "parent:1",
-            child_session_path="/child",
-            description="child",
-            status="completed",
-            text="x" * (MAX_AGENT_NOTIFICATION_TEXT + 1),
-        )
-
-    assert (store.path.read_bytes() if store.path.exists() else b"") == before
 
 
 @pytest.mark.parametrize(
@@ -1050,27 +1291,24 @@ def test_notification_append_uses_loader_payload_validation(
     assert (store.path.read_bytes() if store.path.exists() else b"") == before
 
 
-def test_append_accepts_legacy_notification_without_killed_task_fields(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "harness", ["other", "x" * 10_000, 3], ids=["unknown", "oversize", "non-string"]
+)
+def test_agent_notification_rejects_invalid_supplied_harness(
+    tmp_path: Path, harness: object
 ) -> None:
-    store = ConversationStore(tmp_path)
-    store.append_agent_notification(
-        "parent:1",
-        child_session_path="/child",
-        description="child",
-        status="completed",
-        text="done",
-    )
-    assert ConversationStore(
-        tmp_path, session_id=store.session_id
-    ).agent_notifications()
+    with ConversationStore(tmp_path) as store:
+        with pytest.raises(ValueError, match="invalid recorded child harness"):
+            store.append_agent_notification_if_absent({
+                **notification_payloads()["agent_completion"], "harness": harness,
+            })
 
 
 def test_load_accepts_legacy_notifications_without_origin(tmp_path: Path) -> None:
     """Rows written before notifications recorded ``origin`` still load."""
 
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1115,7 +1353,7 @@ def test_load_rejects_corrupt_killed_task_fields(
     tmp_path: Path, field_value: tuple[str, object]
 ) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1138,7 +1376,7 @@ def test_load_rejects_corrupt_killed_task_fields(
 @pytest.mark.parametrize("value", ["yes", 1, False, {"x": 1}, None])
 def test_load_rejects_malformed_display_only(tmp_path: Path, value: object) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1161,7 +1399,7 @@ def test_load_rejects_malformed_display_only(tmp_path: Path, value: object) -> N
 def test_append_rejects_non_boolean_display_only(tmp_path: Path, value: object) -> None:
     store = ConversationStore(tmp_path)
     with pytest.raises(ValueError, match="invalid agent notification"):
-        store.append_agent_notification(
+        seed_completion(store,
             "parent:1",
             child_session_path="/child",
             description="child",
@@ -1173,7 +1411,7 @@ def test_append_rejects_non_boolean_display_only(tmp_path: Path, value: object) 
 
 def _start_agent_lifecycle(store: ConversationStore) -> None:
     store.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00+00:00",
         depth=1,
         agent_type="agent",
@@ -1461,7 +1699,7 @@ def test_tui_notification_presentation_is_durable_but_not_consumption(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path, session_id="presented")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="background macro",
@@ -1477,237 +1715,8 @@ def test_tui_notification_presentation_is_durable_but_not_consumption(
     reopened = ConversationStore(tmp_path, session_id="presented")
     assert reopened.is_agent_notification_presented_to_tui(notification.id)
     assert [entry.id for entry in reopened.agent_notifications()] == [notification.id]
-    reopened.acknowledge_agent_notification(notification.id)
+    reopened.append_many([("notification_ack", {"notification_id": notification.id})])
     assert reopened.agent_notifications() == []
-
-
-def test_installed_hook_emits_after_durable_resident_single_append(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-single")
-    write_returned = False
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    original_write_bytes = store._write_bytes
-
-    def tracked_write_bytes(data: bytes) -> None:
-        nonlocal write_returned
-        original_write_bytes(data)
-        write_returned = True
-
-    def installed(delta: tuple[ConversationEntry, ...] | str) -> None:
-        assert write_returned
-        assert delta != "reset"
-        assert delta[-1].id in store._entry_ids
-        assert resident_entries(store)[-1].id == delta[-1].id
-        durable = json.loads(store.path.read_bytes().splitlines()[-1])
-        assert (durable["seq"], durable["id"]) == (delta[-1].seq, delta[-1].id)
-        observed.append(delta)
-
-    # test-contract: seam exercises the store mutation boundary
-    monkeypatch.setattr(store, "_write_bytes", tracked_write_bytes)
-    store.on_entries_installed = installed
-
-    entry = store.append_message(message(MessageRole.ASSISTANT, "installed"))
-
-    assert [[(row.seq, row.id) for row in delta] for delta in observed] == [
-        [(entry.seq, entry.id)]
-    ]
-
-
-def test_installed_hook_failure_does_not_fail_committed_append(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-failure")
-
-    def fail(_delta: tuple[ConversationEntry, ...] | str) -> None:
-        raise RuntimeError("observer failed")
-
-    store.on_entries_installed = fail
-
-    entry = store.append_message(message(MessageRole.ASSISTANT, "committed"))
-    reopened = ConversationStore(tmp_path, session_id=store.session_id)
-
-    assert resident_entries(store)[-1].id == entry.id
-    assert resident_entries(reopened)[-1] == entry
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-    later = store.append_message(message(MessageRole.ASSISTANT, "later"))
-
-    assert observed == [(later,)]
-    assert [record.getMessage() for record in caplog.records].count(
-        "installed-row callback failed"
-    ) == 1
-
-
-def test_installed_hook_receives_owned_delta(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-owned")
-
-    def mutate(delta: tuple[ConversationEntry, ...] | str) -> None:
-        assert delta != "reset"
-        delta[0].data["message"]["content"][0]["text"] = "corrupted"
-
-    store.on_entries_installed = mutate
-
-    entry = store.append_message(message(MessageRole.ASSISTANT, "original"))
-    reopened = ConversationStore(tmp_path, session_id=store.session_id)
-
-    assert entry.data["message"]["content"][0]["text"] == "original"
-    assert resident_entries(store)[-1].data["message"]["content"][0]["text"] == "original"
-    assert resident_entries(reopened)[-1].data["message"]["content"][0]["text"] == "original"
-
-
-def test_installed_hook_runs_after_flock_and_can_reenter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-reentrant")
-    gate = threading.Lock()
-    real_flock = __import__("fcntl").flock
-
-    def gated_flock(fd: int, operation: int) -> None:
-        if operation & __import__("fcntl").LOCK_UN:
-            real_flock(fd, operation)
-            gate.release()
-            return
-        assert gate.acquire(blocking=False), "callback re-entered before flock release"
-        real_flock(fd, operation)
-
-    # test-contract: seam exercises the store mutation boundary
-    monkeypatch.setattr("zeta.core.store._store.fcntl.flock", gated_flock)
-    observed: list[str] = []
-
-    def reenter(_delta: tuple[ConversationEntry, ...] | str) -> None:
-        store.on_entries_installed = None
-        observed.append(
-            store.append_message(message(MessageRole.ASSISTANT, "inner")).id
-        )
-
-    store.on_entries_installed = reenter
-
-    outer = store.append_message(message(MessageRole.ASSISTANT, "outer"))
-
-    assert outer.id != observed[0]
-    monkeypatch.undo()
-    store.close()
-    assert [row.data["message"]["content"][0]["text"] for row in resident_entries(store)] == [
-        "outer",
-        "inner",
-    ]
-
-
-def test_flock_install_paths_allow_reentrant_callback_append(tmp_path: Path) -> None:
-    def run_reentrant(store: ConversationStore, action: Callable[[], object]) -> None:
-        observed: list[tuple[ConversationEntry, ...] | str] = []
-
-        def installed(delta: tuple[ConversationEntry, ...] | str) -> None:
-            observed.append(delta)
-            store.on_entries_installed = None
-            store.append_message(message(MessageRole.ASSISTANT, "inner"))
-
-        store.on_entries_installed = installed
-        action()
-        assert len(observed) == 1
-        assert branch_messages(store)[-1].content[0].text == "inner"
-
-    appended = ConversationStore(tmp_path, session_id="installed-path-append")
-    run_reentrant(
-        appended,
-        lambda: appended.append_message(message(MessageRole.ASSISTANT, "outer")),
-    )
-
-    reloaded = ConversationStore(tmp_path, session_id="installed-path-reload")
-    foreign = ConversationStore(tmp_path, session_id=reloaded.session_id)
-    foreign.append_message(message(MessageRole.ASSISTANT, "foreign"))
-    run_reentrant(reloaded, reloaded.refresh)
-
-    forked = ConversationStore(tmp_path, session_id="installed-path-fork")
-    checkpoint = forked.append_checkpoint("base")
-    forked.append_message(message(MessageRole.ASSISTANT, "discarded"))
-    run_reentrant(forked, lambda: forked.append_fork(str(checkpoint.seq)))
-
-    switched = ConversationStore(tmp_path, session_id="installed-path-switch")
-    checkpoint = switched.append_checkpoint("base")
-    switched.append_message(message(MessageRole.ASSISTANT, "discarded"))
-    foreign = ConversationStore(tmp_path, session_id=switched.session_id)
-    foreign.append_fork(str(checkpoint.seq))
-    run_reentrant(switched, switched.refresh)
-
-    repaired = ConversationStore(tmp_path, session_id="installed-path-repair")
-    repaired.append_message(message(MessageRole.ASSISTANT, "kept"))
-    with repaired.path.open("ab") as handle:
-        handle.write(b'{"seq":3,"id":"torn"')
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        run_reentrant(
-            repaired,
-            lambda: repaired.append_message(message(MessageRole.ASSISTANT, "after")),
-        )
-
-
-def test_installed_hook_reentrant_append_emits_in_log_order(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-reentrant-order")
-    observed: list[str] = []
-
-    def reenter(delta: tuple[ConversationEntry, ...] | str) -> None:
-        assert delta != "reset"
-        text = delta[0].data["message"]["content"][0]["text"]
-        if text == "outer":
-            store.append_message(message(MessageRole.ASSISTANT, "inner"))
-        observed.append(text)
-
-    store.on_entries_installed = reenter
-
-    store.append_message(message(MessageRole.ASSISTANT, "outer"))
-
-    durable = [row.data["message"]["content"][0]["text"] for row in resident_entries(store)]
-    assert observed == durable == ["outer", "inner"]
-
-
-def test_installed_hook_serializes_two_threads_in_durable_order(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-two-threads")
-    first_entered = threading.Event()
-    release_first = threading.Event()
-    second_returned = threading.Event()
-    observed: list[int] = []
-    active_callbacks = 0
-    callbacks_lock = threading.Lock()
-
-    def installed(delta: tuple[ConversationEntry, ...] | str) -> None:
-        nonlocal active_callbacks
-        assert delta != "reset"
-        with callbacks_lock:
-            active_callbacks += 1
-            assert active_callbacks == 1
-            observed.append(delta[0].seq)
-        if delta[0].seq == 1:
-            first_entered.set()
-            assert release_first.wait(timeout=5)
-        with callbacks_lock:
-            active_callbacks -= 1
-
-    def append(text: str, returned: threading.Event | None = None) -> None:
-        store.append_message(message(MessageRole.ASSISTANT, text))
-        if returned is not None:
-            returned.set()
-
-    store.on_entries_installed = installed
-    owner = threading.Thread(target=append, args=("one",))
-    owner.start()
-    assert first_entered.wait(timeout=5)
-
-    worker = threading.Thread(target=append, args=("two", second_returned))
-    worker.start()
-    assert second_returned.wait(timeout=5)
-    assert observed == [1]
-
-    release_first.set()
-    owner.join(timeout=5)
-    worker.join(timeout=5)
-
-    assert not owner.is_alive()
-    assert not worker.is_alive()
-    assert observed == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -1737,254 +1746,45 @@ async def test_async_appends_encode_only_new_rows(
     assert encoded_rows == 25
 
 
-def test_installed_hook_emits_batch_in_log_order(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-batch")
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
+def _late_completion(index: int) -> NotificationInput:
+    data = {**notification_payloads()["agent_completion"], "child_instance_id": f"root:{index}"}
+    return NotificationInput("agent_completion", data)
 
-    entries = store.append_many(
-        [("warning", {"message": "one"}), ("warning", {"message": "two"})]
-    )
 
-    assert observed == [tuple(resident_entries(store))]
-    assert [(row.seq, row.id) for row in observed[0]] == [
-        (row.seq, row.id) for row in entries
-    ]
-    assert type(store._entry_prefix_digest) is bytes
-    assert len(store._entry_prefix_digest) == 32
+async def _replace_durable_writer(store: ConversationStore) -> None:
+    writer = store._durable_writer
+    assert writer is not None
+    # Any failed write closes and drops the durable writer; the next commit opens a new one.
+    with pytest.raises(ValueError):
+        await store.commit_delivery_input(NotificationInput("agent_completion", {}))
+    assert store._durable_writer is None
 
 
 @pytest.mark.asyncio
-async def test_installed_hook_async_failure_keeps_receipt_bookkeeping(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-async-failure")
-    receipts_accepted = False
-    original_accept = store._accept_persisted_appends
+async def test_terminal_seal_survives_durable_writer_replacement(tmp_path: Path) -> None:
+    drained = ConversationStore(tmp_path, session_id="drained")
+    ended = ConversationStore(tmp_path, session_id="ended")
+    drained.bind_owner_thread()
+    ended.bind_owner_thread()
+    try:
+        await drained.drain_step_delivery_terminal()
+        await _replace_durable_writer(drained)
+        for index in range(3):
+            with pytest.raises(TerminalTargetSealedError):
+                await drained.commit_delivery_input(_late_completion(index))
+        assert "notification" not in {entry.type for entry in resident_entries(drained)}
 
-    def accept(receipts: object) -> None:
-        nonlocal receipts_accepted
-        original_accept(receipts)
-        receipts_accepted = True
-
-    def fail(_delta: tuple[ConversationEntry, ...] | str) -> None:
-        assert receipts_accepted
-        raise RuntimeError("observer failed")
-
-    # test-contract: seam exercises the store mutation boundary
-    monkeypatch.setattr(store, "_accept_persisted_appends", accept)
-    store.on_entries_installed = fail
-
-    entry = await store.append_message_async(
-        message(MessageRole.ASSISTANT, "committed")
-    )
-    reopened = ConversationStore(tmp_path, session_id=store.session_id)
-
-    assert receipts_accepted
-    assert resident_entries(store)[-1].id == entry.id
-    assert resident_entries(reopened)[-1] == entry
-    assert [record.getMessage() for record in caplog.records].count(
-        "installed-row callback failed"
-    ) == 1
-
-
-@pytest.mark.asyncio
-async def test_installed_hook_async_writer_publishes_on_owner_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-async")
-    owner_thread = threading.get_ident()
-    copy_threads: list[int] = []
-    observed: list[tuple[int, tuple[ConversationEntry, ...] | str]] = []
-    original_copy = store._owned_installed_delta
-
-    def tracked_copy(
-        delta: tuple[ConversationEntry, ...] | str,
-    ) -> tuple[ConversationEntry, ...] | str:
-        copy_threads.append(threading.get_ident())
-        return original_copy(delta)
-
-    def installed(delta: tuple[ConversationEntry, ...] | str) -> None:
-        observed.append((threading.get_ident(), delta))
-        # test-contract: seam validates the installed-delta callback payload
-        assert delta != "reset"
-        delta[0].data["message"]["content"][0]["text"] = "corrupted"
-
-    # test-contract: seam exercises the store mutation boundary
-    monkeypatch.setattr(
-        type(store), "_owned_installed_delta", staticmethod(tracked_copy)
-    )
-    store.on_entries_installed = installed
-
-    entry = await store.append_message_async(message(MessageRole.ASSISTANT, "worker"))
-
-    assert copy_threads
-    assert owner_thread not in copy_threads
-    assert observed[0][0] == owner_thread
-    assert observed[0][1][0].id == entry.id
-    assert resident_entries(store)[-1].data["message"]["content"][0]["text"] == "worker"
-
-
-def test_installed_hook_incremental_reload_emits_foreign_suffix_once(
-    tmp_path: Path,
-) -> None:
-    resident = ConversationStore(tmp_path, session_id="installed-incremental")
-    foreign = ConversationStore(tmp_path, session_id=resident.session_id)
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    resident.on_entries_installed = observed.append
-
-    first = foreign.append_message(message(MessageRole.ASSISTANT, "one"))
-    second = foreign.append_message(message(MessageRole.ASSISTANT, "two"))
-    resident.refresh()
-    resident.refresh()
-
-    assert [[row.id for row in delta] for delta in observed] == [[first.id, second.id]]
-
-
-def test_installed_hook_full_prefix_reload_emits_only_suffix(tmp_path: Path) -> None:
-    resident = ConversationStore(tmp_path, session_id="installed-full-prefix")
-    resident.append_message(message(MessageRole.ASSISTANT, "old"))
-    foreign = ConversationStore(tmp_path, session_id=resident.session_id)
-    appended = foreign.append_message(message(MessageRole.ASSISTANT, "new"))
-    replacement = resident.path.with_suffix(".replacement")
-    replacement.write_bytes(resident.path.read_bytes())
-    replacement.replace(resident.path)
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    resident.on_entries_installed = observed.append
-
-    resident.refresh()
-
-    assert [[row.id for row in delta] for delta in observed] == [[appended.id]]
-
-
-def test_installed_hook_unchanged_full_reload_emits_nothing(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-unchanged")
-    store.append_message(message(MessageRole.ASSISTANT, "same"))
-    replacement = store.path.with_suffix(".replacement")
-    replacement.write_bytes(store.path.read_bytes())
-    replacement.replace(store.path)
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-
-    store.refresh()
-
-    assert observed == []
-
-
-def test_installed_hook_changed_content_with_same_identity_emits_reset(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-content-reset")
-    original = store.append_message(message(MessageRole.ASSISTANT, "before"))
-    lines = store.path.read_bytes().splitlines(keepends=True)
-    replacement_row = json.loads(lines[1])
-    replacement_row["data"]["message"]["content"][0]["text"] = "after"
-    assert replacement_row["seq"] == original.seq
-    assert replacement_row["id"] == original.id
-    replacement = store.path.with_suffix(".replacement")
-    replacement.write_bytes(
-        lines[0] + json.dumps(replacement_row, separators=(",", ":")).encode() + b"\n"
-    )
-    replacement.replace(store.path)
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-
-    store.refresh()
-
-    assert observed == ["reset"]
-    assert resident_entries(store)[0].data["message"]["content"][0]["text"] == "after"
-
-
-def test_installed_hook_non_prefix_reload_emits_reset(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-reset")
-    original = store.append_message(message(MessageRole.ASSISTANT, "old"))
-    final = store.append_message(message(MessageRole.ASSISTANT, "same tip"))
-    rows = store.path.read_text(encoding="utf-8").splitlines()
-    replacement_first = json.loads(rows[1])
-    replacement_final = json.loads(rows[2])
-    replacement_first["id"] = "replacement-id"
-    replacement_final["parent_id"] = "replacement-id"
-    assert replacement_first["id"] != original.id
-    assert replacement_final["id"] == final.id
-    replacement = store.path.with_suffix(".replacement")
-    replacement.write_text(
-        "\n".join(
-            [
-                rows[0],
-                json.dumps(replacement_first, separators=(",", ":")),
-                json.dumps(replacement_final, separators=(",", ":")),
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    replacement.replace(store.path)
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-
-    store.refresh()
-
-    assert observed == ["reset"]
-    assert resident_entries(store)[0].id == "replacement-id"
-    assert resident_entries(store)[-1].id == final.id
-
-
-def test_installed_hook_fork_keeps_log_order_with_backward_parent(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-fork")
-    checkpoint = store.append_checkpoint("base")
-    store.append_message(message(MessageRole.ASSISTANT, "discarded"))
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-
-    fork = store.append_fork(str(checkpoint.seq))
-
-    assert observed == [(resident_entries(store)[-1],)]
-    assert fork.seq > checkpoint.seq
-    assert fork.parent_id == checkpoint.id
-
-
-def test_installed_hook_does_not_access_resident_branch(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-constant-time")
-    entry = store.append_message(message(MessageRole.ASSISTANT, "row"))
-    observed: list[tuple[ConversationEntry, ...] | str] = []
-    store.on_entries_installed = observed.append
-
-    class BranchAccessGuard(list[ConversationEntry]):
-        blocked = False
-
-        def _check(self) -> None:
-            if self.blocked:
-                raise AssertionError("installed hook accessed resident entries")
-
-        def __iter__(self):
-            self._check()
-            return super().__iter__()
-
-        def __len__(self):
-            self._check()
-            return super().__len__()
-
-        def __getitem__(self, key: object):
-            self._check()
-            return super().__getitem__(key)
-
-    guarded_entries = BranchAccessGuard(resident_entries(store))
-    store._resident_rows = type(store._resident_rows).prepared(guarded_entries)
-    guarded_entries.blocked = True
-    store._publish_entries_installed((entry,))
-
-    assert observed == [(entry,)]
-
-
-def test_close_clears_installed_hook(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path, session_id="installed-close")
-    store.on_entries_installed = lambda _delta: None
-
-    store.close()
-
-    assert store.on_entries_installed is None
+        await ended.commit_delivery_input(_late_completion(9))
+        ended.pending_prompt_queue.end_run()
+        await _replace_durable_writer(ended)
+        with pytest.raises(PendingPromptsClosedError):
+            await ended.commit_delivery_input(
+                PromptInput("late", MessageOrigin.USER, None)
+            )
+        assert "pending_prompt" not in {entry.type for entry in resident_entries(ended)}
+    finally:
+        drained.close()
+        ended.close()
 
 
 @pytest.mark.asyncio
@@ -2132,10 +1932,12 @@ async def test_async_publish_loads_large_branch_off_loop_with_bounded_install(
 
     original_row_facts = rows_module.row_facts
 
-    def observed_row_facts(entry: ConversationEntry) -> object | None:
+    def observed_row_facts(
+        entry: ConversationEntry, message_json: bytes | None = None
+    ) -> object | None:
         if observe_row_facts:
             row_fact_threads.append(threading.get_ident())
-        return original_row_facts(entry)
+        return original_row_facts(entry, message_json)
 
     monkeypatch.setattr(rows_module, "row_facts", observed_row_facts)
 
@@ -2422,7 +2224,7 @@ async def test_durable_publish_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -2481,7 +2283,7 @@ async def test_off_loop_refresh_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -2701,6 +2503,98 @@ async def test_async_write_failure_discards_writer_before_next_write(
     assert [entry.data["text"] for entry in resident_entries(store)] == ["failed", "succeeds"]
 
 
+_REAL_FSYNC = os.fsync
+
+
+def _fsync_then_fail(fd: int) -> None:
+    _REAL_FSYNC(fd)
+    raise OSError("injected fault")
+
+
+def _tear_then_fail(fd: int) -> None:
+    os.ftruncate(fd, os.fstat(fd).st_size - 10)
+    raise OSError("injected fault")
+
+
+def _fail_after_write(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected fault")
+
+
+def _fail_check(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected check error")
+
+
+@contextmanager
+def _both(
+    first: AbstractContextManager[object], second: AbstractContextManager[object]
+) -> Iterator[None]:
+    with first, second:
+        yield
+
+
+@pytest.mark.parametrize(
+    ("fault", "landed"),
+    [
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_fsync_then_fail),
+            True,
+            id="fsync-fails-after-full-write",
+        ),
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_tear_then_fail),
+            False,
+            id="torn-partial-write",
+        ),
+        pytest.param(
+            # test-contract: seam any error between the write and the resident install
+            lambda: patch.object(
+                ConversationStore, "_apply_history_index_entries", _fail_after_write
+            ),
+            True,
+            id="error-after-the-write-returned",
+        ),
+        pytest.param(
+            lambda: _both(
+                # test-contract: seam any error between the write and the resident install
+                patch.object(
+                    ConversationStore, "_apply_history_index_entries", _fail_after_write
+                ),
+                # test-contract: seam the recovery's own log check fails under the same disk fault
+                patch.object(
+                    ConversationStore, "_log_metadata_matches", _fail_check
+                ),
+            ),
+            True,
+            id="recovery-check-fails-after-a-written-row",
+        ),
+    ],
+)
+def test_failed_append_never_reuses_a_seq_on_disk(
+    tmp_path: Path, fault: Callable[[], AbstractContextManager[object]], landed: bool
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        store.append_message(message(MessageRole.USER, "one"))
+        with fault(), pytest.raises(OSError, match="injected fault"):
+            store.append_message(message(MessageRole.USER, "two"))
+        store.append_message(message(MessageRole.USER, "three"))
+    finally:
+        store.close()
+
+    # test-contract: durability the duplicate seq is the on-disk corruption reopen rejects
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()[1:]]
+    assert [row["seq"] for row in rows] == list(range(1, len(rows) + 1)), (
+        "an append after a failed write reused a seq on disk"
+    )
+    expected = ["one", "two", "three"] if landed else ["one", "three"]
+    reopened = ConversationStore(tmp_path, session_id=store.session_id)
+    try:
+        assert [item.content[0].text for item in branch_messages(reopened)] == expected
+    finally:
+        reopened.close()
+
+
 @pytest.mark.asyncio
 async def test_mixed_async_writes_keep_fifo_order(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path, session_id="persistent-fifo")
@@ -2805,7 +2699,7 @@ async def test_async_batch_is_never_partially_visible_in_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ConversationStore(tmp_path, session_id="atomic-delivery")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2879,7 +2773,7 @@ def test_notification_delivery_batch_matches_separate_row_order(
     tmp_path: Path,
 ) -> None:
     separate = ConversationStore(tmp_path, session_id="separate-delivery")
-    separate_notification = separate.append_agent_notification(
+    separate_notification = seed_completion(separate,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2887,10 +2781,10 @@ def test_notification_delivery_batch_matches_separate_row_order(
         text="done",
     )
     separate.mark_agent_notification_presented_to_tui(separate_notification.id)
-    separate.acknowledge_agent_notification(separate_notification.id)
+    separate.append_many([("notification_ack", {"notification_id": separate_notification.id})])
 
     batched = ConversationStore(tmp_path, session_id="batched-delivery")
-    batched_notification = batched.append_agent_notification(
+    batched_notification = seed_completion(batched,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2920,7 +2814,7 @@ def test_notification_delivery_batch_matches_separate_row_order(
 
 def test_legacy_notification_defaults_to_unpresented_in_tui(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="legacy-child",
         child_session_path="/tmp/legacy-child",
         description="legacy notification",
@@ -2940,6 +2834,228 @@ def test_bash_cwd_serializes_in_separate_state_file(tmp_path: Path) -> None:
     assert reopened.bash_cwd == "/var/tmp"
     state = json.loads(reopened.state_path.read_text(encoding="utf-8"))
     assert state == {"bash_cwd": "/var/tmp"}
+
+
+@pytest.mark.asyncio
+async def test_async_bash_cwd_keeps_todos_the_resident_wrote_after_the_writer_opened(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        store.set_todo_items([{"content": "newer", "status": "pending"}])
+        await store.set_bash_cwd_async("/var/tmp")
+
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.todo_items() == [{"content": "newer", "status": "pending"}]
+        assert fresh.bash_cwd == store.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_async_bash_cwd_installs_when_the_writer_log_is_ahead(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        writer = store._durable_writer
+        assert writer is not None
+        # the writer's log moves ahead of the resident (the prelude path)
+        writer.append_message(message(MessageRole.USER, "ahead"))
+        await store.set_bash_cwd_async("/var/tmp")
+
+        assert store.bash_cwd == "/var/tmp"
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+_TODO = [{"content": "kept", "status": "pending"}]
+_LIVE = {
+    "turns_used": 2,
+    "tool_calls": 3,
+    "account_status": {"account": "codex:me", "held": True, "usable_alternatives": 0, "cached_used_percent": None},
+    "idle_since": "2026-12-07T00:01:00Z",
+}
+
+
+def _child(store: ConversationStore, key: str, **kwargs: object) -> None:
+    store.register_agent_child(
+        ToolCall(key, "agent", {"prompt": key}), child_session_path=f"agents/{key}", description=key, **kwargs
+    )
+
+
+def _external(store: ConversationStore) -> None:
+    resume = {"harness": "agy", "process": None, "cwd": str(store.cwd), "description": "ext", "depth": 1,
+              "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None}
+    _child(store, "run-ext", background=True, child_instance_id="run-ext", resume=resume)
+
+
+def _branch_head(store: ConversationStore) -> str:
+    first = store.append_message(message(MessageRole.USER, "first"))
+    head = store.append_message(message(MessageRole.USER, "second"))
+    store.append_message_fork(first.id)
+    return head.id
+
+
+def _no_setup(store: ConversationStore) -> None:
+    return None
+
+
+def _on_writer(store: ConversationStore) -> ConversationStore:
+    writer = store._durable_writer
+    assert writer is not None
+    return writer
+
+
+def _dismissed_checkpoint(store: ConversationStore) -> None:
+    store.dismiss_todo()
+    store.append_checkpoint("cp")  # records todo_dismissed=True; the "other" write clears it
+
+
+def _append_behind_the_writer(store: ConversationStore, _: object) -> object:
+    _on_writer(store).append_message(message(MessageRole.USER, "ahead"))  # the materialization prelude path
+    return store.append_message_async(message(MessageRole.USER, "behind"))
+
+
+def _checkpoint_records_dismissal(store: ConversationStore, _: object) -> None:
+    assert store.append_checkpoint("cp").data["todo_dismissed"] is True
+
+
+# Every session_state writer. Each row: setup on the resident (its result goes to the write),
+# the write under test on the store instance production runs it on, the other store
+# instance that first changes a field the write does not own,
+# and the lifecycle progress the resident must end with.
+_TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO}, _LIVE)
+_CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"}, _LIVE)
+_TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO}, _LIVE)
+_DISMISS_ON_WRITER = ("writer", lambda s: s.dismiss_todo(), {"todo_dismissed": True}, _LIVE)
+_FILE_PROGRESS = {"turns_used": 9, "tool_calls": 9}
+
+
+def _lifecycle_file(**fields: object) -> Callable[[ConversationStore], None]:
+    def write(store: ConversationStore) -> None:
+        with store._append_lock():
+            store._load_session_state()
+            assert store._agent_lifecycle is not None
+            store._agent_lifecycle.update(_FILE_PROGRESS, **fields)
+            store._write_agent_lifecycle()
+
+    return write
+
+
+# A lifecycle file behind the live marker; the marker must not reopen a finished
+# lifecycle or overlay another child's lifecycle.
+_LIFECYCLE_ON_RESIDENT = ("resident", _lifecycle_file(), {}, _LIVE)
+_FINISHED_ON_RESIDENT = (
+    "resident", _lifecycle_file(state="completed", finished_at="2026-12-07T00:02:00Z"), {}, _FILE_PROGRESS,
+)
+_OTHER_HANDLE_ON_RESIDENT = ("resident", _lifecycle_file(handle="other"), {}, _FILE_PROGRESS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "own", "other"),
+    [
+        (_no_setup, lambda store, _: store.set_bash_cwd("/var/tmp"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.set_todo_items(_TODO), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.dismiss_todo(), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.allocate_agent_index(), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: _child(store, "call-1"), _TODO_ON_WRITER),
+        (
+            _external,
+            lambda store, _: store.checkpoint_external_child("run-ext", {"session_id": "s-1"}),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.select_child_accounts("run-1", {"codex": "codex:me"}),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.switch_child_model(
+                "run-1", expected=("codex", "gpt-5.6-sol"), provider="codex", model="gpt-6.2-sol",
+                pins={"codex": "codex:me"},
+            ),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.persist_agent_child_turns("run-1", 5),
+            _TODO_ON_WRITER,
+        ),
+        (lambda store: _child(store, "call-1"), lambda store, _: store.finish_agent_child("call-1"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.mark_agent_parent("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.mark_agent_parent("call-parent", agent_type="worker"),
+            lambda store, _: store.finish_agent_parent(),
+            _TODO_ON_WRITER,
+        ),
+        (_no_setup, lambda store, _: store.mark_agent_canceled("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.append_checkpoint("cp"),
+            lambda store, _: _on_writer(store).append_fork("cp"),
+            _TODO_ON_RESIDENT,
+        ),
+        (_branch_head, lambda store, head: _on_writer(store).switch_to_branch(head), _TODO_ON_RESIDENT),
+        (_dismissed_checkpoint, lambda store, _: store.append_fork_async("cp"), _TODO_ON_RESIDENT),
+        (_no_setup, _checkpoint_records_dismissal, _DISMISS_ON_WRITER),
+        (_no_setup, _append_behind_the_writer, _TODO_ON_RESIDENT),
+        (_no_setup, lambda store, _: store.finish_agent_lifecycle("completed", final_result="done"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _LIFECYCLE_ON_RESIDENT),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _FINISHED_ON_RESIDENT),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _OTHER_HANDLE_ON_RESIDENT),
+    ],
+    ids=[
+        "set_bash_cwd", "set_todo_items", "dismiss_todo", "allocate_agent_index", "register_agent_child",
+        "checkpoint_external_child", "select_child_accounts", "switch_child_model", "persist_agent_child_turns",
+        "finish_agent_child", "mark_agent_parent", "finish_agent_parent", "mark_agent_canceled",
+        "append_fork", "switch_to_branch", "append_fork_async", "append_checkpoint", "writer_prelude",
+        "finish_agent_lifecycle", "refresh", "refresh_finished_file", "refresh_other_handle",
+    ],
+)
+async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
+    tmp_path: Path,
+    setup: Callable[[ConversationStore], object],
+    own: Callable[[ConversationStore, object], object],
+    other: tuple[str, Callable[[ConversationStore], None], dict[str, object], dict[str, object]],
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        store.start_agent_lifecycle(
+            handle="child", started_at="2026-12-07T00:00:00Z", depth=1, agent_type="general",
+            description="child", model="gpt-5.6-sol",
+        )
+        store.update_agent_lifecycle(**_LIVE)  # a live marker ahead of agent_lifecycle.json
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        arg = setup(store)
+        other_instance, other_write, expected, progress = other
+        other_write(store if other_instance == "resident" else _on_writer(store))
+        written = own(store, arg)
+        if asyncio.iscoroutine(written):
+            await await_or_fail(written, what="writer-route state write")
+
+        state = json.loads(store.state_path.read_text(encoding="utf-8"))
+        assert {key: state.get(key) for key in expected} == expected
+        assert (store.todo_items(), store.todo_dismissed) == (
+            state.get("todo_items", []), state.get("todo_dismissed", False)
+        )
+        lifecycle = store.agent_lifecycle()
+        assert lifecycle is not None
+        assert {key: lifecycle.get(key) for key in progress} == progress
+    finally:
+        store.close()
 
 
 def test_bash_cwd_state_write_failure_preserves_conversation(
@@ -3718,6 +3834,29 @@ def test_replay_detects_a_parent_cycle(tmp_path: Path) -> None:
         ResidentRows.prepared([first, second])
 
 
+def test_batch_first_write_reads_old_rows_from_disk_at_their_offsets(
+    tmp_path: Path,
+) -> None:
+    # ZETA-436: a new session whose first write is a validated batch (durable
+    # serve send) read rows evicted from the resident window at shifted offsets.
+    store = ConversationStore(tmp_path)
+    try:
+        for index in range(34):
+            store.append_client_delivery(
+                f"d{index}",
+                "send",
+                "delivered",
+                {"accepted": True, "session_id": store.session_id},
+                message=with_message_origin(
+                    message(MessageRole.USER, f"m{index}"), MessageOrigin.USER
+                ),
+            )
+        texts = [item.content[0].text for item in branch_messages(store)]
+        assert texts == [f"m{index}" for index in range(34)]
+    finally:
+        store.close()
+
+
 def test_duplicate_ids_are_rejected_on_load(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     first = store.append_message(
@@ -3865,7 +4004,7 @@ async def test_approval_policy_ignores_legacy_resident_maps(tmp_path: Path) -> N
     resident = ConversationStore(root, session_id="snapshot-race")
     foreign = ConversationStore(root, session_id="snapshot-race")
     call = ToolCall("call-1", "read", {"path": "/tmp/input"})
-    foreign.append_approval_request(call.id, call)
+    seed_approval_request(foreign, call.id, call)
 
     resident._install_log_state(foreign._snapshot_log_state())
     policy = ApprovalPolicy(default="ask", store=resident)
@@ -3900,7 +4039,7 @@ async def test_approval_read_seam_table(
     # lives at the store seam; publication-step rows belong to the serve lane.
     store = ConversationStore(tmp_path, session_id="seam")
     call = ToolCall("req-seam", "bash", {"cmd": "ls"})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     index = store._history_index
     assert index is not None
 
@@ -3922,10 +4061,10 @@ async def test_approval_read_seam_table(
         # B1 regression: an on-loop resolve marks the sidecar unavailable; the
         # following async approval read must answer from the resident memo, not
         # rebuild the whole sidecar on the hot path. On 3166a096 the read calls
-        # _rebuild_history_index, so this count is non-zero and the assert fails.
-        import zeta.core.store._history_index as history_index_module
+        # the sidecar rebuild, so this count is non-zero and the assert fails.
+        import zeta.core.store._history_rebuild as history_rebuild_module
 
-        original_rebuild = history_index_module._rebuild_history_index
+        original_rebuild = history_rebuild_module.rebuild_history_index
         rebuilds: list[int] = []
 
         def counting_rebuild(target: object) -> object:
@@ -3937,7 +4076,7 @@ async def test_approval_read_seam_table(
         assert not index.available
         # test-contract: seam counts rebuilds of the sidecar on the hot read path
         monkeypatch.setattr(
-            history_index_module, "_rebuild_history_index", counting_rebuild
+            history_rebuild_module, "rebuild_history_index", counting_rebuild
         )
         state = await asyncio.wait_for(store.approval_state(call.id), 10)
         resolution = await asyncio.wait_for(store.approval_resolution(call.id), 10)
@@ -3991,7 +4130,7 @@ async def test_approval_read_seam_table(
         index._mark_unavailable()
         # test-contract: seam forces the index-unavailable rebuild-failure path
         monkeypatch.setattr(
-            "zeta.core.store._history_index._rebuild_history_index",
+            "zeta.core.store._history_rebuild.rebuild_history_index",
             lambda _store: (_ for _ in ()).throw(
                 HistoryIndexUnavailableError("down")
             ),
@@ -4018,7 +4157,6 @@ def _delivery_fold_reads(store: ConversationStore) -> dict[str, object]:
 
     fold = store.delivery_fold
     last_message = fold.last_message
-    delivery_message = fold.delivery_message
     terminal = fold.last_terminal_transition
     return {
         "pending_notifications": [e.id for e in store.agent_notifications()],
@@ -4044,11 +4182,20 @@ def _delivery_fold_reads(store: ConversationStore) -> dict[str, object]:
             else None
         ),
         "last_message": last_message.to_dict() if last_message is not None else None,
-        "delivery_message": (
-            delivery_message.to_dict() if delivery_message is not None else None
-        ),
+        "staged_notification_batches": [
+            (batch.notification_ids, batch.message.to_dict())
+            for batch in fold.staged_notification_batches.newest_first
+        ],
         "terminal_transition": terminal.data if terminal is not None else None,
     }
+
+
+def _delivery_receipt(*ids: str) -> Message:
+    return Message(
+        MessageRole.SYSTEM,
+        [TextContent("staged notifications")],
+        metadata={"zeta.step_delivery": {"version": 1, "notification_ids": list(ids)}},
+    )
 
 
 def _apply_delivery_script(store: ConversationStore) -> None:
@@ -4068,32 +4215,32 @@ def _apply_delivery_script(store: ConversationStore) -> None:
             Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER
         )
     )
-    completion_a = store.append_agent_notification(
+    completion_a = seed_completion(store,
         "child-a",
         child_session_path="/c/a",
         description="a",
         status="completed",
         text="done a",
     )
-    store.append_agent_notification(
+    completion_b = seed_completion(store,
         "child-b",
         child_session_path="/c/b",
         description="b1",
         status="completed",
         text="done b1",
     )
-    store.append_agent_notification(
+    seed_completion(store,
         "child-b",
         child_session_path="/c/b",
         description="b2",
         status="completed",
         text="done b2",
     )
-    store.append_child_question(
+    seed_child_question(store,
         child_instance_id="child-q", question_id="q1", question="why?"
     )
     store.mark_agent_notification_presented_to_tui(completion_a.id)
-    store.acknowledge_agent_notification(completion_a.id)
+    store.append_many([("notification_ack", {"notification_id": completion_a.id})])
     prompt_one = store.append_pending_prompt("follow up one")
     store.append_message(
         Message(
@@ -4128,13 +4275,7 @@ def _apply_delivery_script(store: ConversationStore) -> None:
         )
     )
     store.append_task_notification(task_id="task-7", command="sleep 1", exit_code=0)
-    store.append_message(
-        Message(
-            MessageRole.ASSISTANT,
-            [TextContent("delivered")],
-            metadata={"zeta.step_delivery": {"notification_ids": [completion_a.id]}},
-        )
-    )
+    store.append_message(_delivery_receipt(completion_b.id))
     store.append_many([("turn_end", {"turn_id": "a" * 32, "reason": "completed"})])
     assert store.pending_prompt_queue.cancel_explicit_child()
 
@@ -4192,14 +4333,8 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                     (
                         "message",
                         {
-                            "message": Message(
-                                MessageRole.ASSISTANT,
-                                [TextContent("batched-delivery")],
-                                metadata={
-                                    "zeta.step_delivery": {
-                                        "notification_ids": ["task-7-missing"]
-                                    }
-                                },
+                            "message": _delivery_receipt(
+                                *(entry.id for entry in target.agent_notifications())
                             ).to_dict()
                         },
                     ),
@@ -4207,7 +4342,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             )
         elif route == "async_commands":
             target = ConversationStore(root, session_id=session_id)
-            notification = target.append_agent_notification(
+            notification = seed_completion(target,
                 "child-a",
                 child_session_path="/c/a",
                 description="a",
@@ -4232,6 +4367,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                     metadata={"zeta.pending_prompt_id": prompt.id},
                 )
             )
+            await target.append_message_async(_delivery_receipt(notification.id))
             await target.append_turn_end_async("b" * 32, "completed")
         elif route == "tail_refresh":
             reader = ConversationStore(root, session_id=session_id)
@@ -4276,7 +4412,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             assert target.has_outstanding_tool_calls() is True
             # Keep the pending call before a fold-neutral append so this row
             # detects dropping an already-open call during installation.
-            target.append_agent_notification(
+            seed_completion(target,
                 "fold-neutral",
                 child_session_path="/fold-neutral",
                 description="fold-neutral",
@@ -4329,7 +4465,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             assert await asyncio.to_thread(reload_reached.wait, 10)
             # Owner swaps its fold to an equal-valued object before the reload.
             target.append_checkpoint("cp")
-            external_notification = writer.append_agent_notification(
+            external_notification = seed_completion(writer,
                 "child-ext",
                 child_session_path="/c/ext",
                 description="ext",
@@ -4337,6 +4473,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                 text="external done",
             )
             race_notification_id = external_notification.id
+            writer.append_message(_delivery_receipt(race_notification_id))
             release_reload.set()
             await await_or_fail(in_flight, what="install_race in-flight command")
 
@@ -4344,6 +4481,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
         cold = ConversationStore(root, session_id=session_id)
         cold_reads = await asyncio.to_thread(_delivery_fold_reads, cold)
         assert cold_reads == live, route
+        assert live["staged_notification_batches"], route
         if race_notification_id is not None:
             # On the fixed head the owner fold kept the external notification,
             # so acking it (its row is already durable) succeeds. On the buggy
@@ -4380,55 +4518,11 @@ async def test_approval_resolution_never_mutates_resident_store_off_owner(
 ) -> None:
     store = ConversationStore(tmp_path)
     call = ToolCall("call-1", "read", {"path": "/tmp/input"})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     store.bind_owner_thread()
 
     assert await store.approval_resolution(call.id) is None
     store.close()
-
-
-def test_pending_approvals_delivers_foreign_append_after_flock(tmp_path: Path) -> None:
-    session_id = "pending-approval-reentry"
-    with ConversationStore(tmp_path, session_id=session_id):
-        pass
-    resident = ConversationStore(tmp_path, session_id=session_id, _read_only=True)
-    with ConversationStore(tmp_path, session_id=session_id) as foreign:
-        call = ToolCall("call-1", "echo", {"value": "approved"})
-        foreign.append_message_with_approval_requests(
-            Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
-        )
-    observed: list[object] = []
-    lock_free_in_callback: list[bool] = []
-
-    def installed(delta) -> None:
-        observed.append("reset" if delta == "reset" else [row.id for row in delta])
-        resident.on_entries_installed = None
-        # Probe the session flock without waiting: a callback that still ran
-        # under it would make the nested writer below block forever.
-        with open(resident.lock_path, "r+") as probe:
-            try:
-                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lock_free_in_callback.append(False)
-                return
-            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
-        lock_free_in_callback.append(True)
-        with ConversationStore(tmp_path, session_id=session_id) as writer:
-            writer.append_message(Message(MessageRole.ASSISTANT, [TextContent("inner")]))
-
-    resident.on_entries_installed = installed
-    try:
-        pending = asyncio.run(resident.pending_approval_page())
-        resident.refresh()
-        last = resident.entry(resident.branch_refs()[-1]).data["message"]
-    finally:
-        resident.close()
-
-    assert lock_free_in_callback == [True]
-    assert [item[0] for item in pending.items] == ["call-1"]
-    assert len(observed) == 1
-    assert len(observed[0]) == 1
-    assert Message.from_dict(last).content[0].text == "inner"
 
 
 def test_live_store_tail_syncs_subprocess_append(tmp_path: Path) -> None:
@@ -4702,7 +4796,7 @@ def test_all_agent_notifications_copy_only_notification_rows(
     store = ConversationStore(tmp_path)
     for index in range(50):
         store.append_message(message(MessageRole.USER, f"message {index}"))
-    store.append_agent_notification(
+    seed_completion(store,
         "root:1",
         child_session_path="/sessions/root/agents/1",
         description="worker",

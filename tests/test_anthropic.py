@@ -29,10 +29,11 @@ from tests.support.credentials import anthropic_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.runtime.loop import AgentLoop
 from zeta.core.store import ConversationStore
+from zeta.oauth import error_body_excerpt
 from zeta.prompts import load_identity
+from zeta.providers.anthropic_payload import ANTHROPIC_MAX_BASE64_CHARACTERS
 from zeta.providers.factory import credential_store
 from zeta.providers.anthropic import (
-    ANTHROPIC_MAX_BASE64_CHARACTERS,
     AnthropicApiKeyCredential,
     AnthropicAuthError,
     AnthropicBackend,
@@ -43,7 +44,7 @@ from zeta.providers.anthropic import (
     build_messages_payload,
     model_output_limits,
 )
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
+from zeta.protocol.types import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.providers.completion import (
     MAX_PROVIDER_ATTEMPTS,
     MAX_PROVIDER_RETRY_SECONDS,
@@ -765,6 +766,12 @@ async def test_oauth_compat_setting_never_applies_to_api_key(
     assert requests[0].headers["user-agent"] == "zeta/0.1"
 
 
+def test_api_key_credential_repr_hides_key() -> None:
+    credential = AnthropicApiKeyCredential("sk-ant-secret-key")
+
+    assert "sk-ant-secret-key" not in repr(credential)
+
+
 @pytest.mark.asyncio
 async def test_agent_loop_sends_one_zeta_identity_after_oauth_spoof(
     tmp_path: Path,
@@ -1301,6 +1308,7 @@ async def test_expired_claude_login_refreshes_into_zeta_store(
         )
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_path.parent))
+    (tmp_path / "zeta").mkdir(mode=0o700)
     store = anthropic_credentials(
         tmp_path / "zeta" / "anthropic.json",
         token_url="https://test.invalid/oauth/token",
@@ -2121,7 +2129,7 @@ def test_default_claude_store_discovers_credentials_without_zeta_home(
         }
     }))
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         "file-access", "file-refresh", 4_000_000_000
@@ -2144,7 +2152,7 @@ def test_claude_config_dir_is_authoritative_without_zeta_home(
         }
     }))
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         "config-access", "config-refresh", 4_000_000_000
@@ -2176,7 +2184,7 @@ def test_nonempty_claude_config_dir_does_not_fall_back_to_ambient_credentials(
         lambda: pytest.fail("keychain should not be queried"),
     )
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() is None
 
@@ -2198,9 +2206,9 @@ def test_claude_keychain_bootstrap_reads_oauth_json(
 
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     tokens = store.bootstrap()
 
@@ -2231,7 +2239,7 @@ def test_claude_keychain_bootstrap_treats_invalid_output_as_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: object
 ) -> None:
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", lambda *args, **kwargs: result)
 
     assert anthropic_credentials(tmp_path / "zeta.json").bootstrap() is None
@@ -2244,7 +2252,7 @@ def test_claude_keychain_bootstrap_treats_timeout_as_missing(
         raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
 
     assert anthropic_credentials(tmp_path / "zeta.json").bootstrap() is None
@@ -2266,7 +2274,7 @@ def test_claude_keychain_bootstrap_surfaces_os_errors(
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
 
     with pytest.raises(OSError) as caught:
@@ -2289,7 +2297,7 @@ def test_claude_file_bootstrap_wins_over_keychain(
     }))
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(
         anthropic_module.subprocess,
         "run",
@@ -2315,7 +2323,7 @@ def test_anthropic_http_error_includes_safe_truncated_body() -> None:
 
     assert "unsupported request" in str(error)
     assert "anthropic-secret" not in str(error)
-    assert len(anthropic_module.error_body_excerpt(body)) == 300
+    assert len(error_body_excerpt(body)) == 300
 
 
 def test_anthropic_http_error_redacts_markers_in_valid_json_values() -> None:
@@ -3008,10 +3016,18 @@ async def test_anthropic_failure_persists_signed_empty_thinking_through_loop(
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     client = Client()
     backend = AnthropicBackend(client=client, token_store=store)
+    waits: list[float] = []
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+
+    backend._completion_wait = record_wait
     conversation = ConversationStore(tmp_path / "sessions")
     loop = AgentLoop(backend, conversation, skill_catalog=SkillCatalog.empty())
 
     events = [event async for event in loop.run_turn("hello", origin=MessageOrigin.USER)]
+
+    assert len(waits) == MAX_PROVIDER_ATTEMPTS - 1
 
     assert [event.type for event in events][-3:] == [
         StreamEventType.MESSAGE_END,
@@ -3716,12 +3732,19 @@ async def test_owned_client_close_cancellation_is_separate_from_stream_error(
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     with patch("zeta.providers.anthropic.httpx.AsyncClient", return_value=Client()):
         backend = AnthropicBackend(token_store=store)
+        waits: list[float] = []
+
+        async def record_wait(delay: float) -> None:
+            waits.append(delay)
+
+        backend._completion_wait = record_wait
         closing = None
         outcome = None
         close_error = None
         try:
             with pytest.raises(AnthropicStreamError):
                 [event async for event in backend.complete([], [], control=completion_control())]
+            assert len(waits) == MAX_PROVIDER_ATTEMPTS - 1
             closing = asyncio.create_task(backend.aclose())
             await asyncio.wait_for(cleanup_started.wait(), 10)
             closing.cancel()
@@ -3899,8 +3922,14 @@ async def test_cancel_mid_thinking_drops_partial_block_before_resume(
     assert calls == 2
 
 
-async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
+async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> int:
+    """Return the request count; each retry must pass through the owner's wait once."""
+    requests = 0
+    waits: list[float] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -3908,12 +3937,22 @@ async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
             request=request,
         )
 
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+
     store = anthropic_credentials(tmp_path / "zeta.json")
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     client = client_for(handler)
-    with pytest.raises(AnthropicStreamError):
-        [event async for event in AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control())]
-    await client.aclose()
+    backend = AnthropicBackend(client=client, token_store=store)
+    backend._completion_wait = record_wait
+    try:
+        with pytest.raises(AnthropicStreamError):
+            [event async for event in backend.complete([], [], control=completion_control())]
+    finally:
+        await client.aclose()
+    assert requests == len(waits) + 1
+    assert all(delay > 0 for delay in waits)
+    return requests
 
 
 async def _collect_anthropic_decoder_events(stream: str) -> list[StreamEvent]:
@@ -3975,7 +4014,7 @@ async def test_delta_without_block_start_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_message_stop_without_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -3984,6 +4023,7 @@ async def test_message_stop_without_message_start_is_rejected(tmp_path: Path) ->
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -4003,7 +4043,7 @@ async def test_duplicate_message_start_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_block_before_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -4012,11 +4052,12 @@ async def test_block_before_message_start_is_rejected(tmp_path: Path) -> None:
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
 async def test_delta_before_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -4025,6 +4066,7 @@ async def test_delta_before_message_start_is_rejected(tmp_path: Path) -> None:
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -4419,6 +4461,58 @@ def test_anthropic_falls_back_for_images_over_many_image_limit() -> None:
     assert isinstance(content, str)
     assert "dimensions are 3001x1" in content
     assert "limit is 3000x3000" in content
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
+    image_block = {**png_block(), "caption": "private-shot", "_meta": meta}
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_ANTHROPIC_TEXT",
+            "truncated": False,
+            "full_size": 21,
+            "_meta": meta,
+        },
+        image_block,
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/anthropic.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
+    payload = build_messages_payload(
+        [
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=result,
+            )
+        ],
+        [],
+        model="claude-test",
+        max_tokens=4096,
+        thinking_budget=2048,
+    )
+
+    serialized = json.dumps(payload)
+    assert "MARKED_ANTHROPIC_TEXT" in serialized
+    assert "private-shot" in serialized
+    assert image_block["data"] in serialized
+    assert "file:///marked/anthropic.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 MAX_TOKENS_MID_WRITE = """event: message_start

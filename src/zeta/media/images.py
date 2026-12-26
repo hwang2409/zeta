@@ -179,18 +179,17 @@ def _jpeg_validation_status(data: bytes, total_size: int) -> ImageValidation:
         offset = segment_end
         if marker != 0xDA:
             continue
+        data_len = len(data)
         while True:
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
-            if data[offset] != 0xFF:
+            next_ff = data.find(b"\xff", offset)
+            if next_ff == -1:
+                return "incomplete" if data_len < total_size else "invalid"
+            marker_start = next_ff
+            offset = next_ff + 1
+            while offset < data_len and data[offset] == 0xFF:
                 offset += 1
-                continue
-            marker_start = offset
-            offset += 1
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
+            if offset >= data_len:
+                return "incomplete" if data_len < total_size else "invalid"
             scan_marker = data[offset]
             if scan_marker == 0x00 or 0xD0 <= scan_marker <= 0xD7:
                 offset += 1
@@ -377,35 +376,10 @@ def image_dimensions(
         dimensions = _webp_dimensions(data)
         if dimensions is not None:
             return dimensions
-    if (
-        data is not None
-        and mime_type == "image/jpeg"
-        and image_signature_matches(mime_type, data)
-    ):
-        offset = 2
-        while offset + 9 < len(data):
-            if data[offset] != 0xFF:
-                offset += 1
-                continue
-            marker = data[offset + 1]
-            offset += 2
-            if marker in {0xD8, 0xD9}:
-                continue
-            if offset + 2 > len(data):
-                break
-            segment_size = int.from_bytes(data[offset : offset + 2], "big")
-            if segment_size < 2 or offset + segment_size > len(data):
-                break
-            if marker in set(range(0xC0, 0xC4)) | set(range(0xC5, 0xC8)) | set(
-                range(0xC9, 0xCC)
-            ) | set(range(0xCD, 0xD0)):
-                dimensions = (
-                    int.from_bytes(data[offset + 5 : offset + 7], "big"),
-                    int.from_bytes(data[offset + 3 : offset + 5], "big"),
-                )
-                if all(dimensions):
-                    return dimensions
-            offset += segment_size
+    if data is not None and mime_type == "image/jpeg":
+        dimensions = jpeg_dimensions(data)
+        if dimensions is not None:
+            return dimensions
     width = block.get("width")
     height = block.get("height")
     if type(width) is int and type(height) is int:

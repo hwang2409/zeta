@@ -27,7 +27,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_sandbox():
+def _load_sandbox(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/bench"))
     spec = importlib.util.spec_from_file_location(
         "bench_sandbox", ROOT / "scripts/bench/sandbox.py"
     )
@@ -235,6 +236,7 @@ SOURCES = ("1" * 32, "2" * 32)
 def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two sessions stored with provider claude, each with an undelivered child
     notification, so a serve resume starts a turn on the stored provider."""
+    from tests.support.notification_fixtures import seed_completion
     from zeta.core import session
     from zeta.core.session import SessionManager
 
@@ -252,7 +254,7 @@ def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         try:
             assert opened.metadata.session_id == sid
-            opened.store.append_agent_notification(
+            seed_completion(opened.store,
                 f"{sid}:1",
                 child_session_path=str(home / "child"),
                 description="child",
@@ -268,7 +270,7 @@ def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def short_home() -> Iterator[Path]:
     # bench.py binds its serve socket inside the home; AF_UNIX paths are
     # limited to about 100 bytes, which pytest's tmp_path can exceed.
-    home = Path(tempfile.mkdtemp(prefix="zb-", dir="/tmp"))
+    home = Path(tempfile.mkdtemp(prefix="zb-", dir=Path("/tmp").resolve()))
     try:
         yield home
     finally:
@@ -382,7 +384,7 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
 def test_sandbox_setup_failure_removes_root_and_closes_stub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
-    sandbox = _load_sandbox()
+    sandbox = _load_sandbox(monkeypatch)
     perf = tmp_path / "perf"
     monkeypatch.setattr(sandbox, "PERF", perf)
     stubs = []

@@ -9,6 +9,7 @@ from pathlib import Path
 from ..agent.budget import HARD_MAX_AGENT_DEPTH
 from ..agent.presets import AGENT_PRESETS, AgentPreset, valid_max_turns
 from ..models.catalog import provider_for_model
+from ..protocol.types import bounded_child_harness
 from .discovery import (
     MarkdownDocument,
     discover_markdown,
@@ -54,16 +55,6 @@ class AgentCatalog:
     def model_names(self) -> tuple[str, ...]:
         return tuple(sorted({agent.model for agent in self.agents if agent.model is not None}))
 
-    def allowed_model_names(
-        self, configured_model: str | None, parent_model: str | None,
-    ) -> tuple[str, ...] | None:
-        """Return None for legacy, unrestricted overrides with only built-in presets."""
-        models = set(self.model_names())
-        if not models and all(agent.source == "packaged" for agent in self.agents):
-            return None
-        models.update(model for model in (configured_model, parent_model) if model)
-        return tuple(sorted(models))
-
     def description(self) -> str:
         choices = "; ".join(
             f"{agent.name}: {agent.selection_guidance}" for agent in self.agents
@@ -96,6 +87,12 @@ class AgentCatalog:
                     "max_turns": agent.max_turns,
                 }
             )
+            if agent.harness is not None:
+                snapshot["harness"] = agent.harness
+                snapshot.pop("tools", None)
+                snapshot.pop("model", None)
+            elif agent.fallback_model is not None:
+                snapshot["fallback_model"] = agent.fallback_model
             if agent.requires_cwd:
                 snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
@@ -113,6 +110,8 @@ class AgentCatalog:
             description = item.get("description")
             tools = item.get("tools")
             model = item.get("model")
+            fallback_model = item.get("fallback_model")
+            harness = _external_harness(item)
             preamble = item.get("preamble", "")
             allow_delegation = item.get("allow_delegation", True)
             accepts_follow_ups = item.get("accepts_follow_ups", False)
@@ -135,6 +134,7 @@ class AgentCatalog:
                     )
                 )
                 or (model is not None and type(model) is not str)
+                or (fallback_model is not None and type(fallback_model) is not str)
                 or type(preamble) is not str
                 or type(allow_delegation) is not bool
                 or type(accepts_follow_ups) is not bool
@@ -154,6 +154,7 @@ class AgentCatalog:
                     prompt_suffix="",
                     selection_guidance=description,
                     model=model,
+                    fallback_model=fallback_model,
                     source=source,
                     path=Path(path) if path is not None else None,
                     agents_root=Path(agents_root) if agents_root is not None else None,
@@ -162,6 +163,7 @@ class AgentCatalog:
                     explicit_finish=explicit_finish,
                     max_turns=max_turns,
                     requires_cwd=requires_cwd,
+                    harness=harness,
                 )
             )
         return cls(tuple(agents))
@@ -186,12 +188,50 @@ def _parse_tools(value: object, path: Path) -> frozenset[str] | None:
     return frozenset(_CLAUDE_TOOL_NAMES.get(name, name) for name in names)
 
 
+def _external_harness(metadata: dict) -> str | None:
+    if "harness" not in metadata:
+        return None
+    harness = bounded_child_harness(metadata["harness"])
+    if harness is None:
+        raise ValueError("harness must be agy")
+    if {"model", "fallback_model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
+        raise ValueError("external profiles cannot declare model, fallback_model, tools, MCP servers, or explicit finish")
+    return harness
+
+
+def _fallback_model(
+    document: MarkdownDocument, model: str | None, notices: list[str] | None
+) -> str | None:
+    """The profile's model for the other provider; a held child switches to it once."""
+    fallback = document.metadata.get("fallback_model")
+    if fallback is None:
+        return None
+    if type(fallback) is not str or not fallback.strip():
+        raise ValueError(f"agent {document.path} frontmatter fallback_model must be a nonempty string")
+    try:
+        provider = provider_for_model(fallback)
+        problem = (
+            "fallback_model is on the same provider as model"
+            if model is not None and provider_for_model(model) == provider
+            else None
+        )
+    except ValueError:
+        problem = "unknown fallback_model"
+    if problem is None:
+        return fallback
+    notice = warn_discovery(document.path, f"{problem}; the agent will not switch provider", "agent")
+    if notices is not None:
+        notices.append(notice)
+    return None
+
+
 def build_agent(
     document: MarkdownDocument, source: str, notices: list[str] | None
 ) -> AgentPreset:
     metadata = document.metadata
     name = metadata["name"]
     description = metadata["description"]
+    harness = _external_harness(metadata)
     model = metadata.get("model")
     if model is not None and (type(model) is not str or not model.strip()):
         raise ValueError(f"agent {document.path} frontmatter model must be a nonempty string")
@@ -209,6 +249,7 @@ def build_agent(
             if notices is not None:
                 notices.append(notice)
             model = None
+    fallback_model = _fallback_model(document, model, notices)
     allow_delegation = metadata.get("allow_delegation", True)
     if type(allow_delegation) is not bool:
         raise ValueError(
@@ -253,6 +294,7 @@ def build_agent(
         prompt_suffix=document.body,
         selection_guidance=description,
         model=model if isinstance(model, str) else None,
+        fallback_model=fallback_model,
         path=document.entry_path.absolute(),
         source=source,
         agents_root=document.root,
@@ -262,6 +304,7 @@ def build_agent(
         max_child_depth=max_child_depth,
         max_turns=max_turns,
         requires_cwd=requires_cwd,
+        harness=harness,
     )
 
 

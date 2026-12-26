@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from . import SpanHandle, TelemetryError, TelemetryStatus
 from .attributes import GEN_AI_PROVIDER_NAMES, RESERVED_CONTENT_ATTRIBUTES
 from .errors import ERROR_CODES, error_code
+from .health import Kind, Outcome, ProcessHealth, Reason
 
 _OPERATION_ATTRIBUTE_KEYS = {
     "agent": frozenset({"gen_ai.operation.name", "zeta.agent.name", "gen_ai.conversation.id", "gen_ai.request.model", "zeta.agent.depth", "zeta.background", "zeta.agent.run_id", "zeta.agent.parent_run_id"}),
@@ -238,27 +239,52 @@ class _SpanHandle(SpanHandle):
         self._span.set_status(Status(StatusCode.ERROR))
 
 
+class _QueueHealth:
+    """Adapter to the pinned SDK BatchProcessor metrics seam; keep the SDK's own metrics."""
+
+    def __init__(self, processor: object, health: ProcessHealth) -> None:
+        self.health = health
+        self.batch = processor._batch_processor
+        self.delegate = self.batch._metrics
+        self.batch._metrics = self
+
+    def drop_items(self, count: int, error_type: str = "queue_full") -> None:
+        reason = Reason.QUEUE_FULL if error_type == "queue_full" else Reason.STOPPING
+        self.health.counts.add(Kind.SPAN, Outcome.DROPPED, reason, count)
+        self.delegate.drop_items(count, error_type)
+
+    def finish_items(self, count: int) -> None:
+        self.delegate.finish_items(count)
+
+    def view(self) -> dict:
+        # The SDK queues Python span objects; there is no meaningful byte high-water yet.
+        return self.health.view(len(self.batch._queue))
+
+
 class _Exporter:
-    def __init__(self, delegate: object, cell: StatusCell, session: object, receiver: object | None) -> None:
+    def __init__(self, delegate: object, cell: StatusCell, session: object, receiver: object | None, health: ProcessHealth) -> None:
         self._delegate = delegate
         self._cell = cell
         self._session = session
         self._receiver = receiver
+        self._counts = health.counts
 
     def export(self, spans: object) -> object:
         from opentelemetry.sdk.trace.export import SpanExportResult
 
-        if self._receiver is not None and not self._receiver.may_export(len(spans)):
+        if self._receiver is not None and not self._receiver.may_export():
+            self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.RECEIVER_UNAVAILABLE, len(spans))
             self._cell.publish("export_unavailable")  # this home's receiver is not confirmed: send nothing
             return SpanExportResult.FAILURE
         try:
             result = self._delegate.export(spans)
         except Exception:  # noqa: BLE001 - exporter failures must never escape the SDK worker
-            self._cell.publish("export_unavailable")
-            return SpanExportResult.FAILURE
+            result = SpanExportResult.FAILURE
         if result != SpanExportResult.SUCCESS:
+            self._counts.add(Kind.SPAN, Outcome.FAILED, Reason.EXPORT_FAILED, len(spans))
             self._cell.publish("export_unavailable")
         else:
+            self._counts.add(Kind.SPAN, Outcome.ACCEPTED, Reason.OK, len(spans))
             self._cell.publish("healthy")
         return result
 
@@ -268,15 +294,19 @@ class _Exporter:
 
 
 class _Runtime:
-    def __init__(self, provider: object, tracer: object, propagator: object, cell: StatusCell, log_state: list[tuple[logging.Logger, bool, bool, int, list[logging.Handler]]]) -> None:
+    def __init__(self, provider: object, tracer: object, propagator: object, cell: StatusCell, queue_health: _QueueHealth, log_state: list[tuple[logging.Logger, bool, bool, int, list[logging.Handler]]]) -> None:
         self._provider = provider
         self._tracer = tracer
         self._propagator = propagator
         self._cell = cell
+        self._queue_health = queue_health
         self._log_state = log_state
         self._status = TelemetryStatus(True, "healthy")
         self._closed = False
         self._lock = threading.Lock()
+
+    def exporter_health(self) -> dict:
+        return self._queue_health.view()
 
     def status(self) -> TelemetryStatus:
         published = self._cell.read()
@@ -394,7 +424,8 @@ def configure(endpoint: str, receiver: object | None = None) -> _Runtime:
     session.trust_env = False
     cell = StatusCell()
     delegate = sdk.OTLPSpanExporter(endpoint=endpoint, headers={}, timeout=5, session=session)
-    exporter = _Exporter(delegate, cell, session, receiver)
+    health = ProcessHealth()
+    exporter = _Exporter(delegate, cell, session, receiver, health)
     limits = sdk.SpanLimits(
         max_attributes=128,
         max_events=128,
@@ -415,7 +446,9 @@ def configure(endpoint: str, receiver: object | None = None) -> _Runtime:
         sampler=sdk.ParentBased(sdk.ALWAYS_ON),
         span_limits=limits,
     )
-    provider.add_span_processor(sdk.BatchSpanProcessor(exporter, max_queue_size=2048, max_export_batch_size=256, schedule_delay_millis=5000))
+    processor = sdk.BatchSpanProcessor(exporter, max_queue_size=2048, max_export_batch_size=256, schedule_delay_millis=5000)
+    queue_health = _QueueHealth(processor, health)
+    provider.add_span_processor(processor)
     logger_state: list[tuple[logging.Logger, bool, bool, int, list[logging.Handler]]] = []
     # the trace-context loggers print received tracestate members, which are client input
     for name in ("opentelemetry.exporter", "opentelemetry.sdk._shared_internal", "opentelemetry.trace.span", "opentelemetry.trace.propagation.tracecontext"):
@@ -425,4 +458,4 @@ def configure(endpoint: str, receiver: object | None = None) -> _Runtime:
         logger.propagate = False
         # module loggers below "opentelemetry.exporter" stop here; with no handler found, logging prints them to stderr
         logger.handlers[:] = [logging.NullHandler()]
-    return _Runtime(provider, provider.get_tracer("zeta"), sdk.TraceContextTextMapPropagator(), cell, logger_state)
+    return _Runtime(provider, provider.get_tracer("zeta"), sdk.TraceContextTextMapPropagator(), cell, queue_health, logger_state)

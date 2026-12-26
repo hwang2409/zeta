@@ -9,12 +9,7 @@ from ..protocol.types import MessageOrigin
 from .config import MCPServerConfig
 from .management import ManagedServer
 from .mount import MCPMount
-from .resources import (
-    MCPResourceError,
-    fetch_resource,
-    format_resource_list,
-    list_resources,
-)
+from .resources import MCPResourceError, format_resource_list
 
 MCP_USAGE = (
     "mcp usage: /mcp [status] | /mcp reconnect <server> | /mcp add <name> --stdio <cmd...> "
@@ -99,17 +94,21 @@ def _render_auth_suffix(
     return "  auth: not-required"
 
 
+def _not_connected(mount: MCPMount, server: str) -> str | None:
+    status = mount.statuses.get(server)
+    if status is not None and status.state == "mounted":
+        return None
+    return f"mcp error: {server} is not connected; run /mcp reconnect {server} first"
+
+
 async def run_mcp_resources_list(mount: MCPMount, server: str) -> str:
     """List one connected server's resources."""
 
-    client = mount.client_for(server)
-    if client is None:
-        return (
-            f"mcp error: {server} is not connected; run /mcp reconnect {server} first"
-        )
+    if (error := _not_connected(mount, server)) is not None:
+        return error
     try:
-        resources = await list_resources(client, server=server)
-    except MCPResourceError as exc:
+        resources = await mount.list_resources(server, limit=None)
+    except (MCPResourceError, ValueError) as exc:
         return f"mcp error: {exc}"
     return format_resource_list(server, resources)
 
@@ -119,19 +118,11 @@ async def run_mcp_resource_attach(
 ) -> str | ModelInputEnvelope:
     """Fetch one resource and hand it back for the next user turn."""
 
-    client = mount.client_for(server)
-    if client is None:
-        return (
-            f"mcp error: {server} is not connected; run /mcp reconnect {server} first"
-        )
+    if (error := _not_connected(mount, server)) is not None:
+        return error
     try:
-        attachment = await fetch_resource(
-            client,
-            server=server,
-            uri=uri,
-            spill_store=mount.registry.spills if mount.registry is not None else None,
-        )
-    except MCPResourceError as exc:
+        attachment = await mount.read_resource(server, uri)
+    except (MCPResourceError, ValueError) as exc:
         return f"mcp error: {exc}"
     return ModelInputEnvelope(
         attachment.labeled_text, "", MessageOrigin.SLASH_EXPANSION

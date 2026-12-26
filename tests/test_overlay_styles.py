@@ -14,6 +14,7 @@ import asyncio
 
 import pytest
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 from zeta.core.slash import SlashStatus
 from zeta.mcp.management import MCPManagementService
@@ -136,3 +137,20 @@ def test_every_popup_style_parses_in_every_palette(palette, tmp_path) -> None:
         if name in {"tasks-list", "mcp"}:
             # A selected row layers the palette highlight behind its text.
             assert backgrounds, f"{name} never painted a selection background"
+
+
+@pytest.mark.parametrize(
+    ("fragments", "content_width", "expected"),
+    [
+        ([("bold", "a"), ("italic", "b界z"), ("underline", "x")], 3, "│ab │"),
+        ([("bold", "界"), ("italic", "x")], 1, "│ │"),
+        ([("bold", "a"), ("italic", "界"), ("underline", "x")], 3, "│a界│"),
+    ],
+    ids=["second-fragment-clips", "first-fragment-clips", "exact-fit"],
+)
+def test_frame_line_keeps_only_the_prefix_that_fits(fragments, content_width, expected):
+    row = overlay.frame_line(fragments, content_width=content_width, border="dim")
+    text = "".join(fragment[1] for fragment in row)
+
+    assert text == expected
+    assert get_cwidth(text) == content_width + 2

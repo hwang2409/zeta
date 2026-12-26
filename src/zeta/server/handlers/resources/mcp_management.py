@@ -148,10 +148,10 @@ def _write(action: str, *keys: str, optional: tuple[str, ...] = ()):
     return handle
 
 
-def _target(params, *, scoped=True):
+def _target(params, *, scoped=True, extra: tuple[str, ...] = ()):
     from ...protocol import invalid_resource_params
 
-    require_params(params, "name", optional=("scope", "revision") if scoped else ())
+    require_params(params, "name", optional=(("scope", "revision") if scoped else ()) + extra)
     if "revision" in params:
         require_revision(params["revision"])
     name = params["name"]
@@ -176,14 +176,20 @@ async def mcp_server_test(client, request_id, params, controller):
 
 
 async def mcp_auth_start(client, request_id, params, controller):
-    name, scope = _target(params)
+    from ...protocol import invalid_resource_params
+
+    name, scope = _target(params, extra=("remote",))
+    remote = params.get("remote", False)
+    # remote returns the provider URL; only a client that can finish with mcp_auth_complete may ask.
+    if "remote" in params and ("mcp_auth_complete_v1" not in client.features or not _boolean(remote)):
+        raise invalid_resource_params()
     owner = _owner(client, controller.runtime)
     registry = _registry(controller.runtime)
     # Reject stale or untrusted requests before creating or replacing an OAuth attempt.
     with owner_errors(**_error_rules()), private_management_io():
         target = await owner.connectable_target(name, scope=scope, revision=params.get("revision"))
-    return {"data": await client.server._mcp_auth.start(client.mcp_auth_owner, name, lambda ready, commit: owner.login(
-        name, scope=scope, launch_ready=ready, before_commit=commit, registry=registry, target=target,
+    return {"data": await client.server._mcp_auth.start(client.mcp_auth_owner, name, lambda **hooks: owner.login(
+        name, scope=scope, registry=registry, target=target, remote=remote, **hooks,
     ))}
 
 
