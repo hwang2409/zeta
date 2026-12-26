@@ -110,7 +110,7 @@ async def test_resources_notice_throttles_on_interval_and_change(
     account_context = SimpleNamespace(
         active_provider="anthropic",
         account_state_unknown=False,
-        snapshot=lambda: {"anthropic": AccountId("anthropic", "work2")},
+        selected_accounts=lambda: {"anthropic": AccountId("anthropic", "work2")},
         store=None,
     )
     loop = SimpleNamespace(
