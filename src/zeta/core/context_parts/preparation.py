@@ -19,6 +19,7 @@ from ...protocol.types import Message
 from ..checkpoints import ConversationIntegrityError
 from ..store import ConversationEntry, ConversationStore
 from ..store._rows import MessageFacts, NotificationEvidence, TranscriptRows
+from .markers import ProjectionCache
 from .types import _AssemblyPreparation
 
 PreparationKey = tuple[str | None, bool, int, str, int]
@@ -104,6 +105,11 @@ class ContextPreparation:
         # keeps entry objects stable across turns, so identity-keyed token counts
         # hit for rows the store does not keep resident (old markers after resume).
         self._loaded: dict[int, tuple[object, ConversationEntry]] = {}
+        # Provider messages projected from those stable entries, so a request
+        # decodes only rows the last projection did not see.
+        self.projections = ProjectionCache()
+        # A marker's pinned seq depends only on the marker and its ancestors.
+        self._pinned_seqs: dict[int, tuple[ConversationEntry, int | None]] = {}
 
     @staticmethod
     def key(
@@ -179,10 +185,7 @@ class ContextPreparation:
                     seq for marker in markers for item in marker.data.get("view", ())
                     if isinstance(item, Mapping) and type(seq := item.get("seq")) is int and seq in source_seqs
                 )
-                pinned_source_seqs = MappingProxyType({
-                    marker.id: self._store.pinned_source_seq(marker)
-                    for marker in markers if marker.data.get("pinned_message") is not None
-                })
+                pinned_source_seqs = self._pinned_source_seqs(markers)
                 if not force:  # a forced load reads the whole branch; keep context rows only
                     self._loaded = loaded
                 preparation = await _run_preparation_job(
@@ -296,6 +299,22 @@ class ContextPreparation:
             for ref in refs
         )
         return branch, {id(ref): (ref, entry) for ref, entry in zip(refs, branch)}
+
+    def _pinned_source_seqs(
+        self, markers: Sequence[ConversationEntry]
+    ) -> Mapping[str, int | None]:
+        known = self._pinned_seqs
+        current: dict[int, tuple[ConversationEntry, int | None]] = {}
+        for marker in markers:
+            if marker.data.get("pinned_message") is None:
+                continue
+            hit = known.get(id(marker))
+            current[id(marker)] = (
+                hit if hit is not None and hit[0] is marker
+                else (marker, self._store.pinned_source_seq(marker))
+            )
+        self._pinned_seqs = current
+        return MappingProxyType({marker.id: seq for marker, seq in current.values()})
 
     def take(self, key: PreparationKey) -> Prepared | None:
         prepared = self._prepared

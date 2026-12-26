@@ -856,9 +856,11 @@ class StepDeliveryFlow:
 
     @property
     def has_pending_edge(self) -> bool:
-        return "prompt" in self._edges or (
+        edge = "prompt" in self._edges or (
             "notification" in self._edges and not self._low_capacity_notifications
         )
+        # suppressed input stays durable but must not re-arm a wake on its own
+        return edge and (not self._suppressed_ids or bool(self.pending_ids()))
 
     def wake_turn_cause(self) -> list[dict[str, Any]]:
         """Snapshot the coalesced wake at admission, before turn setup can yield."""
