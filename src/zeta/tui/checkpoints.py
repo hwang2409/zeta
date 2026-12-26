@@ -776,7 +776,9 @@ class CheckpointTranscriptMixin:
         transcript = self._transcript if root else self._viewed_transcript()
         if reset:
             endpoint = self.loop.store.active_branch_head_id() if pager is self._root_pager else None
-            pager.reset(endpoint_id=endpoint)
+            # Rows printed while startup replay runs (a panel command's answer)
+            # are not history: the first page goes under them, not over them.
+            pager.reset(endpoint_id=endpoint, keep_live=pager is self._root_pager and self._startup_replay_active)
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
         if root:

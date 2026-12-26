@@ -160,6 +160,9 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
     settings = loaded.settings if launch.enforce_approvals is None else replace(
         loaded.settings, enforce_approvals=launch.enforce_approvals,
     )
+    if resume is not None:
+        # settings.toml provider and model choose a new session's model; a resumed session keeps its own
+        settings = replace(settings, provider=None, model=None)
     try:
         config = resolve(
             settings,
@@ -190,21 +193,22 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
 def _resolve_resume(
     launch: LaunchInput, resume: Resume, loaded: LoadedSettings, config: ResolvedConfig,
 ) -> tuple[ResolvedConfig, bool]:
-    mismatches = []
-    for field_name, flag, chosen, stored, cli in (
-        ("provider", "--provider", launch.cli_provider or loaded.settings.provider, resume.provider, launch.cli_provider),
-        ("model", "--model", launch.cli_model or loaded.settings.model, resume.model, launch.cli_model),
-    ):
-        if chosen is not None and chosen != stored:
-            source = flag if cli else "settings.toml"
-            mismatches.append(f"{field_name} {chosen!r} (from {source}) does not match {stored!r}")
+    mismatches = [
+        f"{field_name} {cli!r} (from {flag}) does not match {stored!r}"
+        for field_name, flag, cli, stored in (
+            ("provider", "--provider", launch.cli_provider, resume.provider),
+            ("model", "--model", launch.cli_model, resume.model),
+        )
+        if cli is not None and cli != stored
+    ]
     if mismatches and not launch.force_provider:
         raise SessionError(
             f"session override rejected: {'; '.join(mismatches)}; "
             f"to resume as stored, pass --provider {resume.provider} --model {resume.model}; "
             "to switch, pass --model <model> --force-provider"
         )
-    return replace(config, model=launch.cli_model or loaded.settings.model or resume.model), bool(mismatches)
+    config = replace(config, model=launch.cli_model or resume.model, configured_model=loaded.settings.model)
+    return config, bool(mismatches)
 
 
 def _unsafe(role: HomeRole, exc: UnsafeDirectory) -> NeedsSetup:
