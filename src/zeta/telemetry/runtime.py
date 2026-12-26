@@ -298,6 +298,7 @@ class _SpanRateLimit:
         self._delegate = delegate
         self._counts = health.counts
         self._clock = clock
+        self.run_buckets = _RUN_BUCKETS
         self._lock = threading.Lock()
         self._runs: OrderedDict[tuple[str, str], _Bucket] = OrderedDict()
         self._traces: OrderedDict[int, _Bucket] = OrderedDict()
@@ -313,7 +314,7 @@ class _SpanRateLimit:
         attributes = span.attributes or {}
         operation = attributes.get("gen_ai.operation.name") or span.name
         trace_id = span.context.trace_id
-        run_limit = _RUN_BUCKETS.get(operation)
+        run_limit = self.run_buckets.get(operation)
         run_key = None
         if run_limit is not None:
             run_key = (operation, str(attributes.get("zeta.agent.run_id") or attributes.get("gen_ai.conversation.id") or f"{trace_id:032x}"))
