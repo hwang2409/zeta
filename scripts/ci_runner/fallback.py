@@ -4,7 +4,9 @@ GitHub keeps a job for an offline or busy self-hosted runner queued for up to 24
 fallback of its own. ci-macos-fallback.yml runs this every few minutes. It finds runs of the two
 macOS workflows whose job for the self-hosted runner has waited longer than WAIT_SECONDS, cancels
 each such run, and reruns its failed jobs. The macOS workflows send attempt 2 and later to
-macos-latest, so the rerun runs hosted. Jobs that already passed keep their result.
+macos-latest, so the rerun runs hosted. Jobs that already passed keep their result. It also reruns
+a run it cancelled but could not rerun (a GitHub error or a timeout between the two), from the last
+24 hours, while that run is still the newest of its workflow for its branch.
 
 It needs GH_TOKEN (actions: write) and GH_REPO. It prints one line per action.
 """
@@ -17,19 +19,33 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 
 LABEL = "zeta-mini"
 WORKFLOWS = ("ci-macos-label.yml", "ci-macos-main.yml")
 WAIT_SECONDS = 15 * 60
 CANCEL_WAIT_SECONDS = 180
+REPAIR_SECONDS = 24 * 60 * 60
+POST_TRIES = 3
+POST_BACKOFF_SECONDS = 10
 
 
-def api(path: str, method: str = "GET") -> dict:
+def gh_api(path: str, method: str) -> dict:
     out = subprocess.run(
         ["gh", "api", "-X", method, f"repos/{os.environ['GH_REPO']}/{path}"],
         check=True, capture_output=True, text=True,
     ).stdout
     return json.loads(out) if out.strip() else {}
+
+
+def api(path: str, method: str = "GET") -> dict:
+    """One gh api call; a POST is tried POST_TRIES times (a 5xx or a network error), with a growing pause."""
+    for attempt in range(1, POST_TRIES if method == "POST" else 1):
+        try:
+            return gh_api(path, method)
+        except subprocess.CalledProcessError:
+            time.sleep(POST_BACKOFF_SECONDS * attempt)
+    return gh_api(path, method)
 
 
 def age(stamp: str, now: datetime.datetime) -> float:
@@ -42,6 +58,39 @@ def waiting_jobs(run_id: int, now: datetime.datetime) -> list[dict]:
     return [job for job in jobs
             if LABEL in job.get("labels", []) and job.get("status") in ("queued", "waiting", "pending")
             and age(job["created_at"], now) > WAIT_SECONDS]
+
+
+def fell_back(job: dict) -> bool:
+    """A job this cancelled while it waited: cancelled with no runner and no step, and it asked for the runner.
+    scripts/merge_gate.py `fallback` uses the same test to wait for the rerun."""
+    return (job.get("conclusion") == "cancelled" and not job.get("runner_name") and not job.get("steps")
+            and LABEL in (job.get("labels") or []))
+
+
+def stranded_runs(now: datetime.datetime) -> list[dict]:
+    """Cancelled attempt-1 runs of the last REPAIR_SECONDS with a job this cancelled, each the newest run of its
+    workflow for its branch: a newer push or a PR close (a run of its own) replaced every other one."""
+    since = (now - datetime.timedelta(seconds=REPAIR_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    runs = []
+    for workflow in WORKFLOWS:
+        # every status, newest first: a newer run of the branch is listed before the run it replaced
+        listed = api(f"actions/workflows/{workflow}/runs?per_page=100"
+                     f"&created={urllib.parse.quote('>=' + since)}")["workflow_runs"]
+        newest = {}
+        for run in listed:
+            newest.setdefault(run.get("head_branch"), run)
+        for run in newest.values():
+            if (run.get("status"), run.get("conclusion"), run.get("run_attempt")) != ("completed", "cancelled", 1):
+                continue
+            jobs = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+            if any(fell_back(job) for job in jobs):
+                runs.append(run)
+    return runs
+
+
+def rerun(run_id: int) -> None:
+    api(f"actions/runs/{run_id}/rerun-failed-jobs", "POST")
+    print(f"run {run_id}: reran its failed jobs")
 
 
 def active_runs() -> list[dict]:
@@ -64,13 +113,26 @@ def fall_back(run: dict, jobs: list[dict]) -> None:
             api(f"actions/runs/{run_id}/force-cancel", "POST")
             deadline = time.monotonic() + CANCEL_WAIT_SECONDS
         time.sleep(5)
-    api(f"actions/runs/{run_id}/rerun-failed-jobs", "POST")
-    print(f"run {run_id}: reran its failed jobs")
+    rerun(run_id)
 
 
 def main() -> int:
     now = datetime.datetime.now(datetime.UTC)
     failed = 0
+    # first the runs a past tick cancelled but did not rerun; a run this tick reruns is no longer attempt 1
+    try:
+        stranded = stranded_runs(now)
+    except subprocess.CalledProcessError as error:
+        failed, stranded = 1, []
+        print(f"::error title=macOS fallback::listing cancelled runs: {error.stderr.strip()}")
+    for run in stranded:
+        print(f"::warning title=macOS fallback::run {run['id']} was cancelled for the self-hosted runner "
+              "and not rerun; rerun it")
+        try:
+            rerun(run["id"])
+        except subprocess.CalledProcessError as error:
+            failed += 1
+            print(f"::error title=macOS fallback::run {run['id']}: {error.stderr.strip()}")
     for run in active_runs():
         # A rerun never asks for the self-hosted runner; only attempt 1 can wait for it.
         if run.get("run_attempt") != 1:

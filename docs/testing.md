@@ -44,6 +44,7 @@ GitHub has no fallback from an offline or busy self-hosted runner: a job waits u
 When the Mac dies after a run picked the runner, `ci-macos-fallback.yml` (every 5 minutes, running
 `scripts/ci_runner/fallback.py`) cancels the run once its self-hosted job has waited over 15 minutes
 and reruns its failed jobs, which then run hosted.
+The merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
 can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, in
