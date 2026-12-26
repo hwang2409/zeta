@@ -1344,8 +1344,7 @@ def _register_builtins(
     )
     registry.register(safe(
         "resident-budget", delegate("slash_resident_budget"),
-        "show or enable the resident assignment budget: "
-        "/resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]",
+        "show or enable the resident assignment budget: /resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]",
         serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="resident_health_v1"),
         reason=native,
     ))
