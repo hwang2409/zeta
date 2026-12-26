@@ -5590,7 +5590,7 @@ The shared slash registry has this order and surface availability:
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
 | `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
-| `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable]` |
+| `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]` |
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
