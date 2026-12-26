@@ -367,7 +367,11 @@ class IdempotentSpawnSession:
             if self.record.variant == "worktree":
                 assert directory.request is not None
                 try:
-                    repo_cwd = require_bash_cwd(loop.tool_registry.bash_cwd)
+                    repo_cwd = (
+                        require_bash_cwd(loop.tool_registry.bash_cwd)
+                        if directory.request.repository is None
+                        else None
+                    )
                     target = await child_worktree.resolve_target_async(
                         directory.request, repo_cwd
                     )

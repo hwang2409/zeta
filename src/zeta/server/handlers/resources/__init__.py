@@ -18,6 +18,7 @@ from . import (
     project_init,
     project_writes,
     resident_health,
+    session_compact,
     session_read,
     session_tree_budget,
     telemetry_evidence,
@@ -44,4 +45,5 @@ FAMILIES = (
     notification_context,
     telemetry_evidence,
     resident_health,
+    session_compact,
 )

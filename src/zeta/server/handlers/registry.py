@@ -212,6 +212,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_auth_complete_v1", "mcp_auth_complete"): _O,
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
+    ("session_compact_v1", "session_compact"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -419,6 +420,9 @@ async def _mutable_store(controller, params):
     store = validation.active(runtime, params)
     await controller.control.require_idle()
     validation.require_mutable(runtime, controller.control.has_pending_approvals())
+    # a store mutation never races an idle compaction's commit
+    if runtime.loop is not None:
+        await runtime.loop.idle_compaction.preempt()
     return runtime, store
 
 

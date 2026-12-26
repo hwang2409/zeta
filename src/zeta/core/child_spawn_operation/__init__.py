@@ -74,6 +74,7 @@ MAX_OPERATION_ID_BYTES: Final = 128
 MAX_PATH_BYTES: Final = 4096
 MAX_WORKTREE_NAME_BYTES: Final = 255
 MAX_BRANCH_BYTES: Final = 1024
+MAX_REPOSITORY_BYTES: Final = 4096
 MAX_RUN_ID_BYTES: Final = 512
 MAX_UINT64: Final = (1 << 64) - 1
 
@@ -512,7 +513,7 @@ class ChildSpawnOperationIdentity:
                 if value is None:
                     canonical_value = None
                 else:
-                    canonical_value = _canonical_wire_worktree(value)
+                    canonical_value = canonical_wire_worktree(value)
                     variant = "worktree"
             elif key == "background":
                 if value is not None and type(value) is not bool:
@@ -544,11 +545,13 @@ class ChildSpawnOperationIdentity:
 
 
 def canonical_wire_worktree(value: object) -> dict[str, str]:
+    """The wire worktree with branch defaulted; `repository` appears only when sent, so older digests hold."""
+    shape = "worktree must be an object with name, base, and optional branch and repository"
     if type(value) is not dict:
-        raise ValueError("worktree must be an object with name, base, and optional branch")
+        raise ValueError(shape)
     keys = value.keys()
-    if not ({"name", "base"} <= keys <= {"name", "base", "branch"}):
-        raise ValueError("worktree must be an object with name, base, and optional branch")
+    if not ({"name", "base"} <= keys <= {"name", "base", "branch", "repository"}):
+        raise ValueError(shape)
     name = value["name"]
     base = value["base"]
     branch = value.get("branch", name)
@@ -566,10 +569,23 @@ def canonical_wire_worktree(value: object) -> dict[str, str]:
         raise ValueError(f"bad worktree base {base!r}")
     if len(branch_bytes) > MAX_BRANCH_BYTES or "\x00" in branch or branch != branch.strip():
         raise ValueError(f"bad worktree branch {branch!r}")
-    return {"name": name, "base": base, "branch": branch}
+    canonical = {"name": name, "base": base, "branch": branch}
+    if "repository" in value:
+        canonical["repository"] = _wire_repository(value["repository"])
+    return canonical
 
 
-_canonical_wire_worktree = canonical_wire_worktree
+def _wire_repository(value: object) -> str:
+    """A normalized absolute path of 1-4096 UTF-8 bytes; the filesystem check happens off-loop later."""
+    if type(value) is not str or not value or "\x00" in value:
+        raise ValueError("worktree repository must be a nonempty string")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("worktree repository must be strict UTF-8") from None
+    if size > MAX_REPOSITORY_BYTES or not os.path.isabs(value) or os.path.normpath(value) != value:
+        raise ValueError("worktree repository must be a normalized absolute path")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
