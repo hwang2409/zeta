@@ -233,8 +233,12 @@ class StepDeliveryFlow:
                     item.kind in _MUTATION_ONLY_KINDS
                     or item.data.get("display_only") is True
                 )
-            ) and not self._already_staged(result.entries):
-                self._arm_edge(source)
+            ):
+                # a claim that staged this input in between holds it: no edge,
+                # but the consumer still wakes, since that claim may never send
+                if not self._already_staged(result.entries):
+                    self._edges.add(source)
+                self._wake(source)
             return result
 
     async def publish_stalled(
@@ -898,6 +902,9 @@ class StepDeliveryFlow:
 
     def _arm_edge(self, source: DeliverySource) -> None:
         self._edges.add(source)
+        self._wake(source)
+
+    def _wake(self, source: DeliverySource) -> None:
         self._wake_waiters(source)
         if self._wake_sink is not None and not (
             source == "notification" and self._low_capacity_notifications

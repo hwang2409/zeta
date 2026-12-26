@@ -400,17 +400,12 @@ async def test_budgeted_retry_keeps_exact_notification_selection(tmp_path) -> No
         assert following.notification_ids == (later.entries[0].id,)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arm", ["after_stage", "before_stage"])
-async def test_claim_that_stages_a_prompt_mid_produce_leaves_no_stale_edge(
-    tmp_path, monkeypatch, arm: str
-) -> None:
-    """ZETA-588: the prompt's edge arms after its commit; a claim staged it in between."""
+async def _claim_mid_produce(
+    store: object, flow: StepDeliveryFlow, item: object, monkeypatch, arm: str,
+) -> tuple[object, ProducerResult]:
+    """Order the writer commit, the claim's staging, and the producer's arm."""
     from tests.support.owned import await_or_fail
-    from zeta.core.store import ConversationStore
 
-    store = ConversationStore(tmp_path)
-    flow = StepDeliveryFlow(store)
     committed = asyncio.Event()
     staged = asyncio.Event()
     commit = store.commit_delivery_input
@@ -424,7 +419,7 @@ async def test_claim_that_stages_a_prompt_mid_produce_leaves_no_stale_edge(
         return result
 
     async def stage_after_commit(*args: object, **kwargs: object) -> object:
-        await await_or_fail(committed.wait(), what="prompt commit")
+        await await_or_fail(committed.wait(), what="input commit")
         if arm == "before_stage":
             await await_or_fail(producer, what="producer arm")
         try:
@@ -435,15 +430,57 @@ async def test_claim_that_stages_a_prompt_mid_produce_leaves_no_stale_edge(
     # test-contract: seam orders the writer commit, the claim's staging, and the producer's arm
     monkeypatch.setattr(store, "commit_delivery_input", commit_then_hold)
     monkeypatch.setattr(store, "stage_delivery_request", stage_after_commit)
+    await flow.initialize()
+    producer = asyncio.create_task(flow.produce(item))
+    claim = await await_or_fail(flow.claim_request("after_tools"), what="claim")
+    return claim, await await_or_fail(producer, what="producer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["after_stage", "before_stage"])
+async def test_claim_that_stages_a_prompt_mid_produce_leaves_no_stale_edge(
+    tmp_path, monkeypatch, arm: str
+) -> None:
+    """ZETA-588: the prompt's edge arms after its commit; a claim staged it in between."""
+    from zeta.core.store import ConversationStore
+
+    store = ConversationStore(tmp_path)
+    flow = StepDeliveryFlow(store)
     try:
-        await flow.initialize()
-        producer = asyncio.create_task(
-            flow.produce(PromptInput("follow up", MessageOrigin.AGENT_SEND, None))
+        claim, produced = await _claim_mid_produce(
+            store, flow, PromptInput("follow up", MessageOrigin.AGENT_SEND, None), monkeypatch, arm,
         )
-        claim = await await_or_fail(flow.claim_request("after_tools"), what="claim")
-        produced = await await_or_fail(producer, what="producer")
         assert claim.staged.prompt_id == produced.entries[0].id
         assert not flow.has_pending_edge, "stale prompt edge for a prompt the claim staged"
+    finally:
+        flow.release_active()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["prompt", "notification"])
+async def test_input_a_claim_staged_mid_produce_still_wakes_its_consumer(
+    tmp_path, monkeypatch, source: str
+) -> None:
+    """ZETA-588: the claim that staged the input can end unsent; the consumer must still wake."""
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    store = ConversationStore(tmp_path)
+    wakes: list[str] = []
+    flow = StepDeliveryFlow(store, wake_sink=wakes.append)
+    item = (
+        PromptInput("follow up", MessageOrigin.AGENT_SEND, None) if source == "prompt"
+        else NotificationInput("child_idle", notification_payloads()["child_idle"])
+    )
+    try:
+        claim, produced = await _claim_mid_produce(store, flow, item, monkeypatch, "after_stage")
+        staged_ids = (claim.staged.prompt_id,) if source == "prompt" else claim.staged.notification_ids
+        assert staged_ids == (produced.entries[0].id,)
+        assert wakes == [source], "committed input woke nothing"
+        # the turn ends before the request is sent: the input is pending again
+        flow.release_active()
+        assert flow.has_pending_edge
     finally:
         flow.release_active()
         store.close()
