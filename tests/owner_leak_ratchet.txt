@@ -2107,11 +2107,6 @@ tests/test_hooks.py::test_status_lists_hooks_and_fake_default_is_off::Background
 tests/test_hooks.py::test_status_lists_hooks_and_fake_default_is_off::ConversationStore=2
 tests/test_hooks.py::test_status_lists_hooks_and_fake_default_is_off::TUIApp=2
 tests/test_hooks.py::test_status_lists_hooks_and_fake_default_is_off::ToolRegistry=2
-tests/test_live_skill_discovery.py::test_new_skill_reaches_provider_prompt_on_actual_next_turn::AgentLoop=1
-tests/test_live_skill_discovery.py::test_new_skill_reaches_provider_prompt_on_actual_next_turn::BackgroundTaskRegistry=1
-tests/test_live_skill_discovery.py::test_new_skill_reaches_provider_prompt_on_actual_next_turn::ToolRegistry=1
-tests/test_live_skill_discovery.py::test_tui_submit_discovers_new_skill_slash_before_parse::ConversationStore=2
-tests/test_live_skill_discovery.py::test_tui_submit_discovers_new_skill_slash_before_parse::TUIApp=1
 tests/test_loop.py::test_429_retry_after_honored::AgentLoop=1
 tests/test_loop.py::test_429_retry_after_honored::BackgroundTaskRegistry=1
 tests/test_loop.py::test_429_retry_after_honored::ConversationStore=2
@@ -3632,11 +3627,6 @@ tests/test_skills.py::test_newer_skill_refresh_generation_wins::BackgroundTaskRe
 tests/test_skills.py::test_newer_skill_refresh_generation_wins::ToolRegistry=1
 tests/test_skills.py::test_skill_tool_loads_and_reports_unknown_name::BackgroundTaskRegistry=1
 tests/test_skills.py::test_skill_tool_loads_and_reports_unknown_name::ToolRegistry=1
-tests/test_skills.py::test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent::AgentLoop=1
-tests/test_skills.py::test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent::BackgroundTaskRegistry=1
-tests/test_skills.py::test_unknown_skill_tool_refresh_keeps_tool_batch_adjacent::ToolRegistry=1
-tests/test_skills.py::test_unknown_skill_tool_refreshes_during_same_turn::BackgroundTaskRegistry=1
-tests/test_skills.py::test_unknown_skill_tool_refreshes_during_same_turn::ToolRegistry=1
 tests/test_slash.py::test_compaction_history_counts_folded_messages_only::AgentLoop=1
 tests/test_slash.py::test_compaction_history_counts_folded_messages_only::BackgroundTaskRegistry=1
 tests/test_slash.py::test_compaction_history_counts_folded_messages_only::ConversationStore=1

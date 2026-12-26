@@ -74,6 +74,19 @@ async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
         raise AssertionError(f"timed out waiting for {what}") from exc
 
 
+async def _history_loads_settled(*, what: str) -> None:
+    """Wait for the page loads a history edge started (they are fire-and-forget)."""
+
+    loads = [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done()
+        and getattr(task.get_coro(), "__name__", None) == "_load_transcript_page"
+    ]
+    if loads:
+        await await_or_fail(asyncio.gather(*loads), timeout=90, what=what)
+
+
 def _drawn_terminal_text(app: TUIApp) -> str:
     """Read the characters from the terminal's current completed screen."""
 
@@ -2572,14 +2585,15 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
                     "moved:\n- " + "\n- ".join(misses[:8])
                 )
 
+                # The bound counts pages, not latency: each pass waits for the edge
+                # load it started, however slow the history worker is (ZETA-593).
                 for _load in range(400):
                     if not pager.can_load_older:
                         break
                     oldest = pager.pages[0].units[0].entry_id
                     control.top()
                     await _top_rows_after(app)
-                    # test-contract: latency the edge load runs on the history worker
-                    await asyncio.sleep(0.05)
+                    await _history_loads_settled(what="the older child history page")
                     await navigation.wait_for_publication()
                     if pager.pages[0].units[0].entry_id == oldest:
                         control.scroll(-1)

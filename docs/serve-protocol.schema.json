@@ -3151,7 +3151,8 @@
                           "facts_expired_report",
                           "facts_expired_record",
                           "facts_idempotence_conflict",
-                          "capacity_refused"
+                          "capacity_refused",
+                          "rate_limited"
                         ]
                       }
                     },
@@ -3163,7 +3164,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 240,
+                  "maxItems": 252,
                   "type": "array"
                 },
                 "process_generation": {
@@ -3294,7 +3295,8 @@
                           "facts_expired_report",
                           "facts_expired_record",
                           "facts_idempotence_conflict",
-                          "capacity_refused"
+                          "capacity_refused",
+                          "rate_limited"
                         ]
                       }
                     },
@@ -3306,7 +3308,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 240,
+                  "maxItems": 252,
                   "type": "array"
                 },
                 "process_generation": {
