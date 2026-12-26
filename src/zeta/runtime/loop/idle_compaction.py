@@ -75,7 +75,7 @@ class IdleCompaction:
         return (
             not loop._closed
             and loop.notification_turn_state == "idle"
-            and not loop.has_pending_steering()
+            and not loop.has_pending_steering
             and (flow is None or not flow.has_pending_edge)
         )
 
