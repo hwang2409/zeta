@@ -5,9 +5,9 @@ import contextlib
 import logging
 import threading
 import time
-from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
-from contextlib import ExitStack
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -75,6 +75,8 @@ MAX_OBSERVERS = 8
 OUTPUT_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_MAX_FRAMES = 256
 OUTPUT_OVERFLOW_CLOSE_DEADLINE = 1.0
+# Open child history readers kept per server; idle readers past this are closed LRU-first.
+CHILD_READER_CAPACITY = 8
 
 # A contended-slot refusal logs once per holder, then at most once per this
 # window per holder, with the suppressed count carried on the next log.
@@ -143,6 +145,84 @@ class _Connection:
     released: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass(eq=False)
+class _ChildReaderSlot:
+    """One child's cached reader; its lock serializes refresh and reads of that mutable store."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    reader: ConversationStore | None = None
+    holders: int = 0
+    detached: bool = False
+
+
+class _ChildReaders:
+    """A bounded LRU of child history readers keyed by ``(session_id, run_id)``.
+
+    Reads of different children run in parallel; reads of one child serialize
+    on its slot lock. The registry lock guards only the dict and the holder
+    counts. A reader is closed only when no read holds it: idle slots past
+    capacity are evicted least recently used first, and a detached slot that
+    is still held is closed by its last holder.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._lock = threading.Lock()
+        self._slots: OrderedDict[tuple[str, str], _ChildReaderSlot] = OrderedDict()
+
+    @contextmanager
+    def hold(self, key: tuple[str, str]) -> Iterator[_ChildReaderSlot]:
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None:
+                slot = self._slots[key] = _ChildReaderSlot()
+            self._slots.move_to_end(key)
+            slot.holders += 1
+        try:
+            with slot.lock:
+                yield slot
+        finally:
+            with self._lock:
+                slot.holders -= 1
+                if slot.reader is None and slot.holders == 0 and not slot.detached:
+                    # a failed open leaves an empty slot; do not let it take a place.
+                    del self._slots[key]
+                    slot.detached = True
+                closing = self._evict_locked()
+                if slot.detached and slot.holders == 0 and slot not in closing:
+                    closing.append(slot)
+            self._close(closing)
+
+    def close_all(self) -> None:
+        with self._lock:
+            slots = list(self._slots.values())
+            self._slots.clear()
+            for slot in slots:
+                slot.detached = True
+            idle = [slot for slot in slots if slot.holders == 0]
+        self._close(idle)
+
+    def _evict_locked(self) -> list[_ChildReaderSlot]:
+        excess = len(self._slots) - self._capacity
+        evicted: list[_ChildReaderSlot] = []
+        for key, slot in list(self._slots.items()):
+            if excess <= 0:
+                break
+            if slot.holders == 0:
+                del self._slots[key]
+                slot.detached = True
+                evicted.append(slot)
+                excess -= 1
+        return evicted
+
+    @staticmethod
+    def _close(slots: list[_ChildReaderSlot]) -> None:
+        for slot in slots:
+            reader, slot.reader = slot.reader, None
+            if reader is not None:
+                reader.close()
+
+
 class ConnectionRegistry(ReplayOutput):
     """Owns connection claims, output, and bounded observer reads."""
 
@@ -170,9 +250,7 @@ class ConnectionRegistry(ReplayOutput):
         self.child_runs = ChildRunProjection(loop, publish_child_lifecycle)
         self._unregister_child_run_sink = register_child_run_sink(self.child_runs.sink)
         self._unsubscribe_child_stream = subscribe_child_stream(self.child_runs.stream)
-        self._child_reader: tuple[tuple[str, str], ConversationStore] | None = None
-        # The observer store is mutable: refresh, read, and eviction share this lock.
-        self._child_reader_lock = threading.Lock()
+        self.child_readers = _ChildReaders(CHILD_READER_CAPACITY)
         self._reads = ThreadCallWorkers(loop, workers=2, name="zeta-read")
         self.state_reader = ReadCatalog(self.run_blocking)
 
@@ -1170,9 +1248,9 @@ class ConnectionRegistry(ReplayOutput):
             root_store = runtime.opened.store
 
             def read():
-                with self._child_reader_lock:
+                with self.child_readers.hold((root_store.session_id, params["run_id"])) as slot:
                     return self._read_child_history_locked(
-                        root_store, params,
+                        root_store, slot, params,
                         fidelity="session_history_fidelity" in features,
                         approval_origin="tool_approval_origin" in features,
                         delivery_policy="delivery_tool_policy_v1" in features,
@@ -1201,15 +1279,15 @@ class ConnectionRegistry(ReplayOutput):
         )
 
         def read():
-            with self._child_reader_lock:
+            with self.child_readers.hold((root_store.session_id, params["run_id"])) as slot:
                 result = self._read_child_history_locked(
-                    root_store, params,
+                    root_store, slot, params,
                     fidelity="session_history_fidelity" in features,
                     approval_origin="tool_approval_origin" in features,
                     delivery_policy="delivery_tool_policy_v1" in features,
                     notification_context="notification_context_v1" in features,
                 )
-                reader = self._child_reader_for_locked(root_store, params["run_id"])
+                reader = self._child_reader_for_locked(root_store, slot, params["run_id"])
                 lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
                 marker = child_run_marker(root_store, params["run_id"])
 
@@ -1232,6 +1310,7 @@ class ConnectionRegistry(ReplayOutput):
     def _read_child_history_locked(
         self,
         root_store: ConversationStore,
+        slot: _ChildReaderSlot,
         params: dict[str, Any],
         *,
         fidelity: bool,
@@ -1249,7 +1328,7 @@ class ConnectionRegistry(ReplayOutput):
         def produce(final: bool) -> object:
             try:
                 return self._child_reader_for_locked(
-                    root_store, params["run_id"], allow_stale=final
+                    root_store, slot, params["run_id"], allow_stale=final
                 )
             except (FileNotFoundError, OSError) as exc:
                 raise ProtocolError(
@@ -1272,16 +1351,19 @@ class ConnectionRegistry(ReplayOutput):
             ) from exc
 
     def _child_reader_for_locked(
-        self, root_store: ConversationStore, run_id: str, *, allow_stale: bool = False
+        self,
+        root_store: ConversationStore,
+        slot: _ChildReaderSlot,
+        run_id: str,
+        *,
+        allow_stale: bool = False,
     ) -> ConversationStore:
-        path = child_run_path(root_store.session_dir, run_id)
-        key = (root_store.session_id, run_id)
-        if self._child_reader is not None and self._child_reader[0] == key:
-            reader = self._child_reader[1]
+        """Return the held slot's reader, refreshed unless ``allow_stale``; open it on first use."""
+        if (reader := slot.reader) is not None:
             if not allow_stale:
                 reader.refresh()
             return reader
-        self._clear_child_reader_locked()
+        path = child_run_path(root_store.session_dir, run_id)
         with ExitStack() as cleanup:
             directory_fd = root_store.directory_fd
             components = path.relative_to(root_store.session_dir).parts
@@ -1308,17 +1390,8 @@ class ConnectionRegistry(ReplayOutput):
             exc.session_id = root_store.session_id
             raise
         reader._child_history_reader = True
-        self._child_reader = (key, reader)
+        slot.reader = reader
         return reader
-
-    def _clear_child_reader_locked(self) -> None:
-        cached, self._child_reader = self._child_reader, None
-        if cached is not None:
-            cached[1].close()
-
-    def close_child_reader(self) -> None:
-        with self._child_reader_lock:
-            self._clear_child_reader_locked()
 
     # merge-resolution: src/zeta/server/connections.py pr-lines ConnectionRegistry.read_status@9bb4d2bb8ef9 -> keep the shared status method after adding child history reads
     async def read_status(
@@ -1382,7 +1455,7 @@ class ConnectionRegistry(ReplayOutput):
             if (state := self._connections.get(client)) is not None and state.output is not None:
                 self._settle_output(state.output)
 
-        await attempt(asyncio.to_thread(self.close_child_reader))
+        await attempt(asyncio.to_thread(self.child_readers.close_all))
         writers = (*self._retired_writers, *(
             output.writer_task for client in clients
             if (output := self.output_state(client)) is not None and output.writer_task is not None
