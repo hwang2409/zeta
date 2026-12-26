@@ -2748,7 +2748,7 @@ async def test_a_background_config_change_shows_once_with_its_stored_row_after_a
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
         _store_and_print(app, range(2))
         # The live config owner shows the change now and stores its harness row at the next boundary.
-        app.loop._live_config_notices.append("skills: zzadded")
+        app.loop._live_config_notices.append(("skills: zzadded", True))
         app._handle_background_event(
             StreamEvent(StreamEventType.CONFIG_CHANGED, data={"message": "skills: zzadded"})
         )
