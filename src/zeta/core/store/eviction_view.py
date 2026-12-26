@@ -22,6 +22,7 @@ from typing import Any
 
 from ...agent.receipt import encode_json
 from ...protocol.types import Message
+from ...storage_format import StorageFormatError, reject_unknown_keys
 from ..checkpoints import ConversationEntry, load_session_json
 
 MAX_VIEW_ZLIB_BYTES = 16 * 1024 * 1024
@@ -185,14 +186,15 @@ def _inflate(blob: object) -> list[dict[str, Any]] | None:
         return None
     if type(items) is not list or not items:
         return None
-    for item in items:
-        if (
-            type(item) is not dict
-            or type(item.get("seq")) is not int
-            or not set(item) <= {"seq", "message"}
-            or ("message" in item and type(item["message"]) is not dict)
-        ):
-            return None
+    try:
+        for item in items:
+            if type(item) is not dict:
+                return None
+            reject_unknown_keys(item, "eviction_view_item")
+            if type(item.get("seq")) is not int or ("message" in item and type(item["message"]) is not dict):
+                return None
+    except StorageFormatError:
+        return None
     return items
 
 
