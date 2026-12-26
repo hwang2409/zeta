@@ -1772,7 +1772,8 @@ class IdleParentRoutingBackend(OfflineBackend):
             return [
                 ToolUseContent(
                     ToolCall(
-                        "finish-worker",
+                        # A provider never reuses a call id; a reused id replays the stored result.
+                        f"finish-worker-{call}",
                         "finish",
                         {"status": "done", "summary": "worker complete"},
                     )
