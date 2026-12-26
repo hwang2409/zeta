@@ -514,6 +514,7 @@ def probe_serve(args: argparse.Namespace) -> dict[str, Any]:
     if args.child_history:
         return probe_child_history(args)
     home, sid = make_home(1.0)
+    session_cwd = _meta(home / "sessions" / sid)["cwd"]
     out: dict[str, Any] = {"scale": scale(home, sid)}
     box = store_probes.BOX
     assert box is not None and box.stub is not None
@@ -540,7 +541,8 @@ def probe_serve(args: argparse.Namespace) -> dict[str, Any]:
                 "0",
             ],
             env=env,
-            cwd=WORKTREE,
+            # The launch directory sets the read scope: the session's own project.
+            cwd=session_cwd,
             stdout=subprocess.DEVNULL,
             stderr=stderr,
         )
@@ -567,6 +569,7 @@ def probe_serve(args: argparse.Namespace) -> dict[str, Any]:
         server = await asyncio.to_thread(
             lambda: ZetaServer(
                 home=home,
+                cwd=session_cwd,
                 socket_path=socket,
                 provider=STUB_PROVIDER,
                 model=STUB_MODEL,
@@ -669,6 +672,7 @@ def probe_child_history(args: argparse.Namespace) -> dict[str, Any]:
     from zeta.server import ZetaServer
 
     home, sid = make_home(1.0)
+    session_cwd = _meta(home / "sessions" / sid)["cwd"]
     children = _two_largest_children(home / "sessions" / sid, sid)
     first, second = (child["run_id"] for child in children)
     out: dict[str, Any] = {"scale": scale(home, sid), "children": children}
@@ -697,6 +701,7 @@ def probe_child_history(args: argparse.Namespace) -> dict[str, Any]:
         server = await asyncio.to_thread(
             lambda: ZetaServer(
                 home=home,
+                cwd=session_cwd,
                 socket_path=socket,
                 provider=STUB_PROVIDER,
                 model=STUB_MODEL,
