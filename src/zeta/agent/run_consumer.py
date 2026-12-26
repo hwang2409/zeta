@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from ..core.checkpoints import ConversationEntry, _now
@@ -21,7 +23,7 @@ from ..protocol.types import (
 from ..tools.agent import agent_stats
 from .conversation_channel import child_stalled_prefix
 from .explicit_finish import IdleNudgeLifecycle, kill_tasks_after_deadline
-from .finish_gate import FinishGateState
+from .finish_gate import FinishGateState, hold_back_pending
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -31,6 +33,8 @@ from .receipt import (
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+
+_LOGGER = logging.getLogger(__name__)
 
 
 _IMMEDIATE_FINISH_REMINDER = (
@@ -52,6 +56,58 @@ _EXTERNAL_IDLE_NUDGE_PROMPT = (
     "you have been idle for 10 minutes. end your reply with the `zeta-report` block if the "
     "task is complete, or continue the work."
 )
+
+
+class NoTurnBackoff:
+    """Bound a consumer that keeps starting runs that make no child turn.
+
+    Two passes in a row may run without a new turn; after that each redelivery
+    first waits, starting at 1 s and doubling up to 60 s. A new turn resets it.
+    """
+
+    IMMEDIATE_PASSES = 2
+    FIRST_DELAY = 1.0
+    MAX_DELAY = 60.0
+
+    def __init__(
+        self,
+        turns: Callable[[], int],
+        wait: Callable[[float], Awaitable[object]] | None = None,
+    ) -> None:
+        self._turns = turns
+        self._wait = wait or asyncio.sleep
+        self._streak = 0
+        self._delay = self.FIRST_DELAY
+
+    async def consume(
+        self, consume_child: Callable[..., Awaitable[dict[str, object]]], *args: Any, **kwargs: Any
+    ) -> dict[str, object]:
+        before = self._turns()
+        result = await consume_child(*args, **kwargs)
+        if self._turns() > before:
+            self._streak = 0
+            self._delay = self.FIRST_DELAY
+        else:
+            self._streak += 1
+            if self._streak == self.IMMEDIATE_PASSES:
+                _LOGGER.warning(
+                    "child consumer ran %d passes without a new turn; redelivery now backs off",
+                    self._streak,
+                )
+        return result
+
+    async def before_redelivery(self) -> None:
+        if self._streak < self.IMMEDIATE_PASSES:
+            return
+        await self._wait(self._delay)
+        self._delay = min(self._delay * 2, self.MAX_DELAY)
+
+
+def _turn_limit_not_delivered(limit: int) -> str:
+    return (
+        f"child turn limit reached ({limit} model completions); input not delivered: "
+        "the child ended without reading it."
+    )
 
 
 async def _transition_running(child_loop: AgentLoop, child_store: ConversationStore) -> None:
@@ -211,6 +267,12 @@ async def consume_run(
         wait=kwargs.pop("idle_wait", None),
         nudge_seconds=kwargs.pop("idle_nudge_seconds", None),
     )
+    no_turn_wait = kwargs.pop("no_turn_wait", None)
+    backoff = (
+        NoTurnBackoff(child_turns, no_turn_wait) if callable(child_turns) else None
+    )
+    if backoff is not None:
+        consume_child = partial(backoff.consume, consume_child)
 
     def keep_lifecycle_running(state: str, text: str) -> dict[str, object]:
         if not callable(child_turns):
@@ -351,7 +413,23 @@ async def consume_run(
             deliver = (
                 settled.prompt_pending if settled is not None else flow.has_pending_edge
             )
+            if control is not None and control.exhausted:
+                # Not held for a parent answer (checked above), so no completion
+                # is left: pending input can never be delivered. Say so and end.
+                if deliver:
+                    await hold_back_pending(
+                        child_loop,
+                        flow,
+                        flow.pending_ids(),
+                        _turn_limit_not_delivered(control.limit),
+                    )
+                if settled is None and (await flow.admit_terminal("segment_end")).pending:
+                    continue
+                folded = settled.folded if settled is not None else ()
+                break
             if deliver:
+                if backoff is not None:
+                    await backoff.before_redelivery()
                 delivered_follow_up = delivered_follow_up or flow.has_prompt_edge
                 flow.reset_stalled_episode()
                 ordinary_idle_presented = False
