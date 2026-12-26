@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import threading
+from contextlib import aclosing
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -12,10 +14,15 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.branch_reads import branch_messages
+from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.server_backend import ServerFakeBackend
+from tests.support.server_client import read_until, send
 from tests.test_server import (
-    _ready_extensions,
+    _connect,
     _request,
     _seed_slash_fixtures,
 )
@@ -23,13 +30,23 @@ from zeta.config.settings import load_settings, resolve
 from zeta.core.project_context import load_project_context
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin, MessageRole, TextContent
+from zeta.protocol.types import (
+    MessageOrigin,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    assistant_text,
+)
+from zeta.providers.completion import owned_completion
 from zeta.runtime.composition import compose_runtime
 from zeta.runtime.loop import AgentLoop, RuntimePrompt
 from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.runtime.prompt_resume import resume_prompt
 from zeta.server.server import ZetaServer
 from zeta.skills import SkillCatalog, discover_session_skills
+from zeta.skills.agent_catalog import discover_session_agents
+from zeta.tools import ToolRegistry
 from zeta.tui.app import TUIApp
 
 load_project_context = partial(
@@ -218,8 +235,8 @@ async def test_live_live_config_discards_stale_plan_prompt(
     release = threading.Event()
     original_prepare = loop._live_config_watcher.prepare
 
-    def paused_prepare(base, *, force: bool = False):
-        result = original_prepare(base, force=force)
+    def paused_prepare(base):
+        result = original_prepare(base)
         scanned.set()
         assert release.wait(timeout=10)
         return result
@@ -290,8 +307,8 @@ async def test_live_live_config_discards_stale_memory_prompt(
     release = threading.Event()
     original_prepare = loop._live_config_watcher.prepare
 
-    def paused_prepare(base, *, force: bool = False):
-        result = original_prepare(base, force=force)
+    def paused_prepare(base):
+        result = original_prepare(base)
         scanned.set()
         assert release.wait(timeout=10)
         return result
@@ -343,14 +360,14 @@ async def test_live_live_config_discards_stale_memory_prompt(
 
 
 @pytest.mark.asyncio
-async def test_new_skill_reaches_provider_prompt_on_actual_next_turn(
+async def test_new_skill_reaches_provider_prompt_after_refresh(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
     catalog = discover_session_skills(home=home, project_dir=project)
-    backend = FakeBackend([ScriptedTurn([TextContent("done")])])
+    backend = FakeBackend([ScriptedTurn([TextContent("done")]) for _ in range(2)])
     store = ConversationStore(tmp_path / "sessions", cwd=project)
     loop = AgentLoop(
         backend,
@@ -361,121 +378,196 @@ async def test_new_skill_reaches_provider_prompt_on_actual_next_turn(
     )
     _install_live_skill(home)
 
-    _ = [event async for event in loop.run_turn("use live", origin=MessageOrigin.USER)]
+    def system_prompt(call: int) -> str:
+        return assistant_text(backend.calls[call][0][0])
 
-    system_text = "\n".join(
-        block.text
-        for message in backend.calls[0][0]
-        if message.role is MessageRole.SYSTEM
-        for block in message.content
-        if isinstance(block, TextContent)
-    )
-    assert "live description" in system_text
-    loop.store.close()
+    try:
+        _ = [event async for event in loop.run_turn("before", origin=MessageOrigin.USER)]
+        assert "live description" not in system_prompt(0)
+        assert await loop.refresh_live_config() == "skills changed: added live"
+        _ = [event async for event in loop.run_turn("after", origin=MessageOrigin.USER)]
+        assert "live description" in system_prompt(1)
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
-async def test_tui_submit_discovers_new_skill_slash_before_parse(
+async def test_tui_refresh_applies_new_skill_slash_and_refuses_while_busy(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
     catalog = discover_session_skills(home=home, project_dir=project)
-    backend = FakeBackend([ScriptedTurn([TextContent("done")])])
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class HeldBackend(FakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            inner = FakeBackend.complete.__wrapped__(self, messages, tool_schemas)
+            if not started.is_set():
+                started.set()
+                await await_or_fail(release.wait(), what="release the held turn")
+            async for event in inner:
+                yield event
+
+    backend = HeldBackend([ScriptedTurn([TextContent("done")]) for _ in range(3)])
     loop = AgentLoop(
         backend,
         ConversationStore(tmp_path / "sessions", cwd=project),
         skill_catalog=catalog,
+        runtime_prompt=_owned_runtime_prompt(f"identity\n\n{catalog.index()}", catalog),
         **_live_skill_kwargs(home, project),
     )
+    output = StringIO()
     app = TUIApp(
         loop,
         provider="codex",
         model="offline",
         zeta_home=home,
         project_dir=project,
-        console=Console(file=StringIO(), force_terminal=False),
+        console=Console(file=output, force_terminal=False, width=200),
     )
-    _install_live_skill(home)
 
-    await app._handle_prompt_value("/live request")
-    if app._active_task is not None:
-        await asyncio.wait_for(app._active_task, 10)
+    async def submit(text: str) -> None:
+        await await_or_fail(app._handle_prompt_value(text), what=f"submit {text}")
 
-    user_text = "\n".join(
-        block.text
-        for message in backend.calls[0][0]
-        if message.role is MessageRole.USER
-        for block in message.content
-        if isinstance(block, TextContent)
+    def user_text(call: int) -> str:
+        return assistant_text(
+            [m for m in backend.calls[call][0] if m.role is MessageRole.USER][-1]
+        )
+
+    try:
+        _install_live_skill(home)
+        await submit("held turn")
+        await await_or_fail(started.wait(), what="held turn start")
+        await submit("/refresh")
+        assert "refresh unavailable while a turn is running" in output.getvalue()
+        assert "live" not in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
+        release.set()
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what="held turn end")
+
+        await submit("/live request")
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what="unrefreshed skill turn")
+        assert user_text(1) == "/live request", "a skill outside the snapshot expanded"
+
+        await submit("/refresh")
+        assert "skills changed: added live" in output.getvalue()
+        await submit("/live request")
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what="skill turn")
+        assert "live body" in user_text(2)
+        assert "request" in user_text(2)
+    finally:
+        release.set()
+        await app.close()
+        loop.store.close()
+        await loop.close()
+
+
+async def _hello_live_config(server: ZetaServer):
+    reader, writer = await _connect(server)
+    await _request(
+        reader, writer, 1, "hello",
+        {"protocol_version": "1.1", "features": ["live_config_changed"]},
     )
-    assert "live body" in user_text
-    assert "request" in user_text
-    await app._submissions.close()
-    loop.store.close()
-    await loop.close()
+    session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[
+        -1
+    ]["result"]["session"]
+    return reader, writer, session["session_id"]
 
 
 @pytest.mark.asyncio
-async def test_serve_discovers_new_skill_for_slash_list_then_run(
+async def test_serve_refresh_applies_new_skill_for_slash_list_then_run(
     tmp_path: Path,
 ) -> None:
     project = _seed_slash_fixtures(tmp_path)
     home = tmp_path / "home"
     server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
-    reader, writer, sid = await _ready_extensions(server)
+    reader, writer, sid = await _hello_live_config(server)
+
+    async def slash(request_id: str, method: str, text: str | None = None) -> list[dict]:
+        params = {"session_id": sid} if text is None else {"session_id": sid, "text": text}
+        return await _request(reader, writer, request_id, method, params)
+
     try:
         _install_live_skill(home)
-        listed = (
-            await _request(
-                reader, writer, "live-list", "slash_list", {"session_id": sid}
-            )
-        )[-1]["result"]
+        listed = (await slash("list-1", "slash_list"))[-1]["result"]
+        assert "live" not in {command["name"] for command in listed["commands"]}
+        unrefreshed = (await slash("run-1", "slash_run", "/live request"))[-1]["result"]
+        assert unrefreshed["kind"] == "unknown"
+
+        await send(reader, writer, "refresh", "slash_run", {"session_id": sid, "text": "/refresh"})
+        # the event is published in the background; a later response orders after it
+        await send(reader, writer, "probe", "status", {})
+        frames = await read_until(
+            reader, lambda frame: frame.get("id") == "probe", what="status after /refresh"
+        )
+        (refreshed,) = [frame for frame in frames if frame.get("id") == "refresh"]
+        assert refreshed["result"]["text"] == "skills changed: added live"
+        changed = [
+            frame["params"]["data"] for frame in frames
+            if frame.get("params", {}).get("event") == "config_changed"
+        ]
+        assert len(changed) == 1
+        assert changed[0]["changes"]["skills"]["added"] == ["live"]
+
+        listed = (await slash("list-2", "slash_list"))[-1]["result"]
         assert any(
             command["name"] == "live" and command["kind"] == "skill"
             for command in listed["commands"]
         )
-
-        result = (
-            await _request(
-                reader,
-                writer,
-                "live-run",
-                "slash_run",
-                {"session_id": sid, "text": "/live request"},
-            )
-        )[-1]["result"]
+        result = (await slash("run-2", "slash_run", "/live request"))[-1]["result"]
         assert result["kind"] == "model_input"
         assert "live body" in result["text"]
         assert "request" in result["text"]
+        again = (await slash("refresh-2", "slash_run", "/refresh"))[-1]["result"]
+        assert again["text"] == "refresh: no changes"
     finally:
         await close_serve(server, writer)
 
 
 @pytest.mark.asyncio
-async def test_serve_run_discovers_new_skill_without_list_refresh(
-    tmp_path: Path,
-) -> None:
+async def test_serve_refresh_is_refused_while_a_turn_runs(tmp_path: Path) -> None:
     project = _seed_slash_fixtures(tmp_path)
     home = tmp_path / "home"
-    server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
-    reader, writer, sid = await _ready_extensions(server)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausedBackend(ServerFakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            inner = super().complete(messages, tool_schemas, control=completion_control())
+            async with aclosing(inner):
+                async for event in inner:
+                    yield event
+                    if event.type == StreamEventType.MESSAGE_UPDATE:
+                        started.set()
+                        await await_or_fail(release.wait(), what="release the held turn")
+
+    server = ZetaServer(
+        home=home, cwd=project, port=0, provider="codex",
+        backend_factory=lambda *_args: (PausedBackend(delay=0), "offline"),
+    )
+    reader, writer, sid = await _hello_live_config(server)
     try:
         _install_live_skill(home)
-        result = (
+        await _request(reader, writer, 3, "send", {"text": "slow"})
+        await await_or_fail(started.wait(), what="held turn start")
+        refused = (
             await _request(
-                reader,
-                writer,
-                "live-run-only",
-                "slash_run",
-                {"session_id": sid, "text": "/live request"},
+                reader, writer, "busy", "slash_run", {"session_id": sid, "text": "/refresh"}
             )
-        )[-1]["result"]
-        assert result["kind"] == "model_input"
-        assert "live body" in result["text"]
-        assert "request" in result["text"]
+        )[-1]
+        assert refused["error"]["code"] == -32004, refused
+        loop = server.controllers.attached().runtime.loop
+        assert "live" not in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
     finally:
+        release.set()
         await close_serve(server, writer)
 
 
@@ -666,6 +758,7 @@ async def test_concurrent_resume_keeps_live_prompt_components_with_live_config(
     second.store.close()
     _install_live_skill(home, "second", "second description")
     try:
+        assert await runtime.loop.refresh_live_config() == "skills changed: added second"
         _ = [
             event
             async for event in runtime.loop.run_turn(
@@ -794,41 +887,197 @@ async def test_resume_replaces_live_skill_index_and_refreshes_memory(
         resumed.store.close()
 
 
+def _request_prefix(call: tuple[list, list]) -> tuple[bytes, bytes]:
+    messages, schemas = call
+    assert messages[0].role is MessageRole.SYSTEM
+    return (
+        json.dumps(messages[0].to_dict(), ensure_ascii=False).encode(),
+        json.dumps(schemas, ensure_ascii=False).encode(),
+    )
+
+
+def _skill_refresh_notices(store: ConversationStore) -> list[str]:
+    return [
+        block.text
+        for message in branch_messages(store)
+        if message.role is MessageRole.SYSTEM
+        for block in message.content
+        if isinstance(block, TextContent) and block.text.startswith("[zeta] skill refresh:")
+    ]
+
+
 @pytest.mark.asyncio
-async def test_live_reload_between_turns_updates_next_provider_prompt(tmp_path: Path) -> None:
+async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
+    skill = home / "skills" / "alpha.md"
+    _install_live_skill(home, "alpha", "old description")
+    skills = discover_session_skills(home=home, project_dir=project)
+    agents = discover_session_agents(home=home, project_dir=project)
     store = ConversationStore(tmp_path / "session", cwd=project)
-    old_skill = home / "skills" / "old-live-prompt.md"
-    _write_skill(old_skill, "old-live-prompt")
-    backend = FakeBackend(
-        [ScriptedTurn([TextContent("first")]), ScriptedTurn([TextContent("second")])]
-    )
+    backend = FakeBackend([ScriptedTurn([TextContent(f"reply {n}")]) for n in range(5)])
     loop = AgentLoop(
         backend,
         store,
-        skill_catalog=SkillCatalog.empty(),
-        live_config_home=home,
-        live_config_project_dir=project,
+        registry=ToolRegistry(
+            project, session_store=store, skill_catalog=skills, agent_catalog=agents
+        ),
+        skill_catalog=skills,
+        agent_catalog=agents,
+        runtime_prompt=_owned_runtime_prompt(f"identity\n\n{skills.index()}", skills),
+        **_live_skill_kwargs(home, project),
     )
+    events: list[StreamEvent] = []
+    loop.set_background_event_sink(events.append)
+
+    async def turn(text: str) -> None:
+        async for _ in loop.run_turn(text, origin=MessageOrigin.USER):
+            pass
+
     try:
-        await loop.refresh_live_config(force=True)
-        async for _ in loop.run_turn("first", origin=MessageOrigin.USER):
-            pass
-        old_skill.unlink()
-        _write_skill(home / "skills" / "new-live-prompt.md", "new-live-prompt")
-        await loop.refresh_live_config()
-        async for _ in loop.run_turn("second", origin=MessageOrigin.USER):
-            pass
-        prompt = "\n".join(
-            block.text
-            for message in backend.calls[1][0]
-            if message.role is MessageRole.SYSTEM
-            for block in message.content
-            if isinstance(block, TextContent)
+        await turn("one")
+        assert _skill_refresh_notices(store) == [], "turn 1 announced a change"
+        stat = skill.stat()
+        skill.write_bytes(skill.read_bytes())
+        os.utime(skill, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        await turn("two")
+        assert _skill_refresh_notices(store) == [], "a same-bytes touch announced a change"
+
+        _install_live_skill(home, "alpha", "new description")
+        profile = home / "agents" / "specialist.md"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(
+            "---\nname: specialist\ndescription: focused\n---\nspecialist body\n",
+            encoding="utf-8",
         )
-        assert "new-live-prompt" in prompt
+        await turn("three")
+        await turn("four")
+
+        first = _request_prefix(backend.calls[0])
+        assert _request_prefix(backend.calls[1]) == first
+        assert _request_prefix(backend.calls[2]) == first, (
+            "a skill or profile edit changed the running session's prompt prefix"
+        )
+        assert _request_prefix(backend.calls[3]) == first
+        assert _skill_refresh_notices(store) == [(
+            "[zeta] skill refresh: pending: skills changed: updated alpha · "
+            "agent profiles changed: added specialist · run /refresh to apply"
+        )]
+        assert [(event.type, event.data["text"]) for event in events] == [(
+            StreamEventType.AGENT_NOTIFICATION, _skill_refresh_notices(store)[0]
+        )], "the pending notice did not reach the live surfaces"
+
+        assert await loop.refresh_live_config() == (
+            "skills changed: updated alpha\nagent profiles changed: added specialist"
+        )
+        await turn("five")
+
+        system, schemas = _request_prefix(backend.calls[4])
+        assert system != first[0] and schemas != first[1]
+        assert b"new description" in system and b"old description" not in system
+        agent = next(schema for schema in backend.calls[4][1] if schema["name"] == "agent")
+        assert "specialist" in agent["parameters"]["properties"]["agent_type"]["enum"]
+        assert _skill_refresh_notices(store)[1:] == [(
+            "[zeta] skill refresh: skills changed: updated alpha\n"
+            "agent profiles changed: added specialist"
+        )]
+        # /refresh already showed the applied change live; its stored row adds no live line.
+        assert [event.type for event in events] == [
+            StreamEventType.AGENT_NOTIFICATION, StreamEventType.CONFIG_CHANGED
+        ]
     finally:
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_shows_the_pending_refresh_notice_live_and_the_applied_change_once(
+    tmp_path: Path,
+) -> None:
+    # mutation: the flush stores the row without the live publish -> no pending line on screen.
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    _install_live_skill(home, "alpha", "old description")
+    catalog = discover_session_skills(home=home, project_dir=project)
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn([TextContent(f"reply {n}")]) for n in range(3)]),
+        ConversationStore(tmp_path / "sessions", cwd=project),
+        skill_catalog=catalog,
+        runtime_prompt=_owned_runtime_prompt(f"identity\n\n{catalog.index()}", catalog),
+        **_live_skill_kwargs(home, project),
+    )
+    output = StringIO()
+    app = TUIApp(
+        loop, provider="codex", model="offline", zeta_home=home, project_dir=project,
+        console=Console(file=output, force_terminal=False, width=200),
+    )
+
+    async def submit(text: str) -> None:
+        await await_or_fail(app._handle_prompt_value(text), what=f"submit {text}")
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what=f"turn {text}")
+
+    try:
+        await submit("one")
+        _install_live_skill(home, "alpha", "new description")
+        await submit("two")
+        shown = output.getvalue()
+        pending = (
+            "[zeta] skill refresh: pending: skills changed: updated alpha · run /refresh to apply"
+        )
+        assert shown.count(pending) == 1, shown
+        assert shown.index("two") < shown.index(pending) < shown.index("reply 1"), shown
+
+        await submit("/refresh")
+        await submit("three")
+        shown = output.getvalue()
+        assert "skills changed: updated alpha" in shown.split(pending, 1)[1], shown
+        assert "[zeta] skill refresh: skills changed" not in shown, (
+            "the applied change showed a second time at the next turn"
+        )
+    finally:
+        await app.close()
+        loop.store.close()
+        await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_client_sees_the_pending_refresh_notice_on_the_next_turn(
+    tmp_path: Path,
+) -> None:
+    # mutation: the flush stores the row without the live publish -> the client sees no notice.
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    _install_live_skill(home, "alpha", "old description")
+    server = ZetaServer(
+        home=home, cwd=project, port=0, provider="codex",
+        backend_factory=lambda *_args: (ServerFakeBackend(delay=0), "offline"),
+    )
+    reader, writer, _sid = await _hello_live_config(server)
+
+    async def turn(request_id: str, text: str) -> list[dict]:
+        await send(reader, writer, request_id, "send", {"text": text})
+        return await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") == "agent_end",
+            what=f"turn {text}",
+        )
+
+    try:
+        await turn("one", "one")
+        _install_live_skill(home, "alpha", "new description")
+        frames = await turn("two", "two")
+        notices = [
+            frame["params"]["data"] for frame in frames
+            if frame.get("params", {}).get("event") == "sub_agent_receipt"
+        ]
+        assert [(notice["kind"], notice["text"]) for notice in notices] == [(
+            "harness_notice",
+            "[zeta] skill refresh: pending: skills changed: updated alpha · run /refresh to apply",
+        )], frames
+    finally:
+        await close_serve(server, writer)

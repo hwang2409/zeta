@@ -229,6 +229,8 @@ class ConversationStore(
             self._history_rebuild: threading.Thread | None = None
             self._history_rebuild_lock = threading.Lock()
             self._history_rebuild_open = self._history_index_owner
+            # Set only around the writable open's first load and index sync.
+            self._keep_decoded_for_index = False
             self.agent_lifecycle_path = self.session_dir / "agent_lifecycle.json"
             self.lock_path = self.session_dir / ".lock"
             self.cwd = str(cwd or Path.cwd())
@@ -308,6 +310,7 @@ class ConversationStore(
                     if _validated_log_state is not None:
                         self._install_log_state(_validated_log_state)
                         self._strict_snapshot_sync = True
+                    self._keep_decoded_for_index = True
                     with self._append_lock(
                         deadline=_lock_deadline,
                         rank_execution=_initialization_execution_ranked,

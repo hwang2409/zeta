@@ -394,6 +394,9 @@ class ResidentRows:
         self._context_source_seqs: set[int] = set()
         self._coverage_end = 0
         self.payloads: dict[int, ConversationEntry] = {}
+        # Raw rows a full load decoded for the history-index rebuild that
+        # follows it; each is read once, then the store drops the rest.
+        self._decoded: dict[int, dict[str, object]] = {}
         self._payload_sizes: dict[int, int] = {}
         self._pinned: set[int] = set()
         self._payload_lru: OrderedDict[int, int] = OrderedDict()
@@ -474,12 +477,17 @@ class ResidentRows:
 
     def append_loaded(
         self, entry: ConversationEntry, *, offset: int, length: int,
-        message_json: bytes | None,
+        message_json: bytes | None, decoded: dict[str, object] | None = None,
     ) -> None:
         self._append_row(
             entry, offset=offset, length=length, message_json=message_json
         )
+        if decoded is not None:
+            self._decoded[entry.seq] = decoded
         self._trim_payload_cache()
+
+    def drop_decoded(self) -> None:
+        self._decoded = {}
 
     def _append_row(
         self, entry: ConversationEntry, *, offset: int, length: int,
@@ -571,6 +579,7 @@ class ResidentRows:
         rows._context_source_seqs = set(self._context_source_seqs)
         rows._coverage_end = self._coverage_end
         rows.payloads = dict(self.payloads)
+        rows._decoded = {}
         rows._payload_sizes = dict(self._payload_sizes)
         rows._pinned = set(self._pinned)
         rows._payload_lru = OrderedDict(self._payload_lru)
@@ -894,7 +903,7 @@ class ResidentRows:
         fd: int | None = None
         try:
             for ref in refs:
-                entry = self.payloads.get(ref.seq)
+                entry = self.payloads.get(ref.seq) or self._decoded.pop(ref.seq, None)
                 if entry is None:
                     fd = self._open_source() if fd is None else fd
                     entry = json.loads(self._raw(fd, ref))

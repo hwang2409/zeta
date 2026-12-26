@@ -362,7 +362,6 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
         self.skill_catalog = skill_catalog
-        self._live_config_refresher: Callable[[bool], Awaitable[None]] | None = None
         if agent_catalog is None:
             from ..skills.agent_catalog import discover_packaged_agents
             agent_catalog = discover_packaged_agents()

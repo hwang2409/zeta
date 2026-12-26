@@ -1,7 +1,8 @@
 """The benchmark sandbox keeps the serve probe off the real provider.
 
-The serve probe runs as bench.py itself in a child process: the harness's own
-home copy, provider pinning, and serve probe, on two fixture source sessions.
+The serve probe runs as bench.py itself in a child process, inside a
+replay_session.py-attested copy of a fixture source session: the harness's own
+provider pinning and serve probe, with the session used in place.
 The sandbox installs a permanent audit hook and replaces os.environ; neither
 may leak into the pytest process.
 """
@@ -23,6 +24,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.support.owned import hang_guard
+from tests.support.replay_worktree import make_clean_worktree
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,8 +51,6 @@ def test_bench_store_probe_runs_on_synthetic_session(tmp_path: Path) -> None:
             str(ROOT / "scripts/bench/bench.py"),
             "--tree",
             str(ROOT),
-            "--session",
-            "fresh",
             "--probe",
             "store",
         ],
@@ -56,7 +58,7 @@ def test_bench_store_probe_runs_on_synthetic_session(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=hang_guard(120),
         check=False,
     )
 
@@ -76,8 +78,7 @@ def test_store_eviction_probe_runs_on_synthetic_session(tmp_path: Path) -> None:
             sys.executable,
             str(ROOT / "scripts/bench/store_probes.py"),
             "evict",
-            "--session",
-            "fresh",
+            "--fresh",
             "-n",
             "1",
             "--events",
@@ -87,7 +88,7 @@ def test_store_eviction_probe_runs_on_synthetic_session(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=hang_guard(120),
         check=False,
     )
 
@@ -230,44 +231,48 @@ anthropic._keychain_claude_tokens = _fake_keychain
 # One bench.py serve progress line: "serve <sid> lifetime <n>: <step> +<s>s".
 PROGRESS = re.compile(r"serve \S+ lifetime (\d+): (.+) \+[\d.]+s$")
 
-# bench.py's default sources, resolved under the throwaway HOME.
-SOURCES = {
-    "phoebe": "7897c1aed2e5444caba907f462306b10",
-    "orchestrator": "86e3d775a40b42ceaa76ca571e27ff1b",
-}
+# The fixture source session, created under the throwaway HOME.
+SOURCE_SESSION = "7897c1aed2e5444caba907f462306b10"
 
 
-def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two sessions stored with provider claude, each with an undelivered child
+def _source_session(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session stored with provider claude and an undelivered child
     notification, so a serve resume starts a turn on the stored provider."""
     from tests.support.notification_fixtures import seed_completion
     from zeta.core import session
     from zeta.core.session import SessionManager
 
     real_uuid4 = uuid.uuid4
-    for sid in SOURCES.values():
-        ids = iter([uuid.UUID(sid)])
-        monkeypatch.setattr(
-            session.uuid, "uuid4", lambda ids=ids: next(ids, None) or real_uuid4()
+    ids = iter([uuid.UUID(SOURCE_SESSION)])
+    monkeypatch.setattr(session.uuid, "uuid4", lambda: next(ids, None) or real_uuid4())
+    opened = SessionManager(home / ".zeta").create(
+        provider="claude",
+        model="claude-opus-5-5",
+        cwd=home,
+        auto_project=False,
+    )
+    try:
+        assert opened.metadata.session_id == SOURCE_SESSION
+        seed_completion(opened.store,
+            f"{SOURCE_SESSION}:1",
+            child_session_path=str(home / "child"),
+            description="child",
+            status="completed",
+            text="done",
         )
-        opened = SessionManager(home / ".zeta").create(
-            provider="claude",
-            model="claude-opus-5-5",
-            cwd=home,
-            auto_project=False,
-        )
-        try:
-            assert opened.metadata.session_id == sid
-            seed_completion(opened.store,
-                f"{sid}:1",
-                child_session_path=str(home / "child"),
-                description="child",
-                status="completed",
-                text="done",
-            )
-        finally:
-            opened.store.close()
+    finally:
+        opened.store.close()
     monkeypatch.setattr(session.uuid, "uuid4", real_uuid4)
+
+
+# Runs replay_session.py as the wrapper; CI runners can have under 20 GiB free.
+REPLAY_WRAPPER = """
+import os, runpy, shutil, sys
+shutil.disk_usage = lambda _: shutil._ntuple_diskusage(0, 0, 20 * 1024**3)
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 @pytest.fixture
@@ -290,32 +295,33 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
     # Any zeta code in this process resolves its home to a temp dir.
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "pytest-zeta-home"))
     home = short_home
-    _source_sessions(home, monkeypatch)
+    _source_session(home, monkeypatch)
+    wt, head = make_clean_worktree(tmp_path)
+    tree_src = str(wt.resolve() / "src")
     site = tmp_path / "site"
     site.mkdir()
     (site / "sitecustomize.py").write_text(SITECUSTOMIZE)
     record = tmp_path / "record.log"
+    (home / "t").mkdir()
     env = {
         key: value
         for key, value in os.environ.items()
-        # As in the 2026-11-07 runs: no zeta home, account home, Claude config
-        # dir, scripted provider, or credential variable is exported, so a
-        # session left on claude falls back to the (stubbed) keychain. The child
-        # cannot get ZETA_HOME: Claude bootstrap skips the keychain whenever it
-        # is set (providers/anthropic.py, AnthropicCredentialDriver.bootstrap),
-        # and that fallback must stay reachable for this test to catch it. The
-        # real ~/.zeta is protected instead by the throwaway HOME, the audit
-        # hook (BENCH_TEST_FORBIDDEN).
+        # No zeta home, account home, Claude config dir, scripted provider, or
+        # credential variable is exported. replay_session.py sets ZETA_HOME and
+        # CLAUDE_CONFIG_DIR inside its copy, so a session left on claude cannot
+        # reach the (stubbed) keychain either. The real ~/.zeta is protected by
+        # the throwaway HOME and the audit hook (BENCH_TEST_FORBIDDEN).
         if not key.startswith("ZETA_")
         and not any(
             m in key.upper() for m in ("ANTHROPIC", "CLAUDE", "OPENAI", "CODEX")
         )
     }
-    src = str(ROOT / "src")
     env.update(
-        HOME=str(home),  # throwaway: bench.py reads its sources under ~/.zeta
-        PYTHONPATH=os.pathsep.join([str(site), src]),
-        ZETA_BENCH_TREE=src,  # already on the tree, so bench.py keeps PYTHONPATH
+        HOME=str(home),  # throwaway: the replay source is ~/.zeta under it
+        ZETA_HOME=str(home / ".zeta"),
+        TMPDIR=str(home / "t"),  # short: bench.py binds its serve socket in the home
+        PYTHONPATH=os.pathsep.join([str(site), tree_src]),
+        ZETA_BENCH_TREE=tree_src,  # already on the tree, so bench.py keeps PYTHONPATH
         BENCH_TEST_RECORD=str(record),
         BENCH_TEST_FORBIDDEN=str(real_zeta),
     )
@@ -323,17 +329,21 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
         run = subprocess.run(
             [
                 sys.executable,
+                "-c",
+                REPLAY_WRAPPER,
+                str(ROOT / "scripts/bench/replay_session.py"),
+                *("--session", SOURCE_SESSION, "--"),
+                sys.executable,
                 str(ROOT / "scripts/bench/bench.py"),
-                "--tree",
-                str(ROOT),
-                *("--session", "phoebe", "--session", "orchestrator"),
+                *("--tree", str(wt.resolve()), "--head", head),
+                *("--replay-home", "--session-id", SOURCE_SESSION),
                 *("--probe", "serve", "--serve-traffic-only"),
             ],
             env=env,
             cwd=tmp_path,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=hang_guard(120),
             check=False,
         )
         returncode, stderr = run.returncode, run.stderr
@@ -379,9 +389,8 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
         value, end = decoder.raw_decode(text)
         results.update(value)
         text = text[end:]
-    # Every resume of each copied session looked up its model at the local stub.
-    for name in SOURCES:
-        assert results[name]["serve"]["stub_lookups_per_server"] == [1]
+    # The resume of the replayed session looked up its model at the local stub.
+    assert results[SOURCE_SESSION]["serve"]["stub_lookups_per_server"] == [1]
 
 
 @pytest.mark.parametrize("failing", ["stub", "env"])
