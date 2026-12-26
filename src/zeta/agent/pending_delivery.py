@@ -90,6 +90,8 @@ def delivery_preview(text: str) -> str:
 RequestCause = Literal["after_tools", "terminal_fallback", "idle_start", "retry"]
 NotificationMatch = Callable[[ConversationEntry], bool]
 WaitOutcome = Literal["notification", "input", "timeout"]
+# the consumer wake a running turn could not take: owed, or taken by a claim that may end unsent
+OwedWake = Literal["none", "pending", "claimed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,10 +133,10 @@ def delivery_disposition(
     if prepared.low_capacity_notice is not None and notice_sink is not None:
         notice_sink(prepared.low_capacity_notice)
     if prepared.deferred_low_capacity and notification_turn:
-        flow.release_active()
+        flow.release_active(stopped=True)
         return "deferred"
     if prepared.overflow_message is not None:
-        flow.release_active()
+        flow.release_active(stopped=True)
         return ErrorInfo("context_length_exceeded", prepared.overflow_message)
     return "dispatch"
 
@@ -159,6 +161,7 @@ class StepDeliveryFlow:
         self._suppressed_ids: set[str] = set()
         self._edges: set[DeliverySource] = set()
         self._claim: DeliveryClaim | None = None
+        self._owed_wake: OwedWake = "none"
         self._announced_context_rows: set[str] = set()
         self._policies = deferred_policies or DeferredPolicies(store)
         self._active_steering: ClientSteeringClaim | None = None
@@ -404,6 +407,9 @@ class StepDeliveryFlow:
                 include_update_digest=include_update_digest and self._active_steering is None,
             )
             self._claim = DeliveryClaim(staged, None)
+            if self._owed_wake == "pending":
+                # this claim takes the owed wake; settle_owed_wake returns it if input stays pending
+                self._owed_wake = "claimed"
             self._drop_edges_staged_by(staged)
             if staged.more_prompts:
                 self._edges.add("prompt")
@@ -704,10 +710,17 @@ class StepDeliveryFlow:
             self.store.release_client_steering_claim(claim)
         self._active_steering = None
 
-    def release_active(self) -> None:
-        """Re-arm a staged request that ended before provider acknowledgement."""
+    def release_active(self, *, stopped: bool = False) -> None:
+        """Re-arm a staged request that ended before provider acknowledgement.
+
+        ``stopped``: the turn ends on this claim on purpose (overflow, no
+        progress, a refused dispatch), so the wake the claim took is dropped;
+        waking would only repeat the same stop. Its input waits for new input.
+        """
 
         self._require_owner_loop()
+        if stopped and self._owed_wake == "claimed":
+            self._owed_wake = "none"
         self._release_steering()
         staged = self._active
         if staged is None:
@@ -789,6 +802,25 @@ class StepDeliveryFlow:
         if len(lines) > 5:
             shown += f"\n- … (+{len(lines) - 5} more)"
         return shown
+
+    def owe_wake(self) -> None:
+        """Record a consumer wake that the running turn cannot take now."""
+
+        self._owed_wake = "pending"
+
+    def settle_owed_wake(self, *, stopped: bool) -> bool:
+        """End the turn's owed wake; True means wake the consumer once now.
+
+        Call after ``release_active``. An owed wake, or one a claim took, is
+        paid while an edge is still pending: a claim released unsent, a failed
+        request, or notifications deferred around a sent prompt. An acked claim
+        leaves no edge, so it wakes nothing. ``stopped`` (abort, cancel, close)
+        drops it. A turn woken by this wake starts with none owed, so a repeat
+        failure cannot loop.
+        """
+
+        owed, self._owed_wake = self._owed_wake, "none"
+        return not stopped and owed != "none" and self.has_pending_edge
 
     def initialize_resident_edges(self) -> None:
         """Seed level state from the already-loaded resident store."""
