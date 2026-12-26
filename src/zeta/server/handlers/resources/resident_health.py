@@ -8,6 +8,7 @@ from ....resident.health import (
     read_resident_health,
     valid_resident_session_id,
 )
+from ... import resident_budget_wire
 from ...resource_protocol import Access, ResourceMethod, require_params, run_owner
 
 FEATURE = "resident_health_v1"
@@ -32,11 +33,21 @@ async def resident_health(client, request_id, params, controller):
                 {"resource": "resident_health"},
             ) from None
 
+    def _project(snapshot):
+        shaped = resident_budget_wire.health(snapshot.to_dict(), client.features)
+        if shaped is None:
+            raise ProtocolError(
+                ErrorDescriptor.STATE_READ_UNAVAILABLE,
+                ErrorDescriptor.STATE_READ_UNAVAILABLE.meaning,
+                {"resource": "resident_health", "requires": resident_budget_wire.FEATURE},
+            )
+        return shaped
+
     return await run_owner(
         client,
         _read,
         family="resident_health",
-        project=lambda snapshot: snapshot.to_dict(),
+        project=_project,
         owner_error=ResidentHealthError,
         errors={
             "state_unavailable": ErrorDescriptor.STATE_READ_UNAVAILABLE,

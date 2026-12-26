@@ -19,6 +19,7 @@ from ..core.delivery_tool_policy import parse_policy_summary
 from ..core.session_tree_budget import (
     BudgetError,
     BudgetWindowSnapshot,
+    format_count,
     parse_config_changed,
     parse_crossing,
     parse_window_event,
@@ -912,10 +913,12 @@ def render_event(
             return Text("root budget cleared")
         assert snapshot is not None
         prefix = "root budget today replaced" if isinstance(snapshot, BudgetWindowSnapshot) else "root budget replaced"
+        assignments = snapshot.assignments if isinstance(snapshot, BudgetWindowSnapshot) else None
         return Text(
-            f"{prefix}: requests {snapshot.used.requests}/{snapshot.limits.requests}, "
-            f"tokens {snapshot.used.tokens}/{snapshot.limits.tokens}, "
-            f"provider turns {snapshot.used.provider_turns}/{snapshot.limits.provider_turns}"
+            f"{prefix}: requests {format_count(snapshot.used.requests, snapshot.limits.requests)}, "
+            f"tokens {format_count(snapshot.used.tokens, snapshot.limits.tokens)}, "
+            f"provider turns {format_count(snapshot.used.provider_turns, snapshot.limits.provider_turns)}"
+            + ("" if assignments is None else f", assignments {format_count(assignments.used, assignments.limit)}")
         )
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
