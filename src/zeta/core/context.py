@@ -35,6 +35,7 @@ from .context_parts.admission import (
 from .store import ConversationEntry, ConversationStore
 from .store.eviction_view import stored_eviction_view
 from .store._delivery_fold import staged_notification_ids
+from .store._history_index import StaleHistorySnapshot
 from .store._rows import NotificationEvidence
 from ..context_eviction import (
     EVICTION_KIND,
@@ -883,16 +884,20 @@ class ContextAssembler(ContextMarkerMixin):
         stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
         plan_args = {key: value for key, value in snapshot.items() if key != "branch_id"}
         plan_args["view_zlib"] = self.store.eviction_view_zlib_enabled
-        plan = await asyncio.to_thread(_cooperative_call, self._plan_eviction, **plan_args)
-        if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
-            history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
-            if self._notification_stamp_matches(stamp):
-                _, _, _, has_question_sources = history
-                lifecycle = self.notification_lifecycle(has_question_sources)
-                plan = await asyncio.to_thread(
-                    _cooperative_call, self._plan_eviction, **plan_args,
-                    notification_history=history, pending_question_ids=lifecycle.pending_ids,
-                )
+        try:
+            plan = await asyncio.to_thread(_cooperative_call, self._plan_eviction, **plan_args)
+            if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
+                history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
+                if self._notification_stamp_matches(stamp):
+                    _, _, _, has_question_sources = history
+                    lifecycle = self.notification_lifecycle(has_question_sources)
+                    plan = await asyncio.to_thread(
+                        _cooperative_call, self._plan_eviction, **plan_args,
+                        notification_history=history, pending_question_ids=lifecycle.pending_ids,
+                    )
+        except StaleHistorySnapshot:
+            # The plan reads source rows lazily; a rewritten transcript makes it stale.
+            return None
         await asyncio.sleep(0)
         if not self._notification_stamp_matches(stamp) or plan.outcome == "fresh-notifications":
             return None

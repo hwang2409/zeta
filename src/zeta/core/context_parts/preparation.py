@@ -231,13 +231,22 @@ class ContextPreparation:
     ) -> EvictionSources:
         """Rows an eviction may rebuild receipts from: every branch message
         row when forced, else the loaded context rows."""
-        scope = refs
-        if force:
-            scope = self._store.branch_refs()
-            live = {id(ref) for ref in scope}
-            self._call_rows = {key: row for key, row in self._call_rows.items() if key in live}
+        branch = self._store.branch_refs()
+        # Keep the call ids of live branch rows only. A cancelled plan's thread
+        # can still insert into the last index, so read it by key, never iterate
+        # it; each plan writes into the index of its own sources.
+        known = self._call_rows
+        self._call_rows = call_rows = {
+            id(ref): hit
+            for ref in branch
+            if (hit := known.get(id(ref))) is not None and hit[0] is ref
+        }
         return EvictionSources(
-            scope, loaded, self.projections, self._call_rows, self._store.stream_rows
+            branch if force else refs,
+            loaded,
+            self.projections,
+            call_rows,
+            self._store.stream_rows,
         )
 
     async def notification_history(
