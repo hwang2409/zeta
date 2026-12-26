@@ -304,12 +304,14 @@ async def test_reply_events_and_status_report_sizes_in_the_units_of_t(tmp_path: 
             await await_or_fail(loop.idle_compaction._task, what="requested run")
             [_, (_, end)] = _compaction(events)
             assert end["outcome"] == "floor_above_target"
-            estimator, request_tokens = end["token_count"], end["request_tokens"]
-            assert request_tokens >= 2 * estimator
+            # the floor note reads in the target's units: above the target it missed
+            floor = int(loop.idle_compaction.status.rsplit("(", 1)[1].rstrip(")"))
+            assert floor > T * 2 * 1.05, "the floor reads below the target it could not reach"
+            estimator, request_tokens = end["token_count"], end.get("request_tokens")
+            assert request_tokens is not None and request_tokens >= 2 * estimator
             # the reply and the event measure the same whole request
             assert abs(reply["token_count"] - request_tokens) <= request_tokens * 0.05
-            floor = int(loop.idle_compaction.status.rsplit("(", 1)[1].rstrip(")"))
-            assert T * 2 * 1.05 < floor <= request_tokens < floor + T
+            assert floor <= request_tokens < floor + T
         finally:
             await loop.close()
 
