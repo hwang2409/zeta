@@ -6,20 +6,27 @@ number, and rank results by operation counts and scaling before noisy timings.
 
 ## shared safety rules
 
-run one probe at a time under the shared `lockf` lock:
+run one probe at a time under the shared `lockf` lock. a probe reads a real
+session only inside a home that `replay_session.py` copied and attested
+(`--replay-home --session-id <id>`); it validates the attestation, uses
+`$ZETA_HOME` in place, and makes no copy of its own. outside an attested home
+it refuses before any session open or write:
 
 ```sh
 lockf -k ~/.zeta/scratch/perf/bench.lock \
-  uv run python scripts/bench/bench.py --session phoebe --probe tui
+  uv run python scripts/bench/replay_session.py --session <id> -- \
+  uv run python scripts/bench/store_probes.py open --replay-home --session-id <id>
 ```
 
 both entry points run inside one per-run sandbox (`sandbox.py`) under
 `~/.zeta/scratch/perf/sandbox-*`:
 
-- source sessions and needed project data are cloned with `cp -cR`. after the
-  copy, metadata is read only from the clone, and the clone is pinned to the
-  local ollama stub (`provider`, `model`, `selected_accounts`), because resume
-  uses the provider stored in the session, not the command-line provider.
+- the replayed session is pinned to the local ollama stub (`provider`,
+  `model`, `selected_accounts`), because resume uses the provider stored in the
+  session, not the command-line provider. receipts that name the source
+  session are pointed at the replay copy, so no probe reads the real home.
+  probes that need smaller transcripts cut the copy in place, largest
+  fraction first, and delete its derived indexes.
 - credential sources are removed from the environment of the script and every
   child (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, and `ANTHROPIC`/`OPENAI`/`CLAUDE`/
   `CODEX` names). `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `ZETA_HOME`, and
@@ -28,11 +35,10 @@ both entry points run inside one per-run sandbox (`sandbox.py`) under
 - a network guard (a python audit hook, also loaded in every child through
   `sitecustomize`) refuses any connect or name lookup to a host other than
   `127.0.0.1`/`localhost` and any keychain read. a refusal fails the run.
-  before any probe, the run fails if a copied session names another provider.
+  before any probe, the run fails if a probed session names another provider.
 - on exit, including an exception or `SIGTERM`, owned processes are stopped
-  (process group `SIGTERM`, wait, `SIGKILL`, wait) and the sandbox is deleted
-  unless `--keep` is given. a `SIGKILL` of the script itself leaves the
-  sandbox behind.
+  (process group `SIGTERM`, wait, `SIGKILL`, wait) and the sandbox is deleted.
+  a `SIGKILL` of the script itself leaves the sandbox behind.
 - every timed sample stores its own 1-minute load reading:
   `"samples": [[ms, load], ...]`, with p50/p95 from the elapsed values and the
   `load_range` beside them.
@@ -46,9 +52,13 @@ with that tree on `PYTHONPATH` and reports the imported file paths. profiles are
 written under `~/.zeta/scratch/perf/profiles/`.
 
 ```sh
-uv run python scripts/bench/bench.py --tree .worktrees/main-ref \
-  --session fresh --probe tui
+uv run python scripts/bench/bench.py --tree .worktrees/main-ref --probe tui
 ```
+
+without `--replay-home` the probes use a fresh synthetic session. with
+`--replay-home --session-id <id> --head <sha> --probe ...` they run on the
+attested session in place (`--head` and `--tree` name the clean measured
+checkout); `--replay-home` without `--probe` only checks the attestation.
 
 (the tui run includes startup, turn start, idle, and rendering measurements.)
 the tui probe uses the real console entry point on a controlling pty. it uses a
@@ -61,29 +71,38 @@ scaling reports `snapshot_ms_per_mb` and `snapshot_us_per_row` at 10%, 50%, and
 
 ## `store_probes.py` and `store_probes_more.py`
 
-`store_probes.py` is the command-line entry point. it supports these probes:
+`store_probes.py` is the command-line entry point. each run takes
+`--replay-home --session-id <id>` (a replayed session, in place) or `--fresh`
+(a new synthetic session in a temp home). it supports these probes:
 
-- `open`: session open and public transcript snapshot reads;
+- `open`: session open and public transcript snapshot reads. by default the
+  history index is deleted before each open (the stale-index path);
+  `--keep-index` keeps it after one warm-up open. `open_json_loads_per_row`
+  shows the decode count per row;
 - `append`: synchronous and asynchronous append paths;
-- `evict`: context eviction;
-- `context`: turn-start context assembly;
+- `evict`: context eviction (`--events N`); reports per event the
+  `bytes_written`, `marker_bytes`, and the marker share, plus the share of
+  transcript bytes held by eviction markers before the events;
+- `context`: turn-start context assembly; `request` is the steady-state
+  per-request cost (prepare plus assemble after an untimed head move) and
+  `request_message_from_dict` its decode count;
 - `children`: child-agent rpc and receipt work;
-- `serve`: `zeta serve` requests;
-- `search`: transcript search and memory preparation.
+- `serve`: `zeta serve` requests. `--child-history` instead reads
+  `child_run_history` over the two largest children: one reader on one child,
+  one reader alternating A, B, A, B, and two concurrent readers on different
+  children, with per-page ms and `child_store_opens` per phase (replay with
+  `--with-children`);
+- `search`: transcript search and memory preparation;
+- `approvals`: `--fresh` only. N approved tool calls (request, resolution,
+  tool result) for N = 50, 100, 200 on a new store each, with per-append ms
+  of the first and last 10 calls and op counts at N.
 
-`children` and `search` need a copied session; `--session fresh` is rejected
-for them.
+`children`, `search`, and `serve --child-history` need a replayed session.
 
-`store_probes_more.py` supplies the `evict`, `context`, `children`, `serve`, and
-`search` implementations loaded by the `store_probes.py` entry point. each
-probe runs timed samples, operation counting, and a separate cprofile pass.
-results go under `~/.zeta/scratch/perf/store/`; profiles go under
-`~/.zeta/scratch/perf/profiles/`.
-
-```sh
-lockf -k ~/.zeta/scratch/perf/bench.lock \
-  uv run python scripts/bench/store_probes.py open --session phoebe
-```
+`store_probes_more.py` supplies the probe implementations other than `open`
+and `append`. each probe runs timed samples, operation counting, and a
+separate cprofile pass. results go under `~/.zeta/scratch/perf/store/`;
+profiles go under `~/.zeta/scratch/perf/profiles/`.
 
 ## `replay_session.py`
 
@@ -116,7 +135,7 @@ environment never receives it, and the attestation stores no source path,
 credentials, or session content.
 
 `bench.py --replay-home` runs only inside a wrapper-attested replay home and
-never imports or calls `copy_replay_home()` or `sandbox_sessions()`:
+never copies a session:
 
 ```sh
 uv run python scripts/bench/replay_session.py --session <id> -- \

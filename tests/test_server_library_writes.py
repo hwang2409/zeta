@@ -289,28 +289,34 @@ async def test_interrupted_publish_leaves_old_or_new_file(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
-async def test_written_skill_refreshes_live_catalog_once(tmp_path: Path) -> None:
+async def test_written_skill_applies_to_a_running_session_only_on_refresh(tmp_path: Path) -> None:
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer)
-        await _request(reader, writer, "start", "new_session", {"provider": "codex"})
+        started = (await _request(reader, writer, "start", "new_session", {"provider": "codex"}))[-1]
+        session_id = started["result"]["session"]["session_id"]
         loop = server.controllers.attached().runtime.loop
         assert loop is not None
         created = (await _request(reader, writer, "create", "skill_write", {
             "name": "fresh", "scope": "home", "mutation": {"document": _document("fresh")},
         }))[-1]
         assert "result" in created
+        listed = (await _request(reader, writer, "list", "slash_list", {"session_id": session_id}))[-1]
+        assert "fresh" not in {command["name"] for command in listed["result"]["commands"]}
+        assert "fresh" not in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
 
-        await await_or_fail(loop.refresh_live_config(), what="turn-boundary refresh")
-        await await_or_fail(loop.refresh_live_config(), what="second refresh")
-        assert "fresh" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
+        await send(reader, writer, "refresh", "slash_run", {"session_id": session_id, "text": "/refresh"})
         # the serve sink delivers every published event before the probe's reply
         await send(reader, writer, "probe", "skill_catalog")
-        changes = []
+        changes, replies = [], []
         while (frame := await _read(reader)).get("id") != "probe":
+            if frame.get("id") == "refresh":
+                replies.append(frame["result"]["text"])
             if frame.get("params", {}).get("event") == "config_changed":
                 changes.append(frame["params"]["data"])
+        assert replies == ["skills changed: added fresh"]
+        assert "fresh" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
         assert len(changes) == 1, "one write must produce one config_changed"
         assert changes[0]["message"] == "skills changed: added fresh"
         rendered = render_event(StreamEvent(StreamEventType.CONFIG_CHANGED, data=changes[0]))
@@ -354,7 +360,9 @@ async def test_project_scope_uses_the_root_sessions_load_from_a_worktree(tmp_pat
         assert [item["name"] for item in catalog["result"]["data"]["items"]] == ["alpha"]
         loop = server.controllers.attached().runtime.loop
         assert loop is not None
-        await await_or_fail(loop.refresh_live_config(), what="live refresh")
+        assert await await_or_fail(loop.refresh_live_config(), what="refresh") == (
+            "skills changed: added alpha"
+        )
         assert "alpha" in {skill.name for skill in loop.tool_registry.skill_catalog.skills}
     finally:
         await close_serve(server, writer)
