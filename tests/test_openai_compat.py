@@ -19,7 +19,7 @@ from rich.text import Text
 
 from tests.support.branch_reads import branch_messages
 from tests.support.completion import completion_control
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.serve_contract import ServeClient, ServeContract
 from tests.support.server_client import tcp_token
 from zeta.cli.main import build_parser
@@ -502,7 +502,7 @@ async def offline_endpoint(parameters, bodies):
 
     async def respond(reader, writer):
         try:
-            headers = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)).decode()
+            headers = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), hang_guard(10))).decode()
             method, url, _ = headers.splitlines()[0].split()
             headers = dict(line.lower().split(":", 1) for line in headers.splitlines()[1:] if line)
             assert "authorization" not in headers
@@ -515,7 +515,7 @@ async def offline_endpoint(parameters, bodies):
                 media_type = "application/json"
             else:
                 assert (method, url) == ("POST", "/v1/chat/completions")
-                payload = await asyncio.wait_for(reader.readexactly(int(headers["content-length"])), 10)
+                payload = await asyncio.wait_for(reader.readexactly(int(headers["content-length"])), hang_guard(10))
                 body = bodies[len(requests)]
                 requests.append(json.loads(payload))
                 media_type = "text/event-stream"

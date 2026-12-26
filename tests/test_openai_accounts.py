@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from tests.support.completion import completion_control
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountError, AccountId, AccountStore
 from zeta.accounts.home import AccountHomes
 from zeta.accounts.login import login_named_account
@@ -108,7 +108,7 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
     def prompt(text):
         assert text == "API key (hidden): "
         waiting.set()
-        assert release.wait(10), "timed out waiting for competing login"
+        assert release.wait(hang_guard(10)), "timed out waiting for competing login"
         return key
 
     def paste():
@@ -121,12 +121,12 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
     worker = threading.Thread(target=paste)
     worker.start()
     try:
-        assert waiting.wait(10), "paste prompt did not start"
+        assert waiting.wait(hang_guard(10)), "paste prompt did not start"
         with pytest.raises(AccountError, match="already in progress"):
             login_named_account(tmp_path / ".", "openai", "test", profile="fixture")
     finally:
         release.set()
-        worker.join(10)
+        worker.join(hang_guard(10))
     assert not worker.is_alive() and exits == [0]
     with pytest.raises(AccountError, match="--replace"):
         login_named_account(tmp_path, "openai", "test", paste=True)
@@ -190,7 +190,7 @@ def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, c
             def interrupted_await(*args, **kwargs):
                 save(*args, **kwargs)
                 loop.call_soon_threadsafe(published.set)
-                assert release.wait(10), "publication test did not release worker"
+                assert release.wait(hang_guard(10)), "publication test did not release worker"
 
             monkeypatch.setattr(provider.credential_store, "save", interrupted_await)
         ready = asyncio.get_running_loop().create_future()

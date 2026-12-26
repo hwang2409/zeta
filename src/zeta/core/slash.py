@@ -262,7 +262,6 @@ Keep the file concise. Record useful commands, an architecture map, and project 
 
 def context_window(provider: str, model: str) -> int | None:
     """Return a model's published context window, or None when unknown."""
-
     if provider == "openai":
         return openai_model_metadata(model).window
     return MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model)
@@ -281,7 +280,6 @@ def budget_for_model(provider: str, model: str) -> int:
 
 def effective_budget_for_model(provider: str, model: str, budget: int) -> int:
     """Return the one budget used by persistence, compaction, and transport."""
-
     window = context_window(provider, model)
     if provider in {"ollama", "openai"} and window is not None:
         return min(budget, window)
@@ -294,16 +292,13 @@ def resolve_session_budget(
     provider: str,
     model: str,
     override: int | None,
-    *,
-    openai_window: int | None = None,
+    *, openai_window: int | None = None,
 ) -> tuple[int, bool]:
     """Choose a session's effective budget and whether the choice is pinned.
 
     An explicit --token-budget pins the requested value so later model changes
-    do not increase it. Ollama sessions additionally cap that request to the
-    selected model's context window before any consumer receives the budget.
+    do not increase it. Ollama and OpenAI sessions cap it to the model's window.
     """
-
     if override is not None and override > 0:
         budget, pinned = override, True
     elif stored_pin:

@@ -92,7 +92,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail, close_owned_app, owned_app
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard, owned_app
 from tests.support.processes import (
     SPAWN_DEADLINE_SECONDS,
     open_pty,
@@ -19960,7 +19960,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
                 await await_or_fail(callback_ready.wait(), what="local OAuth callback URL")
                 assert "OpenRouter login · pending" in _openai_visible(session)
                 callback = urlsplit(callback_url)
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(hang_guard(10)):
                     reader, writer = await asyncio.open_connection("127.0.0.1", callback.port)
                     try:
                         writer.write(f"GET {callback.path}?{callback.query}&code=offline-callback HTTP/1.1\r\n\r\n".encode())

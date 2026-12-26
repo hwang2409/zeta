@@ -10531,7 +10531,7 @@ account = "fallback"
         StaticCredentials(store, AccountId("openai", "fallback")).save("fake-fallback-key")
         StaticCredentials(store, account).save("fake-selected-key")
 
-    await asyncio.wait_for(asyncio.to_thread(seed), 10)
+    await asyncio.wait_for(asyncio.to_thread(seed), hang_guard(10))
     requests = []
 
     def complete(request):
@@ -10561,7 +10561,7 @@ account = "fallback"
             opened.store.close()
             raise
 
-    opened, context = await asyncio.wait_for(asyncio.to_thread(open_parent), 10)
+    opened, context = await asyncio.wait_for(asyncio.to_thread(open_parent), hang_guard(10))
     with opened.store:
         call = _agent_call()
         call.arguments.update(model=model, background=False)
@@ -10569,7 +10569,7 @@ account = "fallback"
         parent.model = parent_model
         preset = replace(GENERAL_PRESET, model=model, source="user")
         loop = AgentLoop(parent, opened.store, max_turns=1, skill_catalog=SkillCatalog.empty(),
-                         agent_catalog=AgentCatalog((preset,)), freeze_live_config=True)
+                         agent_catalog=AgentCatalog((preset,)))
         loop.account_context = context
         try:
             await _collect(loop.run_turn("start", origin=MessageOrigin.USER))

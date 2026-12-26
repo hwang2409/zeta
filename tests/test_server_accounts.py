@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.support.serve_close import close_serve
 from tests.test_server import _connect, _request
 from tests.test_server_observers import _observer
@@ -126,30 +127,30 @@ async def test_account_import_key_wire_contract(tmp_path, monkeypatch, caplog, n
         assert (await request("account_list"))["result"] == before
         store = AccountStore(tmp_path)
         lock = store.provider_login_lock("openai")
-        await asyncio.wait_for(asyncio.to_thread(lock.__enter__), 10)
+        await asyncio.wait_for(asyncio.to_thread(lock.__enter__), hang_guard(10))
         try:
             busy = await request(method, params)
             assert busy["error"]["data"]["code"] == "operation_busy"
         finally:
-            await asyncio.wait_for(asyncio.to_thread(lock.__exit__, None, None, None), 10)
+            await asyncio.wait_for(asyncio.to_thread(lock.__exit__, None, None, None), hang_guard(10))
         imported = await request(method, params)
         receipt = {"account": "openai:work", "state": "succeeded"}
         assert imported["result"] == receipt
         account = AccountId("openai", "work")
         credentials = StaticCredentials(store, account)
-        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), 10) == key
+        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), hang_guard(10)) == key
         assert stat.S_IMODE(store.credential_path(account).stat().st_mode) == 0o600
         listed = (await request("account_list"))["result"]
         assert [(row["account"], row["available"]) for row in listed["data"]["accounts"]] == [("openai:work", True)]
         assert "error" in await request(method, {**params, "key": replacement})
         assert "error" in await request(method, {**params, "key": replacement, "profile": "missing", "replace": True})
-        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), 10) == key
+        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), hang_guard(10)) == key
         assert (await request(method, {**params, "key": max_key, "replace": True}))["result"] == receipt
-        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), 10) == max_key
+        assert await asyncio.wait_for(asyncio.to_thread(credentials.read), hang_guard(10)) == max_key
         assert (await request("account_list"))["result"] == listed  # replacement is not a public revision
         with patch.object(StaticCredentials, "save", side_effect=RuntimeError(replacement)):
             refused = await request(method, {**params, "key": replacement, "replace": True})
-        assert "error" in refused and await asyncio.wait_for(asyncio.to_thread(credentials.read), 10) == max_key
+        assert "error" in refused and await asyncio.wait_for(asyncio.to_thread(credentials.read), hang_guard(10)) == max_key
     finally:
         await close_serve(server, *writers)
         assert not any(secret in json.dumps(frames) or secret in caplog.text for secret in (key, replacement, max_key))

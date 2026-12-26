@@ -17,7 +17,7 @@ from tests.support.login import (
     block_loop_until_publication_decision_expires,
     isolated_logins,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import readline_ready
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
@@ -863,12 +863,12 @@ auth = "key"
             cancelled = await rpc(reader, writer, "login_cancel", provider="openai")
             assert cancelled["result"] == {"state": "cancelled"}
             with pytest.raises(OSError):
-                await asyncio.wait_for(callback(target, {}), 10)
+                await asyncio.wait_for(callback(target, {}), hang_guard(10))
         else:
             state = parse_qs(urlsplit(target).query)["state"][0]
-            assert await asyncio.wait_for(callback(target, {"code": "synthetic-callback-code", "state": state}), 10) == 200
+            assert await asyncio.wait_for(callback(target, {"code": "synthetic-callback-code", "state": state}), hang_guard(10)) == 200
             task = next(iter(server.connections.clients())).logins.tasks["openai"]
-            await asyncio.wait_for(task, 10)
+            await asyncio.wait_for(task, hang_guard(10))
             assert len(exchanged) == 1 and exchanged[0][0] == "synthetic-callback-code"
         finished = await rpc(reader, writer, "login_status", provider="openai")
         expected = {"state": outcome}
@@ -879,7 +879,7 @@ auth = "key"
             }
         assert finished["result"] == expected
         saved = StaticCredentials(AccountStore(home), AccountId("openai", "work"))
-        assert await asyncio.wait_for(asyncio.to_thread(saved.read), 10) == (key if outcome == "succeeded" else None)
+        assert await asyncio.wait_for(asyncio.to_thread(saved.read), hang_guard(10)) == (key if outcome == "succeeded" else None)
         assert key not in repr((started, status, finished))
         if outcome == "cancelled":
             assert not exchanged

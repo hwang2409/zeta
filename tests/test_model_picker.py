@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import owned_app
+from tests.support.owned import hang_guard, owned_app
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.models.catalog import PROVIDER_MODELS
@@ -451,7 +451,7 @@ async def test_openai_picker_renders_metadata_and_selects_canonical_model(tmp_pa
 
     def load(_provider):
         started.set()
-        assert release.wait(5), "catalog loader blocked the loop"
+        assert release.wait(hang_guard(10)), "catalog loader blocked the loop"
         return frozenset(metadata)
 
     # test-contract: seam construct the runtime with a fake nonblocking catalog owner
