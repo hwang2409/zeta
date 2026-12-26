@@ -9,9 +9,8 @@ from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from ...storage_format import ACCEPTED_KEY_SETS
-from ._receipts import is_hex64
+from ._receipts import derive_change_id, is_hex64
 from ._resident import (
-    RESIDENT_ASSIGNMENT_LIMIT,
     ResidentAssignmentSnapshot,
     project_assignment_snapshot,
     project_publication_bytes,
@@ -157,8 +156,9 @@ class _Ledger:
         ))
 
 
-_V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
-_V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
+_V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation", "last_mutation"}
+_V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"last_mutation"}
+_V3_MUTATED_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
 
 
 @dataclass(slots=True)
@@ -200,8 +200,25 @@ class _WindowLedger:
     version: int = 2
     assignment_limit: int | None = None
     reconciliation: list[dict[str, Any]] = field(default_factory=list)
+    # Version 3 only: the last ceiling change, for the receipt barrier. None = revision 0.
+    last_mutation: dict[str, Any] | None = None
     dirty: bool = field(init=False, default=False)
     _observed_at: str = field(init=False, default="")
+
+    @property
+    def configuration_revision(self) -> int:
+        return 0 if self.last_mutation is None else self.last_mutation["committed"]["configuration_revision"]
+
+    @property
+    def needs_resident_ceilings(self) -> bool:
+        """Whether this ledger uses a shape only the resident-ceilings storage feature may read."""
+        from . import _MAX_LIMIT
+
+        return self.version == 3 and (
+            self.assignment_limit == _MAX_LIMIT or self.limits["tokens"] == _MAX_LIMIT
+            or self.last_mutation is not None
+            or any(event["session_tree_budget_window"]["limits"]["tokens"] == _MAX_LIMIT for event in self.outbox)
+        )
 
     @classmethod
     def initial(cls, root: str, limits: dict[str, int], policy: Any, now: datetime) -> _WindowLedger:
@@ -213,21 +230,23 @@ class _WindowLedger:
                    {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now))}, [], [])
 
     @classmethod
-    def initial_resident(cls, root: str, now: datetime) -> _WindowLedger:
-        from . import _METRICS, _RESIDENT_LIMIT_DICT, RESIDENT_WINDOW_POLICY, _stamp
+    def initial_resident(
+        cls, root: str, now: datetime, limits: dict[str, int], assignment_limit: int,
+    ) -> _WindowLedger:
+        from . import _METRICS, RESIDENT_WINDOW_POLICY, _stamp
 
         current = now.date().isoformat()
         _window_date(current)
         return cls(
             root,
-            dict(_RESIDENT_LIMIT_DICT),
+            dict(limits),
             RESIDENT_WINDOW_POLICY,
             current,
             {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now), assignment_ids=[])},
             [],
             [],
             version=3,
-            assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
+            assignment_limit=assignment_limit,
             reconciliation=[],
         )
 
@@ -237,13 +256,14 @@ class _WindowLedger:
             _MAX_BYTES,
             _MAX_LIMIT,
             _METRICS,
-            _RESIDENT_LIMIT_DICT,
-            RESIDENT_WINDOW_POLICY,
+            BudgetCounters,
+            BudgetLimits,
             BudgetWindowPolicy,
             _count,
             _invalid,
             _object,
             _timestamp,
+            resident_config_allowed,
         )
 
         if type(value) is not dict:
@@ -252,7 +272,7 @@ class _WindowLedger:
         if _count(version, 2, 2):
             data = _object(value, *_V2_KEYS)
         elif _count(version, 3, 3):
-            data = _object(value, *_V3_KEYS)
+            data = _object(value, *(_V3_MUTATED_KEYS if "last_mutation" in value else _V3_KEYS))
         else:
             raise _invalid()
         if data["root_session_id"] != root:
@@ -263,12 +283,10 @@ class _WindowLedger:
         else:
             config = _object(data["config"], "limits", "policy", "assignment_limit")
             assignment_limit = config["assignment_limit"]
-            if not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT):
+            if assignment_limit is None:
                 raise _invalid()
         limits = _object(config["limits"], *_METRICS)
         policy = BudgetWindowPolicy.from_mapping(config["policy"])
-        if version == 3 and (limits != _RESIDENT_LIMIT_DICT or policy != RESIDENT_WINDOW_POLICY):
-            raise _invalid()
         current, windows, markers, outbox = (
             data[k] for k in ("current_window_id", "windows", "in_flight_attempts", "outbox")
         )
@@ -276,6 +294,10 @@ class _WindowLedger:
         if (not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
                 or type(windows) is not dict or current not in windows
                 or type(markers) is not list or type(outbox) is not list):
+            raise _invalid()
+        if version == 3 and not resident_config_allowed(
+            BudgetLimits.from_counters(BudgetCounters(**limits)), policy, assignment_limit,
+        ):
             raise _invalid()
         buckets = {}
         for window, bucket in windows.items():
@@ -285,7 +307,7 @@ class _WindowLedger:
             if version == 3 and window == current:
                 row = _object(bucket, "used", "updated_at", "assignment_ids")
                 try:
-                    assignment_ids = validate_assignment_ids(row["assignment_ids"])
+                    assignment_ids = validate_assignment_ids(row["assignment_ids"], assignment_limit)
                 except ValueError:
                     raise _invalid() from None
                 buckets[window] = _Bucket(
@@ -295,6 +317,7 @@ class _WindowLedger:
                 row = _object(bucket, "used", "updated_at")
                 buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
         reconciliation: list[dict[str, Any]] = []
+        last_mutation = None
         if version == 3:
             try:
                 reconciliation = validate_reconciliation_list(
@@ -302,9 +325,12 @@ class _WindowLedger:
                 )
             except ValueError:
                 raise _invalid() from None
+            if "last_mutation" in data:
+                last_mutation = _parse_resident_last_mutation(data["last_mutation"], root)
         ledger = cls(
             root, limits, policy, current, buckets, markers, outbox,
             version=version, assignment_limit=assignment_limit, reconciliation=reconciliation,
+            last_mutation=last_mutation,
         )
         counts, latest_marker = ledger._validate_markers()
         for window, bucket in buckets.items():
@@ -314,6 +340,11 @@ class _WindowLedger:
         referenced = ledger._validate_outbox()
         if buckets.keys() != {current, *counts, *referenced}:
             raise _invalid()
+        if last_mutation is not None:
+            committed = last_mutation["committed"]["session_tree_budget_window"]
+            if (committed["limits"] != limits
+                    or committed["assignments"]["limit"] != assignment_limit):
+                raise _invalid()
         if version == 3:
             raw, projected = ledger.encode_checked()
             if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
@@ -350,7 +381,13 @@ class _WindowLedger:
         return counts, latest
 
     def _validate_outbox(self) -> set[str]:
-        from . import _METRICS, BudgetCounters, _invalid
+        from . import (
+            _METRICS,
+            BudgetCounters,
+            BudgetLimits,
+            _invalid,
+            resident_config_allowed,
+        )
 
         ids, renewals, referenced = set(), set(), set()
         for event in self.outbox:
@@ -359,7 +396,12 @@ class _WindowLedger:
             snapshot = parse_window_event(event)
             window, event_id = snapshot.window_id, event["event_id"]
             bucket = self.windows.get(window)
-            if (bucket is None or snapshot.root_session_id != self.root or snapshot.limits != BudgetCounters(**self.limits)
+            # A version-3 ceiling change keeps unacknowledged events with the earlier limits.
+            limits_ok = (
+                resident_config_allowed(BudgetLimits.from_counters(snapshot.limits), self.policy, self.assignment_limit)
+                if self.version == 3 else snapshot.limits == BudgetCounters(**self.limits)
+            )
+            if (bucket is None or snapshot.root_session_id != self.root or not limits_ok
                     or snapshot.warning_percents != self.policy.warning_percents or event_id in ids
                     or not snapshot.updated_at <= bucket.updated_at
                     or any(getattr(snapshot.used, m) > bucket.used[m] for m in _METRICS)):
@@ -388,6 +430,8 @@ class _WindowLedger:
         }
         if self.version == 3:
             payload["resident_reconciliation"] = self.reconciliation
+            if self.last_mutation is not None:
+                payload["last_mutation"] = self.last_mutation
         return payload
 
     def encode(self) -> bytes:
@@ -414,6 +458,52 @@ class _WindowLedger:
         except BudgetError:
             return False
         return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
+
+    def apply_resident_config(
+        self, request: Any, operation_digest: str, request_identity_digest: str, now: datetime,
+    ) -> dict[str, Any]:
+        """Change a version-3 root's ceilings in place; ids, rows, markers, and outbox stay."""
+        from . import _MAX_LIMIT, BudgetConflict, BudgetLimits, BudgetWindowPolicy
+
+        assert self.version == 3 and request.assignment_limit is not None
+        self.advance(now)
+        target = asdict(request.limits._counters())
+        bucket = self.windows[self.current]
+        assert bucket.assignment_ids is not None
+        # Narrowing is per metric: a metric moved from no ceiling to its default
+        # must not already be over that default today.
+        if (
+            (self.assignment_limit == _MAX_LIMIT and len(bucket.assignment_ids) > request.assignment_limit)
+            or (self.limits["tokens"] == _MAX_LIMIT and bucket.used["tokens"] > target["tokens"])
+        ):
+            raise BudgetConflict(
+                BudgetLimits(self.limits["requests"], self.limits["tokens"], self.limits["provider_turns"]),
+                BudgetWindowPolicy(self.policy.warning_percents),
+                assignment_limit=self.assignment_limit,
+            )
+        self.limits = target
+        self.assignment_limit = request.assignment_limit
+        committed_at = self.tick(self.current)
+        revision = self.configuration_revision + 1
+        committed = {
+            "session_id": self.root,
+            "duplicate": False,
+            "change_id": derive_change_id(self.root, operation_digest, revision),
+            "configuration_revision": revision,
+            "prior_state": "active",
+            "state": "active",
+            "generation_id": None,
+            "session_tree_budget": None,
+            "session_tree_budget_window": self.snapshot().to_wire(include_assignments=True),
+            "committed_at": committed_at,
+        }
+        self.last_mutation = {
+            "operation_digest": operation_digest,
+            "request_identity_digest": request_identity_digest,
+            "committed": committed,
+        }
+        self.dirty = True
+        return committed
 
     def advance(self, now: datetime) -> None:
         from . import _METRICS, _stamp
@@ -573,6 +663,20 @@ def parse_window_event(value: object) -> Any:
                 or getattr(snapshot.used, metric) * 100 < getattr(snapshot.limits, metric) * threshold):
             raise _invalid()
     return snapshot
+
+
+def _parse_resident_last_mutation(value: object, root: str) -> dict[str, Any]:
+    """Parse a version-3 ``last_mutation``: the v4 shape holding a resident-committed result."""
+    from . import _invalid, _object
+    from ._v4 import validate_committed_result
+
+    row = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.last_mutation"])
+    if not is_hex64(row["operation_digest"]) or not is_hex64(row["request_identity_digest"]):
+        raise _invalid()
+    committed = validate_committed_result(row["committed"], root)
+    if committed["generation_id"] is not None:
+        raise _invalid()
+    return row
 
 
 def parse_config_changed(value: object) -> tuple[Literal["active", "cleared"], Any]:

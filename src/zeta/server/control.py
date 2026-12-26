@@ -365,6 +365,20 @@ class ServeControl:
         return self.deliveries.idle_state_change(busy_error=busy_error)
 
     @contextmanager
+    def resident_budget_guard(self) -> Iterator[Callable[[], bool]]:
+        """Hold wakes for a resident budget create and yield its idle-tree check.
+
+        A resident turn may use an identical existing configuration, but must
+        not start an unlimited dispatch while a first sidecar is being created.
+        """
+        with self.hold_wake_start():
+            if self.holds_work() or self._session_swap_active:
+                yield lambda: True
+            else:
+                with self.reserve_session_swap():
+                    yield self.holds_work
+
+    @contextmanager
     def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
         if check_busy and (self.state_change_busy() or (
             self._turn_handoff_task is not None

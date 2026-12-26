@@ -64,6 +64,9 @@ from ._receipts import (
     run_receipt_barrier,
 )
 from ._resident import (
+    NO_CEILING as NO_CEILING,
+)
+from ._resident import (
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_TOKEN_LIMIT,
     AssignmentAdmissionStatus,
@@ -88,7 +91,13 @@ from ._resident import (
     ResidentReconciliationState as ResidentReconciliationState,
 )
 from ._resident import (
+    ceiling_percent as ceiling_percent,
+)
+from ._resident import (
     format_budget_status_lines as format_budget_status_lines,
+)
+from ._resident import (
+    format_count as format_count,
 )
 from ._resident import (
     format_resident_assignment_status as format_resident_assignment_status,
@@ -110,7 +119,7 @@ from ._v4 import (
 _SIDECAR = "session_tree_budget.json"
 _LOCK = ".session-tree-budget.lock"
 _MAX_BYTES = 1024 * 1024
-_MAX_LIMIT = 2**63 - 1
+_MAX_LIMIT = NO_CEILING
 # Usage components fit signed 64 bits, but their sum and the ledger need not.
 _MAX_ATTEMPT_TOKENS = len(TOKEN_USAGE_KEYS) * _MAX_LIMIT
 _WARNING_PERCENT = 80
@@ -141,7 +150,10 @@ class BudgetError(SessionError):
 
 
 class ResidentBudgetMissingError(BudgetError):
-    """Resident version-3 budget is absent or not resident-configured."""
+    """Resident version-3 budget is absent; the owner enables it in the root session."""
+
+
+RESIDENT_ENABLE_COMMAND = "/resident-budget enable [no-assignment-ceiling] [no-token-ceiling]"
 
 
 class BudgetEnableBusy(BudgetError):
@@ -295,24 +307,41 @@ class BudgetLimits:
 
 RESIDENT_LIMITS = BudgetLimits(_MAX_LIMIT, RESIDENT_TOKEN_LIMIT, _MAX_LIMIT)
 RESIDENT_WINDOW_POLICY = BudgetWindowPolicy((80,))
-_RESIDENT_LIMIT_DICT = asdict(RESIDENT_LIMITS._counters())
 
 
-def _validate_resident_config(
-    limits: BudgetLimits | None, window_policy: BudgetWindowPolicy | None, assignment_limit: int | None,
-) -> None:
-    if assignment_limit is not None and (
-        not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT)
-        or limits != RESIDENT_LIMITS
-        or window_policy != RESIDENT_WINDOW_POLICY
-    ):
-        raise BudgetError("invalid resident session tree budget configuration")
+def resident_config_allowed(limits: object, window_policy: object, assignment_limit: object) -> bool:
+    """Whether a resident request is the default or chooses no assignment and/or no token ceiling.
+
+    Pure and dependency-free so remote sync can embed it. A request without an
+    assignment limit is not resident and is always allowed here.
+    """
+    if assignment_limit is None:
+        return True
+    return (
+        type(assignment_limit) is int and assignment_limit in (RESIDENT_ASSIGNMENT_LIMIT, _MAX_LIMIT)
+        and isinstance(limits, BudgetLimits)
+        and limits.request_limit == _MAX_LIMIT and limits.provider_turn_limit == _MAX_LIMIT
+        and limits.token_limit in (RESIDENT_TOKEN_LIMIT, _MAX_LIMIT)
+        and window_policy == RESIDENT_WINDOW_POLICY
+    )
+
+
+def resident_uncapped(limits: object, assignment_limit: object) -> bool:
+    """Whether a resident configuration chooses no assignment or no token ceiling."""
+    return assignment_limit == _MAX_LIMIT or (
+        assignment_limit is not None and isinstance(limits, BudgetLimits) and limits.token_limit == _MAX_LIMIT
+    )
+
+
+def resident_limits(*, token_ceiling: bool) -> BudgetLimits:
+    return RESIDENT_LIMITS if token_ceiling else BudgetLimits(_MAX_LIMIT, _MAX_LIMIT, _MAX_LIMIT)
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetConfig:
     limits: BudgetLimits
     window: BudgetWindowPolicy | None = None
+    assignment_limit: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,10 +451,6 @@ class BudgetSnapshot:
                    BudgetCounters(**used), BudgetCounters(**remaining), tuple(exhausted),
                    row["in_flight"], row["updated_at"])
 
-    @property
-    def percent(self) -> int:
-        return max(getattr(self.used, metric) * 100 // getattr(self.limits, metric) for metric in _METRICS)
-
 
 @dataclass(frozen=True, slots=True)
 class BudgetWindowSnapshot:
@@ -457,10 +482,6 @@ class BudgetWindowSnapshot:
             wire.pop("assignments", None)
         return wire
 
-    @property
-    def percent(self) -> int:
-        return max(getattr(self.used, metric) * 100 // getattr(self.limits, metric) for metric in _METRICS)
-
     @classmethod
     def from_wire(cls, value: object) -> BudgetWindowSnapshot:
         if type(value) is not dict:
@@ -481,8 +502,8 @@ class BudgetWindowSnapshot:
             except ValueError:
                 raise _invalid() from None
             if (
-                limits != _RESIDENT_LIMIT_DICT
-                or policy != RESIDENT_WINDOW_POLICY
+                not resident_config_allowed(BudgetLimits.from_counters(BudgetCounters(**limits)), policy,
+                                            assignments.limit)
                 or assignments.window_id != window
             ):
                 raise _invalid()
@@ -756,6 +777,8 @@ class SessionTreeBudget:
                 if data["version"] == 3:
                     self._require_resident(epoch)
                 ledger = _WindowLedger.parse(data, self._root)
+                if ledger.needs_resident_ceilings:
+                    self._require_resident_ceilings(epoch)
                 if ledger.encode() != raw:
                     raise _invalid()
                 return ledger
@@ -779,6 +802,11 @@ class SessionTreeBudget:
     def _require_resident(epoch: int) -> None:
         if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1):
             raise BudgetError("resident session tree budget requires an advanced storage epoch")
+
+    @staticmethod
+    def _require_resident_ceilings(epoch: int) -> None:
+        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS):
+            raise BudgetError("resident budget without a ceiling requires an advanced storage epoch")
 
     @contextmanager
     def _locked(
@@ -832,7 +860,7 @@ class SessionTreeBudget:
         allow_capacity_refusal: bool = False,
     ) -> T:
         # Mandatory receipt recovery barrier before any accounting, cleanup, or mutation.
-        if isinstance(ledger, _V4Ledger) and ledger.last_mutation is not None:
+        if isinstance(ledger, (_V4Ledger, _WindowLedger)) and ledger.last_mutation is not None:
             try:
                 run_receipt_barrier(fd, ledger.last_mutation, self._root, validate_committed_result)
             except (OSError, SessionError, ValueError, RecursionError) as exc:
@@ -900,7 +928,8 @@ class SessionTreeBudget:
             return BudgetRecovery("absent", False, None, 0)
         if isinstance(ledger, _V4Ledger):
             return BudgetRecovery(ledger.state, True, ledger.active_snapshot(), ledger.configuration_revision)
-        return BudgetRecovery("active", True, ledger.snapshot(), 0)
+        revision = ledger.configuration_revision if isinstance(ledger, _WindowLedger) else 0
+        return BudgetRecovery("active", True, ledger.snapshot(), revision)
 
     async def _update[T](
         self, operation: Callable[[int, int, _LedgerBox], T],
@@ -951,7 +980,8 @@ class SessionTreeBudget:
         """Internal initialization, optionally inside an already pinned root."""
         if (window_policy is not None or assignment_limit is not None) and limits is None:
             raise _invalid()
-        _validate_resident_config(limits, window_policy, assignment_limit)
+        if not resident_config_allowed(limits, window_policy, assignment_limit):
+            raise BudgetError("invalid resident session tree budget configuration")
 
         def initialize(epoch: int, fd: int, box: _LedgerBox):
             ledger = box.ledger
@@ -959,11 +989,26 @@ class SessionTreeBudget:
                 self._require_windows(epoch)
             if assignment_limit is not None:
                 self._require_resident(epoch)
+            if resident_uncapped(limits, assignment_limit):
+                self._require_resident_ceilings(epoch)
             if ledger is not None:
                 if isinstance(ledger, _V4Ledger) and ledger.state == "cleared":
-                    if limits is not None:
+                    if limits is None:
+                        return None
+                    if assignment_limit is None:
                         raise BudgetConflict(None, None, window_conflict=True)
-                    return None
+                    # The runtime holds the idle-tree guard; the lock side proves
+                    # no v4 lease or unacknowledged event would be dropped.
+                    if ledger.all_markers() or any(gen.admitted_turns for gen in ledger.generations) \
+                            or ledger.all_outbox():
+                        raise BudgetEnableBusy("session tree is not idle")
+                    assert limits is not None and window_policy is not None
+                    box.ledger = _WindowLedger.initial_resident(
+                        self._root, self._utc_now(), asdict(limits._counters()), assignment_limit,
+                    )
+                    box.ledger.dirty = True
+                    self._commit(fd, box.ledger)
+                    return self._snapshot_for(box.ledger)
                 if (
                     assignment_limit is not None
                     and isinstance(ledger, _WindowLedger)
@@ -990,7 +1035,7 @@ class SessionTreeBudget:
                 requested = asdict(limits._counters())
                 now = self._utc_now()
                 if assignment_limit is not None:
-                    box.ledger = _WindowLedger.initial_resident(self._root, now)
+                    box.ledger = _WindowLedger.initial_resident(self._root, now, requested, assignment_limit)
                 elif window_policy is not None:
                     box.ledger = _WindowLedger.initial(self._root, requested, window_policy, now)
                 else:
@@ -1373,16 +1418,15 @@ class SessionTreeBudget:
         )
 
     async def open_resident(self, execution: SessionExecutionLease) -> BudgetWindowSnapshot:
-        """Open and recover an existing exact version-3 resident budget without creating or upgrading."""
+        """Open and recover an existing version-3 resident budget, capped or not, without creating or upgrading."""
         def _open(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetWindowSnapshot:
             ledger = box.ledger
             execution.assert_owned(self._incarnation)
-            if (
-                ledger is None or not isinstance(ledger, _WindowLedger) or ledger.version != 3
-                or ledger.limits != _RESIDENT_LIMIT_DICT or ledger.policy != RESIDENT_WINDOW_POLICY
-                or ledger.assignment_limit != RESIDENT_ASSIGNMENT_LIMIT
-            ):
-                raise ResidentBudgetMissingError("resident assignment budget is not configured")
+            if not _is_resident(ledger):
+                raise ResidentBudgetMissingError(
+                    f"resident assignment budget is not configured; run {RESIDENT_ENABLE_COMMAND} in the root session"
+                )
+            assert isinstance(ledger, _WindowLedger)
             snapshot = self._retire(ledger, self._foreign_incarnations(ledger))
             assert isinstance(snapshot, BudgetWindowSnapshot)
             return snapshot

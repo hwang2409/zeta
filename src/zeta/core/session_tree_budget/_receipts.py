@@ -66,10 +66,11 @@ class BudgetOperationIdentity:
         if request is None:
             budget_payload: object = None
         else:
-            budget_payload = {
-                "limits": asdict(request.limits),
-                "window": request.window.to_wire() if request.window is not None else None,
-            }
+            window = request.window.to_wire() if request.window is not None else None
+            if request.assignment_limit is not None:
+                # A resident body: the caller canonicalized null ceilings to the max limit.
+                window = {**window, "assignment_limit": request.assignment_limit}
+            budget_payload = {"limits": asdict(request.limits), "window": window}
         canonical_req = json.dumps(
             {"session_id": root_session_id, "budget": budget_payload},
             sort_keys=True,

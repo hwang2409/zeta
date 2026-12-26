@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..session_files import SessionError
+from ._legacy import _WindowLedger
 from ._receipts import (
     MAX_SESSION_TREE_BUDGET_OPERATIONS,
     BudgetOperationIdentity,
@@ -29,6 +30,7 @@ def apply_set_config(
     through the migrated generation (see ``_V4Ledger.settle``).
     """
     from . import (
+        _MAX_BYTES,
         BudgetConflict,
         BudgetError,
         BudgetLimits,
@@ -37,15 +39,31 @@ def apply_set_config(
         BudgetOperationConflictError,
         BudgetOperationLimitError,
         _is_resident,
+        resident_config_allowed,
     )
 
     root = owner.root_session_id
     owner._require_mutation(epoch)
     if box.ledger is None:
         raise BudgetNotConfiguredError("session tree budget is not configured")
+    resident_body = request is not None and request.assignment_limit is not None
+    ledger: Any
     if _is_resident(box.ledger):
-        raise BudgetConflict(BudgetLimits.from_counters(box.ledger.snapshot().limits))
-    ledger = box.ledger if isinstance(box.ledger, _V4Ledger) else _V4Ledger.from_legacy(box.ledger, owner._utc_now())
+        # A resident root changes ceilings in place and never leaves version 3.
+        if not resident_body:
+            raise BudgetConflict(BudgetLimits.from_counters(box.ledger.snapshot().limits))
+        if not resident_config_allowed(request.limits, request.window, request.assignment_limit):
+            raise BudgetError("invalid resident session tree budget configuration")
+        owner._require_resident_ceilings(epoch)
+        ledger = box.ledger
+    elif resident_body:
+        # Only the idle-guarded create path makes a root resident.
+        snap = owner._snapshot_for(box.ledger)
+        raise BudgetConflict(
+            None if snap is None else BudgetLimits.from_counters(snap.limits), window_conflict=True,
+        )
+    else:
+        ledger = box.ledger if isinstance(box.ledger, _V4Ledger) else _V4Ledger.from_legacy(box.ledger, owner._utc_now())
     try:
         existing = read_receipt_if_present(fd, identity.operation_digest, root, validate_committed_result)
     except _RECEIPT_ERRORS as exc:
@@ -68,10 +86,20 @@ def apply_set_config(
         if count >= MAX_SESSION_TREE_BUDGET_OPERATIONS:
             raise BudgetOperationLimitError("session tree budget operation limit reached")
 
-    committed = ledger.apply_config(
-        request, identity.operation_digest, identity.request_identity_digest, owner._utc_now(),
-    )
-    ledger.encode()  # enforce 1 MiB cap before writing any receipt or ledger
+    if isinstance(ledger, _WindowLedger):
+        prior = BudgetLimits.from_counters(ledger.snapshot().limits)
+        committed = ledger.apply_resident_config(
+            request, identity.operation_digest, identity.request_identity_digest, owner._utc_now(),
+        )
+        # a version-3 root keeps its reservations; refuse before writing any receipt or ledger
+        raw, projected = ledger.encode_checked()
+        if max(len(raw), projected) > _MAX_BYTES:
+            raise BudgetConflict(prior)
+    else:
+        committed = ledger.apply_config(
+            request, identity.operation_digest, identity.request_identity_digest, owner._utc_now(),
+        )
+        ledger.encode()  # enforce 1 MiB cap before writing any receipt or ledger
     if not resumed:
         try:
             publish_and_verify_receipt(fd, pending_receipt(identity), root, validate_committed_result, create_dir=True)
@@ -81,7 +109,7 @@ def apply_set_config(
     owner._publish(fd, ledger)
     ledger.dirty = False
     box.ledger = ledger
-    outbox = ledger.all_outbox()
+    outbox = owner._outbox_for(ledger)
     owner._after_ledger_published()
     try:
         publish_and_verify_receipt(
