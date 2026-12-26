@@ -89,6 +89,9 @@ if [ $mode = uninstall ]; then
     echo "not unregistered: delete runner $name in the repository settings"
   fi
   rm -rf "$hook_dir"
+  for deny in /usr/lib/cron/cron.deny /usr/lib/cron/at.deny; do
+    [ ! -f "$deny" ] || sed -i '' "/^$user\$/d" "$deny"
+  done
   dscl . -delete /Users/$user 2>/dev/null || true
   dscl . -delete /Groups/$user 2>/dev/null || true
   rm -rf "$home"
@@ -115,6 +118,13 @@ if ! dscl . -read /Users/$user >/dev/null 2>&1; then
 fi
 install -d -m 700 -o $user -g $user $home
 install -d -m 700 -o $user -g $user $dir $home/home $home/tmp
+# No job may schedule work that outlives it (and could swap a folder for a link between the checks).
+for deny in /usr/lib/cron/cron.deny /usr/lib/cron/at.deny; do
+  grep -qx $user "$deny" 2>/dev/null || echo $user >> "$deny"
+done
+for path in $home $dir $home/home $home/tmp; do
+  [ ! -L "$path" ] || { echo "refusing: $path is a symlink" >&2; exit 1; }
+done
 
 # The hook folder is replaced whole and owned by root: jobs cannot change a hook or the supervisor.
 rm -rf "$hook_dir"

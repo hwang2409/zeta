@@ -3,13 +3,13 @@
 GitHub keeps a job for an offline or busy self-hosted runner queued for up to 24 hours; it has no
 fallback of its own. ci-macos-fallback.yml runs this every few minutes. It finds runs of the two
 macOS workflows whose job for the self-hosted runner has waited longer than WAIT_SECONDS, cancels
-each such run, and reruns its failed jobs while the run is the newest of its workflow for its
-branch (an older run is only cancelled: its rerun would replace the newer pending run in the
-workflow's per-ref concurrency group). The macOS workflows send attempt 2 and later to
+each such run, and reruns its failed jobs unless a newer commit of its branch or a PR close
+superseded it (such a run is only cancelled: on main its rerun would replace the newer pending run
+in the workflow's per-ref concurrency group). The macOS workflows send attempt 2 and later to
 macos-latest, so the rerun runs hosted. Jobs that already passed keep their result. A manual
 dispatch (the self-hosted proof run, which waits for the one runner on purpose) never falls back.
 It also reruns a run it cancelled but could not rerun (a GitHub error or a timeout between the
-two), from the last 24 hours, while that run is still the newest of its workflow for its branch.
+two), from the last 24 hours, unless it was superseded the same way.
 
 It needs GH_TOKEN (actions: write) and GH_REPO. It prints one line per action.
 """
@@ -82,37 +82,39 @@ def listed_runs(workflow: str, query: str) -> list[dict]:
         page += 1
 
 
-def newest_by_branch(runs: list[dict]) -> dict:
-    """The newest run per head branch of runs listed newest first: a newer push or a PR close (a run of its own)
-    replaced every other one."""
-    newest: dict = {}
-    for run in runs:
-        newest.setdefault(run.get("head_branch"), run)
-    return newest
-
-
-def is_newest(run: dict) -> bool:
-    """Whether run is the newest run of its workflow for its head branch (the check newest_by_branch makes)."""
+def superseded(run: dict) -> bool:
+    """Whether a newer run of run's workflow and branch tests another commit (a newer push: on main its rerun
+    would replace that run while it is pending in the per-ref concurrency group), or run's PR is closed. A newer
+    run of the same commit (an unrelated label event, a PR close) does not count."""
     branch = urllib.parse.quote(run.get("head_branch") or "")
-    listed = api(f"actions/workflows/{run['workflow_id']}/runs?branch={branch}&per_page=1")["workflow_runs"]
-    return bool(listed) and listed[0]["id"] == run["id"]
+    listed = api(f"actions/workflows/{run['workflow_id']}/runs?branch={branch}&per_page=30")["workflow_runs"]
+    if any(other["created_at"] > run["created_at"] and other.get("head_sha") != run.get("head_sha")
+           for other in listed):
+        return True
+    for pr in run.get("pull_requests") or []:
+        if api(f"pulls/{pr['number']}").get("state") != "open":
+            return True
+    return False
 
 
 def stranded_runs(now: datetime.datetime) -> list[dict]:
-    """Cancelled attempt-1 runs of the last REPAIR_SECONDS with a job this cancelled, each the newest run of its
-    workflow for its branch."""
+    """Cancelled attempt-1 runs of the last REPAIR_SECONDS with a job this cancelled that no newer commit or PR
+    close superseded; the newest such run per branch."""
     since = (now - datetime.timedelta(seconds=REPAIR_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     runs = []
     for workflow in WORKFLOWS:
-        # every status, newest first: a newer run of the branch is listed before the run it replaced
-        listed = listed_runs(workflow, f"created={urllib.parse.quote('>=' + since)}")
-        for run in newest_by_branch(listed).values():
-            if ((run.get("status"), run.get("conclusion"), run.get("run_attempt")) != ("completed", "cancelled", 1)
+        seen: set = set()
+        # every status, newest first
+        for run in listed_runs(workflow, f"created={urllib.parse.quote('>=' + since)}"):
+            if (run.get("head_branch") in seen
+                    or (run.get("status"), run.get("conclusion"), run.get("run_attempt")) != ("completed", "cancelled", 1)
                     or run.get("event") == "workflow_dispatch"):
                 continue
             jobs = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
             if any(fell_back(job) for job in jobs):
-                runs.append(run)
+                seen.add(run.get("head_branch"))
+                if not superseded(run):
+                    runs.append(run)
     return runs
 
 
@@ -141,10 +143,10 @@ def fall_back(run: dict, jobs: list[dict]) -> None:
             api(f"actions/runs/{run_id}/force-cancel", "POST")
             deadline = time.monotonic() + CANCEL_WAIT_SECONDS
         time.sleep(5)
-    if is_newest(run):
-        rerun(run_id)
+    if superseded(run):
+        print(f"run {run_id}: a newer commit of its branch or a PR close superseded it; cancelled only")
     else:
-        print(f"run {run_id}: a newer run of its branch exists; cancelled only")
+        rerun(run_id)
 
 
 def main() -> int:

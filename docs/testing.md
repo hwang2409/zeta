@@ -38,7 +38,8 @@ off: gh variable set MACOS_RUNNER_ENABLED --body 0      (supervise.sh publishes 
 ```
 
 The proof run never falls back to hosted: `fallback.py` skips manual dispatches, so shard 2 waits
-for shard 1 on the one runner. Outside the proof run, shard 2 and every rerun (attempt 2 or later)
+for shard 1 on the one runner. The proof run joins main's macOS concurrency group, so main macOS
+push runs stay pending until it ends (one time). Outside the proof run, shard 2 and every rerun (attempt 2 or later)
 always run hosted.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
