@@ -144,7 +144,7 @@ class IdleCompaction:
             # one unit (display tokens) for the trigger and the repeat gate
             if live is None or live <= self.tokens:
                 return
-            if self._last_after is not None and live < self._last_after + self.tokens // 2:
+            if self._last_after is not None and live < self._last_after + max(self.tokens // 2, 1):
                 return
             threshold = self.tokens
         self._requested = False

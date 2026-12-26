@@ -4603,7 +4603,8 @@ I/O and the Git check run off the event loop.
 
 A root session can compact its context between turns, with no model call.
 `idle_compaction_tokens` (T) in `settings.toml`, global or project layer, turns
-it on; `0`, the default, is off. T is in the units of `token_budget`; at or
+it on; `0`, the default, is off. A T under 1000 is ignored with a settings
+notice, so it stays off. T is in the units of `token_budget`; at or
 above the hard compaction trigger it is off. Child sessions never run it.
 
 ```
@@ -4622,7 +4623,8 @@ session_compact -------------------------^ (no wait, no repeat gate)
   `-32003` `session_mismatch` or `no_active_session` otherwise) and returns at
   once. Results: `{"state":"disabled"}` with no other members when T is 0 or
   at or above the hard trigger; otherwise `state` is `started`, `queued` (a
-  turn or wake is active; the run starts right after it ends), `running`, or
+  turn or wake is active; the run starts after the next turn end on an idle
+  root), `running`, or
   `not_needed` (the context is at or under T/2), with `token_count` (the
   current context size) and `target_tokens` (T/2). A request is memory-only:
   close and restart drop it.

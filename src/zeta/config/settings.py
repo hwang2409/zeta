@@ -77,6 +77,7 @@ class ProviderMissing(SettingsError):
 
 
 _PROVIDER_CHOICES = PROVIDERS
+_IDLE_COMPACTION_MIN_TOKENS = 1000
 _TOP_KEYS = frozenset(
     {
         "provider",
@@ -710,7 +711,7 @@ def _validate(
     if type(enforce_approvals) is not bool:
         raise SettingsError("enforce_approvals must be a boolean")
     token_budget = _validated_positive_int(data, "token_budget", notices)
-    idle_compaction_tokens = _validated_nonnegative_int(data, "idle_compaction_tokens", notices)
+    idle_compaction_tokens = _validated_idle_compaction_tokens(data, notices)
     if "compaction" in data:
         notices.append("settings · 'compaction' was removed; using eviction")
     stream_stall_seconds = _validated_positive_int(
@@ -997,6 +998,18 @@ def _validated_nonnegative_int(
     value = data[key]
     if type(value) is not int or value < 0:
         notices.append(f"settings · ignored key '{key}': expected nonnegative integer")
+        return None
+    return value
+
+
+def _validated_idle_compaction_tokens(data: Mapping[str, Any], notices: list[str]) -> int | None:
+    # a tiny T makes every idle turn end prepare and plan an eviction
+    value = _validated_nonnegative_int(data, "idle_compaction_tokens", notices)
+    if value is not None and 0 < value < _IDLE_COMPACTION_MIN_TOKENS:
+        notices.append(
+            f"settings · ignored key 'idle_compaction_tokens': expected 0 (off) "
+            f"or at least {_IDLE_COMPACTION_MIN_TOKENS}"
+        )
         return None
     return value
 

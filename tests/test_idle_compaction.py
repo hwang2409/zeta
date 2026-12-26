@@ -236,6 +236,82 @@ async def test_a_turn_preempts_the_idle_run_and_sends_the_uncompacted_context(tm
 
 
 @pytest.mark.asyncio
+async def test_a_floor_above_target_run_is_not_repeated_after_the_next_turn(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        seed(store, 10)
+        loop, _backend, events = _loop(store, turns=2)
+        assembler = loop.context_assembler
+        plans: list[None] = []
+        original = assembler._plan_eviction
+
+        def counted(**kwargs):
+            plans.append(None)
+            return original(**kwargs)
+
+        assembler._plan_eviction = counted
+        try:
+            # the pinned latest request alone exceeds the target: the run cannot reach T/2
+            await _collect(loop.run_turn("paste " + "word " * 60_000, origin=MessageOrigin.USER))
+            await await_or_fail(loop.idle_compaction._task, what="idle run")
+            [_, (_, end)] = _compaction(events)
+            assert end["outcome"] == "floor_above_target"
+            planned = len(plans)
+            assert planned > 0
+            # far less than T/2 growth since that run: the next turn end plans nothing
+            await _collect(loop.run_turn("again", origin=MessageOrigin.USER))
+            await await_or_fail(loop.idle_compaction._task, what="gated idle run")
+            assert len(plans) == planned, "a turn end re-planned under the repeat gate"
+            assert len(_compaction(events)) == 2
+            assert store.compaction_marker_count() == 0
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cancels_a_run_parked_before_its_plan_before_it_assembles(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        seed(store, 40)
+        loop, _backend, _events = _loop(store)
+        assembler = loop.context_assembler
+        entered, release = threading.Event(), threading.Event()
+        estimate = assembler.estimate_tool_schemas
+
+        def parked_estimate(schemas):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(hang_guard(10)):
+                    raise TimeoutError("parked estimate was never released")
+            return estimate(schemas)
+
+        assembler.estimate_tool_schemas = parked_estimate
+        # the idle task's state at the turn's first context read
+        seen: list[bool] = []
+
+        def observe(method):
+            async def observed(*args, **kwargs):
+                if not seen:
+                    seen.append(task.cancelled())
+                return await method(*args, **kwargs)
+
+            return observed
+
+        assembler.prepare_context = observe(assembler.prepare_context)
+        assembler.assemble_context = observe(assembler.assemble_context)
+        try:
+            assert loop.idle_compaction.request()["state"] == "started"
+            task = loop.idle_compaction._task
+            # the run waits in the tool-schema reserve, before compact_idle owns the assembler
+            assert await asyncio.to_thread(entered.wait, hang_guard(10)), "the idle run never reached its reserve"
+            loop.idle_compaction.tokens = 0  # no new run after this turn
+            await await_or_fail(_collect(loop.run_turn("now", origin=MessageOrigin.USER)), what="turn")
+        finally:
+            release.set()
+            await loop.close()
+        assert seen == [True], "the turn read context beside a live idle run"
+        assert store.compaction_marker_count() == 0
+
+
+@pytest.mark.asyncio
 async def test_disabled_states(tmp_path: Path) -> None:
     with ConversationStore(tmp_path) as store:
         loop, _backend, _events = _loop(store)

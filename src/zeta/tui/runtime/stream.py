@@ -181,6 +181,9 @@ class StreamEventMixin:
         if event.type is StreamEventType.COMPACTION_END:
             if self._loop_state == render.IDLE_COMPACTING:
                 self._loop_state = "idle"
+            # a workspace step shows its progress now: it must not bring the ended run back
+            if self._state_after_step == render.IDLE_COMPACTING:
+                self._state_after_step = "idle"
             self._echo_new_compaction_marker()
             self._invalidate_background_prompt()
             return
