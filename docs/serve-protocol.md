@@ -625,6 +625,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
+| `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -3371,6 +3372,9 @@ and below it a reasonless `abort` that older readers accept.
 
 `usage` carries the provider usage object. `compaction_start` and
 `compaction_end` carry loop `data`; the latter can include `token_count`.
+`data.turn: 0` marks an [idle-time compaction](#idle-time-compaction-session_compact_v1-feature)
+between turns; with `session_compact_v1` it also carries `cause` and, on
+`compaction_end`, `outcome`.
 Child lifecycle notifications snapshot the bounded external `harness`
 (currently `"agy"`) when written. Completion (including cancel, crash repair,
 and turn limit), question and withdrawal, idle and note, hold, suspension, and
@@ -4604,6 +4608,53 @@ I/O and the Git check run off the event loop.
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
 
+### idle-time compaction (`session_compact_v1` feature)
+
+A root session can compact its context between turns, with no model call.
+`idle_compaction_tokens` (T) in `settings.toml`, global or project layer, turns
+it on; `0`, the default, is off. A T under 1000 is ignored with a settings
+notice, so it stays off. T is in the units of `token_budget`; at or
+above the hard compaction trigger it is off. Child sessions never run it.
+
+```
+turn ends -> wait 300 s -> idle and context > T -> evict to T/2 -> one marker
+session_compact -------------------------^ (no wait, no repeat gate)
+```
+
+- **Automatic run:** after each turn end the server waits 300 seconds. If the
+  root is still idle (no turn, no scheduled wake, no pending steering or
+  input) and the context is over T, it evicts old context down to T/2 (whole
+  request, tool schemas included) with deterministic eviction. Running
+  background children or tasks do not drop the run; the wait starts again.
+  After a run, the next automatic run waits until the context has grown by
+  T/2 since that run ended.
+- **`session_compact`** takes exactly `{"session_id"}` (the attached session;
+  `-32003` `session_mismatch` or `no_active_session` otherwise) and returns at
+  once. Results: `{"state":"disabled"}` with no other members when T is 0 or
+  at or above the hard trigger; otherwise `state` is `started`, `queued` (a
+  turn or wake is active; the run starts after the next turn end on an idle
+  root), `running`, or
+  `not_needed` (the context is at or under T/2), with `token_count` (the
+  current context size) and `target_tokens` (T/2). A request is memory-only:
+  close and restart drop it.
+- **Events:** a run that does work sends `compaction_start` and then one
+  `compaction_end` as background events with `data.turn: 0`. With
+  `session_compact_v1`, both carry `cause` (`idle` or `request`) and
+  `compaction_end` carries `outcome`: `committed` (one marker written),
+  `floor_above_target` (eviction could not reach T/2; nothing written),
+  `cancelled` (a turn, state change, or close stopped it, or it failed;
+  nothing written), or `stale` (the branch moved; nothing written).
+  `token_count` is the context size the next request starts from. A run that
+  finds the context already under its target after preparation sends no
+  events. Clients without the feature get the events without `cause` and
+  `outcome`.
+- **Ordering:** a turn is never refused because of a run and waits at most one
+  event-loop step for it: a turn start cancels the run, so a
+  `compaction_end {turn: 0}` can follow that turn's `turn_start`.
+- `/status` shows `idle_compaction:` as `off`, `off: above hard trigger`,
+  `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
+  that could not reach the target.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -4780,8 +4831,8 @@ Event routing is:
 | --- | --- | --- | --- | --- | --- | --- |
 | `agent_start` | none | `read` | session | no | none | none |
 | `turn_start` | none | `read` | session | no | none | none |
-| `compaction_start` | none | `read` | session | no | none | none |
-| `compaction_end` | none | `read` | session | no | none | none |
+| `compaction_start` | none | `read` | session | no | `cause` needs `session_compact_v1` | none |
+| `compaction_end` | none | `read` | session | no | `cause` needs `session_compact_v1`; `outcome` needs `session_compact_v1` | none |
 | `message_start` | none | `read` | session | no | none | none |
 | `assistant_delta` | none | `read` | session | no | none | none |
 | `assistant_message` | none | `read` | session | no | none | none |
@@ -5779,6 +5830,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
 | `resident_health_v1` | none | none | protocol 1.2 (needs an advanced storage epoch): adds controller-only `resident_health` (`zeta.resident_health_v1`) and `/resident-health <full-session-id>`; with `session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable]`, and projects `session_tree_budget_window.assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
+| `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
