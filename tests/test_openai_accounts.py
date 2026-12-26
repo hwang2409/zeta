@@ -288,7 +288,10 @@ async def test_factory_uses_live_adapter_and_401_is_terminal_until_reimport(tmp_
         calls.append(request.headers.get("Authorization"))
         if len(calls) == 1:
             return httpx.Response(401, text=f"{key} upstream-private")
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]})
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        )
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(respond)}))
     service, _ = await asyncio.to_thread(build_backend, "openai", MODEL, home=tmp_path, account_runtime=home)
@@ -425,7 +428,10 @@ async def test_live_openai_switch_replaces_backend_credentials(tmp_path, monkeyp
         assert request.url.path == "/v1/chat/completions"
         received.append(next((i for i, key in enumerate(keys)
                               if request.headers.get("Authorization") == f"Bearer {key}"), -1))
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]})
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        )
 
     transport = httpx.MockTransport(respond)
     real_async, real_sync = httpx.AsyncClient, httpx.Client
@@ -554,7 +560,10 @@ async def test_openai_child_and_model_switch_require_target_profile_account(tmp_
     def respond(request):
         host = request.url.host
         requests.append((host, host in keys and request.headers.get("Authorization") == f"Bearer {keys[host]}"))
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]})
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        )
 
     real_async = httpx.AsyncClient
     transport = httpx.MockTransport(respond)

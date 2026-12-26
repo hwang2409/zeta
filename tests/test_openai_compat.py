@@ -48,7 +48,7 @@ BASE = "https://fixture.invalid/v1"
 TOOLS = [{"name": "read", "input_schema": {"type": "object"}}]
 STREAM = OpenAIModelMetadata(
     input_modalities=("text", "image"), tools=True,
-    supported_parameters=("stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls"),
+    supported_parameters=("tools", "tool_choice", "parallel_tool_calls", "reasoning", "temperature"),
 )
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
 
@@ -173,7 +173,7 @@ def gemini_stream():
 
 @pytest.mark.asyncio
 async def test_gemini_opaque_tool_signature_survives_disk_and_stays_private(tmp_path):
-    caps = OpenAIModelMetadata(tools=True, supported_parameters=("stream",))
+    caps = OpenAIModelMetadata(tools=True)
     body = gemini_stream()
     async with backend(lambda _: httpx.Response(200, content=body), capabilities=caps) as service:
         events = await collect(service, schemas=TOOLS)
@@ -194,7 +194,8 @@ async def test_gemini_opaque_tool_signature_survives_disk_and_stays_private(tmp_
                               ("openai:fixture/vendor/other", BASE, False), (MODEL, "https://other.invalid/v1", False)):
         def handler(request, same=same):
             payload = json.loads(request.content)
-            assert "stream_options" not in payload and "parallel_tool_calls" not in payload
+            assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
+            assert "parallel_tool_calls" not in payload
             row, result = payload["messages"]
             assert result == {"role": "tool", "tool_call_id": "one", "content": "found"}
             assert row["reasoning_details"] == GEMINI_DETAILS if same else "reasoning_details" not in row
@@ -233,12 +234,12 @@ async def test_vllm_null_fields_and_reasoning_content_without_done_marker():
 
 
 @pytest.mark.asyncio
-async def test_unknown_capabilities_use_json_without_optional_fields_and_reject_images_before_io():
+async def test_unknown_capabilities_stream_with_usage_without_tools_and_reject_images_before_io():
     requests = []
 
     def handler(request):
         requests.append(json.loads(request.content))
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+        return httpx.Response(200, content=sse(chunk({"content": "ok"}, "stop")))
 
     async with backend(handler, capabilities=OpenAIModelMetadata()) as service:
         message = Message(MessageRole.USER, [ImageContent(PNG, "image/png")])
@@ -247,7 +248,97 @@ async def test_unknown_capabilities_use_json_without_optional_fields_and_reject_
         assert requests == []
         events = await collect(service, [Message(MessageRole.USER, [TextContent("hi")])], TOOLS)
     assert events[-1].message.content == [TextContent("ok")]
-    assert requests == [{"model": "vendor/model", "messages": [{"role": "user", "content": "hi"}]}]
+    assert requests == [{
+        "model": "vendor/model", "messages": [{"role": "user", "content": "hi"}],
+        "stream": True, "stream_options": {"include_usage": True},
+    }]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_catalog_without_stream_params_streams_and_override_omits_include_usage(tmp_path):
+    from zeta.config.settings import validate_home_settings
+    from zeta.models.catalog import publish_openai_metadata
+    from zeta.providers.openai_catalog import refresh_openai_catalog
+
+    settings = f'''
+[openai.endpoints.fixture]
+base_url = "{BASE}"
+auth = "none"
+catalog = "openrouter"
+
+[openai.endpoints.fixture.models."vendor/no-usage"]
+stream_usage = false
+'''
+    endpoints = validate_home_settings(settings.encode(), tmp_path).openai_endpoints
+    catalog_reply = {"data": [
+        {
+            "id": "vendor/model", "context_length": 32768,
+            "architecture": {"input_modalities": ["text"]},
+            "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
+        },
+        {
+            "id": "vendor/no-usage", "context_length": 32768,
+            "architecture": {"input_modalities": ["text"]},
+            "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
+        },
+    ]}
+    try:
+        published = refresh_openai_catalog(
+            tmp_path, endpoints, transport=httpx.MockTransport(lambda _: httpx.Response(200, json=catalog_reply)),
+        )
+        sent: list[dict] = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, content=sse(chunk({"content": "ok"}, "stop"), {"choices": [], "usage": ROUTER_USAGE}))
+
+        async with backend(handler, model=MODEL, capabilities=published[MODEL]) as service:
+            await collect(service, [Message(MessageRole.USER, [TextContent("hi")])], TOOLS)
+        no_usage_model = "openai:fixture/vendor/no-usage"
+        async with backend(handler, model=no_usage_model, capabilities=published[no_usage_model]) as service:
+            await collect(service, [Message(MessageRole.USER, [TextContent("hi")])], TOOLS)
+    finally:
+        publish_openai_metadata({})
+
+    assert sent[0]["stream"] is True and sent[0]["stream_options"] == {"include_usage": True}
+    assert sent[1]["stream"] is True and "stream_options" not in sent[1]
+
+
+@pytest.mark.asyncio
+async def test_probe_readiness_on_openai_backend_ready_and_retry(tmp_path):
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.accounts.static import StaticCredentials
+    from zeta.providers.recovery_probe import Readiness, probe_readiness
+
+    credential = StaticCredentials(AccountStore(tmp_path), AccountId("openai", "work"))
+    await asyncio.to_thread(credential.save, "fixture-probe-key")
+    requests: list[tuple[str | None, dict]] = []
+    responses = iter([
+        httpx.Response(200, content=sse(chunk({"content": "x"}, "stop"))),
+        httpx.Response(429, headers={"Retry-After": "12"}),
+        httpx.Response(401),
+    ])
+
+    def handler(request):
+        requests.append((request.headers.get("authorization"), json.loads(request.content)))
+        return next(responses)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        service = OpenAICompatBackend(
+            model=MODEL, base_url=BASE, capabilities=OpenAIModelMetadata(), client=client, credential=credential,
+        )
+        try:
+            assert service.token_store is credential
+            assert await probe_readiness(service) is Readiness.READY
+            assert await probe_readiness(service) is Readiness.RETRY
+            assert await probe_readiness(service) is Readiness.STOP
+        finally:
+            await service.aclose()
+
+    assert len(requests) == 3
+    for auth, payload in requests:
+        assert auth == "Bearer fixture-probe-key"
+        assert payload["stream"] is True and payload["max_tokens"] == 1
 
 
 @pytest.mark.asyncio
@@ -623,8 +714,8 @@ async def serve_turn(root, settings, prompt, image, monkeypatch, *, first_run=Fa
 @pytest.mark.usefixtures("loopback_only")
 @pytest.mark.parametrize(("dialect", "parameters", "body", "reasoning", "tools"), [
     ("openrouter", STREAM.supported_parameters, router_stream(), "check", {"a", "b"}),
-    ("gemini", ("stream", "tools"), gemini_stream(), "safe summary", {"one"}),
-    ("vllm", ("stream",), vllm_stream(), "trace", set()),
+    ("gemini", ("tools",), gemini_stream(), "safe summary", {"one"}),
+    ("vllm", (), vllm_stream(), "trace", set()),
 ], ids=["openrouter", "gemini", "vllm"])
 async def test_openai_dialects_reach_fresh_tui_and_serve(tmp_path, monkeypatch, dialect, parameters, body, reasoning, tools):
     bodies = [body, sse(chunk({"content": "answer"}, "stop"))] if tools else [body]
@@ -655,7 +746,7 @@ async def test_openai_dialects_reach_fresh_tui_and_serve(tmp_path, monkeypatch, 
             if surface is serve_turn:
                 assert '"input_tokens": 9' in visible and '"output_tokens": 5' in visible
         else:
-            assert set(requests[0]) == {"model", "messages", "stream"}
+            assert set(requests[0]) == {"model", "messages", "stream", "stream_options"}
 
 
 @pytest.mark.asyncio

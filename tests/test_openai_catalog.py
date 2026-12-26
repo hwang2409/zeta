@@ -131,8 +131,13 @@ input_modalities = ["text"]
 
 [openai.endpoints.router.models."vendor/unknown"]
 input_modalities = ["text", "image"]
+stream_usage = false
 """
     endpoints = validate_home_settings((ROUTER + overrides + LOCAL).encode(), tmp_path).openai_endpoints
+    with pytest.raises(SettingsError, match="stream_usage"):
+        validate_home_settings((
+            ROUTER + '[openai.endpoints.router.models."vendor/unknown"]\nstream_usage = "no"\n'
+        ).encode(), tmp_path)
     calls = []
     reply = ROUTER_MODELS
 
@@ -153,13 +158,14 @@ input_modalities = ["text", "image"]
     first = refresh_openai_catalog(tmp_path, endpoints, transport=transport)
     assert len(calls) == 2
     router = first[MODEL]
-    assert (router.window, router.tools, router.input_modalities) == (32768, True, ("text", "image"))
+    assert (router.window, router.tools, router.input_modalities, router.stream_usage) == (32768, True, ("text", "image"), True)
     assert (router.input_price, router.output_price, router.max_completion_tokens) == ("0.0000000100", "0", 4096)
     assert first["openai:router/vendor/unknown"].input_modalities == ("text", "image")
+    assert first["openai:router/vendor/unknown"].stream_usage is False
     custom = first["openai:local/repo/custom"]
-    assert (custom.window, custom.tools, custom.input_modalities) == (16384, True, ("text", "image"))
+    assert (custom.window, custom.tools, custom.input_modalities, custom.stream_usage) == (16384, True, ("text", "image"), True)
     unknown = first["openai:local/repo/unknown"]
-    assert (unknown.window, unknown.tools, unknown.input_modalities) == (8192, False, ("text",))
+    assert (unknown.window, unknown.tools, unknown.input_modalities, unknown.stream_usage) == (8192, False, ("text",), True)
     assert unknown.warning == "unknown context; using 8,192 tokens"
     path = tmp_path / "cache/openai-models/router.json"
     assert "not-cached" not in path.with_name("local.json").read_text()
@@ -266,6 +272,7 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
                         "input_modalities": ["text", "image"], "tools": True,
                         "supported_parameters": ["tools", "reasoning"],
                         "max_completion_tokens": 4096, "input_price": "0.0000000100", "output_price": "0",
+                        "stream_usage": True,
                     }
                     assert catalog["model_metadata"][MODEL] == expected_metadata
                     free = catalog["model_metadata"]["openai:router/vendor/free"]

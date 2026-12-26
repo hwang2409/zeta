@@ -131,12 +131,10 @@ def chat_payload(
             rows.append(row)
     if tool_images:
         rows.append({"role": "user", "content": tool_images})
-    payload: dict[str, Any] = {"model": model, "messages": rows}
+    payload: dict[str, Any] = {"model": model, "messages": rows, "stream": True}
+    if capabilities.stream_usage:
+        payload["stream_options"] = {"include_usage": True}
     parameters = capabilities.supported_parameters
-    if "stream" in parameters:
-        payload["stream"] = True
-        if "stream_options" in parameters:
-            payload["stream_options"] = {"include_usage": True}
     if capabilities.tools and schemas:
         payload["tools"] = [
             {"type": "function", "function": {

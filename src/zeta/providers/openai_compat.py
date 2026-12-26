@@ -122,7 +122,7 @@ class _ChatTurn:
     finish_reason: str = ""
     started: bool = False
 
-    def feed(self, item: dict, *, streaming: bool) -> list[StreamEvent]:
+    def feed(self, item: dict) -> list[StreamEvent]:
         if item.get("error") is not None:
             raise upstream_error(item["error"])
         if item.get("usage") is not None:
@@ -143,9 +143,9 @@ class _ChatTurn:
         reason = _text(choice.get("finish_reason"))
         if reason in {"error", "content_filter"}:
             raise response_error(403) if reason == "content_filter" else upstream_error(None)
-        delta = choice.get("delta" if streaming else "message")
+        delta = choice.get("delta")
         delta = _object(delta) if delta is not None else {}
-        text, thinking, has_calls = self._consume_delta(delta, streaming=streaming)
+        text, thinking, has_calls = self._consume_delta(delta)
         if reason:
             self.finish_reason = reason
         if text or thinking or has_calls or reason:
@@ -162,7 +162,7 @@ class _ChatTurn:
             events.append(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text))
         return events
 
-    def _consume_delta(self, delta: dict, *, streaming: bool) -> tuple[str, str, bool]:
+    def _consume_delta(self, delta: dict) -> tuple[str, str, bool]:
         text = _text(delta.get("content"))
         thinking = _text(delta.get("reasoning")) or _text(delta.get("reasoning_content"))
         _collect_opaque(delta, self.opaque)
@@ -170,9 +170,9 @@ class _ChatTurn:
         if calls is not None:
             if type(calls) is not list:
                 raise OpenAICompatError("OpenAI-compatible tool calls must be an array")
-            for position, raw in enumerate(calls):
+            for raw in calls:
                 raw = _object(raw)
-                index = raw.get("index") if streaming else position
+                index = raw.get("index")
                 if type(index) is not int or index < 0 or raw.get("type") not in (None, "function"):
                     raise OpenAICompatError("OpenAI-compatible tool call is malformed")
                 call = self.calls.setdefault(index, _ToolDelta())
@@ -229,7 +229,7 @@ class OpenAICompatBackend(CompletionBackend):
             raise ValueError("OpenAI-compatible stall seconds must be positive and retries nonnegative")
         self.model, self.remote_model = model, name.remote_id
         self.capabilities = capabilities
-        self._credential = credential
+        self.token_store = credential
         self.model_context_window = capabilities.window
         self.url = f"{base_url.rstrip('/')}/chat/completions"
         # Exact remote id is the only proven model family identity in a generic catalog.
@@ -263,16 +263,18 @@ class OpenAICompatBackend(CompletionBackend):
         return IteratorProviderAttempt(self._complete_once(messages, tool_schemas))
 
     async def _complete_once(
-        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema],
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema], *, probe: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         payload = chat_payload(messages, tool_schemas, model=self.remote_model, capabilities=self.capabilities, scope=self._scope)
+        if probe:
+            payload["max_tokens"] = 1
         turn = _ChatTurn(self.model, self._scope)
         key = None
-        if self._credential is not None:
+        if self.token_store is not None:
             try:
-                key = await self._credential.access_token()
+                key = await self.token_store.access_token()
             except (AccountError, OSError):
-                raise OpenAICompatError(str(self._credential.login_required_error()), code="auth_error") from None
+                raise OpenAICompatError(str(self.token_store.login_required_error()), code="auth_error") from None
         async with self._lease.borrow("openai completion") as client:
             context = client.stream(
                 "POST", self.url, json=payload, timeout=self._timeout, follow_redirects=False,
@@ -287,28 +289,19 @@ class OpenAICompatBackend(CompletionBackend):
                 if not response.is_success:
                     # Status and Retry-After suffice. Never read the untrusted error body.
                     raise response_error(response.status_code, headers=response.headers)
-                if payload.get("stream"):
-                    async for item in self._frames(response):
-                        for event in turn.feed(item, streaming=True):
-                            yield event
-                else:
-                    try:
-                        raw = await response.aread()
-                        item = _object(json.loads(raw))
-                    except (ValueError, RecursionError):
-                        raise OpenAICompatError("OpenAI-compatible endpoint returned invalid JSON") from None
-                    for event in turn.feed(item, streaming=False):
+                async for item in self._frames(response):
+                    for event in turn.feed(item):
                         yield event
             except OpenAICompatError as exc:
                 primary = exc
-                if exc.status_code == 401 and self._credential is not None and key is not None:
+                if exc.status_code == 401 and self.token_store is not None and key is not None:
                     try:
-                        await asyncio.to_thread(self._credential.reject, key)
+                        await asyncio.to_thread(self.token_store.reject, key)
                     except (AccountError, OSError, ValueError):
                         # Preserve the terminal auth error even when its local status cannot be saved.
                         pass
                     primary = OpenAICompatError(
-                        str(self._credential.login_required_error()), code="auth_error", status_code=401,
+                        str(self.token_store.login_required_error()), code="auth_error", status_code=401,
                     )
             except httpx.TimeoutException:
                 primary = OpenAICompatError("OpenAI-compatible request timed out", code="timeout", retryable=True)
