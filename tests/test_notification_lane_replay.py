@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import zeta
+from tests.support.branch_reads import branch_entries, marker_view
 from tests.test_notification_lanes import deliver
 from zeta.context_eviction import EVICTION_KIND, valid_eviction_view
 from zeta.context_eviction.notification_lanes import is_notification_receipt
@@ -86,10 +87,10 @@ async def test_repeated_fresh_eviction_growth():
                 marker = store.latest_compaction_marker()
                 assert marker is not None and marker.data.get('kind') == EVICTION_KIND
                 active_source_seqs = store.context_source_seqs()
-                assert valid_eviction_view(marker, active_source_seqs)
+                assert valid_eviction_view(marker, active_source_seqs, branch_entries(store))
                 source_start = marker.data['source_seq_start']
                 source_end = marker.data['source_seq_end']
-                view = marker.data['view']
+                view = marker_view(store, marker)
                 view_receipts = [
                     (item['seq'], Message.from_dict(item['message']))
                     for item in view

@@ -5,6 +5,7 @@ import copy
 
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import ConversationStore
+from zeta.core.store.eviction_view import eviction_view_items
 from zeta.protocol.types import Message, MessageRole
 
 
@@ -14,6 +15,13 @@ def branch_entries(store: ConversationStore) -> list[ConversationEntry]:
 
 def resident_entries(store: ConversationStore) -> list[ConversationEntry]:
     return [copy.deepcopy(store.entry(ref)) for ref in store.resident_refs()]
+
+
+def marker_view(store: ConversationStore, marker: ConversationEntry) -> list[dict]:
+    """The marker's resolved eviction view items, read through the production decoder."""
+    items = eviction_view_items(marker, branch_entries(store))
+    assert items is not None, f"marker {marker.id} has no resolvable view"
+    return list(items)
 
 
 def branch_messages(store: ConversationStore) -> list[Message]:
