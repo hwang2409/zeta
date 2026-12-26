@@ -128,7 +128,7 @@ def _stat_named_spools_without_ledger(directory: Path, *, missing_dir_ok: bool) 
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise UnsafeSpoolError("telemetry directory failed ownership or type check")
-        return stat_named_spools(dir_fd, directory)
+        return stat_named_spools(dir_fd)
     finally:
         os.close(dir_fd)
 

@@ -168,14 +168,15 @@ def _verify_spool_entry(dir_fd: int, name: str) -> os.stat_result:
     return _checked_spool_entry(name, info)
 
 
-def stat_named_spools(dir_fd: int, directory: Path) -> dict[tuple[int, int], int]:
-    """Return inode-deduplicated ``(st_dev, st_ino) -> max st_size`` for the named spools in ``directory``.
+def stat_named_spools(dir_fd: int) -> dict[tuple[int, int], int]:
+    """Return inode-deduplicated ``(st_dev, st_ino) -> max st_size`` for the named spools in ``dir_fd``.
 
-    An owner unlinks its spool without any measuring lock (an encrypted stage removes its own
-    ciphertext), so a name can vanish between the listing and its stat: it retains no bytes.
+    A name the ledger does not own, or a name measured without the ledger lock, can vanish
+    between the listing and its stat: it retains no bytes. Listing and stat both read the
+    verified directory fd, so a swapped directory path cannot hide names.
     """
     inodes: dict[tuple[int, int], int] = {}
-    for name in os.listdir(directory):
+    for name in os.listdir(dir_fd):
         if not _is_spool_name(name):
             continue
         try:
@@ -318,7 +319,7 @@ class SpoolLedger:
         and no method on ``SpoolLedger`` ever invokes sampling while holding ``self._lock``.
         """
         with self._lock:
-            inodes = stat_named_spools(self._ensure_dir_fd_locked(), self._directory)
+            inodes = stat_named_spools(self._ensure_dir_fd_locked())
             for item in self._files.values():
                 for fd in self._tracked_fds_locked(item):
                     info = _verify_spool_fd(fd)
@@ -329,7 +330,7 @@ class SpoolLedger:
     def snapshot(self) -> dict[str, int]:
         """Return current spool inventory metrics for tests and verification."""
         with self._lock:
-            inodes = stat_named_spools(self._dir_fd, self._directory) if self._dir_fd is not None else {}
+            inodes = stat_named_spools(self._dir_fd) if self._dir_fd is not None else {}
             tracked_fds = 0
             for item in self._files.values():
                 for fd in self._tracked_fds_locked(item):
