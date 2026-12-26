@@ -5754,7 +5754,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 | `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
-| `resident_health_v1` | none | none | protocol 1.2 (needs an advanced storage epoch): adds controller-only `resident_health` (`zeta.resident_health_v1`) and `/resident-health <full-session-id>`; with `session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable]`, and projects `session_tree_budget_window.assignments` |
+| `resident_health_v1` | none | none | protocol 1.2 (needs an advanced storage epoch): adds controller-only `resident_health` (`zeta.resident_health_v1`) and `/resident-health <full-session-id>`; with `session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable [no-...]]`, and projects `session_tree_budget_window.assignments` |
+| `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 <!-- /generated:features -->
 
@@ -5979,8 +5980,14 @@ State and transition semantics:
 
 - Absent root (no budget sidecar): fails with `-32005` (`data.code: "session_tree_budget_not_configured"`).
 - Resident root (version-3 `session_tree_budget.json` from `resident_health_v1`):
-  fails closed with `-32005` (`data.code: "session_tree_budget_conflict"`) and no
-  mutation; a resident configuration is immutable and never becomes version 4.
+  a plain or `null` body fails closed with `-32005`
+  (`data.code: "session_tree_budget_conflict"`) and no mutation; a resident root
+  never becomes version 4. With `resident_budget_ceiling_v1`, a resident body
+  (`window.assignment_limit` present) changes its ceilings in place; see
+  [resident ceilings](#resident-ceilings-resident_budget_ceiling_v1).
+- A resident body on any other root fails with `-32005`
+  (`data.code: "session_tree_budget_conflict"`); only the idle-guarded create
+  paths (`new_session`, `resume`, `/resident-budget enable`) make a root resident.
 - Budget creation still writes version 1 or 2 of `session_tree_budget.json`.
   Only applying a `session_tree_budget_set` operation (including the retry that
   resumes an interrupted one) migrates a version-1 or version-2 ledger to
@@ -6070,18 +6077,61 @@ immutable resident configuration:
 ```
 
 Passing `assignment_limit` without `resident_health_v1` negotiated, with any
-value other than `200`, or with non-resident `session_tree_budget` or
-`warning_percents` returns `-32602` (`invalid params`);
-it is never silently ignored. Provisioning atomically creates version 3 of
-`session_tree_budget.json` or upgrades a matching version-2 ledger while the
-top-level root is idle; a busy or non-root session returns
-`session_tree_budget_enable_busy` (`-32004`), and conflicting limits or policy
-return `session_tree_budget_window_conflict` (`-32005`). A root whose ledger is
-version 4 (from `session_tree_budget_set_v1`) also returns
-`session_tree_budget_window_conflict` (`-32005`) without mutation. `slash_run` also
-exposes `/resident-budget` (read-only), `/resident-budget enable` (idle
-controller write), and `/resident-health <full-session-id>` (read-only, runs
-while busy) when `resident_health_v1` is negotiated.
+value other than `200` (or `null` with `resident_budget_ceiling_v1`), or with
+non-resident `session_tree_budget` or `warning_percents` returns `-32602`
+(`invalid params`); it is never silently ignored. Provisioning atomically
+creates version 3 of `session_tree_budget.json`, upgrades a matching version-2
+ledger, or converts a cleared version-4 ledger while the top-level root is idle;
+a busy or non-root session returns `session_tree_budget_enable_busy`
+(`-32004`), and conflicting limits or policy return
+`session_tree_budget_window_conflict` (`-32005`). An active version-4 root (from
+`session_tree_budget_set_v1`) also returns `session_tree_budget_window_conflict`
+(`-32005`) without mutation. `slash_run` also exposes `/resident-budget`
+(read-only), `/resident-budget enable [no-assignment-ceiling] [no-token-ceiling]`
+(idle controller write), and `/resident-health <full-session-id>` (read-only,
+runs while busy) when `resident_health_v1` is negotiated.
+
+A resident configuration on `new_session`/`resume` must equal the root's
+current one. After the owner changes ceilings (see below), a client that
+re-sends a fixed capped resident body on every `resume` gets
+`session_tree_budget_window_conflict` (`-32005`): resident clients omit the
+budget fields on `resume` of an existing resident root (or send the current
+configuration, with `null` ceilings under `resident_budget_ceiling_v1`).
+
+#### Resident ceilings (`resident_budget_ceiling_v1`)
+
+Protocol 1.2 at storage epoch 24 or later negotiates `resident_budget_ceiling_v1`
+with `resident_health_v1`, `session_tree_budget_windows_v1`, and
+`session_tree_budget_set_v1`. The owner may choose no assignment ceiling, no
+token ceiling, or both; the default stays `200` assignments and `5000000`
+tokens per UTC day, and an absent field never means no ceiling.
+
+- Requests: in a resident body, `session_tree_budget.token_limit` may be
+  `5000000` or `null`, `request_limit`/`provider_turn_limit` may be the max
+  limit or `null`, and `assignment_limit` may be `200` or `null`. `null` means
+  no ceiling. Without the feature, `null` or any `assignment_limit` in a
+  `session_tree_budget_set` body returns `-32602`.
+- `session_tree_budget_set` with `budget.window.assignment_limit` present is a
+  resident body. On a resident root it changes the ceilings in place (ids,
+  reconciliation rows, in-flight attempts, and outbox stay), writes a receipt,
+  and emits one `session_tree_budget_config_changed`. Narrowing a metric from no
+  ceiling to its default fails with `-32005`
+  (`data.code: "session_tree_budget_conflict"`) when today's use is already
+  above the default. Each change uses one of the root's 64 operation receipts.
+- Responses: with the feature, `assignments.limit`/`assignments.remaining`,
+  `resident_health.tokens.limit`/`tokens.remaining` are `null` when that metric
+  has no ceiling, and `resident_health` always carries `deferred_assignments`
+  (trusted assignments the last admission batch deferred for ledger capacity).
+  Without the feature, `assignments` is omitted when there is no assignment
+  ceiling, set results and config-changed events omit `assignments`, and
+  `resident_health` for a root with any metric without a ceiling returns
+  `-32005` (`data.code: "state_unavailable"`, `data.requires:
+  "resident_budget_ceiling_v1"`).
+
+Rollout: deploy the epoch-24 binary, stop all zeta processes using the home,
+run `zeta storage-format advance --expected-epoch 23 --target-epoch 24`, and
+restart. Old binaries refuse an epoch-24 home; an old `zeta resident health`
+reports a snapshot without a ceiling as invalid.
 
 When both `session_tree_budget_windows_v1` and `resident_health_v1` are
 negotiated on a version-3 root, `new_session`, `resume`, and `status` include

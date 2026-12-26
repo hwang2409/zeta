@@ -1101,7 +1101,15 @@
           "type": "string"
         },
         "limit": {
-          "const": 200
+          "anyOf": [
+            {
+              "const": 200
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only with resident_budget_ceiling_v1"
         },
         "reconciling": {
           "maximum": 512,
@@ -1109,9 +1117,17 @@
           "type": "integer"
         },
         "remaining": {
-          "maximum": 200,
-          "minimum": 0,
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only with resident_budget_ceiling_v1"
         },
         "starts_at": {
           "format": "date-time",
@@ -1119,7 +1135,7 @@
           "type": "string"
         },
         "used": {
-          "maximum": 200,
+          "description": "at most 200 when limit is 200",
           "minimum": 0,
           "type": "integer"
         },
@@ -1145,6 +1161,11 @@
       "properties": {
         "assignments": {
           "$ref": "#/$defs/ResidentAssignmentBudget"
+        },
+        "deferred_assignments": {
+          "description": "trusted assignments the last admission deferred for ledger capacity; only with resident_budget_ceiling_v1",
+          "minimum": 0,
+          "type": "integer"
         },
         "inbox": {
           "additionalProperties": false,
@@ -1435,11 +1456,27 @@
               "type": "integer"
             },
             "limit": {
-              "const": 5000000
+              "anyOf": [
+                {
+                  "const": 5000000
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "null means no ceiling, only with resident_budget_ceiling_v1"
             },
             "remaining": {
-              "minimum": 0,
-              "type": "integer"
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "null means no ceiling, only with resident_budget_ceiling_v1"
             },
             "starts_at": {
               "format": "date-time",
@@ -1909,19 +1946,43 @@
       "additionalProperties": false,
       "properties": {
         "provider_turn_limit": {
-          "maximum": 9223372036854775807,
-          "minimum": 1,
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only in a resident body (window assignment_limit) with resident_budget_ceiling_v1"
         },
         "request_limit": {
-          "maximum": 9223372036854775807,
-          "minimum": 1,
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only in a resident body (window assignment_limit) with resident_budget_ceiling_v1"
         },
         "token_limit": {
-          "maximum": 9223372036854775807,
-          "minimum": 1,
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only in a resident body (window assignment_limit) with resident_budget_ceiling_v1"
         }
       },
       "required": [
@@ -2268,7 +2329,15 @@
       "additionalProperties": false,
       "properties": {
         "assignment_limit": {
-          "const": 200
+          "anyOf": [
+            {
+              "const": 200
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null means no ceiling, only with resident_budget_ceiling_v1"
         },
         "kind": {
           "const": "utc_day"
@@ -11560,6 +11629,14 @@
     "relay_assignment_senders_v1": {
       "implies": [],
       "requires": []
+    },
+    "resident_budget_ceiling_v1": {
+      "implies": [],
+      "requires": [
+        "resident_health_v1",
+        "session_tree_budget_set_v1",
+        "session_tree_budget_windows_v1"
+      ]
     },
     "resident_health_v1": {
       "implies": [],

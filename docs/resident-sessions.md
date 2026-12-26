@@ -33,7 +33,7 @@ zeta resident health --session <32-hex-session-id>
 | `2` | CLI syntax error or disallowed root flag |
 | `65` | Missing, malformed, child, fork, or unopenable session; or absent/invalid health snapshot |
 | `66` | Missing, unavailable, or mismatched project or saved relay address |
-| `67` | Structural policy error, including missing or non-resident budget (`assignment_budget_missing`) |
+| `67` | Structural policy error, including a missing resident budget (`assignment_budget_missing`; the message names `/resident-budget enable [no-assignment-ceiling] [no-token-ceiling]`). A root with no ceiling by choice starts normally |
 | `68` | Session is already owned by another live process |
 | `69` | Home writer epoch does not support version-3 resident budgets (prints exact advance command) |
 | `70` | Unreadable, corrupt, or unsafe budget/storage failure (`assignment_budget_unreadable` or `project_inbox_error`) |
@@ -98,14 +98,20 @@ in a disposable `ZETA_HOME` before launching `resident run`:
    zeta storage-format advance --expected-epoch 21 --target-epoch 22
    ```
 
-5. **Provision the immutable version-3 resident budget while the root is idle:**
+5. **Provision the version-3 resident budget while the root is idle:**
    - Either open the idle top-level session in the TUI and run
-     `/resident-budget enable`, or configure it over `zeta serve` with
+     `/resident-budget enable [no-assignment-ceiling] [no-token-ceiling]`
+     (the flags choose no ceiling for that metric; they need storage epoch 24,
+     `zeta storage-format advance --expected-epoch 23 --target-epoch 24`), or configure it over `zeta serve` with
      `session_tree_budget_v1`, `session_tree_budget_windows_v1`, and
      `resident_health_v1` negotiated (`assignment_limit: 200`,
      `token_limit: 5000000`, `request_limit: 9223372036854775807`,
      `provider_turn_limit: 9223372036854775807`, `kind: "utc_day"`,
-     `warning_percents: [80]`).
+     `warning_percents: [80]`; with `resident_budget_ceiling_v1`, `null` for no ceiling).
+   - Running the same command on a resident root changes only a real difference
+     (one receipt and one config-changed event); a repeated `enable` is a no-op.
+     A version-2 root upgrades to the default ceilings, then the chosen ceilings
+     apply as one change in the same command. A cleared root converts only while idle.
    - Do not copy credential files into sessions; authenticate provider accounts
      normally in `$ZETA_HOME` when live model execution is needed.
 6. **Run in the foreground and inspect health:**
@@ -148,9 +154,13 @@ off the event-loop thread.
 
 ## Restart, crash recovery, quotas, outage, and shutdown
 
-- **Daily UTC quotas:** 200 distinct admitted trusted assignments and 5,000,000
+- **Daily UTC quotas:** by default 200 distinct admitted trusted assignments and 5,000,000
   observed provider tokens per UTC day (all provider attempts in the root tree
-  count; automatic memory is always off). Over-limit items receive deterministic
+  count; automatic memory is always off). The owner may choose no assignment
+  and/or no token ceiling; health and `/resident-budget` then show `no ceiling`.
+  Without an assignment ceiling, ids are admitted until the 1 MiB ledger, minus a
+  reserve for turn markers, is full; further trusted items stay `new` in the inbox,
+  and health shows `deferred: n (ledger capacity)`. Over-limit items receive deterministic
   terminal refusals (`assignment_limit` or `token_limit`). There is no midnight
   replay queue, and backward clock movement never reopens an older UTC day.
 - **Execution-start barrier:** newly admitted assignments start in `reserved` and
