@@ -15,30 +15,36 @@ Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --unt
 
 ## self-hosted macOS runner
 
-The macOS shards can run on a self-hosted runner (ZETA-583): two runner instances on one Mac, label
-`zeta-neenerpro`, as the standard user `ghrunner` (own group, not staff or admin, no password).
-`scripts/ci_runner/install.sh` sets it up; the comment at its top shows how to register. The
-repository variable `MACOS_RUNNER` selects it; unset, every macOS job runs on `macos-latest`.
+Shard 1 of each macOS run can run on a self-hosted runner (ZETA-583): one runner, `neenmachine-mini`,
+labels `self-hosted, macOS, ARM64, zeta-mini`, on the always-on Mac mini, as the Mac's user, one job
+at a time. `sh scripts/ci_runner/install.sh` sets it up and registers it with a token from `gh`;
+`install.sh uninstall` removes it. The repository variable `MACOS_RUNNER` selects it; unset, every
+macOS job runs on `macos-latest`. Shard 2 and every rerun (attempt 2 or later) always run hosted.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
 | --- | --- | --- |
-| `ci-macos-label.yml`, PR from a branch of this repository | self-hosted | `macos-latest` |
+| `ci-macos-label.yml`, PR from a branch of this repository, shard 1, attempt 1 | self-hosted | `macos-latest` |
 | `ci-macos-label.yml`, PR from a fork | `macos-latest` | `macos-latest` |
-| `ci-macos-main.yml`, push to main | self-hosted | `macos-latest` |
+| `ci-macos-main.yml`, push to main, shard 1, attempt 1 | self-hosted | `macos-latest` |
 | `ci-macos-main.yml`, manual dispatch | `macos-latest` | `macos-latest` |
 
+Everything lives in `~/ci-runner` (outside `~/.zeta` and every checkout). A user crontab entry runs
+`~/ci-runner/etc/supervise.sh` every minute; cron starts at boot without a login, so the runner
+survives a reboot. The supervisor starts the runner at `nice 10` inside the sandbox profile
+`scripts/ci_runner/runner.sb` with a clean environment (`HOME=~/ci-runner/home`, no Homebrew on
+`PATH`). The profile denies the rest of the home folder (`~/.zeta`, checkouts, TCC-protected
+folders, keychain files), `/Volumes`, writes to `~/ci-runner/etc`, TCC and data-protection keychain
+services, and Apple events, so a job cannot cause a permission prompt. Below 25 GiB free on `/` the
+supervisor stops the idle runner.
+
+GitHub has no fallback from an offline or busy self-hosted runner: a job waits up to 24 hours.
+`ci-macos-fallback.yml` runs `scripts/ci_runner/fallback.py` every 5 minutes; it cancels a run whose
+self-hosted job has waited over 15 minutes and reruns its failed jobs, which then run hosted.
+
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
-can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, root-owned
-on the runner Mac) fails every job before its first step unless it is a push to main or a
+can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, in
+`~/ci-runner/etc`) fails every job before its first step unless it is a push to main or a
 `pull_request` whose head repository is this one, in one of the two macOS workflows. Fork PR
 workflows also need a maintainer's approval (fork PR approval policy: all external contributors).
-The hook does not guard against same-repo code: `ghrunner` owns the runner folder, so a same-repo
-job can change the runner for later jobs. Only branches of this repository (write access) are
-trusted.
-
-GitHub has no fallback from an offline self-hosted runner: a job waits in the queue until the
-runner comes back (at most 24 hours). Turn the runner on with
-`gh variable set MACOS_RUNNER --body self-hosted` only after it shows online in
-`gh api repos/hwang2409/zeta/actions/runners`. When the runner Mac goes offline,
-`gh variable delete MACOS_RUNNER`, then cancel and rerun the waiting workflow. The runner starts
-only after FileVault is unlocked at boot.
+The hook does not guard against same-repo code: a job can change the runner folder for later jobs.
+Only branches of this repository (write access) are trusted.

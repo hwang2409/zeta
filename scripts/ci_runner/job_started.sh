@@ -4,7 +4,8 @@
 # before any job code runs. The workflow file of a pull request comes from the PR itself, so a
 # fork can change its runs-on; this hook is the check a fork cannot edit. It reads only the event
 # payload GitHub wrote. Allowed: a push to main, and a pull_request whose head is a branch of this
-# repository, in the two macOS workflows. Everything else fails here.
+# repository, in the two macOS workflows. Everything else fails here. install.sh copies it to
+# ~/ci-runner/etc, which the sandbox keeps jobs from writing.
 set -u
 repo=hwang2409/zeta
 

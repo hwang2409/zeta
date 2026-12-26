@@ -1,137 +1,103 @@
 #!/bin/sh
-# Install the self-hosted macOS GitHub Actions runner for hwang2409/zeta (ZETA-583).
+# Install the self-hosted macOS GitHub Actions runner for hwang2409/zeta (ZETA-583) on this Mac,
+# as the current user, with no sudo. Run it from a zeta checkout:
+#   sh scripts/ci_runner/install.sh            install or repair, register when needed
+#   sh scripts/ci_runner/install.sh uninstall  stop, unregister, remove the cron entry and the folder
 #
-# Run once as an admin on the runner Mac:
-#   sudo sh install.sh "<ssh public key line of the machine that registers the runner>"
-#
-# It creates the standard user `ghrunner` with its own primary group (not staff, not admin, no
-# password, hidden), two runner folders in its home, the root-owned job hook, and one
-# LaunchDaemon per runner that starts as soon as the runner is registered. It does not register
-# the runners: registration needs a token, and the registering machine does it over ssh as
-# ghrunner (see register below). Rerunning it is safe; it stops both runners first, which ends
-# any job they are running.
-#
-# Register (from the machine with gh admin access; the token goes only to config.sh):
-#   for n in 1 2; do gh api -X POST repos/hwang2409/zeta/actions/runners/registration-token --jq .token |
-#     ssh ghrunner@<host> "IFS= read -r t; cd runner-$n && ./config.sh --unattended --replace \
-#       --url https://github.com/hwang2409/zeta --name neenerpro-$n --labels zeta-neenerpro \
-#       --work _work --token \"\$t\""; done
+# Layout (everything in one folder, outside ~/.zeta and every zeta checkout):
+#   ~/ci-runner/etc     sandbox profile, job hook, supervisor; jobs cannot write here
+#   ~/ci-runner/runner  the GitHub runner; jobs run in runner/_work
+#   ~/ci-runner/home    HOME of every job; ~/ci-runner/tmp is TMPDIR
+#   ~/ci-runner/log     supervisor and runner output
+# One runner (one job at a time). A user crontab entry runs etc/supervise.sh every minute: cron
+# starts at boot without a login, so the runner comes back after a reboot. The runner and every job
+# run inside etc/runner.sb (sandbox-exec): no access to the user's home outside ~/ci-runner, to
+# /Volumes, to the keychain, to TCC, or to Apple events. The registration token goes from gh to
+# config.sh through the environment; it is never printed.
 set -eu
 
-user=ghrunner
-id_number=550
-home=/Users/$user
+repo=hwang2409/zeta
+name=neenmachine-mini
+labels=zeta-mini
 version=2.339.1
 sha256=7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962
-hook_dir=/usr/local/libexec/zeta-ghrunner
+root=$HOME/ci-runner
 here=$(cd "$(dirname "$0")" && pwd)
-cd /
+marker="# zeta-ci-runner"
 
-[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
-[ $# = 1 ] && [ -n "$1" ] || { echo "usage: sudo sh install.sh '<ssh public key>'" >&2; exit 1; }
-pubkey=$1
+[ "$(id -u)" != 0 ] || { echo "run as the user, not root" >&2; exit 1; }
+case "$root/" in
+  "$HOME/.zeta/"* | "$HOME/fun/zeta/"*) echo "refusing: $root is inside ~/.zeta or ~/fun/zeta" >&2; exit 1 ;;
+esac
 
-if ! dscl . -read /Groups/$user >/dev/null 2>&1; then
-  dscl . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx $id_number && { echo "gid $id_number is taken" >&2; exit 1; }
-  dscl . -create /Groups/$user
-  dscl . -create /Groups/$user PrimaryGroupID $id_number
-  dscl . -create /Groups/$user Password '*'
-fi
-if ! dscl . -read /Users/$user >/dev/null 2>&1; then
-  dscl . -list /Users UniqueID | awk '{print $2}' | grep -qx $id_number && { echo "uid $id_number is taken" >&2; exit 1; }
-  dscl . -create /Users/$user
-  dscl . -create /Users/$user UniqueID $id_number
-  dscl . -create /Users/$user PrimaryGroupID $id_number
-  dscl . -create /Users/$user RealName "GitHub Actions runner"
-  dscl . -create /Users/$user NFSHomeDirectory $home
-  dscl . -create /Users/$user UserShell /bin/zsh
-  dscl . -create /Users/$user Password '*'
-  dscl . -create /Users/$user IsHidden 1
-fi
-# The group exists only while Remote Login allows "only these users"; with "all users" any user may
-# ssh in. Never create it: that would lock everyone else out of ssh.
-if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
-  dseditgroup -o edit -a $user -t user com.apple.access_ssh
-else
-  echo "note: no com.apple.access_ssh group (Remote Login off or open to all users); not created"
-fi
+stop_runner() {
+  crontab -l 2>/dev/null | grep -v "$marker" | crontab - || true
+  pkill -f "$root/runner/bin/Runner" 2>/dev/null || true
+}
 
-# Stop the runners first: no job (which runs as $user) may change $home while root writes in it.
-for n in 1 2; do launchctl bootout system/dev.zeta.ghrunner.$n 2>/dev/null || true; done
-# A job process can outlive its daemon (setsid, nohup, an ssh session): end every $user process.
-pkill -9 -u $user 2>/dev/null || true
-# $home belongs to $user, so root must not follow a link a job left there.
-for path in $home $home/.ssh $home/.ssh/authorized_keys; do
-  [ ! -L "$path" ] || { echo "refusing: $path is a symlink" >&2; exit 1; }
-done
-install -d -m 700 -o $user -g $user $home $home/.ssh
-keyfile=$(mktemp /tmp/zeta-ghrunner-key.XXXXXX)
-printf '%s\n' "no-port-forwarding,no-agent-forwarding,no-X11-forwarding $pubkey" > "$keyfile"
-# install replaces the target file; it does not write through it.
-install -S -m 600 -o $user -g $user "$keyfile" $home/.ssh/authorized_keys
-rm -f "$keyfile"
-
-install -d -m 755 -o root -g wheel $hook_dir
-install -m 755 -o root -g wheel "$here/job_started.sh" $hook_dir/job_started.sh
-
-tarball=$home/actions-runner-osx-arm64-$version.tar.gz
-if [ ! -f "$tarball" ]; then
-  sudo -u $user /usr/bin/curl -fsSL -o "$tarball.part" \
-    "https://github.com/actions/runner/releases/download/v$version/actions-runner-osx-arm64-$version.tar.gz"
-  echo "$sha256  $tarball.part" | shasum -a 256 -c -
-  sudo -u $user mv "$tarball.part" "$tarball"
-fi
-
-for n in 1 2; do
-  dir=$home/runner-$n
-  if [ ! -x "$dir/run.sh" ]; then
-    sudo -u $user mkdir -p "$dir"
-    sudo -u $user tar -xzf "$tarball" -C "$dir"
+if [ "${1:-}" = uninstall ]; then
+  stop_runner
+  if [ -f "$root/runner/.runner" ]; then
+    ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST "repos/$repo/actions/runners/remove-token" --jq .token) \
+      sh -c 'cd "$1" && ./config.sh remove' sh "$root/runner"
   fi
-  # A separate HOME and TMPDIR per runner: two jobs at once never share a cache, venv, or temp dir.
-  sudo -u $user mkdir -p $home/home-$n $home/tmp-$n
-  label=dev.zeta.ghrunner.$n
-  plist=/Library/LaunchDaemons/$label.plist
-  cat > "$plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>UserName</key><string>$user</string>
-  <key>GroupName</key><string>$user</string>
-  <key>WorkingDirectory</key><string>$dir</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/sh</string><string>-c</string>
-    <string>until [ -f .runner ]; do sleep 30; done; exec ./run.sh</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key><string>$home/home-$n</string>
-    <key>TMPDIR</key><string>$home/tmp-$n/</string>
-    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>ACTIONS_RUNNER_HOOK_JOB_STARTED</key><string>$hook_dir/job_started.sh</string>
-  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>30</integer>
-</dict>
-</plist>
-EOF
-  chown root:wheel "$plist"
-  chmod 644 "$plist"
-  launchctl bootstrap system "$plist"
-done
+  rm -rf "$root"
+  echo "removed the runner, its cron entry, and $root"
+  exit 0
+fi
+[ $# = 0 ] || { echo "usage: sh install.sh [uninstall]" >&2; exit 1; }
 
-echo "--- checks (each must say what it expects)"
-for group in staff admin; do
-  printf 'member of %s (expect: not a member): ' $group
-  dsmemberutil checkmembership -U $user -G $group
+mkdir -p "$root"
+chmod 700 "$root"
+# The new profile and hook must apply: stop the runner (this ends a running job); the supervisor
+# starts it again at the end of this script.
+pkill -f "$root/runner/bin/Runner" 2>/dev/null || true
+n=0
+while pgrep -f "$root/runner/bin/Runner" >/dev/null && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
+mkdir -p "$root/runner" "$root/home" "$root/tmp" "$root/log"
+# etc is replaced whole: a stale hook or profile never survives a reinstall.
+rm -rf "$root/etc.new"
+mkdir "$root/etc.new"
+cp "$here/job_started.sh" "$here/supervise.sh" "$root/etc.new/"
+sed "s|@HOME@|$HOME|g" "$here/runner.sb" > "$root/etc.new/runner.sb"
+chmod 555 "$root/etc.new"/*
+chmod 555 "$root/etc.new"
+[ ! -d "$root/etc" ] || { chmod -R u+w "$root/etc"; rm -rf "$root/etc"; }
+mv "$root/etc.new" "$root/etc"
+
+if [ ! -x "$root/runner/run.sh" ]; then
+  tarball="$root/tmp/actions-runner-$version.tar.gz"
+  /usr/bin/curl -fsSL -o "$tarball" \
+    "https://github.com/actions/runner/releases/download/v$version/actions-runner-osx-arm64-$version.tar.gz"
+  echo "$sha256  $tarball" | shasum -a 256 -c -
+  tar -xzf "$tarball" -C "$root/runner"
+  rm -f "$tarball"
+fi
+
+if [ ! -f "$root/runner/.runner" ]; then
+  # Registration runs inside the same sandbox as the runner, with a clean environment.
+  token=$(gh api -X POST "repos/$repo/actions/runners/registration-token" --jq .token)
+  env -i HOME="$root/home" TMPDIR="$root/tmp/" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    ACTIONS_RUNNER_INPUT_TOKEN="$token" \
+    /usr/bin/sandbox-exec -f "$root/etc/runner.sb" /bin/sh -c \
+    'cd "$1" && ./config.sh --unattended --replace --url "https://github.com/$2" --name "$3" --labels "$4" --work _work' \
+    sh "$root/runner" "$repo" "$name" "$labels"
+  token=
+fi
+
+entry="* * * * * /bin/sh $root/etc/supervise.sh >> $root/log/supervise.log 2>&1 $marker"
+{ crontab -l 2>/dev/null | grep -v "$marker" || true; echo "$entry"; } | crontab -
+/bin/sh "$root/etc/supervise.sh" >> "$root/log/supervise.log" 2>&1
+sleep 5
+
+echo "--- checks"
+crontab -l | grep -q "$marker" && echo "cron entry: present"
+pgrep -f "$root/runner/bin/Runner.Listener" >/dev/null && echo "runner: running" || echo "runner: NOT running (see $root/log)"
+for path in "$HOME/.zeta" "$HOME/Documents" /Volumes; do
+  if /usr/bin/sandbox-exec -f "$root/etc/runner.sb" /bin/ls "$path" >/dev/null 2>&1; then
+    echo "READABLE in the sandbox: $path (expect denied)"
+  else
+    echo "denied in the sandbox: $path"
+  fi
 done
-for path in /Users/*; do
-  [ "$path" = $home ] || [ "$path" = /Users/Shared ] && continue
-  if sudo -u $user /bin/ls "$path" >/dev/null 2>&1; then echo "READABLE by $user: $path (expect denied)"; else echo "denied: $path"; fi
-done
-launchctl print system/dev.zeta.ghrunner.1 | grep -E '^\s*state' || true
-echo "done: now register the runners (see the top of this script)"
+gh api "repos/$repo/actions/runners" --jq ".runners[] | select(.name == \"$name\") | \"github: \\(.name) \\(.status) busy=\\(.busy) labels=\\([.labels[].name] | join(\",\"))\""
