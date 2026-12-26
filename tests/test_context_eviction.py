@@ -21,6 +21,7 @@ from zeta.context_eviction import (
     eviction_view,
     recall_history,
 )
+from zeta.context_eviction.source_messages import SourceMessages
 from zeta.context_eviction.tool_exchange_fold import fold_consumed_tool_exchanges
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.context_parts.tool_results import truncate_tool_results
@@ -454,10 +455,9 @@ def test_eviction_rejects_tool_pair_when_combined_regeneration_is_not_smaller() 
             return 20 if message.tool_result is not None else 5
         return 10
 
-    regenerated, changed = eviction_module._evict_persisted_records(
+    regenerated, changed, _ = eviction_module._evict_persisted_records(
         records,
-        dict(source_records),
-        eviction_module._tool_calls(dict(source_records).values()),
+        SourceMessages.of(dict(source_records)),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -498,10 +498,9 @@ def test_two_pass_eviction_keeps_current_call_and_raw_result_paired() -> None:
     assert first.messages[1].tool_result is not None
 
     mixed_records = list(zip(first.source_seqs, first.messages, strict=True))
-    persisted, changed = eviction_module._evict_persisted_records(
+    persisted, changed, _ = eviction_module._evict_persisted_records(
         mixed_records,
-        source,
-        eviction_module._tool_calls(source.values()),
+        SourceMessages.of(source),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -658,10 +657,9 @@ def test_two_pass_eviction_keeps_raw_call_and_current_result_paired() -> None:
     assert first.messages[1].metadata.get("context_evicted")
 
     mixed_records = list(zip(first.source_seqs, first.messages, strict=True))
-    persisted, changed = eviction_module._evict_persisted_records(
+    persisted, changed, _ = eviction_module._evict_persisted_records(
         mixed_records,
-        source,
-        eviction_module._tool_calls(source.values()),
+        SourceMessages.of(source),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )

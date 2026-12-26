@@ -152,6 +152,7 @@ async def compact_idle(
                 items=preparation.items,
                 active_source_seqs=preparation.active_source_seqs,
                 pinned_source_seqs=preparation.pinned_source_seqs,
+                sources=preparation.sources,
                 latest_user=preparation.latest_user,
                 system_messages=preparation.system_messages,
                 bypass_hysteresis=True,

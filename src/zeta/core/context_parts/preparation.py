@@ -18,7 +18,8 @@ from ...context_eviction.notification_lanes import RawNotificationSource
 from ...protocol.types import Message
 from ..checkpoints import ConversationIntegrityError
 from ..store import ConversationEntry, ConversationStore
-from ..store._rows import MessageFacts, NotificationEvidence, TranscriptRows
+from ..store._rows import MessageFacts, NotificationEvidence, RowRef, TranscriptRows
+from .eviction_sources import CallRows, EvictionSources
 from .markers import ProjectionCache
 from .types import _AssemblyPreparation
 
@@ -83,6 +84,7 @@ class PrepareAssembly(Protocol):
         assembly_budget: int,
         system_append: str,
         system_prompt: Message,
+        sources: EvictionSources,
     ) -> _AssemblyPreparation: ...
 
 
@@ -110,6 +112,9 @@ class ContextPreparation:
         self.projections = ProjectionCache()
         # A marker's pinned seq depends only on the marker and its ancestors.
         self._pinned_seqs: dict[int, tuple[ConversationEntry, int | None]] = {}
+        # Tool call ids of the eviction source rows, so a forced eviction reads
+        # only the rows it rebuilds from once every row was seen.
+        self._call_rows: CallRows = {}
 
     @staticmethod
     def key(
@@ -167,11 +172,7 @@ class ContextPreparation:
                 assembly_budget = self.budget(reserved_estimator_tokens)
                 branch_id = self._store.active_branch_head_id()
                 prompt_generation, system_prompt = self._prompt_state()
-                refs = (
-                    self._store.branch_refs()
-                    if force
-                    else self._store.context_refs()
-                )
+                refs = self._store.context_refs()
                 branch, loaded = await _run_preparation_job(
                     self._store.session_id,
                     "load rows",
@@ -183,8 +184,8 @@ class ContextPreparation:
                 active_source_seqs = frozenset(self._store.context_source_seqs())
                 markers = tuple(row for row in branch if row.type == "compaction")
                 pinned_source_seqs = self._pinned_source_seqs(markers)
-                if not force:  # a forced load reads the whole branch; keep context rows only
-                    self._loaded = loaded
+                self._loaded = loaded
+                sources = self._sources(refs, loaded, force=force)
                 preparation = await _run_preparation_job(
                     self._store.session_id,
                     "account context",
@@ -198,6 +199,7 @@ class ContextPreparation:
                         assembly_budget=assembly_budget,
                         system_append=system_append,
                         system_prompt=system_prompt,
+                        sources=sources,
                     ),
                 )
                 await asyncio.sleep(0)
@@ -219,6 +221,24 @@ class ContextPreparation:
         except asyncio.CancelledError:
             self.discard()
             raise
+
+    def _sources(
+        self,
+        refs: Sequence[RowRef],
+        loaded: dict[int, tuple[object, ConversationEntry]],
+        *,
+        force: bool,
+    ) -> EvictionSources:
+        """Rows an eviction may rebuild receipts from: every branch message
+        row when forced, else the loaded context rows."""
+        scope = refs
+        if force:
+            scope = self._store.branch_refs()
+            live = {id(ref) for ref in scope}
+            self._call_rows = {key: row for key, row in self._call_rows.items() if key in live}
+        return EvictionSources(
+            scope, loaded, self.projections, self._call_rows, self._store.stream_rows
+        )
 
     async def notification_history(
         self, snapshot: TranscriptRows,

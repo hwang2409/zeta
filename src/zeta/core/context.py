@@ -10,6 +10,7 @@ from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.runs import compaction_operation, take_preparation
 from .context_parts.markers import ContextMarkerMixin
+from .context_parts.eviction_sources import EvictionSources
 from .context_parts.preparation import ContextPreparation
 from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
 from .context_parts.types import (
@@ -576,6 +577,7 @@ class ContextAssembler(ContextMarkerMixin):
             items=items,
             active_source_seqs=preparation.active_source_seqs,
             pinned_source_seqs=preparation.pinned_source_seqs,
+            sources=preparation.sources,
             latest_user=latest_user,
             system_messages=system_messages,
             bypass_hysteresis=bypass_eviction_hysteresis or emergency,
@@ -735,6 +737,7 @@ class ContextAssembler(ContextMarkerMixin):
         pinned_source_seqs: Mapping[str, int | None],
         force: bool,
         assembly_budget: int,
+        sources: EvictionSources,
         system_append: str = "",
         system_prompt: Message | None = None,
     ) -> _AssemblyPreparation:
@@ -826,6 +829,7 @@ class ContextAssembler(ContextMarkerMixin):
             active_source_seqs,
             pinned_source_seqs,
             tuple(parse_bundle(item.message) for item in items if is_notification_receipt(item.message)),
+            sources,
         )
 
     def _notification_stamp_matches(self, stamp) -> bool:
@@ -928,6 +932,7 @@ class ContextAssembler(ContextMarkerMixin):
         items: Sequence[_ContextItem],
         active_source_seqs: frozenset[int],
         pinned_source_seqs: Mapping[str, int | None],
+        sources: EvictionSources,
         latest_user: int | None,
         system_messages: Sequence[Message],
         bypass_hysteresis: bool,
@@ -944,7 +949,7 @@ class ContextAssembler(ContextMarkerMixin):
         ] | None = None,
         pending_question_ids: frozenset[tuple[str, str]] = frozenset(),
     ) -> _EvictionPlan:
-        """Pure eviction planning. This method does not read or mutate the store."""
+        """Pure eviction planning: it reads immutable rows through ``sources`` only."""
         active_markers = self._active_markers(branch)
         eviction_markers = [
             m for m in active_markers if m.data.get("kind") == EVICTION_KIND
@@ -1007,15 +1012,7 @@ class ContextAssembler(ContextMarkerMixin):
             eviction_markers, invalid_markers
         )
         record_rows = self._eviction_records(candidates)
-        projections = self._preparation_owner.projections
-        source_messages = {
-            entry.seq: projections.stored_message(entry)
-            for entry in branch
-            if entry.type == "message"
-        }
-        floor_rebuild = _fact_floor.floor_rebuild_records(
-            invalid_floor_markers, source_messages
-        )
+        floor_rebuild = _fact_floor.floor_rebuild_records(invalid_floor_markers, sources)
         records, floor_plan = _fact_floor.prepare_records(
             record_rows, previous_floor, floor_rebuild_records=floor_rebuild
         )
@@ -1031,15 +1028,13 @@ class ContextAssembler(ContextMarkerMixin):
                 or i.message.metadata.get("zeta_event") == "agent_notifications"
             )
         }
-        sources, latest, inbox_done, _ = notification_history
+        notification_sources, latest, inbox_done, _ = notification_history
         lanes = notification_lane_candidate(
-            records, sources=sources, latest=latest, pending_question_ids=pending_question_ids, inbox_done=inbox_done,
+            records, sources=notification_sources, latest=latest, pending_question_ids=pending_question_ids, inbox_done=inbox_done,
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        for seq, message in records:
-            if is_notification_receipt(message):
-                source_messages.pop(seq, None)
+        sources = sources.without(seq for seq, message in records if is_notification_receipt(message))
         fixed = [
             *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),
@@ -1056,7 +1051,7 @@ class ContextAssembler(ContextMarkerMixin):
             ),
             token_counter=self.token_counter,
             unconsumed_source_seqs=unconsumed,
-            source_messages=source_messages,
+            source_messages=sources,
         )
         if not result.items_evicted and not invalid_floor_markers and not lanes.packed:
             return (

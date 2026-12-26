@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...context_eviction.notification_lanes import BundleIdentities
 from ...protocol.types import Message
 from ..store import ConversationEntry
 from ..store.eviction_view import StoredEvictionView
+
+if TYPE_CHECKING:
+    from .eviction_sources import EvictionSources
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +57,7 @@ class _AssemblyPreparation:
     active_source_seqs: frozenset[int]
     pinned_source_seqs: Mapping[str, int | None]
     notification_bundles: tuple[BundleIdentities | None, ...]
+    sources: EvictionSources
 
 
 @dataclass(frozen=True, slots=True)
