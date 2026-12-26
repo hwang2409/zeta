@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from ...context_accounting import cooperative_pause
@@ -20,19 +21,133 @@ from ..store._client_delivery import without_client_delivery_marker
 from .types import _ContextItem
 
 
+def _fresh(message: Message) -> Message:
+    """A copy whose content list and metadata dict the caller may mutate."""
+    return Message(
+        message.role, list(message.content), message.tool_result, dict(message.metadata)
+    )
+
+
+class _Projection:
+    __slots__ = ("decoded", "entry", "marker_items", "marker_key", "provider", "tokens")
+
+    def __init__(self, entry: ConversationEntry) -> None:
+        self.entry = entry
+        self.decoded: Message | None = None
+        self.provider: Message | None = None
+        self.tokens: tuple[Callable[[Message], int], int] | None = None
+        self.marker_key: tuple[bool, int | None] | None = None
+        self.marker_items: tuple[_ContextItem, ...] = ()
+
+
+class ProjectionCache:
+    """Provider projections of stored entries, reused while the entry object lives.
+
+    Entries are immutable rows and context preparation keeps their objects
+    stable across requests, so a projection keyed by entry identity is exact.
+    The cache keeps its messages private and hands out fresh copies, so a
+    caller that mutates a returned message cannot change a later assembly.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[int, _Projection] = {}
+
+    def _record(self, entry: ConversationEntry) -> _Projection:
+        record = self._records.get(id(entry))
+        if record is None or record.entry is not entry:
+            record = _Projection(entry)
+            self._records[id(entry)] = record
+        return record
+
+    def decoded(self, entry: ConversationEntry) -> Message:
+        """The entry's stored message, decoded once. Read it; never mutate it."""
+        record = self._record(entry)
+        if record.decoded is None:
+            record.decoded = Message.from_dict(entry.data["message"])
+        return record.decoded
+
+    def stored_message(self, entry: ConversationEntry) -> Message:
+        """The entry's stored message, decoded once."""
+        return _fresh(self.decoded(entry))
+
+    def provider_message(self, entry: ConversationEntry) -> Message:
+        """The stored message without client delivery bookkeeping."""
+        record = self._record(entry)
+        if record.provider is None:
+            record.provider = without_client_delivery_marker(self.decoded(entry))
+        return _fresh(record.provider)
+
+    def stored_tokens(
+        self, entry: ConversationEntry, counter: Callable[[Message], int]
+    ) -> int:
+        """Count the stored message once per counter."""
+        record = self._record(entry)
+        if record.tokens is None or record.tokens[0] is not counter:
+            record.tokens = (counter, counter(self.stored_message(entry)))
+        return record.tokens[1]
+
+    def marker_items(
+        self,
+        entry: ConversationEntry,
+        key: tuple[bool, int | None],
+        project: Callable[[], list[_ContextItem]],
+    ) -> list[_ContextItem]:
+        """Items projected for ``key`` (validity, pinned seq), projected once."""
+        record = self._record(entry)
+        if record.marker_key != key:
+            record.marker_items = tuple(project())
+            record.marker_key = key
+        return [
+            _ContextItem(
+                item.entry, _fresh(item.message), item.fixed,
+                item.count_source, item.pinned_source_seq,
+            )
+            for item in record.marker_items
+        ]
+
+    def retain(self, entries: Sequence[ConversationEntry]) -> None:
+        """Keep only projections of ``entries``; one projection pass bounds the cache."""
+        records = self._records
+        self._records = {
+            id(entry): record
+            for entry in entries
+            if (record := records.get(id(entry))) is not None and record.entry is entry
+        }
+
+
 class ContextMarkerMixin:
     """Project persisted compaction markers into provider messages."""
 
     @staticmethod
     def _marker_items(
         entry: ConversationEntry,
-        active_source_seqs: set[int],
+        active_source_seqs: Collection[int],
         source_entries: Sequence[ConversationEntry] = (),
         legacy_pinned_seq: int | None = None,
+        *,
+        cache: ProjectionCache | None = None,
+    ) -> list[_ContextItem]:
+        evict = entry.data.get("kind") == EVICTION_KIND
+        valid = not evict or valid_eviction_view(entry, active_source_seqs)
+        project = partial(
+            ContextMarkerMixin._project_marker, entry, valid, source_entries, legacy_pinned_seq
+        )
+        # A pin with no known seq is matched against source_entries, which vary.
+        if cache is None or (
+            valid and legacy_pinned_seq is None and entry.data.get("pinned_message") is not None
+        ):
+            return project()
+        return cache.marker_items(entry, (valid, legacy_pinned_seq), project)
+
+    @staticmethod
+    def _project_marker(
+        entry: ConversationEntry,
+        valid: bool,
+        source_entries: Sequence[ConversationEntry],
+        legacy_pinned_seq: int | None,
     ) -> list[_ContextItem]:
         sources: dict[int, Mapping[str, Any]] = {}
         evict = entry.data.get("kind") == EVICTION_KIND
-        valid = not evict or valid_eviction_view(entry, active_source_seqs)
         pinned = entry.data.get("pinned_message") if valid else None
         pinned_message = None if pinned is None else Message.from_dict(pinned)
         pinned_seq = None
@@ -57,7 +172,9 @@ class ContextMarkerMixin:
         view = entry.data["view"]
         if valid:
             if pinned_message is not None:
-                stored_seq = pinned_message.metadata.pop("source_seq", None)
+                pin_metadata = dict(pinned_message.metadata)
+                stored_seq = pin_metadata.pop("source_seq", None)
+                pinned_message = replace(pinned_message, metadata=pin_metadata)
                 if pinned_seq is None and type(stored_seq) is int:
                     pinned_seq = stored_seq
             messages = ContextMarkerMixin._eviction_view_messages(
