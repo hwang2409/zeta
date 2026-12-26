@@ -19933,7 +19933,8 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
         async with owned_app(app) as owner:
             session = app._make_session()
             owner.task(asyncio.create_task(app.run(session)))
-            await wait_until(lambda: app._input_loop_active)
+            # Startup replay redraws the transcript; a command answered before it ends is lost.
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
             pipe.send_text("/model\r")
             await wait_until(lambda: "no openai models in the catalog" in _openai_visible(session))
 

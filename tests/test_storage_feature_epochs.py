@@ -193,8 +193,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # attention message replies took port + 3; shared epoch 21 (port + 4) owns
     # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
     # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
-    # SESSION_TREE_BUDGET_MUTATION.
-    assert storage_format.writer_epoch() == port + 6
+    # SESSION_TREE_BUDGET_MUTATION; feature/openai-compat's development epoch 24 (port + 7) owns
+    # OPENAI_ACCOUNTS until the port renumbers it.
+    assert storage_format.writer_epoch() == port + 7
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -457,6 +458,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         feature,
         storage_format.StorageFeature.SESSION_TREE_BUDGET_MUTATION,
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+        storage_format.StorageFeature.OPENAI_ACCOUNTS,
     } == set(upgrade.features)
 
 
