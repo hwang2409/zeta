@@ -9127,6 +9127,9 @@
         ],
         "outcome": [
           "session_compact_v1"
+        ],
+        "request_tokens": [
+          "session_compact_v1"
         ]
       },
       "legacy_observers": false,
@@ -9152,6 +9155,9 @@
                   "cancelled",
                   "stale"
                 ]
+              },
+              "request_tokens": {
+                "type": "integer"
               },
               "token_count": {
                 "type": "integer"

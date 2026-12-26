@@ -79,7 +79,8 @@ class ParkedPlan:
 
 async def run_idle(assembler: ContextAssembler, *, threshold: int | None = T, started: list[int] | None = None):
     return await compact_idle(
-        assembler, threshold_tokens=threshold, target_tokens=T // 2, reserved_estimator_tokens=0,
+        assembler, threshold_tokens=threshold, target_tokens=T // 2, min_freed_tokens=T // 4,
+        reserved_estimator_tokens=0,
         on_start=(started if started is not None else []).append,
     )
 
@@ -116,9 +117,9 @@ async def test_small_context_is_not_needed_and_starts_nothing(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_floor_above_target_writes_no_marker(tmp_path: Path) -> None:
+async def test_floor_above_target_that_frees_under_a_quarter_of_t_writes_no_marker(tmp_path: Path) -> None:
     with ConversationStore(tmp_path) as store:
-        seed(store, 10)
+        seed(store, 2)
         # the latest request is pinned verbatim and alone exceeds the target
         store.append_message(_user("paste " + "word " * 60_000))
         assembler = ContextAssembler(store, token_budget=1_000_000)
@@ -127,7 +128,26 @@ async def test_floor_above_target_writes_no_marker(tmp_path: Path) -> None:
         assert result.outcome == "floor_above_target"
         assert result.token_count == before
         assert result.floor_tokens > T // 2 * 1.05
+        assert result.request_tokens - result.floor_tokens < T // 4
         assert store.compaction_marker_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_plan_above_target_that_frees_a_quarter_of_t_commits_one_marker(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        seed(store, 10)
+        store.append_message(_user("paste " + "word " * 60_000))
+        assembler = ContextAssembler(store, token_budget=1_000_000)
+        before = (await assembler.assemble_context()).token_count
+        first = await run_idle(assembler, threshold=None)
+        assert first.outcome == "committed"
+        assert first.request_tokens > T // 2 * 1.05, "this plan cannot reach the target"
+        assert before - first.request_tokens >= T // 4
+        assert store.compaction_marker_count() == 1
+        # the floor is reached: a second pass frees nothing more and writes nothing
+        second = await run_idle(assembler, threshold=None)
+        assert second.outcome == "floor_above_target"
+        assert store.compaction_marker_count() == 1
 
 
 @pytest.mark.asyncio
@@ -238,7 +258,7 @@ async def test_a_turn_preempts_the_idle_run_and_sends_the_uncompacted_context(tm
 @pytest.mark.asyncio
 async def test_a_floor_above_target_run_is_not_repeated_after_the_next_turn(tmp_path: Path) -> None:
     with ConversationStore(tmp_path) as store:
-        seed(store, 10)
+        seed(store, 2)
         loop, _backend, events = _loop(store, turns=2)
         assembler = loop.context_assembler
         plans: list[None] = []
@@ -263,6 +283,35 @@ async def test_a_floor_above_target_run_is_not_repeated_after_the_next_turn(tmp_
             assert len(plans) == planned, "a turn end re-planned under the repeat gate"
             assert len(_compaction(events)) == 2
             assert store.compaction_marker_count() == 0
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_reply_events_and_status_report_sizes_in_the_units_of_t(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        seed(store, 2)
+        loop, _backend, events = _loop(store, turns=1)
+        assembler = loop.context_assembler
+        # provider tokens are twice the estimate: estimator units would read half
+        assembler._request_budget.calibration.ratio = 2.0
+        loop.idle_compaction.tokens = 0  # no automatic run after this turn
+        try:
+            await _collect(loop.run_turn("paste " + "word " * 30_000, origin=MessageOrigin.USER))
+            loop.idle_compaction.tokens = T * 4
+            reply = loop.idle_compaction.request()
+            assert reply["state"] == "started" and reply["target_tokens"] == T * 2
+            await await_or_fail(loop.idle_compaction._task, what="requested run")
+            [_, (_, end)] = _compaction(events)
+            assert end["outcome"] == "floor_above_target"
+            # the floor note reads in the target's units: above the target it missed
+            floor = int(loop.idle_compaction.status.rsplit("(", 1)[1].rstrip(")"))
+            assert floor > T * 2 * 1.05, "the floor reads below the target it could not reach"
+            estimator, request_tokens = end["token_count"], end.get("request_tokens")
+            assert request_tokens is not None and request_tokens >= 2 * estimator
+            # the reply and the event measure the same whole request
+            assert abs(reply["token_count"] - request_tokens) <= request_tokens * 0.05
+            assert floor <= request_tokens < floor + T
         finally:
             await loop.close()
 
@@ -367,6 +416,8 @@ async def test_serve_session_compact_and_event_fields(tmp_path: Path, negotiated
         if negotiated:
             assert start["data"] == {"turn": 0, "cause": "request"}
             assert end["data"]["outcome"] == "committed"
+            # the whole request includes the tool schemas the estimator count leaves out
+            assert end["data"]["request_tokens"] > end["data"]["token_count"]
         else:
             assert start["data"] == {"turn": 0}
             assert set(end["data"]) == {"turn", "token_count"}

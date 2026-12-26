@@ -519,7 +519,10 @@ class EventDescriptor(StrEnum):
     TURN_START = "turn_start"
     COMPACTION_START = "compaction_start", _EventRoute(field_features={"cause": ("session_compact_v1",)})
     COMPACTION_END = "compaction_end", _EventRoute(
-        field_features={"cause": ("session_compact_v1",), "outcome": ("session_compact_v1",)},
+        field_features={
+            "cause": ("session_compact_v1",), "outcome": ("session_compact_v1",),
+            "request_tokens": ("session_compact_v1",),
+        },
     )
     MESSAGE_START = "message_start"
     ASSISTANT_DELTA = "assistant_delta"

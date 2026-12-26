@@ -395,11 +395,12 @@ _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "agent_start": (_DATA, {}),
     "turn_start": ({"data": _object(optional={"cause": _nullable({"type": "array"})})}, {}),
-    # turn 0: an idle-time run between turns; cause and outcome need session_compact_v1
+    # turn 0: an idle-time run between turns; cause, outcome, request_tokens need session_compact_v1
     "compaction_start": ({"data": _object({"turn": INTEGER}, {"cause": _COMPACTION_CAUSE})}, {}),
     "compaction_end": ({"data": _object({"turn": INTEGER, "token_count": INTEGER}, {
         "cause": _COMPACTION_CAUSE,
         "outcome": _enum("committed", "floor_above_target", "cancelled", "stale"),
+        "request_tokens": INTEGER,
     })}, {}),
     "message_start": (_DATA, {}),
     "assistant_delta": ({"delta": STRING, "kind": STRING}, _CHILD_STREAM),
