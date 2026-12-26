@@ -11493,6 +11493,12 @@
       "implies": [],
       "requires": []
     },
+    "child_run_spawn_worktree_repository_v1": {
+      "implies": [],
+      "requires": [
+        "idempotent_child_run_spawn_v1"
+      ]
+    },
     "child_runs": {
       "implies": [],
       "requires": []
@@ -13347,6 +13353,10 @@
                 "type": "string"
               },
               "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "repository": {
                 "minLength": 1,
                 "type": "string"
               }

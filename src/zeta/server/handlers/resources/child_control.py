@@ -9,6 +9,7 @@ from ...resource_protocol import Access, ResourceMethod, require_params
 
 FEATURE = "child_run_control_v1"
 IDEMPOTENT_FEATURE = "idempotent_child_run_spawn_v1"
+WORKTREE_REPOSITORY_FEATURE = "child_run_spawn_worktree_repository_v1"
 
 
 def _string(params: dict[str, Any], key: str, max_bytes: int) -> str:
@@ -93,6 +94,8 @@ async def child_run_spawn(client, request_id, params, controller):
             worktree = canonical_wire_worktree(params["worktree"])
         except ValueError:
             raise invalid_resource_params() from None
+        if "repository" in worktree and WORKTREE_REPOSITORY_FEATURE not in client.features:
+            raise invalid_resource_params()
     operation_id: str | None = None
     if "operation_id" in params:
         raw_op_id = params["operation_id"]

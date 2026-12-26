@@ -165,6 +165,33 @@ def _verify_spool_entry(dir_fd: int, name: str) -> os.stat_result:
         info = os.lstat(name, dir_fd=dir_fd)
     except OSError as exc:
         raise UnsafeSpoolError(f"cannot stat spool entry {name}: {exc}") from exc
+    return _checked_spool_entry(name, info)
+
+
+def stat_named_spools(dir_fd: int) -> dict[tuple[int, int], int]:
+    """Return inode-deduplicated ``(st_dev, st_ino) -> max st_size`` for the named spools in ``dir_fd``.
+
+    A name the ledger does not own, or a name measured without the ledger lock, can vanish
+    between the listing and its stat: it retains no bytes. Listing and stat both read the
+    verified directory fd, so a swapped directory path cannot hide names.
+    """
+    inodes: dict[tuple[int, int], int] = {}
+    for name in os.listdir(dir_fd):
+        if not _is_spool_name(name):
+            continue
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise UnsafeSpoolError(f"cannot stat spool entry {name}: {exc}") from exc
+        info = _checked_spool_entry(name, info)
+        key = (info.st_dev, info.st_ino)
+        inodes[key] = max(inodes.get(key, 0), info.st_size)
+    return inodes
+
+
+def _checked_spool_entry(name: str, info: os.stat_result) -> os.stat_result:
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
@@ -292,14 +319,7 @@ class SpoolLedger:
         and no method on ``SpoolLedger`` ever invokes sampling while holding ``self._lock``.
         """
         with self._lock:
-            inodes: dict[tuple[int, int], int] = {}
-            dir_fd = self._ensure_dir_fd_locked()
-            for name in os.listdir(self._directory):
-                if not _is_spool_name(name):
-                    continue
-                info = _verify_spool_entry(dir_fd, name)
-                key = (info.st_dev, info.st_ino)
-                inodes[key] = max(inodes.get(key, 0), info.st_size)
+            inodes = stat_named_spools(self._ensure_dir_fd_locked())
             for item in self._files.values():
                 for fd in self._tracked_fds_locked(item):
                     info = _verify_spool_fd(fd)
@@ -310,14 +330,7 @@ class SpoolLedger:
     def snapshot(self) -> dict[str, int]:
         """Return current spool inventory metrics for tests and verification."""
         with self._lock:
-            inodes: dict[tuple[int, int], int] = {}
-            if self._dir_fd is not None:
-                for name in os.listdir(self._directory):
-                    if not _is_spool_name(name):
-                        continue
-                    info = _verify_spool_entry(self._dir_fd, name)
-                    key = (info.st_dev, info.st_ino)
-                    inodes[key] = max(inodes.get(key, 0), info.st_size)
+            inodes = stat_named_spools(self._dir_fd) if self._dir_fd is not None else {}
             tracked_fds = 0
             for item in self._files.values():
                 for fd in self._tracked_fds_locked(item):

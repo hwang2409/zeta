@@ -6,6 +6,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack, asynccontextmanager
+from pathlib import Path
 from typing import TypeVar
 
 import pytest
@@ -86,6 +87,19 @@ async def await_or_fail[T](
         )
     except pytest.fail.Exception as failure:
         raise failure from timeout_error
+
+
+async def navigate_to(app: TUIApp, path: Path) -> None:
+    """Move the TUI view to `path` through the transition owner the picker uses.
+
+    A view set by hand (`current_path`, `_path_stack`) leaves the transcript
+    owner on the old path; the periodic navigation refresh then starts its own
+    activation and can commit or roll back the view under an assertion.
+    """
+    task = app._agent_navigation.transcript_control.activate(path)
+    assert task is not None, f"navigation to {path.name} did not start"
+    await await_or_fail(task, what=f"navigation to {path.name}")
+    assert app._agent_navigation.current_path == path
 
 
 async def close_owned_app(app: TUIApp) -> None:

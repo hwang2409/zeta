@@ -21,7 +21,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.cells import cell_len
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, navigate_to
 from tests.support.tui_render import render_full_screen
 from zeta.core.commands.slash_registry import SlashSurface
 from zeta.core.slash import create_slash_registry
@@ -123,26 +123,17 @@ def _press_key(app: TUIApp, key: str | Keys) -> None:
         assert handled, f"no active key binding handled {key!r}"
 
 
-async def _navigate(app: TUIApp, path: Path) -> None:
-    # Navigate through the transition owner the picker uses: a view set by hand
-    # leaves it on the old path, and its periodic refresh then moves the view back.
-    task = app._agent_navigation.transcript_control.activate(path)
-    assert task is not None
-    await await_or_fail(task, what=f"navigation to {path.name}")
-    assert app._agent_navigation.current_path == path
-
-
 async def _enter_child_view(app: TUIApp, child_name: str = "child-1") -> Path:
     child_dir = app.loop.store.session_dir / "agents" / child_name
     if not child_dir.exists():
         ConversationStore(child_dir.parent, session_id=child_name).close()
-    await _navigate(app, child_dir)
+    await navigate_to(app, child_dir)
     assert app._agent_navigation.child_view_active
     return child_dir
 
 
 async def _return_to_root(app: TUIApp) -> None:
-    await _navigate(app, app.loop.store.session_dir)
+    await navigate_to(app, app.loop.store.session_dir)
     assert not app._agent_navigation.child_view_active
 
 
