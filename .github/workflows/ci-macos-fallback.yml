@@ -1,0 +1,33 @@
+name: CI macOS fallback
+
+# GitHub keeps a job for an offline or busy self-hosted runner queued for up to 24 hours. Every
+# few minutes this cancels a macOS run whose self-hosted job (shard 1, attempt 1) has waited over
+# 15 minutes and reruns its failed jobs; the rerun runs on macos-latest (ZETA-583,
+# scripts/ci_runner/fallback.py). A scheduled run that GitHub delays or drops is caught by the next.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-fallback
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  fallback:
+    name: macOS fallback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_runner
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/ci_runner/fallback.py

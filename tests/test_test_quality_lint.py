@@ -1644,7 +1644,14 @@ def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> No
     # A replaced pending run leaves no checks; a job-level group leaves cancelled red ones (ZETA-127).
     # Per ref: a dispatch on another branch never replaces a pending main run.
     assert main["concurrency"] == {"group": "ci-macos-main-${{ github.ref }}", "cancel-in-progress": False}
-    assert main[True] == {"push": {"branches": ["main"]}, "workflow_dispatch": None}
+    assert main[True] == {
+        "push": {"branches": ["main"]},
+        "workflow_dispatch": {"inputs": {"self_hosted": {
+            "description": "Proof run: both shards on the self-hosted runner (main only)",
+            "type": "boolean",
+            "default": False,
+        }}},
+    }
     assert main["permissions"] == {"contents": "read"}
     assert [job["name"] for job in main["jobs"].values()] == [
         "pytest (macos-latest, shard ${{ matrix.shard }}/2)",

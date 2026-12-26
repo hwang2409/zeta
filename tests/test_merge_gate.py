@@ -1774,11 +1774,13 @@ def load_gate_module():
     return module
 
 
-def shard(conclusion: str, no_runner: bool = False) -> dict:
-    return {"conclusion": conclusion, "not_acquired": no_runner}
+def shard(conclusion: str, no_runner: bool = False, fallback: bool = False) -> dict:
+    return {"conclusion": conclusion, "not_acquired": no_runner, "fallback": fallback}
 
 
 OK, FAIL, NOT_TAKEN, CANCEL = shard("success"), shard("failure"), shard("cancelled", True), shard("cancelled")
+FELL_BACK = shard("cancelled", fallback=True)  # ci-macos-fallback cancelled it: it waited for the self-hosted runner
+CANCELLED = {"status": "completed", "run_attempt": 1, "conclusion": "cancelled"}
 FRESH = {"status": "completed", "run_attempt": 1, "conclusion": "failure"}
 USED = {"status": "completed", "run_attempt": 2, "conclusion": "failure"}  # a rerun
 REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"}  # a later push replaced the rerun
@@ -1795,19 +1797,48 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
     ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
      True, "green"),
-    ("4a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("4a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
-    ("4a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("4b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
-    ("4c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
-    ("4c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
-    ("4d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
-    ("4d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
+    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, False, "wait"),
+    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, False, "no result"),
+    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, False, "red"),
+    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, False, "red no tests"),
+    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
+    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
+    ("5a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
+    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
+    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
+    ("5c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
+    ("5d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
+    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
 ])
 def test_macos_decision_applies_its_rules_in_order(
     case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
 ) -> None:
     assert load_gate_module().macos_decision(run, shards, at_tip, reran) == expected
+
+
+class VerdictGate:
+    """The two reads macos_verdict makes: api replies by path, and git for the tip fact (sha is the main tip)."""
+
+    def __init__(self, replies: dict[str, object]) -> None:
+        self.replies = replies
+
+    def api(self, path: str) -> tuple[int, object]:
+        return (200, self.replies[path]) if path in self.replies else (404, None)
+
+    def git(self, *args: str) -> tuple[int, str]:
+        return 0, ""
+
+
+def test_macos_verdict_waits_on_a_cancelled_check_whose_run_reruns() -> None:
+    # ci-macos-fallback cancelled attempt 1 and reran it: GitHub lists the cancelled aggregate until attempt 2 ends
+    check = {"status": "completed", "conclusion": "cancelled",
+             "details_url": "https://github.com/o/r/actions/runs/555/job/1"}
+    gate = VerdictGate({"actions/runs/555": {"status": "in_progress", "run_attempt": 2},
+                        "actions/runs/555/jobs?per_page=100": {"jobs": [
+                            {"id": 1, "name": "pytest (macos-latest, shard 1/2)", "status": "queued"}]}})
+    verdict, attempt = load_gate_module().macos_verdict(gate, "c" * 40, check)
+    assert verdict == "wait", verdict
+    assert attempt == 2
 
 
 def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success") -> list[str]:
