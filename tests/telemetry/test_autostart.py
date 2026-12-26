@@ -222,10 +222,11 @@ def test_a_receiver_start_that_keeps_progressing_is_never_killed(tmp_path: Path,
     home = tmp_path / "home"
     marker = home / "telemetry" / "receiver-startup"
     children: list[subprocess.Popen] = []
-    touching = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(marker)!r}).touch(); time.sleep(0.05)"
+    touching = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(marker)!r}).touch(); time.sleep(0.4)"
     monkeypatch.setattr(autostart, "Popen", _receiver_stand_in(touching, children))  # a long migration
-    # test-contract: seam a short stall window; the start below runs four windows long
-    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5, raising=False)  # absent before ZETA-607
+    # test-contract: seam a short stall window; the start below runs four windows long. The stand-in touches
+    # slower than the 0.2 s poll, like the real writer, so most polls see no change and the stall clock must reset.
+    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 1.5, raising=False)  # absent before ZETA-607
     serving = threading.Event()
     late_checks: list[ReceiverState] = []
 
