@@ -269,7 +269,6 @@ def context_window(provider: str, model: str) -> int | None:
 
 def budget_for_model(provider: str, model: str) -> int:
     """Return the compaction budget to use for one model."""
-
     window = context_window(provider, model)
     if window is not None:
         return window
@@ -315,7 +314,6 @@ def context_fill_percent(
     model_window: int | None,
 ) -> int | None:
     """Return a bounded, whole-number context fill percentage."""
-
     if token_count is None or model_window is None or model_window <= 0:
         return None
     return max(0, min(100, round(token_count * 100 / model_window)))
