@@ -303,10 +303,12 @@ async def test_adopted_grandchild_follows_its_live_parent(tmp_path, monkeypatch,
         closed = False
         try:
             b_id = await await_or_fail(runner.spawn_child(loop, agent_type="general", task="b work", cwd=None), what="spawn B")
+            # B does not wait for C's model call, so B can end and unregister its watcher first.
+            b_watcher = owner._watchers[b_id]
             await await_or_fail(entered.wait(), what="C runs")
             c_id = next(run_id for run_id in registry["stores"] if run_id != b_id)
             b_store = registry["stores"][b_id]
-            await await_or_fail(asyncio.gather(owner._watchers[b_id], return_exceptions=True), what="B ends")
+            await await_or_fail(asyncio.gather(b_watcher, return_exceptions=True), what="B ends")
             assert owner.controls_child(store, c_id)
             assert store.agent_completion_notifications_by_child()[b_id].data["status"] == "completed"
             if scenario == "release":
