@@ -159,6 +159,8 @@ MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
 SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
 # GitHub's exact annotation on a job no hosted runner took; a loose match would rerun other cancels
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
+# label of the self-hosted macOS runner (ZETA-583); ci-macos-fallback.yml cancels and reruns a run whose job waits on it
+SELF_HOSTED_LABEL = "zeta-mini"
 # Main-push-only aggregate (ci-py312.yml) of the Python 3.12 shards (ZETA-70).
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
@@ -594,15 +596,18 @@ def pr_macos_reruns(gate: Gate, pr: int) -> tuple[dict, list[str]]:
 
 
 def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: bool) -> str:
-    """Decide a red macOS check from facts already loaded: its run (status, run_attempt, conclusion), the shard
-    jobs of the run's latest attempt (conclusion, not_acquired), whether its commit is the first-parent main tip
-    (a PR head counts as the tip), and whether its receipt lists a rerun of this attempt. Rule order is fixed:
+    """Decide a red or cancelled macOS check from facts already loaded: its run (status, run_attempt, conclusion),
+    the shard jobs of the run's latest attempt (conclusion, not_acquired, fallback), whether its commit is the
+    first-parent main tip (a PR head counts as the tip), and whether its receipt lists a rerun of this attempt.
+    Rule order is fixed:
     0. run unreadable: "red" (never hide a test failure)
     1. run not completed: "wait" (the aggregate check finishes about 1 s before the run, or a rerun runs)
     2. a shard failed or timed out (a hang), or the jobs are unreadable: "red", always; never rerun, never
        "no result"
     3. every shard succeeded: "green" (a rerun's run is green before GitHub lists its new check)
-    4. no shard failed, one did not finish:
+    4. no shard failed, attempt 1, a shard is one ci-macos-fallback cancelled (it waited for the self-hosted
+       runner): "wait" at the tip (the fallback reruns it, never the gate), "no result" below the tip
+    5. no shard failed, one did not finish:
        a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun"; "wait" once the
           receipt lists a rerun of this attempt. A rerun that again finds no runner is a new attempt, rerun
           again; the gate deadline bounds the loop (rerun_not_acquired)
@@ -619,6 +624,8 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
         return "red"
     if shards and all(job["conclusion"] == "success" for job in shards):
         return "green"
+    if run.get("run_attempt") == 1 and any(job["fallback"] for job in shards):
+        return "wait" if at_tip else "no result"
     if shards and all(job["conclusion"] == "success" or job["not_acquired"] for job in shards):
         return ("wait" if reran else "rerun") if at_tip else "no result"
     if run.get("run_attempt") != 1 and run.get("conclusion") == "cancelled":
@@ -633,21 +640,26 @@ def run_id(check: dict | None) -> str | None:
 
 def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None = None) -> tuple[str, int | None]:
     """macos_decision for the macOS check of sha, and the run attempt it read (None when it read none): green,
-    wait while pending or missing, "red no tests" when cancelled, else loads the facts of its run; receipt's
-    `macos_reruns` tell whether this attempt was rerun. The caller fetched origin/main (the tip fact reads it)."""
+    wait while pending or missing, else loads the facts of its run; receipt's `macos_reruns` tell whether this
+    attempt was rerun. A cancelled check keeps only a "wait", "no result" or "green" decision (a fallback or a
+    rerun in progress, which leave the cancelled check listed); else it is "red no tests". The caller fetched
+    origin/main (the tip fact reads it)."""
     state = outcome(check)
-    if state != "failure":
-        return {"success": "green", "pending": "wait", "missing": "wait"}.get(state, "red no tests"), None
+    if state not in ("failure", "cancelled"):
+        return {"success": "green", "pending": "wait", "missing": "wait"}[state], None
     run_number = run_id(check)
     run_status, run = gate.api(f"actions/runs/{run_number}") if run_number else (0, None)
     jobs = shard_jobs(gate, check)
-    shards = [{"conclusion": job.get("conclusion"), "not_acquired": not_acquired(gate, job)}
-              for job in jobs] if jobs is not None else None
+    shards = [{"conclusion": job.get("conclusion"), "not_acquired": not_acquired(gate, job),
+               "fallback": fallback(job)} for job in jobs] if jobs is not None else None
     run = run if run_status == 200 and isinstance(run, dict) else None
     attempt = run.get("run_attempt") if run else None
     reran = any((done.get("run"), done.get("attempt")) == (int(run_number) if run_number else None, attempt)
                 for done in (receipt or {}).get("macos_reruns", []))
-    return macos_decision(run, shards, not later_main(gate, sha), reran), attempt
+    verdict = macos_decision(run, shards, not later_main(gate, sha), reran)
+    if state == "cancelled" and verdict not in ("wait", "no result", "green"):
+        return "red no tests", attempt
+    return verdict, attempt
 
 
 def rerun_not_acquired(gate: Gate, key: str, receipt: dict, check: dict, attempt: int) -> str:
@@ -672,6 +684,12 @@ def rerun_not_acquired(gate: Gate, key: str, receipt: dict, check: dict, attempt
     gate.state.write_receipt(key, receipt)
     say(f"macOS shard not acquired by a runner: reran jobs {', '.join(map(str, jobs))} of {where}")
     return "rerun"
+
+
+def fallback(job: dict) -> bool:
+    """ci-macos-fallback cancelled job: cancelled with no runner and no step, and it asked for the self-hosted runner."""
+    return (job.get("conclusion") == "cancelled" and not job.get("runner_name") and not job.get("steps")
+            and SELF_HOSTED_LABEL in (job.get("labels") or []))
 
 
 def not_acquired(gate: Gate, job: dict) -> bool:
