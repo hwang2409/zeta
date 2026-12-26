@@ -61,13 +61,17 @@ def _assembler(opened: Any) -> Any:
 
 def marker_stats(conversation: Path) -> dict[str, Any]:
     """Share of transcript bytes held by eviction marker (compaction) rows."""
-    markers = marker_bytes = total = 0
     with conversation.open("rb") as handle:
-        for line in handle:
-            total += len(line)
-            if b'"compaction"' in line and json.loads(line).get("type") == "compaction":
-                markers += 1
-                marker_bytes += len(line)
+        return marker_stats_of(handle)
+
+
+def marker_stats_of(lines: Any) -> dict[str, Any]:
+    markers = marker_bytes = total = 0
+    for line in lines:
+        total += len(line)
+        if b'"compaction"' in line and json.loads(line).get("type") == "compaction":
+            markers += 1
+            marker_bytes += len(line)
     return {
         "markers": markers,
         "marker_bytes": marker_bytes,
@@ -90,9 +94,12 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
     marker = store.latest_compaction_marker()
     data = marker.data if marker is not None else {}
     floor, view = data.get("fact_floor"), data.get("view")
-    marker_bytes = len(json.dumps(marker.to_dict())) if marker is not None else 0
     bytes_written = store.path.stat().st_size - size_before
     new_marker = store.compaction_marker_count() > markers_before
+    # On-disk bytes of the compaction rows this event appended.
+    with store.path.open("rb") as handle:
+        handle.seek(size_before)
+        marker_bytes = marker_stats_of(handle)["marker_bytes"]
     return {
         "event": event + 1,
         "ms_while_counting": round(elapsed, 3),
