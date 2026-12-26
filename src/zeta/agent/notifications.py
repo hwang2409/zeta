@@ -106,7 +106,7 @@ class _NotificationHold:
         if loop._closed or flow is None or not flow.has_pending_edge or not self.admits(loop):
             return
         if loop._turn_active:
-            loop._delivery_wake_pending = True
+            flow.owe_wake()
         else:
             loop._background_owner.notify_wake()
 
@@ -202,10 +202,17 @@ class AgentNotificationMixin:
 
     def _on_step_delivery_edge(self, _source: str) -> None:
         self._schedule_transcript_index()
+        flow = self.step_delivery
+        if self.agent_instance_id is None and self._turn_active and flow is not None:
+            # the root frontend ignores wakes while a turn runs; the turn end pays this one
+            flow.owe_wake()
+        else:
+            self._wake_consumer()
+
+    def _wake_consumer(self) -> None:
+        """Root: the frontend wake. Child: its consumer loop's channel wake."""
         if self.agent_instance_id is not None:
             self._background_owner.conversation_channel.wake(self.agent_instance_id)
-        elif self._turn_active:
-            self._delivery_wake_pending = True
         else:
             self._background_owner.notify_wake()
 
@@ -403,17 +410,12 @@ class AgentNotificationMixin:
                     self._turn_active = False
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
-                    requeued = False
                     if flow is not None:
-                        requeued = flow.active_prompt_id is not None or bool(flow.active_notification_ids)
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
-                    # a claim that took the owed wake and ended unsent gives it back
-                    claimed, self._delivery_wake_claimed = self._delivery_wake_claimed, False
-                    if self.agent_instance_id is None and (self._delivery_wake_pending or (claimed and requeued)):
-                        self._delivery_wake_pending = False
-                        self._background_owner.notify_wake()
+                    if flow is not None and flow.settle_owed_wake():
+                        self._wake_consumer()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
                 settle(agent_span, outcome)
@@ -511,8 +513,8 @@ class AgentNotificationMixin:
             clear is not None and clear(account) and self.agent_instance_id is None
             and flow is not None and flow.has_pending_edge
         ):
-            # the turn is active; its finally wakes the frontend, which asks the gate again
-            self._delivery_wake_pending = True
+            # the turn is active; its end wakes the frontend, which asks the gate again
+            flow.owe_wake()
 
     @property
     def notification_turn_state(self) -> WakeState:

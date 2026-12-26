@@ -274,7 +274,7 @@ class DispatchProgress:
         if self._repeats <= MAX_REPEATED_DISPATCHES:
             return "dispatch"
         self.reset()
-        flow.release_active()
+        flow.release_active(stopped=True)
         # keep the input durable but stop it from waking the model again; the
         # next new input carries it into the following request.
         stopped = prepared.notification_ids + (
