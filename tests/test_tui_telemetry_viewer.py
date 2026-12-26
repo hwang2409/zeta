@@ -123,22 +123,26 @@ def _press_key(app: TUIApp, key: str | Keys) -> None:
         assert handled, f"no active key binding handled {key!r}"
 
 
-def _enter_child_view(app: TUIApp, child_name: str = "child-1") -> Path:
+async def _navigate(app: TUIApp, path: Path) -> None:
+    # Navigate through the transition owner the picker uses: a view set by hand
+    # leaves it on the old path, and its periodic refresh then moves the view back.
+    task = app._agent_navigation.transcript_control.activate(path)
+    assert task is not None
+    await await_or_fail(task, what=f"navigation to {path.name}")
+    assert app._agent_navigation.current_path == path
+
+
+async def _enter_child_view(app: TUIApp, child_name: str = "child-1") -> Path:
     child_dir = app.loop.store.session_dir / "agents" / child_name
-    child_dir.mkdir(parents=True, exist_ok=True)
-    app._agent_navigation._path_stack.append(child_dir)
-    app._agent_navigation._breadcrumb_labels.append(child_name)
-    app._agent_navigation.current_path = child_dir
-    app._agent_navigation._switch_transcript()
+    if not child_dir.exists():
+        ConversationStore(child_dir.parent, session_id=child_name).close()
+    await _navigate(app, child_dir)
     assert app._agent_navigation.child_view_active
     return child_dir
 
 
-def _return_to_root(app: TUIApp) -> None:
-    app._agent_navigation._path_stack = [app.loop.store.session_dir]
-    app._agent_navigation._breadcrumb_labels = ["root"]
-    app._agent_navigation.current_path = app.loop.store.session_dir
-    app._agent_navigation._switch_transcript()
+async def _return_to_root(app: TUIApp) -> None:
+    await _navigate(app, app.loop.store.session_dir)
     assert not app._agent_navigation.child_view_active
 
 
@@ -316,7 +320,7 @@ async def test_telemetry_full_screen_renders_all_states_and_child_warning(
         _press_key(app, Keys.Escape)
 
         # 4. child view warning + filtered and direct lookups
-        _enter_child_view(app, "child-1")
+        await _enter_child_view(app, "child-1")
         assert await await_or_fail(
             app._slash_commands.dispatch_async(app, f"/telemetry {OP_1}"), what="child direct",
         ) == ""
@@ -346,7 +350,7 @@ async def test_telemetry_full_screen_renders_all_states_and_child_warning(
         _press_key(app, Keys.Escape)
 
         # 7. deleted owner
-        _return_to_root(app)
+        await _return_to_root(app)
         shutil.rmtree(home / "sessions" / session_id)
         assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="deleted") == ""
         deleted_screen = "\n".join(_paint_rows(app, 80, 24))
@@ -545,14 +549,14 @@ async def test_telemetry_rejects_stale_result_across_view_change_and_round_trip(
         # Case A: root -> child while blocked; panel stays closed
         task = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry {OP_2}"))
         assert await asyncio.to_thread(entered.wait, hang_guard(10))
-        _enter_child_view(app, "child-a")
+        await _enter_child_view(app, "child-a")
         release.set()
         result = await await_or_fail(task, what="stale child switch")
         assert result == STALE_RESULT_MESSAGE
         assert not app.telemetry_panel_active
 
         # Case B: open OP_1 on root, start blocked OP_2, then root -> child -> root (same path, new generation)
-        _return_to_root(app)
+        await _return_to_root(app)
         assert await await_or_fail(
             app._slash_commands.dispatch_async(app, f"/telemetry {OP_1}"), what="open op1",
         ) == ""
@@ -565,8 +569,8 @@ async def test_telemetry_rejects_stale_result_across_view_change_and_round_trip(
         gen_before = app._telemetry_view_generation
         task2 = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry {OP_2}"))
         assert await asyncio.to_thread(entered.wait, hang_guard(10))
-        _enter_child_view(app, "child-b")
-        _return_to_root(app)
+        await _enter_child_view(app, "child-b")
+        await _return_to_root(app)
         assert app._viewed_session_path() == app.loop.store.session_dir
         assert app._telemetry_view_generation == gen_before + 2
         release.set()
@@ -888,7 +892,7 @@ async def test_telemetry_content_discards_a_stale_result(tmp_path: Path, monkeyp
     try:
         task = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry content {OP_1} activity {ACTIVITY}"))
         assert await asyncio.to_thread(entered.wait, hang_guard(10))
-        _enter_child_view(app, "child-a")
+        await _enter_child_view(app, "child-a")
         release.set()
         assert await await_or_fail(task, what="stale content") == STALE_RESULT_MESSAGE
         assert not app.telemetry_panel_active

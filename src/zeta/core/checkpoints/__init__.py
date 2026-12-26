@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,6 +84,8 @@ class ConversationEntry:
     lane: str
     type: str
     data: dict[str, Any]
+    # Never persisted: a live eviction marker's resolved view (store/eviction_view.py).
+    resolved_view: Any = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def entry_type(self) -> str:

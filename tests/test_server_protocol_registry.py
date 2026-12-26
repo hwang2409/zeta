@@ -1957,5 +1957,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_22 is not None
     assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == ["session_tree_budget_set_v1"]
     upgrade_23 = storage_upgrade(23)
-    assert upgrade_23 is not None and upgrade_23.features == (StorageFeature.OPENAI_ACCOUNTS,)
-    assert storage_upgrade(24) is None
+    assert upgrade_23 is not None and upgrade_23.features == (StorageFeature.EVICTION_VIEW_ZLIB, StorageFeature.OPENAI_ACCOUNTS)
+    # zlib eviction views change no serve method or field.
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == []
+    upgrade_24 = storage_upgrade(24)
+    assert upgrade_24 is not None and upgrade_24.features == (StorageFeature.OPENAI_ACCOUNTS,)
+    assert storage_upgrade(25) is None
