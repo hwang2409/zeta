@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...context_eviction.notification_lanes import BundleIdentities
+from ...context_eviction.source_messages import SourceMessages
 from ...protocol.types import Message
 from ..store import ConversationEntry
 from ..store.eviction_view import StoredEvictionView
@@ -54,6 +55,7 @@ class _AssemblyPreparation:
     active_source_seqs: frozenset[int]
     pinned_source_seqs: Mapping[str, int | None]
     notification_bundles: tuple[BundleIdentities | None, ...]
+    sources: SourceMessages
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from ..context_accounting import message_token_count
 from ..protocol.types import Message, MessageRole, TextContent
 from ..storage_format import reject_unknown_keys
+from .source_messages import SourceMessages
 
 FACT_FLOOR_CHAR_CAP = 4_096
 _OLDEST_LIMIT = 8
@@ -474,16 +475,16 @@ def previous_fact_floor(
 
 
 def floor_rebuild_records(
-    markers: Sequence[_Marker], source_messages: Mapping[int, Message]
+    markers: Sequence[_Marker], source_messages: SourceMessages
 ) -> list[tuple[int, Message]]:
-    return [
-        (seq, message)
-        for seq, message in sorted(source_messages.items())
+    seqs = sorted(
+        seq for seq in source_messages
         if any(
             marker.data["source_seq_start"] <= seq <= marker.data["source_seq_end"]
             for marker in markers
         )
-    ]
+    )
+    return list(source_messages.many(seqs).items())
 
 
 def prepare_records(
