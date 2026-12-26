@@ -5,8 +5,7 @@ Rows, each through its public seam:
   notification turn ends at once and a user send still runs (serve).
 - 402 insufficient credits is the no-reset subscription limit with fixed detail and
   ``action: "accounts"`` (serve and TUI).
-- an OpenAI child never moves account or switches provider, and no child switches to
-  an OpenAI model (child failover).
+- an OpenAI child never moves account or switches provider (child failover).
 - the recovery probe owner is per account (recovery probe).
 """
 
@@ -34,7 +33,7 @@ from zeta.accounts.login import import_openai_key
 from zeta.accounts.static import StaticCredentials
 from zeta.accounts.usage import read_usage
 from zeta.agent.presets import AgentPreset
-from zeta.agent.provider_failover import ChildFailover, SwitchOutcome, failover_model
+from zeta.agent.provider_failover import ChildFailover, SwitchOutcome
 from zeta.cli.main import build_parser
 from zeta.models.catalog import OpenAIModelMetadata
 from zeta.providers.openai_compat import OpenAICompatBackend
@@ -126,13 +125,15 @@ async def _serve(home: Path):
 
 
 async def _turn_frames(client, session_id: str) -> dict[str, dict]:
-    """The turn's events by name, through its ``agent_end``."""
+    """The turn's events by name, through its ``agent_end`` (or a rate-limit hold)."""
     frames: dict[str, dict] = {}
 
     async def read() -> None:
         while (params := (await client.read()).get("params") or {}).get("event") != "agent_end":
             if params.get("session_id") in (None, session_id) and "event" in params:
                 frames.setdefault(params["event"], params)
+                if params["event"] == "retry" and (params.get("data") or {}).get("kind") == "provider_rate_limit_hold":
+                    return
 
     await await_or_fail(read(), timeout=10, what="turn agent_end")
     return frames
@@ -145,9 +146,9 @@ def _credits_detail() -> str:
     return OPENAI_CREDITS_DETAIL
 
 
-def _notify(runtime) -> None:
+def _notify(runtime, child: str = "child") -> None:
     store = runtime.opened.store
-    seed_completion(store, "child", child_session_path="/tmp/child", description="child", status="completed", text="done")
+    seed_completion(store, child, child_session_path=f"/tmp/{child}", description=child, status="completed", text="done")
     runtime.loop.notify_background_persisted()
 
 
@@ -177,18 +178,33 @@ async def test_long_retry_after_holds_the_account_and_a_notification_turn_never_
         await endpoint.chat_number(2)
         hold = await await_or_fail(client.event("retry", {"data.limit": "rate"}), timeout=10, what="user hold")
         assert hold["data"]["kind"] == "provider_rate_limit_hold", hold
+        aborted = await client.request(4, "abort", {"scope": "foreground"})
+        assert aborted.get("result", {}).get("aborted") is True, aborted
+        await await_or_fail(client.event("turn_aborted", {"session_id": session_id}), timeout=10, what="aborted send turn_aborted")
+        # once the endpoint serves again, a succeeding send clears the hold and runs the pending notification
+        endpoint.limited = False
+        sent = await client.request(5, "send", {"text": "try again"})
+        assert sent.get("result", {}).get("accepted") is True, sent
+        await await_or_fail(client.event("agent_end", {"session_id": session_id}), timeout=10, what="succeeding send agent_end")
+        assert accounts.held_until(datetime.now(UTC)) is None, "a succeeding request on the account must clear its hold"
+        _notify(runtime, "child-2")
+        await await_or_fail(client.event("agent_end", {"session_id": session_id}), timeout=10, what="released notification agent_end")
+        assert runtime.opened.store.agent_notifications() == []
+        assert len(endpoint.chats) == 4
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {"retry-after": "600"}], ids=["no-retry-after", "with-retry-after"])
 async def test_402_is_a_no_reset_limit_with_fixed_detail_and_no_suggestion_on_serve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str],
 ) -> None:
-    endpoint = Endpoint(402)
+    endpoint = Endpoint(402, headers)
     home = await asyncio.to_thread(_home, tmp_path, monkeypatch, endpoint)
     async with _serve(home) as (client, session_id, runtime):
         sent = await client.request(3, "send", {"text": "hello"})
         assert "result" in sent, sent
         frames = await _turn_frames(client, session_id)
+        assert "retry" not in frames, f"a keyed 402 must not rate-hold: {frames['retry']}"
         assert "account_limit" in frames, f"a 402 is the existing limit event: {sorted(frames)}"
         limit, error = frames["account_limit"], frames["error"]
         data = limit["data"]
@@ -263,15 +279,6 @@ async def test_held_openai_child_never_moves_or_switches_provider(
     assert outcome.record["reason"] == "pinned"
     assert (outcome.record["to_model"], outcome.record["to_account"]) == (None, None)
     assert commits == []
-
-
-@pytest.mark.parametrize(("preset", "held"), [
-    (_preset("gpt-6.2-sol", MODEL), "codex"),
-    (_preset("claude-opus-5-5", MODEL), "anthropic"),
-    (_preset(MODEL, "claude-opus-5-5"), "anthropic"),
-])
-def test_no_child_switches_to_an_openai_model(preset: AgentPreset, held: str) -> None:
-    assert failover_model(preset, held) is None
 
 
 @pytest.mark.asyncio

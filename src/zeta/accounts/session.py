@@ -945,22 +945,24 @@ class SessionAccountContext:
             return None
         return state.exhausted_until(now)
 
+    def _limit_account(self, provider: str) -> AccountId | None:
+        if provider == "openai":
+            # the active endpoint's pin; a keyless endpoint has no pin and so no active provider
+            return self._pins.get(self._active_pin_key or "")
+        try:
+            return self.resolve(provider)
+        except AccountError:
+            # A forced resume runs another provider until its first success; a stale
+            # pin of the stored provider must not replace that provider's own error.
+            return None
+
     def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
         provider = self.active_provider
         if provider not in {"anthropic", "codex", "openai"} or api_key_mode(provider):
             return None
-        if provider == "openai":
-            # the active endpoint's pin; a keyless endpoint has no pin and so no active provider
-            account = self._pins.get(self._active_pin_key or "")
-            if account is None:
-                return None
-        else:
-            try:
-                account = self.resolve(provider)
-            except AccountError:
-                # A forced resume runs another provider until its first success; a stale
-                # pin of the stored provider must not replace that provider's own error.
-                return None
+        account = self._limit_account(provider)
+        if account is None:
+            return None
         limit = classify_subscription_limit(provider, account, failure)
         if limit is None:
             return None

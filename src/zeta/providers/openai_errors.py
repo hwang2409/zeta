@@ -23,14 +23,19 @@ class OpenAICompatError(RuntimeError):
 
 
 def response_error(
-    status: int, *, headers: Mapping[str, str] | None = None,
+    status: int, *, headers: Mapping[str, str] | None = None, keyed: bool = False,
 ) -> OpenAICompatError:
     delay = retry_after_seconds(headers)
     retryable = status in {408, 409, 425, 429} or 500 <= status <= 599
     if status == 401:
         code, message = "auth_error", "OpenAI-compatible endpoint rejected authentication; check the account or sign in again"
     elif status == 402:
-        retryable = delay is not None
+        if keyed:
+            # A keyed endpoint 402 is an account credit limit, never a Retry-After rate hold.
+            delay = None
+            retryable = False
+        else:
+            retryable = delay is not None
         code, message = "insufficient_credits", "OpenAI-compatible endpoint has insufficient credits"
     elif status == 403:
         code, message = "permission_denied", "OpenAI-compatible endpoint denied the request; check permissions or moderation settings"

@@ -4945,13 +4945,17 @@ extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
 provider; checking again at <local time>; switch account or log in to resume
-(<provider hint>)`. An OpenAI-compatible endpoint account that answers HTTP 402
-(insufficient credits) is the same no-reset limit: `reset_known` is false, the
-next check is after five minutes, and `detail` is fixed Zeta text, never the
-endpoint's own text. `reset_known` is additive. A re-login or a user
-account switch wakes the hold at once and probes again. The runtime never
-switches accounts by itself: an `account_limit` event with the recovery
-suggestion follows the `retry` event, and only the client or user acts on it.
+(<provider hint>)`. `reset_known` is additive. A re-login or a user account
+switch wakes the hold at once and probes again. The runtime never switches
+accounts by itself: an `account_limit` event with the recovery suggestion
+follows the `retry` event, and only the client or user acts on it.
+
+An OpenAI-compatible endpoint account that answers HTTP 402 (insufficient
+credits) does not hold in place, even with `Retry-After`: a user turn ends at
+once with `account_limit` (`reset_known: false`, `action: "accounts"`,
+`alternative: null`, and fixed Zeta `detail`, never the endpoint's own text)
+and `error` `subscription_limit`. Its five-minute next check only gates
+notification turns.
 
 A notification turn (a wake with no client request) does not hold. It ends
 with `account_limit` and `error` `subscription_limit`, and its notifications

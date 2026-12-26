@@ -288,7 +288,9 @@ class OpenAICompatBackend(CompletionBackend):
                 entered = True
                 if not response.is_success:
                     # Status and Retry-After suffice. Never read the untrusted error body.
-                    raise response_error(response.status_code, headers=response.headers)
+                    raise response_error(
+                        response.status_code, headers=response.headers, keyed=self.token_store is not None,
+                    )
                 async for item in self._frames(response):
                     for event in turn.feed(item):
                         yield event
