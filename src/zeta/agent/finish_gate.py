@@ -629,6 +629,22 @@ async def _wait_for_finish(
     return FinishGateResult("completed")
 
 
+async def hold_back_pending(
+    child_loop: AgentLoop, flow: Any, ids: tuple[str, ...], text: str
+) -> None:
+    """Stop input a used-up budget cannot take from waking the child again.
+
+    The input stays durable; its wake is cleared, and the parent sees one
+    display-only notice that it was not delivered.
+    """
+
+    channel = child_loop._background_owner.conversation_channel
+    flow.suppress_pending(ids)
+    channel.clear_wake(child_loop.agent_instance_id or "")
+    if ids:
+        await channel.publish_not_delivered(child_loop, text)
+
+
 async def _handle_pending_notification(
     state: FinishGateState,
     child_loop: AgentLoop,
@@ -647,18 +663,16 @@ async def _handle_pending_notification(
         if episode is None:
             from ..runtime.loop.empty_turn import not_delivered_text
 
-            channel = child_loop._background_owner.conversation_channel
-            flow.suppress_pending(exhausted_ids)
-            channel.clear_wake(child_loop.agent_instance_id or "")
-            if exhausted_ids:
-                await channel.publish_not_delivered(
-                    child_loop,
-                    not_delivered_text(
-                        f"the budget of {POST_CAP_CAUSAL_TURNS} automatic turns "
-                        "after the finish gate is used up",
-                        waits_for_input=child_loop.explicit_finish,
-                    ),
-                )
+            await hold_back_pending(
+                child_loop,
+                flow,
+                exhausted_ids,
+                not_delivered_text(
+                    f"the budget of {POST_CAP_CAUSAL_TURNS} automatic turns "
+                    "after the finish gate is used up",
+                    waits_for_input=child_loop.explicit_finish,
+                ),
+            )
             return await state.wait_transition(child_loop, tasks_running=tasks_running)
     return await state.run_model_turn(
         child_loop,
