@@ -173,6 +173,11 @@ stream_usage = false
     assert len(calls) == 2
 
     cache = json.loads(path.read_text())
+    # the cache record shape is stored: settings-only fields such as stream_usage never reach it
+    assert all(set(record) == {
+        "id", "context_window", "input_modalities", "tools", "supported_parameters",
+        "max_completion_tokens", "input_price", "output_price",
+    } for record in cache["data"]), cache["data"]
     path.write_text(json.dumps({**cache, "fetched_at": cache["fetched_at"] - 86400}))
     stale = path.read_bytes()
     for bad in (None, {"data": [{"id": "fake", "context_length": True}]}):
