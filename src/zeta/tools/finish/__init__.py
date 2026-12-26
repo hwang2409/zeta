@@ -35,8 +35,15 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
         arguments: dict[str, Any],
         _abort_signal: AbortSignal,
         _stream_publisher: object = None,
-        _execution_context: ToolExecutionContext | None = None,
+        execution_context: ToolExecutionContext | None = None,
     ) -> dict[str, object]:
+        # The stored result is what the model sees for this id; accepting a
+        # finish behind it would end the run under a result that says otherwise.
+        if (
+            execution_context is not None
+            and child_loop.store.tool_result(execution_context.tool_call.id) is not None
+        ):
+            return _error("finish refused; this tool call id already has a result")
         report = validated_report(arguments.get("status"), _report_fields(arguments, draft))
         if isinstance(report, str):
             return _error(report)
