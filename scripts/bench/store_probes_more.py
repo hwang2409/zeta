@@ -34,6 +34,7 @@ from store_probes import (
     user_message,
 )
 
+from zeta.core.store.eviction_view import eviction_view_items
 from zeta.protocol.types import Message, MessageRole, TextContent
 
 
@@ -69,7 +70,8 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
         elapsed = (time.perf_counter_ns() - started) / 1e6
     marker = store.latest_compaction_marker()
     data = marker.data if marker is not None else {}
-    floor, view = data.get("fact_floor"), data.get("view")
+    floor = data.get("fact_floor")
+    view = None if marker is None else eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs())))
     return {
         "event": event + 1,
         "ms_while_counting": round(elapsed, 3),
@@ -79,7 +81,7 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
         "new_marker": store.compaction_marker_count() > markers_before,
         "marker_bytes": len(json.dumps(marker.to_dict())) if marker is not None else 0,
         "fact_floor_bytes": len(json.dumps(floor)) if floor is not None else 0,
-        "view_items": len(view) if isinstance(view, list) else None,
+        "view_items": len(view) if view is not None else None,
         "context_messages": len(context.messages),
         "context_tokens": context.token_count,
         "log_rows": len(store.resident_refs()),

@@ -102,6 +102,7 @@ from ._validation import (
     NOTIFICATION_KINDS,
     _ValidatedAgentNotification,
 )
+from .eviction_view import StoredEvictionView, remember_resolved_view
 
 
 class ConversationStore(
@@ -647,6 +648,12 @@ class ConversationStore(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
         if (
+            entry.type == "compaction"
+            and ("view_zlib" in entry.data or "view_base" in entry.data)
+            and not self.eviction_view_zlib_enabled
+        ):
+            raise StorageFormatError("zlib eviction views require an advanced storage epoch")
+        if (
             isinstance(payload, Message)
             and payload.tool_result is not None
             and payload.tool_result.content_blocks is not None
@@ -969,10 +976,14 @@ class ConversationStore(
         expected_parent_id: str,
         kind: str = "summary",
         view: list[dict[str, Any]] | None = None,
+        stored_view: StoredEvictionView | None = None,
         telemetry: Mapping[str, Any] | None = None,
         fact_floor: Mapping[str, Any] | None = None,
     ) -> str:
-        """Commit an unshared marker and return its id without copying its payload."""
+        """Commit an unshared marker and return its id without copying its payload.
+
+        ``stored_view`` replaces the inline ``view`` on homes at the zlib-view epoch.
+        """
         data = self._compaction_marker_data(
             summary,
             source_seq_start,
@@ -984,14 +995,21 @@ class ConversationStore(
             telemetry=telemetry,
             fact_floor=fact_floor,
         )
+        if stored_view is not None:
+            data["view_zlib"] = stored_view.view_zlib
+            if stored_view.view_base is not None:
+                data["view_base"] = stored_view.view_base
         with self._append_lock():
             if self.active_branch_head_id() != expected_parent_id:
                 raise ConversationIntegrityError(
                     "active branch changed while appending compaction"
                 )
-            return self._append_row_unlocked(
+            entry = self._append_row_unlocked(
                 "compaction", data, expected_parent_id, copy_data=False
-            ).id
+            )
+        if stored_view is not None:
+            remember_resolved_view(entry, stored_view)
+        return entry.id
 
     @staticmethod
     def _compaction_marker_data(

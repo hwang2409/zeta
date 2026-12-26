@@ -175,6 +175,7 @@ def _evict(home: Path, row: dict, pressure: tuple) -> tuple[dict, dict]:
     _step(row, "session_open")
     from zeta.core.context import BudgetExceeded
     from zeta.core.session import SessionManager
+    from zeta.core.store.eviction_view import eviction_view_items
 
     sid = row["session_id"]
     budget = row["fixture"]["pinned_provider_budget"]
@@ -214,7 +215,7 @@ def _evict(home: Path, row: dict, pressure: tuple) -> tuple[dict, dict]:
             "messages": [_normalized_message(msg) for msg in context.messages],
             "tokens": context.token_count,
             "fact_floor": marker.data.get("fact_floor"),
-            "view": marker.data["view"],
+            "view": list(eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs()))) or ()),
             "delta": {key: after[key] - before[key] for key in SCALE if key != "budget"},
         }
         hashes = {key: digest(value) for key, value in inputs.items()}
