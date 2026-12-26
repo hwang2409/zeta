@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 import warnings
 
 import pytest
@@ -16,6 +17,7 @@ with warnings.catch_warnings():  # starlette warns that its test client prefers 
     from starlette.testclient import TestClient
 
 from tests.telemetry.test_receiver import HOME_ID, PROTOBUF, _body, _rows, _span
+from zeta.telemetry import runtime
 from zeta.telemetry.receiver import app as app_module
 from zeta.telemetry.receiver.app import create_app
 
@@ -82,25 +84,46 @@ def test_runaway_session_is_bounded_without_touching_others_and_refills(limited)
     assert _rate_limited(client) == 7 + 3 + 20 - int(2 * RATE)
 
 
-def test_spans_without_a_session_use_their_trace(limited):
-    client, _, _, database = limited
-    spans = [_span(span_id, trace=bytes([1]) * 16) for span_id in range(1, BURST + 3)]
+def test_spans_without_a_session_share_one_bound_across_traces(limited):
+    client, app, _, database = limited
+    burst = app_module._SESSIONLESS_BUCKET[0]
+    spans = [_span(span_id, trace=span_id.to_bytes(16, "big")) for span_id in range(1, burst + 3)]
     for span in spans:
-        del span.attributes[:]  # no session attribute: the trace id is the key
+        del span.attributes[:]  # no session attribute, and each span in its own trace
     response = client.post("/v1/traces", content=_body(*spans), headers=PROTOBUF)
     assert ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 2
 
-    other_trace = [_span(BURST + 10, trace=bytes([2]) * 16)]
-    del other_trace[0].attributes[:]
-    response = client.post("/v1/traces", content=_body(*other_trace), headers=PROTOBUF)
-    assert ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 0
-    assert len(_rows(database, "spans")) == BURST + 1
+    new_trace = [_span(burst + 10, trace=bytes([0xFF]) * 16)]
+    del new_trace[0].attributes[:]
+    response = client.post("/v1/traces", content=_body(*new_trace), headers=PROTOBUF)
+    assert ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 1, "a new trace escaped the sessionless bound"
+    assert _post(client, OTHER, 100_000, 1).rejected_spans == 0, "a session paid for sessionless spans"
+    assert len(_rows(database, "spans")) == burst + 1
+    assert len(app.state.span_limit) == 1, "sessionless spans took session keys"
+
+
+def test_a_refused_batch_does_not_count_its_drops_before_the_retry(limited, monkeypatch):
+    client, app, _, _ = limited
+    _post(client, RUNAWAY, 1, BURST)
+    submit = app.state.writer.submit
+
+    def full(*args, **kwargs):
+        raise queue.Full
+
+    monkeypatch.setattr(app.state.writer, "submit", full)
+    spans = [_span(span_id, attributes={"gen_ai.conversation.id": RUNAWAY}) for span_id in range(10_000, 10_004)]
+    assert client.post("/v1/traces", content=_body(*spans), headers=PROTOBUF).status_code == 503
+    assert _rate_limited(client) == 0, "drops of a refused batch were counted before its retry"
+
+    monkeypatch.setattr(app.state.writer, "submit", submit)
+    assert _post(client, RUNAWAY, 10_000, 4).rejected_spans == 4
+    assert _rate_limited(client) == 4
 
 
 def test_session_key_map_stays_bounded(limited, monkeypatch):
     client, app, _, _ = limited
     # test-contract: seam the key cap is shrunk so a fast test reaches the LRU bound (4,096 in production)
-    monkeypatch.setattr(app_module, "_RATE_KEYS_MAX", 8)
+    monkeypatch.setattr(runtime, "_RATE_KEYS_MAX", 8)
     first = f"{0:032x}"
     _post(client, first, 1, BURST)
     assert _post(client, first, 10_000, 1).rejected_spans == 1

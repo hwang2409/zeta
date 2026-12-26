@@ -23,7 +23,7 @@ from starlette.routing import Route
 
 from .. import AUTHORITY
 from ..health import Kind, Outcome, ProcessHealth, Reason
-from ..runtime import _RATE_KEYS_MAX, _RATE_WARN_INTERVAL, _Bucket
+from ..runtime import _RATE_WARN_INTERVAL, _Bucket, _lru_bucket
 from ..spool import CAPTURE_PROTOCOL, CapacityRefused
 from .capacity import SAMPLE_INTERVAL_SECONDS
 from .control import ControlRefused
@@ -74,49 +74,52 @@ class IdleExitServer(uvicorn.Server):
         return await super().on_tick(counter) or self._idle.expired()
 
 
-# Receiver span bound per session (ZETA-604) as (burst, refill per second). The producer bound
+# Receiver span bounds (ZETA-604) as (burst, refill per second). The producer bound
 # (runtime._SpanRateLimit) covers only producers of this build and still lets a non-agent runaway
 # write 20 spans/s per trace. The normal home-wide peak is 16,550 spans/h (about 4.6/s) for all
 # sessions together, so one session refilling at 5/s (18,000/h) never drops in normal use, and the
 # 5,000 burst covers more than two producer trace bursts (2,000). A runaway session is held to 5/s.
 _SESSION_BUCKET = (5_000, 5.0)
+# All spans with no session share one bucket, so a producer cannot escape the bound by sending
+# each span in a new trace. zeta emits few such spans: on one home over 9.4 days, 318 of 332,334
+# spans had no session (all context_compact), at most 14 per hour and 2 per minute. 1,000 tokens
+# and 1/s (3,600/h) sit far above that; a sessionless runaway is held to 1/s.
+_SESSIONLESS_BUCKET = (1_000, 1.0)
 _rate_logger = logging.getLogger(__name__)
 
 
 class _SessionSpanLimit:
-    """Drops projected span rows past their session's token bucket; the session is ``session_id``, else the trace id.
+    """Drops projected span rows past their session's token bucket; rows with no session share one bucket.
 
-    Only the event loop calls ``admit``, so it takes no lock. Keys are least-recently-used first out
-    past ``_RATE_KEYS_MAX``; a forgotten session starts again with a full bucket."""
+    Only the event loop calls ``admit``, so it takes no lock. Session keys are least-recently-used
+    first out past ``_RATE_KEYS_MAX``; a forgotten session starts again with a full bucket."""
 
     def __init__(self, clock: Callable[[], float]) -> None:
         self._clock = clock
-        self._buckets: OrderedDict[object, _Bucket] = OrderedDict()
+        self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
+        self._sessionless = _Bucket(_SESSIONLESS_BUCKET[0], clock())
         self._warned = float("-inf")
 
     def __len__(self) -> int:
         return len(self._buckets)
 
     def admit(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-        """The rows within their session bucket, and the number dropped."""
+        """The rows within their bucket, and the number dropped."""
         now = self._clock()
         kept = []
         for row in rows:
-            key = row["session_id"] if row["session_id"] is not None else row["trace_id"]
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                bucket = self._buckets[key] = _Bucket(_SESSION_BUCKET[0], now)
-                if len(self._buckets) > _RATE_KEYS_MAX:
-                    self._buckets.popitem(last=False)
+            session = row["session_id"]
+            if session is None:
+                bucket, limit = self._sessionless, _SESSIONLESS_BUCKET
             else:
-                self._buckets.move_to_end(key)
-            if bucket.refill(*_SESSION_BUCKET, now):
+                bucket, limit = _lru_bucket(self._buckets, session, _SESSION_BUCKET[0], now), _SESSION_BUCKET
+            if bucket.refill(*limit, now):
                 bucket.tokens -= 1.0
                 kept.append(row)
         dropped = len(rows) - len(kept)
         if dropped and now - self._warned >= _RATE_WARN_INTERVAL:
             self._warned = now
-            _rate_logger.warning("telemetry receiver span limit reached for a session; dropping spans")
+            _rate_logger.warning("telemetry receiver span limit reached; dropping spans")
         return kept, dropped
 
 
@@ -227,7 +230,6 @@ def create_app(
         process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.FOREIGN_HOME, foreign)
         # dropped rows are not retried: the request is accepted with a partial success below
         rows, limited = span_limit.admit(rows)
-        process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.RATE_LIMITED, limited)
         try:
             committed = writer.submit(rows, wire_bytes=len(body))
         except queue.Full:
@@ -244,14 +246,21 @@ def create_app(
             process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
         process_health.counts.add(Kind.REQUEST, Outcome.ACCEPTED, Reason.OK)
+        # counted only once committed: a 503 above makes the producer retry, and the retry counts its own drops
+        process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.RATE_LIMITED, limited)
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
             ExportTraceServiceResponse,
         )
 
         response = ExportTraceServiceResponse()
-        if foreign or limited:
+        reasons = []
+        if foreign:
+            reasons.append("foreign_home")
+        if limited:
+            reasons.append("rate_limited")
+        if reasons:
             response.partial_success.rejected_spans = foreign + limited
-            response.partial_success.error_message = ", ".join(name for name, count in (("foreign_home", foreign), ("rate_limited", limited)) if count)
+            response.partial_success.error_message = ", ".join(reasons)
         return Response(response.SerializeToString(), media_type="application/x-protobuf")
 
     async def health(request: Request) -> Response:
