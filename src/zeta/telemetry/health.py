@@ -56,6 +56,7 @@ class Reason(StrEnum):
     FACTS_EXPIRED_RECORD = "facts_expired_record"
     FACTS_IDEMPOTENCE_CONFLICT = "facts_idempotence_conflict"
     CAPACITY_REFUSED = "capacity_refused"
+    RATE_LIMITED = "rate_limited"
 
 
 class CapState(StrEnum):
