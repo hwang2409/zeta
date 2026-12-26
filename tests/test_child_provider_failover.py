@@ -567,6 +567,44 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         await tree.close()
 
 
+@pytest.mark.asyncio
+async def test_hold_that_lands_in_the_parent_turn_and_is_not_delivered_still_wakes_once(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """ZETA-588: the parent's in-turn claim stages the hold, its request fails, the hold must still wake."""
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()])
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={"pin_provider": True},
+    )
+    armed = asyncio.Event()
+    on_edge = tree.loop._on_step_delivery_edge
+
+    def edge(source: str) -> None:
+        armed.set()
+        on_edge(source)
+
+    async def parent_turn() -> None:
+        async for event in tree.loop.run_turn("start", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.TURN_END:
+                # the hold lands before the parent's turn decides whether to continue
+                await await_or_fail(armed.wait(), what="hold edge")
+
+    # test-contract: seam orders the child's hold inside the parent's one scripted turn
+    monkeypatch.setattr(tree.loop, "_on_step_delivery_edge", edge)
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, AssertionError("no target backend is built"))
+    try:
+        await await_or_fail(parent_turn(), what="parent turn")
+        tree.child_ended = asyncio.ensure_future(asyncio.wait_for(tree.loop._background_owner.wait(), 10))
+        await await_or_fail(child.held.wait(), what="child hold")
+        # the parent's backend has no second scripted turn, so the request carrying the hold fails
+        assert len(tree.loop.backend.calls) == 2, "the parent's turn tried to deliver the hold"
+        assert tree.loop.step_delivery.has_pending_edge, "the hold is still pending"
+        assert tree.wakes == 1, "the pending hold woke nothing"
+    finally:
+        await tree.close()
+
+
 CODEX_SECOND = AccountId("codex", "second")
 
 

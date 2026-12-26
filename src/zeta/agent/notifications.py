@@ -407,9 +407,12 @@ class AgentNotificationMixin:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
+                    # input that arrived in this turn wakes the frontend once unless a claim
+                    # of this turn acknowledged it; a released claim leaves its edge pending
                     if self.agent_instance_id is None and self._delivery_wake_pending:
                         self._delivery_wake_pending = False
-                        self._background_owner.notify_wake()
+                        if flow is not None and flow.has_pending_edge:
+                            self._background_owner.notify_wake()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
                 settle(agent_span, outcome)

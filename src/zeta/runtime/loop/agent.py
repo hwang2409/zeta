@@ -959,7 +959,6 @@ class AgentLoop(
                                     yield result
                                 else:
                                     prepared_delivery = result
-                        self._delivery_wake_pending = False
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
