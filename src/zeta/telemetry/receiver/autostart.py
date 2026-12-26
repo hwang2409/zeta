@@ -222,14 +222,12 @@ class ReceiverSupervisor:
         # the child outlives this call and maybe this process; while this process lives, reap it when it exits
         threading.Thread(target=child.wait, name="zeta-otel-reaper", daemon=True).start()
         deadline = time.monotonic() + STARTUP_SECONDS
-        while time.monotonic() < deadline and not self._stopped.is_set():
+        while not self._stopped.is_set():
             if _health() is not None:  # this home's receiver, or another home's that the next check reports
                 return True
-            # a launch that lost the lock exits at once; keep watching, the winner may still be starting
+            # a live child is still starting (slowly on a loaded machine): a relaunch could only lose its lock.
+            # A launch that lost the lock exits at once; watch until the deadline, the winner may still be starting.
+            if child.poll() is not None and time.monotonic() >= deadline:
+                return False
             self._stopped.wait(STARTUP_POLL_SECONDS)
-        if self._stopped.is_set():
-            return False
-        if child.poll() is None:  # stuck before it served: free the lock for the next launch
-            child.kill()
-            child.wait()
         return False

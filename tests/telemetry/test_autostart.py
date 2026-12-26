@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import pytest
 pytest.importorskip("opentelemetry.sdk")
 pytest.importorskip("starlette")
 
+from tests.support.owned import hang_guard
 from tests.support.serve_close import close_serve
 from tests.telemetry.test_serve_propagation import (  # noqa: F401 - traced is a fixture
     Wire,
@@ -140,6 +142,46 @@ def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: Non
     finally:
         supervisor.stop()
         launches.close()
+
+
+def test_a_receiver_that_starts_slower_than_the_startup_deadline_is_not_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    children: list[subprocess.Popen] = []
+    popen = subprocess.Popen
+    started: list[float] = []
+
+    def launch(command: list[str], **options: object) -> subprocess.Popen:
+        started.append(time.monotonic())
+        child = popen([sys.executable, "-c", "import time; time.sleep(60)"], **options)  # alive, not yet serving
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(autostart, "Popen", launch)
+    # test-contract: seam a short deadline stands in for a loaded machine where startup takes longer than 15 s
+    monkeypatch.setattr(autostart, "STARTUP_SECONDS", 0.2)
+    serving = threading.Event()
+    late_checks: list[float] = []
+
+    def health() -> dict | None:
+        if started and time.monotonic() >= started[0] + autostart.STARTUP_SECONDS:
+            late_checks.append(time.monotonic())
+        return {"home_id": supervisor.home_id, "capture_protocol": CAPTURE_PROTOCOL} if serving.is_set() else None
+
+    checks = Checks(monkeypatch, health=health)
+    supervisor = autostart.supervisor_for(home, OTLP_URL)
+    try:
+        supervisor.start()
+        checks.until(lambda: len(late_checks) >= 3, "the supervisor keeps checking past the startup deadline")
+        serving.set()  # the slow receiver answers at last
+        checks.until(lambda: supervisor.snapshot().state == "ready", "the slow receiver is seen")
+
+        assert len(children) == 1, "a receiver that was still starting was killed and launched again"
+        assert children[0].poll() is None, "the starting receiver was killed"
+    finally:
+        supervisor.stop()
+        for child in children:
+            child.kill()
+            child.wait(timeout=hang_guard())
 
 
 def test_stop_waits_for_the_in_flight_health_check_and_launches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
