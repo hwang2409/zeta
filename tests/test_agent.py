@@ -22284,6 +22284,129 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
             store.close()
 
 
+class _ReusedFinishIdBackend(OfflineBackend):
+    """A child refuses one finish, then sends an accepted report under the same call id."""
+
+    def __init__(self) -> None:
+        self.child_calls = 0
+        self.reused_finish_sent = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[ToolSchema],
+    ) -> AsyncIterator[StreamEvent]:
+        del tool_schemas
+        child = any(
+            isinstance(block, TextContent) and block.text == "child prompt"
+            for message in messages
+            if message.role is MessageRole.USER
+            for block in message.content
+        )
+        blocks: list[TextContent | ToolUseContent] = []
+        if not child and not any(message.tool_result for message in messages):
+            blocks = [
+                ToolUseContent(
+                    ToolCall(
+                        "start-child",
+                        "agent",
+                        {
+                            "prompt": "child prompt",
+                            "description": "child",
+                            "agent_type": "run",
+                            "background": True,
+                        },
+                    )
+                )
+            ]
+        elif child:
+            self.child_calls += 1
+            # The first report is invalid, so its refusal is stored for the id.
+            status = {1: "bogus", 2: "done"}.get(self.child_calls)
+            if status is not None:
+                blocks = [
+                    ToolUseContent(
+                        ToolCall(
+                            "finish-reused",
+                            "finish",
+                            {"status": status, "summary": "child done"},
+                        )
+                    )
+                ]
+            if self.child_calls == 2:
+                self.reused_finish_sent.set()
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        for block in blocks:
+            yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=block)
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(MessageRole.ASSISTANT, blocks),
+        )
+
+
+@pytest.mark.asyncio
+async def test_finish_under_a_call_id_with_a_stored_result_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZETA-589: the visible result of a reused finish id and the run's winner agree."""
+    backend = _ReusedFinishIdBackend()
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    child_idle = asyncio.Event()
+    transition_idle = run_consumer_module._transition_idle
+
+    def observe_idle(child_store: ConversationStore) -> None:
+        transition_idle(child_store)
+        if backend.reused_finish_sent.is_set():
+            child_idle.set()
+
+    # test-contract: seam observes the exact idle transition without a sleep
+    monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(
+        backend, store, max_turns=1, skill_catalog=SkillCatalog.empty()
+    )
+    loop.explicit_finish = True
+    body_passed = False
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(child_idle.wait(), what="child idle after reused finish")
+        handle = _run_handle_from_receipt(store)
+        child_path = Path(store.agent_children()[handle]["child_session_path"])
+        child_store = ConversationStore(child_path.parent, session_id=child_path.name)
+        try:
+            shown = child_store.tool_result("finish-reused")
+        finally:
+            child_store.close()
+        assert shown is not None and shown.is_error
+        status = await loop.tool_registry.execute(
+            ToolCall("child-status", "agent_status", {"handle": handle})
+        )
+        assert status["structuredContent"]["children"][0]["state"] == "idle"
+        # The run shows a refusal, so it is still live and a cancel must end it.
+        canceled = await loop.tool_registry.execute(
+            ToolCall("cancel-child", "agent_cancel", {"handle": handle})
+        )
+        assert canceled["isError"] is False, canceled
+        assert "already_finished" not in canceled["content"][0]["text"], canceled
+        await await_or_fail(
+            loop._background_owner.wait(), what="canceled child settles"
+        )
+        body_passed = True
+    finally:
+        loop._background_owner.cancel_all()
+        try:
+            await await_or_fail(loop.close(), what="close reused finish id test")
+        except pytest.fail.Exception:
+            # A stuck close is the same bug; keep the body's failure as the report.
+            if body_passed:
+                raise
+        finally:
+            store.close()
+
+
 class _QuietReplyChildBackend(OfflineBackend):
     """Root starts one explicit-finish child; the child answers a follow-up quietly."""
 
