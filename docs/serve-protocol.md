@@ -3442,7 +3442,13 @@ agent or relay reply as unverified, the session gets one `sub_agent_receipt`
 with `kind: "harness_notice"` whose `text` names the item, the sender, and the
 message. The owner session also gets one such notice, with no change to the
 item, for a user reply that arrived after the item was resolved, or that was
-not applied (the `text` gives the reason, and the item stays open). The top-level project session's `relay` tool uses the ordinary
+not applied (the `text` gives the reason, and the item stays open). A skill or
+agent profile edit that waits for `/refresh` uses the same shape: the next turn
+stores one `[zeta] skill refresh: pending: ...` notice after its user message and
+sends it as one `sub_agent_receipt` with `kind: "harness_notice"`. The notice
+that `/refresh` applied a change is stored the same way at the next turn but not
+sent again, because `/refresh` already returned it and `config_changed` reported
+it. The top-level project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.
