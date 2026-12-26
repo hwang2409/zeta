@@ -226,21 +226,26 @@ class HistoryPageStoreMixin:
             self._history_index = HistoryIndex(
                 self.session_dir, self.directory_fd, observer=observer
             )
-        if not self._history_index_owner or observer:
-            return
         try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            self._history_index._mark_unavailable()
-            return
-        try:
-            self._sync_history_index(
-                self.entry(ref) for ref in self.branch_refs()
-            )
-        except (OSError, HistoryIndexError):
-            self._history_index._mark_unavailable()
+            if not self._history_index_owner or observer:
+                return
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self._history_index._mark_unavailable()
+                return
+            try:
+                self._sync_history_index(
+                    self.entry(ref) for ref in self.branch_refs()
+                )
+            except (OSError, HistoryIndexError):
+                self._history_index._mark_unavailable()
+        finally:
+            # Rows the open's full load kept serve only this first sync.
+            self._keep_decoded_for_index = False
+            self._resident_rows.drop_decoded()
 
     def _history_index_facts(self: ConversationStore) -> dict[str, object]:
         stat = os.stat(

@@ -67,15 +67,22 @@ def _entry(row: tuple[object, ...]) -> ConversationEntry:
     )
 
 
-def write(connection: sqlite3.Connection) -> StatusProjection:
-    from ..context_accounting import message_token_count
-    from .slash import compaction_history
-
+def _active_entries(connection: sqlite3.Connection) -> tuple[ConversationEntry, ...]:
     rows = connection.execute(
         "SELECT seq,id,parent_id,lane,type,data FROM entries "
         "WHERE tui_group IS NOT NULL ORDER BY seq"
     )
-    history = compaction_history(tuple(_entry(row) for row in rows), message_token_count)
+    return tuple(_entry(row) for row in rows)
+
+
+def write(
+    connection: sqlite3.Connection, active: Sequence[ConversationEntry]
+) -> StatusProjection:
+    """Store the projection of the indexed active rows, given in seq order."""
+    from ..context_accounting import message_token_count
+    from .slash import compaction_history
+
+    history = compaction_history(active, message_token_count)
     _store(connection, history)
     marker_count, checkpoint_count = connection.execute(
         "SELECT SUM(type='compaction'),SUM(type='checkpoint') "
@@ -100,7 +107,7 @@ def update(
         # The stored history predates these rows; its counts already include them.
         loaded = load(connection)
         if loaded is None:
-            return write(connection)
+            return write(connection, _active_entries(connection))
         marker_count, checkpoint_count, history = loaded
     else:
         marker_count, checkpoint_count, history = current
