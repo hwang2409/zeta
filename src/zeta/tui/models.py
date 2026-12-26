@@ -11,9 +11,11 @@ from typing import Any
 import httpx
 
 from ..accounts import SessionAccountContext
+from ..config.settings import load_settings
 from ..core.session import env_home
-from ..models.catalog import PROVIDER_MODELS, update_live_catalog
+from ..models.catalog import PROVIDER_MODELS, OpenAIModelName, update_live_catalog
 from ..providers.factory import credential_store
+from ..providers.openai_catalog import refresh_openai_catalog
 
 
 MODEL_CATALOGS: dict[str, frozenset[str]] = {}
@@ -28,6 +30,8 @@ _WRONG_PROVIDER_PREFIXES = {
 def validate_model_name(provider: str, model: str) -> None:
     if not model or any(character.isspace() for character in model):
         raise ValueError("model must be one nonempty word")
+    if provider == "openai":
+        OpenAIModelName.parse(model)
     if model.startswith(_WRONG_PROVIDER_PREFIXES.get(provider, ())):
         raise ValueError(f"model {model!r} has a wrong-provider prefix for {provider}")
 
@@ -156,6 +160,9 @@ def load_model_catalog(
 ) -> frozenset[str] | None:
     """Load a provider catalog, returning None when it cannot be obtained."""
 
+    if provider == "openai":
+        home = env_home()
+        return frozenset(refresh_openai_catalog(home, load_settings(home=home).settings.openai_endpoints))
     if provider == "codex":
         catalog = _load_codex_model_catalog()
     elif provider == "ollama":

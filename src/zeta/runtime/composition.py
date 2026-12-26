@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..accounts import SessionAccountContext, account_provider
+from ..accounts import SessionAccountContext
 from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
@@ -24,7 +24,6 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
 )
 from ..core.session import OpenedSession, SessionManager, account_home
-from ..core.slash import resolve_session_budget
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
 from ..memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -46,6 +45,7 @@ from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external
 from ..tools.code._guest import missing_runtime_notice
 from ..tools.registry import ToolRegistry
 from ..tools.relay import register_relay
+from .backend_state import prepare_session_budget
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
@@ -146,26 +146,19 @@ def compose_runtime(
             allow_layers=config.tool_allow_layers,
         )
         session_model = model if opened is None else model or opened.metadata.model
-        budget_model = session_model or default_model(provider) or "unknown"
-        if opened is None:
-            effective_budget, budget_pinned = resolve_session_budget(
-                0, False, provider, budget_model, config.token_budget
-            )
-        else:
-            effective_budget, budget_pinned = resolve_session_budget(
-                opened.metadata.compaction_budget,
-                opened.metadata.budget_pinned,
-                provider,
-                budget_model,
-                config.token_budget,
-            )
+        selected_model = session_model or default_model(provider) or "unknown"
+        effective_budget, budget_pinned, openai_metadata = prepare_session_budget(
+            home, config.openai_endpoints, provider, selected_model,
+            stored_budget=opened.metadata.compaction_budget if opened else 0,
+            stored_pin=opened.metadata.budget_pinned if opened else False,
+            override=config.token_budget,
+        )
         backend_kwargs: dict[str, object] = {
             "home": home,
             "stall_seconds": config.stream_stall_seconds,
             "stall_retries": config.stream_stall_retries,
             "token_budget": effective_budget,
         }
-        selected_model = session_model or default_model(provider) or "unknown"
         if opened is None:
             opened = manager.create(
                 provider=provider,
@@ -205,7 +198,6 @@ def compose_runtime(
         )
         homes = account_homes if account_homes is not None else AccountHomes()
         if backend is not None:
-            selected_model = session_model or default_model(provider) or "unknown"
             if account_context is None and not defer_account_context:
                 account_context = SessionAccountContext.load(
                     home, manager, metadata, account_runtime=homes.open(account_home(home))
@@ -216,8 +208,10 @@ def compose_runtime(
                     home, manager, metadata, account_runtime=homes.open(account_home(home))
                 )
             if require_selected_account:
-                account_context.require_active_available(provider, recorder=capture_recorder)
-            backend_kwargs.update(account_context.backend_kwargs(provider, recorder=capture_recorder if not require_selected_account else None))
+                account_context.require_active_available(provider, selected_model, recorder=capture_recorder)
+            backend_kwargs.update(account_context.backend_kwargs(
+                provider, selected_model, recorder=capture_recorder if not require_selected_account else None,
+            ))
             backend, selected_model = backend_builder(
                 provider, session_model, **backend_kwargs
             )
@@ -293,8 +287,7 @@ def compose_runtime(
         memory_account = None
         if memory_enabled and account_context is not None:
             memory_provider = provider_for_model(config.memory_model)
-            if account_provider(memory_provider) is not None:
-                memory_account = account_context.resolve(memory_provider)
+            memory_account = account_context.backend_kwargs(memory_provider, config.memory_model).get("account")
         loop_kwargs: dict[str, Any] = {
             "configured_model": config.configured_model,
             "hooks": (
@@ -380,6 +373,7 @@ def compose_runtime(
             register_relay(registry, lambda: loop.relay_bridge)
         if metadata.project_id and not metadata.parent_session_id:
             loop.configure_relay(manager, metadata, durable=durable_relay)
+        loop.openai_metadata = openai_metadata
         loop.explicit_finish = config.agents_explicit_finish
         loop.stall_notice_minutes = config.agents_stall_notice_minutes
         if not metadata.parent_session_id:

@@ -88,7 +88,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
         mcp_auth_complete_v1:mcp_auth_complete
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
-        project_init_v1:project_init login_callback_submit_v1:login_complete
+        project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact
     """,
@@ -268,6 +268,9 @@ _OWNER_FAILURE_CASES = {
         "zeta.server.handlers.resources._mcp_auth.MCPAuth.complete", {"name": "test", "callback_url": "x"},
     ),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
+    "account_import_key": ("zeta.accounts.login.import_openai_key", {
+        "provider": "openai", "account": "test", "key": "fixture-key",
+    }),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "resident_health": (
         "zeta.server.handlers.resources.resident_health.read_resident_health",
@@ -1952,6 +1955,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "session_tree_budget_set_v1",
         "resident_health_v1",
         "resident_budget_ceiling_v1",
+        "openai_account_import_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -1959,20 +1963,39 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "session_tree_budget_set_v1",
         "resident_health_v1",
         "resident_budget_ceiling_v1",
+        "openai_account_import_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
-    assert set(storage_upgrade_signal(upgrade_22)["unavailable_features"]) == {
-        "session_tree_budget_set_v1", "resident_budget_ceiling_v1",
-    }
+    assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == [
+        "openai_account_import_v1",
+        "resident_budget_ceiling_v1",
+        "session_tree_budget_set_v1",
+    ]
     upgrade_23 = storage_upgrade(23)
-    assert upgrade_23 is not None and set(upgrade_23.features) == {
-        StorageFeature.EVICTION_VIEW_ZLIB, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
-    }
-    # zlib eviction views change no serve method or field.
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert upgrade_23 is not None and upgrade_23.features == (
+        StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.EVICTION_VIEW_ZLIB,
+    )
+    # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
+        "openai_account_import_v1", "resident_budget_ceiling_v1",
+    ]
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
+    assert "openai_account_import_v1" in storage_gated_off(24)
+    assert "openai_account_import_v1" not in storage_gated_off(25)
+    assert "resident_budget_ceiling_v1" in storage_gated_off(25)
+    assert "resident_budget_ceiling_v1" not in storage_gated_off(26)
     upgrade_24 = storage_upgrade(24)
-    assert upgrade_24 is not None
-    assert upgrade_24.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
-    assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == ["resident_budget_ceiling_v1"]
-    assert storage_upgrade(25) is None
+    assert upgrade_24 is not None and upgrade_24.features == (
+        StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+    )
+    assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
+        "openai_account_import_v1", "resident_budget_ceiling_v1",
+    ]
+    upgrade_25 = storage_upgrade(25)
+    assert upgrade_25 is not None
+    assert upgrade_25.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert storage_upgrade(26) is None

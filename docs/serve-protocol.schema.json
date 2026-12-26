@@ -11627,6 +11627,14 @@
       "implies": [],
       "requires": []
     },
+    "openai_account_import_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "openai_model_metadata": {
+      "implies": [],
+      "requires": []
+    },
     "otel": {
       "implies": [],
       "requires": []
@@ -11998,6 +12006,53 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "account_import_key": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "openai_account_import_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "provider": {
+            "const": "openai"
+          },
+          "replace": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "account",
+          "key",
+          "provider"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "state": {
+            "const": "succeeded"
+          }
+        },
+        "required": [
+          "account",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
     },
     "account_list": {
       "access": "controller_read",
@@ -14449,6 +14504,9 @@
           "account": {
             "type": "string"
           },
+          "profile": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           }
@@ -15253,6 +15311,12 @@
       },
       "result": {
         "properties": {
+          "model_metadata": {
+            "additionalProperties": {
+              "type": "object"
+            },
+            "type": "object"
+          },
           "models": {
             "items": {
               "type": "string"
@@ -17196,6 +17260,9 @@
               }
             ]
           },
+          "model_metadata": {
+            "type": "object"
+          },
           "plan_mode": {
             "type": "boolean"
           },
@@ -17466,6 +17533,9 @@
                 "type": "null"
               }
             ]
+          },
+          "model_metadata": {
+            "type": "object"
           },
           "plan_mode": {
             "type": "boolean"

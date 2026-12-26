@@ -341,6 +341,7 @@ class FeatureDescriptor(StrEnum):
 
     MCP_ACTION_REVISION_V1 = "mcp_action_revision_v1"
     OTEL = "otel"
+    OPENAI_MODEL_METADATA = "openai_model_metadata"
     SESSION_CWD = "session_cwd"
     IDEMPOTENT_NEW_SESSION_V1 = "idempotent_new_session_v1"
     SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
@@ -413,6 +414,7 @@ class FeatureDescriptor(StrEnum):
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
+    OPENAI_ACCOUNT_IMPORT_V1 = "openai_account_import_v1"
     LIBRARY_READ_V1 = "library_read_v1"
     LIBRARY_WRITE_V1 = "library_write_v1"
     HOME_INSTRUCTION_V1 = "home_instruction_v1", ("live_config_changed",)
@@ -462,6 +464,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
     FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+    FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
 })
 
 

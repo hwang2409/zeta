@@ -59,7 +59,7 @@ async def list_accounts(
 
 async def list_account_catalog(client: Any, runtime: ServerRuntime) -> dict[str, object]:
     context = getattr(runtime.loop, "account_context", None)
-    selected = context.snapshot() if context is not None else {}
+    selected = context.selected_accounts() if context is not None else {}
 
     def read():
         store = context.store if context is not None else AccountStore(account_home(client.server.home))
@@ -265,7 +265,7 @@ class AccountOperations:
         context = runtime.loop.account_context
         return (
             account_provider(runtime.metadata.provider) == account.provider
-            or (context is not None and context.snapshot().get(account.provider) == account)
+            or (context is not None and account in context.snapshot().values())
         )
 
     def _require_stable(self, record: SessionController) -> None:

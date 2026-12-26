@@ -48,9 +48,12 @@ from ..oauth import (
     raise_if_unreadable,
 )
 from ..storage_format import (
+    FEATURE_EPOCHS,
     DeleteValue,
     ReplacedHome,
     SetValue,
+    StorageFeature,
+    feature_enabled,
     open_writer,
 )
 from . import availability, publication
@@ -81,7 +84,10 @@ from .registry import (
     _read_publication_pending,
     _Registry,
     _registry_reference_index,
+    credential_filename,
+    credential_files,
 )
+from .static import listed_static_key, parse_static_key, static_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +252,9 @@ class AccountStore(_AccountRegistry):
         if provider not in _PROVIDERS:
             raise ValueError("invalid account provider")
         with self._home() as home_fd:
+            if provider == "openai":
+                # The credential worker must publish into the home that admitted login.
+                self._expected_identity = home_identity(home_fd)
             locks_fd = _mkdir_child_durable(home_fd, "account-locks")
             try:
                 provider_fd = _mkdir_child_durable(locks_fd, provider)
@@ -304,7 +313,12 @@ class AccountStore(_AccountRegistry):
                 selected = registry["defaults"].get(account.provider) == str(account)
                 usage = read_usage(self, account)
                 tokens = _listed_tokens(home_fd, account)
-                if tokens is None or not math.isfinite(tokens.expires_at) or tokens.expires_at <= now:
+                available = (
+                    listed_static_key(home_fd, account)
+                    if account.provider == "openai"
+                    else tokens is not None and math.isfinite(tokens.expires_at) and tokens.expires_at > now
+                )
+                if not available:
                     status = "error"
                     warnings.append(f"{account}: credentials unavailable or expired")
                 elif usage.known_exhausted():
@@ -336,7 +350,8 @@ class AccountStore(_AccountRegistry):
             defaults = registry["defaults"]
             content = []
             for item in availability.catalog_display(registry):
-                available = _listed_tokens(home_fd, item.account) is not None
+                available = listed_static_key(home_fd, item.account) if item.account.provider == "openai" else (
+                    _listed_tokens(home_fd, item.account) is not None)
                 try:
                     usage = read_usage(self, item.account)
                 except (OverflowError, RecursionError):
@@ -356,6 +371,10 @@ class AccountStore(_AccountRegistry):
         if not any(
             item.account == account and item.available for item in self.list_display()
         ):
+            if account.provider == "openai":
+                from .static import StaticCredentials
+
+                raise StaticCredentials(self, account).login_required_error()
             raise AccountError(
                 f"account {account} is unavailable: credentials missing; "
                 f"run 'zeta accounts login {account.provider} {account.name} --replace'"
@@ -424,9 +443,11 @@ class AccountStore(_AccountRegistry):
                     home_fd,
                     "accounts",
                     account,
-                    allowed={"oauth.json", "usage.json", "publish-pending.json"},
+                    allowed=credential_files(account.provider),
                 )
-                cleared_default = value["defaults"].pop(account.provider, None) == key
+                cleared_default = value["defaults"].get(account.provider) == key
+                if cleared_default:
+                    del value["defaults"][account.provider]
                 value["accounts"].pop(key)
                 value["labels"].pop(key, None)
                 self._write_registry(home_fd, value)
@@ -434,7 +455,7 @@ class AccountStore(_AccountRegistry):
                     home_fd,
                     "accounts",
                     account,
-                    allowed={"oauth.json", "usage.json", "publish-pending.json"},
+                    allowed=credential_files(account.provider),
                 )
                 remove_account_lock_directory(home_fd, account, remove=True)
         suffix = f"; cleared {account.provider} default" if cleared_default else ""
@@ -476,16 +497,18 @@ class AccountStore(_AccountRegistry):
             raise AccountError(f"account {account.provider}:{label} already exists")
 
     def credential_path(self, account: AccountId) -> Path:
-        return self.accounts / account.provider / account.name / "oauth.json"
+        return self.accounts / account.provider / account.name / credential_filename(account.provider)
 
     def resolve_account(
-        self, provider: str, account: AccountId | None = None
+        self, provider: str, account: AccountId | str | None = None
     ) -> AccountId:
-        """Resolve an account or the global default."""
+        """Resolve an account id, a name or label, or the global default."""
 
         provider = "anthropic" if provider == "claude" else provider
         if provider not in _PROVIDERS:
             raise ValueError("invalid account provider")
+        if isinstance(account, str):
+            account = self.resolve_reference(provider, account)
         if account is not None and account.provider != provider:
             raise ValueError("account provider does not match")
         if account is None:
@@ -576,6 +599,9 @@ class AccountStore(_AccountRegistry):
             yield home_fd
 
     def _recover_account(self, home_fd: int, account: AccountId) -> OAuthTokens | None:
+        if account.provider == "openai":
+            self._recover_openai(home_fd, account)
+            return None
         value = self._read_registry(home_fd)
         registered = str(account) in value["accounts"]
         try:
@@ -600,6 +626,33 @@ class AccountStore(_AccountRegistry):
                 return tokens
         except FileNotFoundError:
             return None
+
+    def require_openai_format(self) -> None:
+        feature = StorageFeature.OPENAI_ACCOUNTS
+        with open_writer(self.home) as lease:
+            if not feature_enabled(lease.observed_epoch, feature):
+                epoch = FEATURE_EPOCHS[feature]
+                raise AccountError(
+                    f"OpenAI accounts require stored format {epoch}; run 'zeta storage-format "
+                    f"advance --expected-epoch {lease.observed_epoch} --target-epoch {epoch}'"
+                )
+
+    def _recover_openai(self, home_fd: int, account: AccountId) -> None:
+        try:
+            with _open_account_directory(home_fd, account) as fd:
+                pending = _read_publication_pending(fd)
+                if pending is None:
+                    return
+                value = self._read_registry(home_fd)
+                if str(account) not in value["accounts"]:
+                    raw = static_bytes(fd, account)
+                    if raw is not None and pending == _publication_record(account, raw):
+                        parse_static_key(raw)
+                        self.require_openai_format()
+                        self._register_account(home_fd, account, value)
+                _delete_publication_pending(fd)
+        except FileNotFoundError:
+            pass
 
     def _register_account(
         self,
@@ -635,6 +688,22 @@ class AccountStore(_AccountRegistry):
             with self._lock_at(home_fd, ".accounts-migration.lock"):
                 with self._keeping_unreadable(warnings), self._registry_guard(home_fd):
                     state, value = self._load_registry(home_fd)
+                    if state is not _Registry.BROKEN:
+                        for root, provider, name, _ in self._list_orphan_directories(
+                            home_fd, set(value["accounts"])
+                        ):
+                            if root == "accounts" and provider == "openai":
+                                with self._keeping_unreadable(warnings):
+                                    try:
+                                        account = AccountId(provider, name)
+                                    except ValueError:
+                                        continue
+                                    try:
+                                        with self._lifecycle_guard(home_fd, account):
+                                            self._recover_openai(home_fd, account)
+                                    except (AccountError, ValueError):
+                                        warnings.append(f"kept {account}: pending API key could not be recovered")
+                        state, value = self._load_registry(home_fd)
                     if state is _Registry.LOADED:
                         self._sweep_orphan_directories(
                             home_fd, set(value["accounts"]), warnings
@@ -738,6 +807,10 @@ class AccountStore(_AccountRegistry):
         credential = _read_optional_bytes(account_fd, "oauth.json")
         if credential is None:
             raise AccountError("OAuth credentials are invalid; login required")
+        self._stage_publication(account_fd, account, credential)
+        _verify_tokens(account_fd, tokens)
+
+    def _stage_publication(self, account_fd: int, account: AccountId, credential: bytes) -> None:
         publish_mapping(
             self.home,
             account_fd,
@@ -746,7 +819,6 @@ class AccountStore(_AccountRegistry):
             atomic_publish,
         )
         _fsync_directory(account_fd)
-        _verify_tokens(account_fd, tokens)
 
     def _write_registry(self, home_fd: int, value: dict[str, Any]) -> None:
         try:
@@ -1129,6 +1201,9 @@ def _bounded_guard(
             if remaining <= 0:
                 raise AccountCredentialLockTimeoutError() from exc
             time.sleep(min(0.05, remaining))
+        except BaseException:
+            stack.close()
+            raise
         else:
             break
     try:
@@ -1169,7 +1244,7 @@ def _live_child_pins(session_path: Path, account: AccountId) -> bool:
         if "agent_lifecycle.json" not in files or not session_is_live(Path(root)):
             continue
         pins = _read_child_account_pins(Path(root))
-        if pins.get(account.provider) == str(account):
+        if str(account) in pins.values():
             return True
     return False
 
@@ -1194,7 +1269,7 @@ def _live_session_pins(sessions_root: Path, account: AccountId) -> bool:
                 raise AccountError(
                     "could not verify live session account pins"
                 ) from exc
-            if metadata.selected_accounts.get(account.provider) == str(account):
+            if str(account) in metadata.selected_accounts.values():
                 return True
         if _live_child_pins(path, account):
             return True
@@ -1242,6 +1317,8 @@ def _account_directory(home_fd: int, account: AccountId) -> Iterator[int]:
             account_fd = stack.enter_context(
                 _owned_fd(_mkdir_child_durable(provider_fd, account.name))
             )
+        if account.provider == "openai":
+            _check_static_directories(home_fd, accounts_fd, provider_fd, account_fd)
         yield account_fd
 
 
@@ -1254,7 +1331,16 @@ def _open_account_directory(home_fd: int, account: AccountId) -> Iterator[int]:
                 child_directory(accounts_fd, account.provider)
             )
             account_fd = stack.enter_context(child_directory(provider_fd, account.name))
+        if account.provider == "openai":
+            _check_static_directories(home_fd, accounts_fd, provider_fd, account_fd)
         yield account_fd
+
+
+def _check_static_directories(*directories: int) -> None:
+    for fd in directories:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise AccountError("API key directories must be owned by the current user and private (0700)")
 
 
 def _token_bytes(tokens: OAuthTokens) -> bytes:
@@ -1313,6 +1399,8 @@ def _read_account_credential(home_fd: int, account: AccountId) -> tuple[OAuthTok
 
 def _listed_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None:
     """Read one account's tokens for a listing: a bad or unreadable login lists it unavailable."""
+    if account.provider == "openai":
+        return None
     try:
         return _read_account_tokens(home_fd, account)
     except CredentialReadError as exc:

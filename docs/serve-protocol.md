@@ -601,6 +601,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mcp_auth_cancel` | `1.0` | `mcp_management_v1` | `controller_write` | no |
 | `mcp_auth_logout` | `1.0` | `mcp_management_v1` | `controller_write` | no |
 | `mcp_auth_complete` | `1.0` | `mcp_auth_complete_v1` | `controller_write` | no |
+| `account_import_key` | `1.1` | `openai_account_import_v1` | `controller_write` | no |
 | `skill_catalog` | `1.0` | `library_read_v1` | `read` | no |
 | `skill_read` | `1.0` | `library_read_v1` | `read` | no |
 | `agent_profile_catalog` | `1.0` | `library_read_v1` | `read` | no |
@@ -3483,7 +3484,9 @@ once to its profile model on the other provider and continues there; `status`
 stays `held` and `to_model` is its model from then on. `not_switched` reasons are
 `target_account_held`, `no_target_account`, `no_fallback_model`,
 `already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`);
+`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
+moves account or switches provider: its hold reports `not_switched` with reason
+`pinned`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -4136,6 +4139,18 @@ with `data.code: "state_unavailable"`. An observer receives `-32008` with
 `data.code` and `data.reason` set to `observer_read_only` and
 `data.method: "login_start"` before params are validated.
 
+With this feature, `login_start` also accepts `provider: "openai"`, an optional
+`account` (1–32 ASCII letters, digits, `_` or `-`, normalized to lowercase,
+default `default`), and an optional `profile` (1–32 lowercase ASCII letters,
+digits, `_` or `-`, default `openrouter`). The profile must be a configured
+key-auth profile pointing to the official OpenRouter endpoint and using the
+OpenRouter catalog. A non-OpenRouter profile or an existing account is refused
+without opening the browser; use key import for other profiles or explicit
+replacement. `login_status` and `login_cancel` take `provider: "openai"` on the
+same connection and use the same states as the other providers. The provider
+lock allows only one OpenAI login at a time across accounts and profiles.
+`login_providers` keeps its existing Claude/Codex list.
+
 A `succeeded` login result (from `login_status`, `login_cancel`, or
 `login_start`) can carry an optional `warning` string, for example
 `{"state":"succeeded","warning":"warning: anthropic:work signs in to the same
@@ -4160,6 +4175,46 @@ shapes are unchanged.
 Unexpected errors that reach the negotiated resource handler's error boundary
 return `-32000` with the fixed message `unexpected server or storage failure`.
 The unnegotiated methods keep legacy error handling.
+
+### OpenAI key import (`openai_account_import_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `account_import_key` | `1.1` | `openai_account_import_v1` | `controller_write` |
+
+Negotiate `openai_account_import_v1` in `hello` to advertise and use this
+controller-only method. `hello` offers `openai_account_import_v1` only on a
+home whose storage epoch includes `openai_accounts`; on an older home it omits
+the feature from `capabilities.features` and lists `openai_account_import_v1`
+in `storage_upgrade.unavailable_features`. No session is required. Params are a
+strict object:
+
+- `provider`: exactly `"openai"`.
+- `account`: required short name or label, 1–32 ASCII letters, digits, `_` or
+  `-`; normalized to lowercase. Do not include the provider prefix.
+- `key`: required, 1–4,096 printable ASCII characters (U+0021–U+007E), no whitespace.
+- `profile`: optional, 1–32 lowercase ASCII letters, digits, `_` or `-`. If
+  supplied, it must name a configured key-auth profile. It is not stored with
+  the key and does not change the profile or the session's selection.
+- `replace`: optional boolean, default `false`. Set it to `true` to overwrite an
+  existing account's key. Unknown fields and explicit `null` are rejected.
+
+Success returns `{"account":"openai:work","state":"succeeded"}` with the actual
+canonical account identity. The key is written only to checked private account
+credential storage. Do not put it in settings, shell arguments, or a client
+log. The server does not include it in replies, errors, logs, events, public
+revisions, or telemetry, and does not validate it by calling a provider. It
+emits no import event. An imported account can be read with `account_list` and
+selected with the existing account controls.
+
+Invalid input returns `-32602` with `data.code: "invalid_params"`. Refused
+imports (for example, an existing account without `replace` or an unknown
+profile) return `-32602` with `data.code: "invalid_params"` and
+`data.reason: "account_import_refused"`. Contention with a same-provider login
+returns `-32004` / `operation_busy`. Other storage failures return a generic
+closed error (`-32000`). Observers receive `-32008` / `observer_read_only`
+before params are validated. Clients that do not negotiate the feature cannot
+invoke the method.
 
 ### login callback submission (`login_callback_submit_v1` feature)
 
@@ -4981,10 +5036,17 @@ extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
 provider; checking again at <local time>; switch account or log in to resume
-(<provider hint>)`. `reset_known` is additive. A re-login or a user
-account switch wakes the hold at once and probes again. The runtime never
-switches accounts by itself: an `account_limit` event with the recovery
-suggestion follows the `retry` event, and only the client or user acts on it.
+(<provider hint>)`. `reset_known` is additive. A re-login or a user account
+switch wakes the hold at once and probes again. The runtime never switches
+accounts by itself: an `account_limit` event with the recovery suggestion
+follows the `retry` event, and only the client or user acts on it.
+
+An OpenAI-compatible endpoint account that answers HTTP 402 (insufficient
+credits) does not hold in place, even with `Retry-After`: a user turn ends at
+once with `account_limit` (`reset_known: false`, `action: "accounts"`,
+`alternative: null`, and fixed Zeta `detail`, never the endpoint's own text)
+and `error` `subscription_limit`. Its five-minute next check only gates
+notification turns.
 
 A notification turn (a wake with no client request) does not hold. It ends
 with `account_limit` and `error` `subscription_limit`, and its notifications
@@ -4994,7 +5056,8 @@ account that is not held, or after a request on that account succeeds. A
 `status: "dropped"`, `reason: "failed"`; send it again with `send`.
 
 Before its first output, a notification turn on a signed-in account (not
-API-key mode) also does not hold on an ordinary rate limit (`limit: "rate"`
+API-key mode; an OpenAI-compatible endpoint account counts, a keyless endpoint
+has no account) also does not hold on an ordinary rate limit (`limit: "rate"`
 longer than the retry budget). It ends with `error` carrying the provider's
 code and the message `<account> is rate-limited; retry after <local time>`,
 with no `account_limit` event, and its notifications stay pending. They run
@@ -5432,6 +5495,22 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
+  With `openai_model_metadata` negotiated, the response also includes canonical
+  `openai:<profile>/<remote-model-id>` names and a `model_metadata` map for those
+  names. No compact labels appear on the wire. Example `model_metadata` entry
+  keyed by `openai:openrouter/vendor/model`:
+  ```json
+  {"profile":"openrouter","context_window":32768,"warning":null,
+   "input_modalities":["text","image"],"tools":true,
+   "supported_parameters":["tools"],"max_completion_tokens":4096,
+   "input_price":"0.000002","output_price":"0","stream_usage":true}
+  ```
+  Prices are provider strings per token, not numbers or billing estimates;
+  unavailable prices and completion limits are `null`. Unknown context reports
+  the effective `context_window: 8192` and
+  `warning: "unknown context; using 8,192 tokens"`. This read can refresh the
+  unauthenticated `/models` cache; it does not return account references or
+  endpoint URLs. Without negotiation, the existing catalog shape is unchanged.
 - `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. With
   the negotiated `relay_assignment_senders_v1` feature (storage-gated to homes
   at or above epoch 21), it also returns `relay_assignment_senders`, the
@@ -5444,6 +5523,10 @@ error code and message. Provider status and origin remain internal.
   compatibility and always projects the constant literal `"information"`; it is
   never stored, writable, or consulted by trust decisions. With the negotiated
   `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
+  With `openai_model_metadata` negotiated and an OpenAI-compatible model selected,
+  `session_settings` and `set_settings` include that model's single metadata
+  entry as `model_metadata`. The `model` value remains canonical. Without the
+  feature, neither response adds metadata or changes shape.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
@@ -5491,7 +5574,10 @@ error code and message. Provider status and origin remain internal.
   absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
   `action` (`switch`, `accounts`, or `none`), an optional single
   `alternative`, and `detail` (string) only when the provider gave a recovery
-  hint: its own text on one printable line, at most 300 characters. When
+  hint: its own text on one printable line, at most 300 characters. For an
+  OpenAI-compatible endpoint account (HTTP 402, insufficient credits) `detail`
+  is fixed Zeta text, `action` is `accounts` (or `none` in a child), and there is
+  never an `alternative`: an endpoint names at most one account. When
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
@@ -5776,6 +5862,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | --- | --- | --- | --- |
 | `mcp_action_revision_v1` | none | none | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
 | `otel` | none | none | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
+| `openai_model_metadata` | none | none | `model_catalog`, `session_settings`, and `set_settings` add OpenAI-compatible context and capability metadata |
 | `session_cwd` | none | none | `new_session` accepts `cwd` |
 | `idempotent_new_session_v1` | none | none | protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home |
 | `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
@@ -5840,7 +5927,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `child_run_spawn_worktree_repository_v1` | `idempotent_child_run_spawn_v1` | none | `child_run_spawn` accepts optional `worktree.repository`, the absolute real path (no symbolic link, at most 4096 UTF-8 bytes) of a main checkout root; the worktree is created in that repository instead of the repository of the session's shell directory. Any other path returns `-32602` and creates nothing; when present the field is part of the `operation_id` request identity |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
-| `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
+| `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; adds public failed-account identity to live auth errors for controllers and observers |
+| `openai_account_import_v1` | none | none | enables the [OpenAI key import](#openai-key-import-openai_account_import_v1-feature) resource family |
 | `library_read_v1` | none | none | enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family |
 | `library_write_v1` | none | none | enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family |
 | `home_instruction_v1` | `live_config_changed` | none | enables the [home instructions](#home-instructions-home_instruction_v1-feature) resource family and `config_changed` `changes.home_instruction` |
@@ -5933,7 +6021,10 @@ and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
 ordinary terminal `error` with code `session_tree_budget_exhausted` and message
 `session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. No budget event or error snapshot carries
+snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+no token usage ends with the terminal `error` code
+`session_tree_budget_usage_missing` and message
+`endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
 provider, account, prompt, or retry data.
 
 A restart retains limits and charges, retiring stale in-flight markers without
@@ -6201,7 +6292,7 @@ configuration, with `null` ceilings under `resident_budget_ceiling_v1`).
 
 #### Resident ceilings (`resident_budget_ceiling_v1`)
 
-Protocol 1.2 at storage epoch 25 or later negotiates `resident_budget_ceiling_v1`
+Protocol 1.2 at storage epoch 26 or later negotiates `resident_budget_ceiling_v1`
 with `resident_health_v1`, `session_tree_budget_windows_v1`, and
 `session_tree_budget_set_v1`. The owner may choose no assignment ceiling, no
 token ceiling, or both; the default stays `200` assignments and `5000000`
@@ -6229,9 +6320,9 @@ tokens per UTC day, and an absent field never means no ceiling.
   `-32005` (`data.code: "state_unavailable"`, `data.requires:
   "resident_budget_ceiling_v1"`).
 
-Rollout: deploy the epoch-25 binary, stop all zeta processes using the home,
-run `zeta storage-format advance --expected-epoch 24 --target-epoch 25`, and
-restart. Old binaries refuse an epoch-25 home; an old `zeta resident health`
+Rollout: deploy the epoch-26 binary, stop all zeta processes using the home,
+run `zeta storage-format advance --expected-epoch 25 --target-epoch 26`, and
+restart. Old binaries refuse an epoch-26 home; an old `zeta resident health`
 reports a snapshot without a ceiling as invalid.
 
 When both `session_tree_budget_windows_v1` and `resident_health_v1` are

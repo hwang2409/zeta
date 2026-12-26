@@ -50,7 +50,7 @@ _zeta() {
         '(-c --continue --resume --no-session)'{-c,--continue}'[resume the most recent session]' \
         '(-c --continue --resume --no-session)--resume=[resume a session]:session id:' \
         '(-c --continue --resume --no-session)--no-session[run without persistence]' \
-        '--provider=[completion provider]:provider:(claude codex ollama)' \
+        '--provider=[completion provider]:provider:(claude codex ollama openai)' \
         '--model=[provider model override]:model:' \
         '--force-provider[allow provider or model overrides during resume]' \
         '--verbose[show raw stream events]' \
@@ -78,16 +78,16 @@ _zeta() {
         argument)
             case $command_name in
                 login)
-                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '1:provider:(anthropic codex)'
+                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '--profile=[OpenAI endpoint profile]:profile:' '--paste[import API key without echo]' '1:provider:(anthropic codex openai)'
                     ;;
                 accounts)
-                    _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '1:action:(default login refresh rename status)' '2:account or provider:' '3:new label:'
+                    _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '--profile=[OpenAI endpoint profile]:profile:' '--paste[import API key without echo]' '1:action:(default login logout refresh rename status)' '2:account or provider:' '3:new label:'
                     ;;
                 decisions)
                     _arguments '--account=[Codex account name]:account:' '--input=[input text file]:file:_files' '--questions=[JSON question array]:file:_files' '*--question=[JSON question object]:JSON:'
                     ;;
                 serve)
-                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
                     ;;
                 subscription-proxy)
                     _arguments '--port=[localhost TCP port]:port:'
@@ -233,10 +233,10 @@ def bash_script() -> str:
 
     case "$command" in
         login)
-            COMPREPLY=( $(compgen -W "anthropic codex --account --replace" -- "$cur") )
+            COMPREPLY=( $(compgen -W "anthropic codex openai --account --replace --profile --paste" -- "$cur") )
             ;;
         accounts)
-            COMPREPLY=( $(compgen -W "--json --refresh --replace default login refresh rename status anthropic codex" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --refresh --replace --profile --paste default login logout refresh rename status anthropic codex openai" -- "$cur") )
             ;;
         decisions)
             COMPREPLY=( $(compgen -W "--account --input --questions --question" -- "$cur") )

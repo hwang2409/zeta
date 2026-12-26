@@ -1206,9 +1206,9 @@ class ConnectionRegistry(ReplayOutput):
 
     async def read_catalog(self, connection: Any, controller: SessionUse) -> object:
         runtime = controller.runtime
-        return await self.run_read(
-            connection, lambda: settings.catalog(runtime), controller, fence=False
-        )
+        include_metadata = "openai_model_metadata" in self._connections[connection].features
+        read = lambda: settings.catalog(runtime, include_openai_metadata=include_metadata)
+        return await self.run_read(connection, read, controller, fence=False)
 
     async def read_settings(
         self, connection: Any, params: dict[str, Any], controller: SessionUse
@@ -1216,13 +1216,14 @@ class ConnectionRegistry(ReplayOutput):
         runtime = controller.runtime
         validation.active(runtime, params)
         telemetry = settings.telemetry(connection)
-        include_senders = "relay_assignment_senders_v1" in self._connections[connection].features
+        features = self._connections[connection].features
+        include_senders = "relay_assignment_senders_v1" in features
+        include_metadata = "openai_model_metadata" in features
         return await self.run_read(
             connection,
             lambda: settings.settings(
-                runtime,
-                include_relay_assignment_senders=include_senders,
-                telemetry=telemetry,
+                runtime, include_relay_assignment_senders=include_senders, telemetry=telemetry,
+                include_openai_metadata=include_metadata,
             ),
             controller,
             fence=False,

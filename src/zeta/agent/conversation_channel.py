@@ -11,7 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..accounts.session import SessionAccountContext, account_provider
+from ..accounts.pins import account_pin_key
+from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import (
     live_agent_lifecycle,
@@ -156,10 +157,14 @@ class HoldWake:
         accounts: Mapping[str, object] | SessionAccountContext | None = None,
         child_store: ConversationStore | None = None,
         failover: ChildFailover | None = None,
+        *,
+        model: str | None = None,
     ) -> None:
         self._channel = channel
         self._child = (child_instance_id, child_session_path, description)
         self._accounts = accounts or {}
+        # The OpenAI pin key names the endpoint profile, so a hold needs the child's model.
+        self._model = model
         self._woken = False
         self._store = child_store
         self._status: AccountStatus | None = None
@@ -232,6 +237,7 @@ class HoldWake:
         switch = await self._failover.attempt(hold, self._status)
         if switch.continues:
             self._accounts, self._status = switch.accounts, None
+            self._model = switch.record.get("to_model") or self._model
             await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
             await self._failover.close_retired(switch.retired)  # S6
             await self._update_status(held=False)
@@ -247,7 +253,9 @@ class HoldWake:
             if hasattr(self._accounts, "snapshot")
             else self._accounts
         )
-        pinned = accounts.get(account_provider(str(hold["provider"])) or "")
+        provider = str(hold["provider"])
+        key = account_pin_key(provider, self._model) if provider != "openai" or self._model is not None else None
+        pinned = accounts.get(key) if key is not None else None
         child_instance_id, child_session_path, description = self._child
         # no live parent flow (the tree is closing) must not end the held child
         with suppress(LookupError):

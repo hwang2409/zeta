@@ -16,7 +16,8 @@ async def account_list(client, request_id, params, controller):
 async def login_start(client, request_id, params, controller):
     from ...resource_protocol import require_params
 
-    require_params(params, "provider", optional=("account",))
+    optional = ("account", "profile") if params.get("provider") == "openai" else ("account",)
+    require_params(params, "provider", optional=optional)
     return await client.logins.login_start(params, named_accounts=True)
 
 

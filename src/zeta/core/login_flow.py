@@ -126,7 +126,8 @@ async def _publish_credentials(
     commit: Callable[[], bool] | None,
 ) -> _PublicationArbiter | None:
     if timeout is None:
-        await asyncio.to_thread(provider.credential_store.save, tokens)
+        publication = asyncio.create_task(asyncio.to_thread(provider.credential_store.save, tokens))
+        await _wait_bounded_work(publication)
         return None
 
     deadline = time.monotonic() + timeout
@@ -517,7 +518,7 @@ async def _fixed_login(
     provider: LoginProvider[TokenT],
     pkce: tuple[str, str, str],
     slot: CallbackSlot,
-    announce: Callable[[str], None],
+    announce: Callable[[str], Awaitable[None]],
     timeout_seconds: float,
 ) -> TokenT:
     verifier, challenge, state = pkce
@@ -531,7 +532,7 @@ async def _fixed_login(
                 transport = asyncio.create_task(_fixed_callback(listener, contract, slot))
                 transport.add_done_callback(_fail_slot_if_transport_crashed(slot))
                 try:
-                    announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
+                    await announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
                     result = await slot.wait()
                 finally:
                     try:
@@ -566,7 +567,7 @@ async def run_login(
     *,
     timeout_seconds: float = 300,
     output: TextIO | None = None,
-    on_authorization_url: Callable[[str], None] | None = None,
+    on_authorization_url: Callable[[str], Awaitable[None] | None] | None = None,
     publication_timeout_seconds: float | None = None,
     on_publication_commit: Callable[[], bool] | None = None,
     publication_owner: Callable[[Callable[[], Awaitable[object]]], Awaitable[object]] | None = None,
@@ -578,9 +579,11 @@ async def run_login(
     the first valid redirect completes the login. The slot is closed on exit.
     """
 
-    def announce(url: str) -> None:
+    async def announce(url: str) -> None:
         if on_authorization_url is not None:
-            on_authorization_url(url)
+            opening = on_authorization_url(url)
+            if opening is not None:
+                await opening
         else:
             print(
                 f"open this URL to log in with {provider.name}:\n{url}",
@@ -619,7 +622,7 @@ async def _loopback_login(
     provider: LoginProvider[TokenT],
     pkce: tuple[str, str, str],
     slot: CallbackSlot,
-    announce: Callable[[str], None],
+    announce: Callable[[str], Awaitable[None]],
     timeout_seconds: float,
     publish_tokens: Callable[[TokenT], Awaitable[None]],
 ) -> str | None:
@@ -696,7 +699,7 @@ async def _loopback_login(
     contract = CallbackContract("localhost", callback_port, provider.callback_path, state)
     try:
         slot.open(contract)
-        announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
+        await announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
         try:
             result = await asyncio.wait_for(slot.wait(), timeout_seconds)
         except asyncio.TimeoutError:

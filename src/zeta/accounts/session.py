@@ -14,12 +14,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..config.settings import OpenAIEndpoint, load_settings
 from ..core.session import account_home
+from ..models.catalog import OpenAIModelName
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
+from ..runtime.backend_state import PreparedBackendState
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit
 from .home import AccountHome
+from .pins import account_pin_key, account_provider, pin_key_provider
+from .static import StaticCredentials
 from .status import (
     AccountStatus,
     account_status,
@@ -37,12 +42,6 @@ if TYPE_CHECKING:
 
 ACCOUNT_SWITCH_LOCK_TIMEOUT_SECONDS = OAUTH_REFRESH_TIMEOUT_SECONDS
 logger = logging.getLogger(__name__)
-
-
-def account_provider(provider: str) -> str | None:
-    if provider == "claude":
-        return "anthropic"
-    return provider if provider in {"anthropic", "codex"} else None
 
 
 def api_key_mode(provider: str) -> bool:
@@ -69,7 +68,7 @@ class _PreparedAccountState:
     metadata: SessionMetadata
     pins: dict[str, AccountId]
     switch_sequences: dict[str, int]
-    active_provider: str | None
+    active_pin_key: str | None
     backend_state: Any
     authorize_commit: Callable[[], bool] | None = None
     # a persisted provider rejection of the new active account, read off the loop
@@ -92,7 +91,7 @@ class SessionAccountContext:
     _pins: dict[str, AccountId] = field(default_factory=dict)
     account_runtime: AccountHome | None = None
     _frozen: bool = False
-    _active_provider: str | None = None
+    _active_pin_key: str | None = None
     _switch_sequences: dict[str, int] = field(default_factory=dict)
     _account_state_unknown: bool = False
     _unavailable_accounts: tuple[str, ...] = ()
@@ -126,13 +125,13 @@ class SessionAccountContext:
             metadata,
             pins,
             account_runtime=account_runtime,
-            _active_provider=account_provider(metadata.provider),
             _switch_sequences=dict(metadata.account_switch_sequences),
         )
+        context._active_pin_key = context._pin_key(metadata.provider, metadata.model)
         # Pins are checked by resolve() for the provider a caller actually uses, so a
         # stale pin for another provider (or a forced-away one) never blocks resume.
         context._refresh_account_availability()
-        active = pins.get(context._active_provider) if context._active_provider else None
+        active = pins.get(context._active_pin_key) if context._active_pin_key else None
         if active is not None and (until := context._limit_seed(context.store, active)) is not None:
             context._limit_holds[active] = until
         return context
@@ -141,7 +140,7 @@ class SessionAccountContext:
     def auth_mode(self) -> str:
         return (
             "api-key"
-            if api_key_mode(self._active_provider or self.metadata.provider)
+            if api_key_mode(self.active_provider or self.metadata.provider)
             else "named-account"
         )
 
@@ -153,7 +152,7 @@ class SessionAccountContext:
 
     @property
     def active_provider(self) -> str | None:
-        return self._active_provider
+        return pin_key_provider(self._active_pin_key or "")
 
     @property
     def unavailable_accounts(self) -> tuple[str, ...]:
@@ -172,9 +171,9 @@ class SessionAccountContext:
 
     @property
     def switch_sequence(self) -> int:
-        if self._active_provider is None:
+        if self._active_pin_key is None:
             return 0
-        return self._switch_sequences.get(self._active_provider, 0)
+        return self._switch_sequences.get(self._active_pin_key, 0)
 
     def _require_pinned(self, account: AccountId) -> None:
         if not self.store.contains(account):
@@ -185,7 +184,29 @@ class SessionAccountContext:
                 "or choose another with /accounts in an open session"
             )
 
-    def resolve(self, provider: str, *, recorder: ObservationRecorder | None = None) -> AccountId:
+    def _openai_endpoint(self, model: str | None) -> OpenAIEndpoint:
+        profile = OpenAIModelName.parse(model or "").profile
+        endpoint = load_settings(home=self.home).settings.openai_endpoints.get(profile)
+        if endpoint is None:
+            raise ValueError("OpenAI endpoint profile is not configured")
+        return endpoint
+
+    def _pin_key(self, provider: str, model: str | None) -> str | None:
+        if provider == "openai" and self._openai_endpoint(model).auth == "none":
+            return None
+        return account_pin_key(provider, model)
+
+    def _new_selection(self, provider: str, model: str | None) -> tuple[AccountId, bool]:
+        reference = self._openai_endpoint(model).account if provider == "openai" else None
+        selected = self.store.resolve_account(provider, reference)
+        registered = self.store.contains(selected)
+        if provider == "openai" and not registered:
+            raise StaticCredentials(self.store, selected).login_required_error()
+        return selected, registered
+
+    def resolve(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> AccountId:
         def observed(account: AccountId, *, pinned_before: bool, pinned_after: bool) -> AccountId:
             if recorder is not None:
                 from ..telemetry.fact_versions import artifact
@@ -209,48 +230,60 @@ class SessionAccountContext:
                 op.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
             return account
 
-        canonical = account_provider(provider)
-        if canonical is None:
+        model = model or self.metadata.model
+        key = self._pin_key(provider, model)
+        if key is None:
             raise ValueError("provider does not use a named account")
         if api_key_mode(provider):
             raise ValueError("API-key authentication does not use a named account")
-        selected = self._pins.get(canonical)
+        selected = self._pins.get(key)
         if selected is not None:
             if not self._frozen:
                 self._require_pinned(selected)
             return observed(selected, pinned_before=True, pinned_after=True)
         if self._frozen:
             raise AccountError(
-                f"child account snapshot has no {canonical} account; start a new child"
+                f"child account snapshot has no {key} account; start a new child"
             )
-        selected = self.store.resolve_account(provider)
-        if self.store.contains(selected):
-            with self.store.pin_guard({canonical: selected}):
+        selected, registered = self._new_selection(provider, model)
+        if registered:
+            with self.store.pin_guard({key: selected}):
                 assert self.manager is not None
                 self.manager.record_account_selection(
-                    self.metadata, selected, boundary=0
+                    self.metadata, selected, boundary=0, pin_key=key
                 )
-                self._pins[canonical] = selected
-        return observed(selected, pinned_before=False, pinned_after=canonical in self._pins)
+                self._pins[key] = selected
+        return observed(selected, pinned_before=False, pinned_after=key in self._pins)
 
-    def require_active_available(self, provider: str, *, recorder: ObservationRecorder | None = None) -> None:
-        canonical = account_provider(provider)
-        if canonical is None or api_key_mode(provider):
+    def require_active_available(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> None:
+        model = model or self.metadata.model
+        if self._pin_key(provider, model) is None or api_key_mode(provider):
             return
-        selected = self.resolve(canonical, recorder=recorder)
+        selected = self.resolve(provider, model, recorder=recorder)
         if self.store.contains(selected):
             self.store.require_available(selected)
 
-    def backend_kwargs(self, provider: str, *, recorder: ObservationRecorder | None = None) -> dict[str, object]:
+    def backend_kwargs(
+        self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
+    ) -> dict[str, object]:
         result: dict[str, object] = {"home": self.home}
-        canonical = account_provider(provider)
-        if canonical is not None and not api_key_mode(provider):
-            self.resolve(provider, recorder=recorder)
+        model = model or self.metadata.model
+        key = self._pin_key(provider, model)
+        if key is not None and not api_key_mode(provider):
+            self.resolve(provider, model, recorder=recorder)
             if self.account_runtime is not None:
                 result["account_runtime"] = self.account_runtime
-            if (account := self._pins.get(canonical)) is not None:
+            if (account := self._pins.get(key)) is not None:
                 result["account"] = account
         return result
+
+    @staticmethod
+    def selected_account(metadata: SessionMetadata) -> AccountId | None:
+        key = account_pin_key(metadata.provider, metadata.model)
+        selected = metadata.selected_accounts.get(key) if key is not None else None
+        return AccountId(*selected.split(":", 1)) if selected is not None else None
 
     def transition_active(self) -> bool:
         return self._switch_lock.locked()
@@ -258,14 +291,22 @@ class SessionAccountContext:
     def snapshot(self) -> dict[str, AccountId]:
         return dict(self._pins)
 
+    def selected_accounts(self) -> dict[str, AccountId]:
+        """Project only the active OpenAI endpoint's selection into account lists."""
+        selected = {key: account for key, account in self._pins.items() if account.provider != "openai"}
+        if (self._active_pin_key is not None and self.active_provider == "openai"
+                and (account := self._pins.get(self._active_pin_key)) is not None):
+            selected["openai"] = account
+        return selected
+
     def status_snapshot(self, *, held: bool = False) -> list[AccountStatus]:
         """Read cached usage off-loop; never resolve new pins or refresh remotely."""
         if self._account_state_unknown:
             return []
         try:
-            pins = self.snapshot()
+            pins = self.selected_accounts()
             if self._frozen:
-                providers = (self._active_provider,) if self._active_provider else ()
+                providers = (self.active_provider,) if self.active_provider else ()
             else:
                 providers = ("anthropic", "codex")
             accounts = [
@@ -283,7 +324,7 @@ class SessionAccountContext:
     def spawn_hold_refusal(self, provider: str | None) -> str | None:
         """Read cached usage off-loop; refuse a child whose account holds for long."""
         canonical = account_provider(provider or "")
-        if canonical is None or api_key_mode(canonical) or self._account_state_unknown:
+        if canonical not in {"anthropic", "codex"} or api_key_mode(canonical) or self._account_state_unknown:
             return None
         try:
             account = self._pins.get(canonical) or self.store.default(canonical)
@@ -296,7 +337,7 @@ class SessionAccountContext:
             return None
 
     async def list_snapshot(self) -> AccountListSnapshot:
-        selected = self.snapshot()
+        selected = self.selected_accounts()
 
         def load() -> AccountListSnapshot:
             displays = self._refresh_account_availability()
@@ -310,19 +351,20 @@ class SessionAccountContext:
 
         return await asyncio.to_thread(load)
 
-    def child_snapshot(self, provider: str | None, *, spread: bool = False) -> SessionAccountContext:
+    def child_snapshot(
+        self, provider: str | None, model: str | None = None, *, spread: bool = False,
+    ) -> SessionAccountContext:
         """Freeze a child's pins; ``spread`` moves its provider to the account with most headroom."""
-        needed = {"codex"}
-        canonical = account_provider(provider or "")
-        if canonical is not None:
-            needed.add(canonical)
-        child_pins = self.snapshot()
-        for name in needed:
-            source = "claude" if name == "anthropic" else name
-            if not api_key_mode(source):
-                child_pins[name] = self.resolve(source)
-        if spread and canonical in child_pins:
-            child_pins[canonical] = self._most_headroom(child_pins[canonical])
+        model = model or self.metadata.model
+        key = self._pin_key(provider or "", model)
+        # Only the child's own OpenAI endpoint selection is carried; others belong to the parent.
+        child_pins = {name: pin for name, pin in self._pins.items() if pin.provider != "openai"}
+        child_pins["codex"] = self.resolve("codex")
+        if key is not None and not api_key_mode(provider or ""):
+            child_pins[key] = self.resolve(provider or "", model)
+        # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
+        if spread and key in {"anthropic", "codex"} and key in child_pins:
+            child_pins[key] = self._most_headroom(child_pins[key])
         return SessionAccountContext(
             self.home,
             self.store,
@@ -331,7 +373,7 @@ class SessionAccountContext:
             child_pins,
             account_runtime=self.account_runtime,
             _frozen=True,
-            _active_provider=canonical,
+            _active_pin_key=key,
             _switch_sequences=dict(self._switch_sequences),
             _unavailable_accounts=self._unavailable_accounts,
         )
@@ -350,21 +392,23 @@ class SessionAccountContext:
         except (AccountError, OSError, ValueError):
             return current
 
-    def restore_child_snapshot(self, provider: str, pins: dict[str, str]) -> SessionAccountContext:
-        canonical = account_provider(provider)
+    def restore_child_snapshot(
+        self, provider: str, pins: dict[str, str], model: str | None = None
+    ) -> SessionAccountContext:
+        key = self._pin_key(provider, model or self.metadata.model)
         context = SessionAccountContext(
             self.home, self.store, None, self.metadata,
             account_runtime=self.account_runtime,
-            _frozen=True, _active_provider=canonical,
+            _frozen=True, _active_pin_key=key,
         )
-        if canonical is not None and canonical in pins:
-            account = AccountId(*pins[canonical].split(":", 1))
-            context._pins[canonical] = account
-            if not api_key_mode(canonical):
+        if key is not None and key in pins:
+            account = AccountId(*pins[key].split(":", 1))
+            context._pins[key] = account
+            if not api_key_mode(provider):
                 context._require_pinned(account)
         # Auxiliary accounts are useful but must not prevent the saved model from running.
         for name, value in pins.items():
-            if name == canonical:
+            if name == key or pin_key_provider(name) == "openai":
                 continue
             try:
                 account = AccountId(*value.split(":", 1))
@@ -384,7 +428,16 @@ class SessionAccountContext:
         build_backend: Callable[[AccountId], Any],
         authorize_commit: Callable[[], bool] | None = None,
     ) -> None:
+        expected_key = self._active_pin_key
+
         def prepare(metadata: SessionMetadata) -> SessionMetadata:
+            key = account.provider
+            if account.provider == "openai":
+                if metadata.provider != "openai" or (scope := self._pin_key(metadata.provider, metadata.model)) is None:
+                    raise AccountError("no active OpenAI endpoint uses a named account")
+                if provider != metadata.provider or scope != expected_key:
+                    raise AccountError("active OpenAI endpoint changed during account switch")
+                key = scope
             if self.switching_unavailable is not None:
                 raise AccountError(self.switching_unavailable)
             if self._frozen:
@@ -394,26 +447,24 @@ class SessionAccountContext:
             self.store.require_available(account)
             assert self.manager is not None
             return self.manager._apply_account_selection(
-                metadata, account, boundary=boundary, switched=True
+                metadata, account, boundary=boundary, switched=True, pin_key=key
             )
 
-        active_provider = account_provider(provider)
-
         def backend_for_metadata(metadata: SessionMetadata) -> Any:
-            selected = metadata.selected_accounts.get(account.provider)
-            if account_provider(metadata.provider) != account.provider:
-                if account_provider(metadata.provider) == self._active_provider:
+            key = self._pin_key(metadata.provider, metadata.model)
+            if pin_key_provider(key or "") != account.provider:
+                if key == self._active_pin_key:
                     return None
                 raise AccountError("disk provider changed during account switch")
+            selected = self.selected_account(metadata)
             if selected is None:
                 raise AccountError("disk account selection is missing")
-            return build_backend(AccountId(*selected.split(":", 1)))
+            return build_backend(selected)
 
         await self._switch(
             loop,
             prepare=prepare,
             build_backend=backend_for_metadata,
-            active_provider=active_provider,
             authorize_commit=authorize_commit,
         )
 
@@ -426,11 +477,22 @@ class SessionAccountContext:
         authorize_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
         """Switch settings; authorize_commit, if supplied, runs under the metadata lock off-loop."""
+        def prepare_selection(metadata: SessionMetadata) -> SessionMetadata:
+            metadata = prepare(metadata)
+            key = self._pin_key(metadata.provider, metadata.model)
+            if key is not None and not api_key_mode(metadata.provider) and key not in metadata.selected_accounts:
+                selected, registered = self._new_selection(metadata.provider, metadata.model)
+                if registered:
+                    assert self.manager is not None
+                    return self.manager._apply_account_selection(
+                        metadata, selected, boundary=0, switched=False, pin_key=key
+                    )
+            return metadata
+
         return await self._switch(
             loop,
-            prepare=prepare,
+            prepare=prepare_selection,
             build_backend=build_backend,
-            active_provider=None,
             authorize_model_commit=authorize_commit,
         )
 
@@ -440,7 +502,6 @@ class SessionAccountContext:
         *,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
-        active_provider: str | None,
         authorize_commit: Callable[[], bool] | None = None,
         authorize_model_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
@@ -454,7 +515,6 @@ class SessionAccountContext:
                 loop,
                 prepare,
                 build_backend,
-                active_provider,
             )
             if authorize_commit is not None and not authorize_commit():
                 backend = getattr(new.backend_state, "backend", new.backend_state)
@@ -503,10 +563,10 @@ class SessionAccountContext:
         # of another provider stays and fails when that provider is resolved.
         previous_pins = new.previous_metadata.selected_accounts
         guarded = {
-            provider: account
-            for provider, account in new.pins.items()
-            if provider == new.active_provider
-            or previous_pins.get(provider) != str(account)
+            key: account
+            for key, account in new.pins.items()
+            if key == new.active_pin_key
+            or previous_pins.get(key) != str(account)
         }
         metadata = await self._run_locked_apply(
             loop,
@@ -528,12 +588,11 @@ class SessionAccountContext:
         loop: Any,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
-        active_provider: str | None,
     ) -> _PreparedAccountState:
         previous = copy.deepcopy(self.metadata)
         metadata = prepare(copy.deepcopy(previous))
         return self._prepare_from_metadata(
-            loop, previous, metadata, build_backend, active_provider
+            loop, previous, metadata, build_backend
         )
 
     def _prepare_from_metadata(
@@ -542,8 +601,8 @@ class SessionAccountContext:
         previous: SessionMetadata,
         metadata: SessionMetadata,
         build_backend: Callable[[SessionMetadata], Any],
-        active_provider: str | None,
     ) -> _PreparedAccountState:
+        active_pin_key = self._pin_key(metadata.provider, metadata.model)
         backend = build_backend(metadata)
         model_window = getattr(backend, "model_context_window", None)
         if (
@@ -558,11 +617,12 @@ class SessionAccountContext:
                 metadata, compaction_budget=min(requested_budget, model_window)
             )
             backend.set_token_budget(metadata.compaction_budget)
-        backend_state = (
-            loop.current_backend_state()
-            if backend is None
-            else loop.prepare_backend_state(backend)
-        )
+        if isinstance(backend, PreparedBackendState):
+            backend_state = backend
+        elif backend is None:
+            backend_state = loop.current_backend_state()
+        else:
+            backend_state = loop.prepare_backend_state(backend)
         if hasattr(backend_state, "token_budget"):
             backend_state = replace(
                 backend_state, token_budget=metadata.compaction_budget
@@ -571,19 +631,14 @@ class SessionAccountContext:
             provider: AccountId(*value.split(":", 1))
             for provider, value in metadata.selected_accounts.items()
         }
-        active_provider = (
-            active_provider
-            if active_provider is not None
-            else account_provider(metadata.provider)
-        )
-        active = pins.get(active_provider) if active_provider is not None else None
+        active = pins.get(active_pin_key) if active_pin_key is not None else None
         until = self._limit_seed(self.store, active) if active is not None else None
         return _PreparedAccountState(
             previous,
             metadata,
             pins,
             dict(metadata.account_switch_sequences),
-            active_provider,
+            active_pin_key,
             backend_state,
             limit_seed=None if until is None else (active, until),
         )
@@ -745,7 +800,7 @@ class SessionAccountContext:
                 for provider, value in metadata.selected_accounts.items()
             },
             dict(metadata.account_switch_sequences),
-            account_provider(metadata.provider),
+            state.active_pin_key,
             state.backend_state,
             limit_seed=state.limit_seed,
         )
@@ -753,10 +808,10 @@ class SessionAccountContext:
     def _apply(self, loop: Any, state: _PreparedAccountState) -> Any:
         for name in self.metadata.__slots__:
             setattr(self.metadata, name, getattr(state.metadata, name))
-        previous_account = self._pins.get(self._active_provider) if self._active_provider else None
+        previous_account = self._pins.get(self._active_pin_key) if self._active_pin_key else None
         self._pins = state.pins
         self._switch_sequences = state.switch_sequences
-        self._active_provider = state.active_provider
+        self._active_pin_key = state.active_pin_key
         # seed only a newly active account: a model switch on the same account must not
         # revive a hold that a later success already cleared
         if state.limit_seed is not None and state.limit_seed[0] != previous_account:
@@ -790,7 +845,7 @@ class SessionAccountContext:
                     operation.decision(DecisionFact(trigger))
                 operation.version(VersionFact(Dimension.PROVIDER, new.provider))
                 operation.version(VersionFact(Dimension.MODEL, new.model))
-                account = state.pins.get(state.active_provider) if state.active_provider is not None else None
+                account = state.pins.get(state.active_pin_key) if state.active_pin_key is not None else None
                 operation.version(artifact(Dimension.ACCOUNT, str(account)) if account is not None else
                                   VersionFact(Dimension.ACCOUNT, reason='not_observable'))
                 operation.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
@@ -829,7 +884,7 @@ class SessionAccountContext:
             )
             # Backend preparation may probe Ollama; only publication belongs on the loop.
             state = self._prepare_from_metadata(
-                loop, previous, metadata, build_backend, None
+                loop, previous, metadata, build_backend
             )
             backend = getattr(state.backend_state, "backend", state.backend_state)
             discard = (
@@ -857,11 +912,11 @@ class SessionAccountContext:
 
     def rate_limit_account(self, credentials: object) -> AccountId | None:
         """The account a rate limit on ``credentials`` can hold for the notification gate, or None:
-        the active pin, never in api-key mode."""
-        account = credentials.account if isinstance(credentials, AccountCredentials) else None
-        if account is None or api_key_mode(account.provider) or self._active_provider is None:
+        the active pin (an OpenAI endpoint's pin is per profile), never in api-key mode."""
+        account = credentials.account if isinstance(credentials, (AccountCredentials, StaticCredentials)) else None
+        if account is None or api_key_mode(account.provider) or self._active_pin_key is None:
             return None
-        return account if self._pins.get(self._active_provider) == account else None
+        return account if self._pins.get(self._active_pin_key) == account else None
 
     def record_rate_limit(self, account: AccountId, retry_after: float) -> datetime:
         """Hold ``account`` until its Retry-After, in memory only; return the release time."""
@@ -872,7 +927,7 @@ class SessionAccountContext:
 
     def held_until(self, now: datetime) -> datetime | None:
         """When the active account may serve again after a rate- or subscription-limit rejection, or None."""
-        account = self._pins.get(self._active_provider) if self._active_provider else None
+        account = self._pins.get(self._active_pin_key) if self._active_pin_key else None
         until = self._limit_holds.get(account) if account is not None else None
         return until if until is not None and until > now else None
 
@@ -890,15 +945,23 @@ class SessionAccountContext:
             return None
         return state.exhausted_until(now)
 
-    def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
-        provider = self._active_provider
-        if provider is None or api_key_mode(provider):
-            return None
+    def _limit_account(self, provider: str) -> AccountId | None:
+        if provider == "openai":
+            # the active endpoint's pin; a keyless endpoint has no pin and so no active provider
+            return self._pins.get(self._active_pin_key or "")
         try:
-            account = self.resolve(provider)
+            return self.resolve(provider)
         except AccountError:
             # A forced resume runs another provider until its first success; a stale
             # pin of the stored provider must not replace that provider's own error.
+            return None
+
+    def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
+        provider = self.active_provider
+        if provider not in {"anthropic", "codex", "openai"} or api_key_mode(provider):
+            return None
+        account = self._limit_account(provider)
+        if account is None:
             return None
         limit = classify_subscription_limit(provider, account, failure)
         if limit is None:
@@ -910,5 +973,6 @@ class SessionAccountContext:
         if limit.extra_usage:
             self.store.extra_usage_rejections.reject(self.store, account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
-        alternatives = recovery_alternatives(account, self.store.list_display(), now)
+        # an endpoint names at most one account: never suggest moving a key to another endpoint
+        alternatives = () if provider == "openai" else recovery_alternatives(account, self.store.list_display(), now)
         return limit.recovery_event(frozen=self._frozen, alternatives=alternatives)

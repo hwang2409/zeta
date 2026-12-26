@@ -1440,3 +1440,127 @@ async def test_resident_run_starts_on_a_root_with_no_ceiling_by_choice(tmp_path:
         await ResidentSession.open(home2, sid2, pid2)
     assert exc.value.exit_code == EXIT_POLICY_INVALID
     assert "/resident-budget enable" in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "account_name", "store_key", "expected_ready"),
+    [
+        ("key", "test", True, True),
+        ("none", None, False, True),
+        ("key", None, False, False),
+    ],
+    ids=["key-stored", "keyless", "key-missing"],
+)
+async def test_resident_backend_owner_resolves_openai_profiles(
+    tmp_path: Path, auth: str, account_name: str | None, store_key: bool, expected_ready: bool
+) -> None:
+    import secrets
+
+    from zeta.accounts import AccountError, AccountStore
+    from zeta.accounts.home import AccountHomes
+    from zeta.accounts.static import StaticCredentials
+    from zeta.core.session import account_home
+    from zeta.providers.factory import build_backend as build_network_backend
+    from zeta.providers.openai_compat import OpenAICompatBackend
+    from zeta.resident import ResidentBackendOwner
+
+    home = tmp_path / "home"
+
+    def setup() -> tuple[SessionManager, Any]:
+        home.mkdir(mode=0o700)
+        with open_writer(home):
+            pass
+        if auth == "key":
+            account_line = f'account = "{account_name}"\n' if account_name is not None else ""
+            (home / "settings.toml").write_text(
+                '[openai.endpoints.fixture]\n'
+                'base_url = "https://openrouter.ai/api/v1"\n'
+                'catalog = "openrouter"\n'
+                f"{account_line}",
+                encoding="utf-8",
+            )
+            if store_key:
+                assert account_name is not None
+                StaticCredentials(
+                    AccountStore(account_home(home)), AccountId("openai", account_name)
+                ).save(secrets.token_hex(16))
+        else:
+            (home / "settings.toml").write_text(
+                '[openai.endpoints.fixture]\n'
+                'base_url = "http://127.0.0.1:9/v1"\n'
+                'catalog = "generic"\n'
+                'auth = "none"\n',
+                encoding="utf-8",
+            )
+        mgr = SessionManager(home, owner_surface="headless")
+        return mgr, mgr.create(provider="openai", model="openai:fixture/model", cwd=tmp_path)
+
+    manager, opened = await asyncio.to_thread(setup)
+    account_homes = AccountHomes()
+    built: list[Any] = []
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def spy_builder(provider: str, model: str | None, **kwargs: Any):
+        seen_kwargs.append(dict(kwargs))
+        backend, selected_model = build_network_backend(provider, model, **kwargs)
+        built.append(backend)
+        return backend, selected_model
+
+    owner = ResidentBackendOwner(
+        home=home,
+        manager=manager,
+        metadata=opened.metadata,
+        provider="openai",
+        model="openai:fixture/model",
+        stall_seconds=30.0,
+        stall_retries=1,
+        token_budget=None,
+        account_homes=account_homes,
+        backend_builder=spy_builder,
+    )
+    try:
+        resolution = await owner.prepare_for_turn()
+        assert resolution.ready is expected_ready
+        if expected_ready:
+            assert resolution.provider_state == "ready"
+            assert resolution.reason is None
+            assert owner.provider_health() == {"state": "ready", "reason": None}
+            assert len(built) == 1
+            assert isinstance(built[0], OpenAICompatBackend)
+            assert seen_kwargs[0]["require_credentials"] is True
+            if auth == "key":
+                expected_account = AccountId("openai", account_name or "default")
+                assert seen_kwargs[0].get("account") == expected_account
+                assert built[0].token_store is not None
+                assert built[0].token_store.account == expected_account
+                assert owner.active_account_context is not None
+                assert owner.active_account_context.selected_accounts() == {
+                    "openai": expected_account
+                }
+            else:
+                assert "account" not in seen_kwargs[0]
+                assert built[0].token_store is None
+        else:
+            assert resolution.provider_state == "degraded"
+            assert resolution.reason == "provider_credentials_unavailable"
+            assert owner.provider_health() == {
+                "state": "degraded",
+                "reason": "provider_credentials_unavailable",
+            }
+            assert built == []
+            with pytest.raises(AccountError, match="account openai:default is unavailable"):
+                await asyncio.to_thread(
+                    build_network_backend,
+                    "openai",
+                    "openai:fixture/model",
+                    home=home,
+                    require_credentials=True,
+                )
+    finally:
+        await owner.aclose()
+        await account_homes.close()
+        opened.store.close()
+        manager._storage_lease.close()
+        if manager.project_registry is not None:
+            manager.project_registry._storage_lease.close()

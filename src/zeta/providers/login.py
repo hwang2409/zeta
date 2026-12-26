@@ -4,8 +4,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..accounts import AccountId
+from ..accounts.static import StaticCredentials
 from ..core.login_flow import LoginProvider
 from ..oauth import OAuthTokens, build_pkce_parameters
+from . import openrouter_login
 from .anthropic import (
     DEFAULT_REDIRECT_URI as ANTHROPIC_REDIRECT_URI,
 )
@@ -85,3 +87,15 @@ def build_login_provider(
             token_handle=lambda tokens: extract_account_id(tokens.access_token),
         )
     raise ValueError(f"unsupported login provider: {provider}")
+
+
+def build_openrouter_login(credentials: StaticCredentials) -> LoginProvider[str]:
+    return LoginProvider(
+        name="openrouter",
+        callback_port=0,
+        callback_path=openrouter_login.CALLBACK_PATH,
+        build_authorization_url=openrouter_login.authorize_url,
+        exchange_authorization_code=openrouter_login.exchange_key,
+        credential_store=credentials,
+        token_handle=lambda key: None,
+    )

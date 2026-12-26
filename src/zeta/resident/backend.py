@@ -324,14 +324,15 @@ class ResidentBackendOwner:
                         self._metadata,
                         account_runtime=acct_home,
                     )
-                    account_context.require_active_available(self.provider)
-                    kwargs = account_context.backend_kwargs(self.provider)
-                    selected = kwargs.get("account")
-                    if not isinstance(selected, AccountId) or not account_context.store.contains(selected):
-                        raise _ProviderResolutionFailure("provider_credentials_unavailable")
-                    credential = acct_home.credentials(self.provider, selected)
-                    if credential.read() is None:
-                        raise _ProviderResolutionFailure("provider_credentials_unavailable")
+                    account_context.require_active_available(self.provider, self.model)
+                    kwargs = account_context.backend_kwargs(self.provider, self.model)
+                    if canonical in {"anthropic", "codex"}:
+                        selected = kwargs.get("account")
+                        if not isinstance(selected, AccountId) or not account_context.store.contains(selected):
+                            raise _ProviderResolutionFailure("provider_credentials_unavailable")
+                        credential = acct_home.credentials(self.provider, selected)
+                        if credential.read() is None:
+                            raise _ProviderResolutionFailure("provider_credentials_unavailable")
                     backend_kwargs.update(kwargs)
                 backend_kwargs["require_credentials"] = True
             backend, selected_model = self._backend_builder(
