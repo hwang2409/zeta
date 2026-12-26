@@ -219,8 +219,11 @@ class Tree:
         events = await await_or_fail(
             _collect(self.loop.run_turn("start", origin=MessageOrigin.USER)), what="parent turn"
         )
-        self.child_ended = asyncio.ensure_future(asyncio.wait_for(self.loop._background_owner.wait(), 10))
+        self.watch_child_end()
         return events
+
+    def watch_child_end(self) -> None:
+        self.child_ended = asyncio.ensure_future(asyncio.wait_for(self.loop._background_owner.wait(), 10))
 
     async def ended(self) -> None:
         assert self.child_ended is not None
@@ -595,7 +598,7 @@ async def test_hold_that_lands_in_the_parent_turn_and_is_not_delivered_still_wak
     _switch_to(monkeypatch, AssertionError("no target backend is built"))
     try:
         await await_or_fail(parent_turn(), what="parent turn")
-        tree.child_ended = asyncio.ensure_future(asyncio.wait_for(tree.loop._background_owner.wait(), 10))
+        tree.watch_child_end()
         await await_or_fail(child.held.wait(), what="child hold")
         # the parent's backend has no second scripted turn, so the request carrying the hold fails
         assert len(tree.loop.backend.calls) == 2, "the parent's turn tried to deliver the hold"
