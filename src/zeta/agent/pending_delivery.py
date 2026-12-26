@@ -713,9 +713,10 @@ class StepDeliveryFlow:
     def release_active(self, *, stopped: bool = False) -> None:
         """Re-arm a staged request that ended before provider acknowledgement.
 
-        ``stopped``: the turn ends on this claim on purpose (overflow, no
-        progress, a refused dispatch), so the wake the claim took is dropped;
-        waking would only repeat the same stop. Its input waits for new input.
+        ``stopped``: the turn ends on this claim on purpose (overflow, a
+        low-capacity hold, no progress, a refused dispatch), so the wake the
+        claim took is dropped: a wake would meet the same condition with
+        nothing new. Its input waits for new input.
         """
 
         self._require_owner_loop()
@@ -808,19 +809,18 @@ class StepDeliveryFlow:
 
         self._owed_wake = "pending"
 
-    def settle_owed_wake(self, *, stopped: bool) -> bool:
+    def settle_owed_wake(self) -> bool:
         """End the turn's owed wake; True means wake the consumer once now.
 
         Call after ``release_active``. An owed wake, or one a claim took, is
         paid while an edge is still pending: a claim released unsent, a failed
-        request, or notifications deferred around a sent prompt. An acked claim
-        leaves no edge, so it wakes nothing. ``stopped`` (abort, cancel, close)
-        drops it. A turn woken by this wake starts with none owed, so a repeat
-        failure cannot loop.
+        or cancelled request, or notifications deferred around a sent prompt.
+        An acked claim leaves no edge, so it wakes nothing. A turn woken by
+        this wake starts with none owed, so a repeat failure cannot loop.
         """
 
         owed, self._owed_wake = self._owed_wake, "none"
-        return not stopped and owed != "none" and self.has_pending_edge
+        return owed != "none" and self.has_pending_edge
 
     def initialize_resident_edges(self) -> None:
         """Seed level state from the already-loaded resident store."""

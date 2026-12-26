@@ -367,7 +367,6 @@ class AgentNotificationMixin:
                 delivery_scope=delivery_scope,
                 before_dispatch=before_dispatch,
             )
-            stopped = False
             try:
                 try:
                     async for event in stream:
@@ -399,9 +398,6 @@ class AgentNotificationMixin:
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
                         yield event
-                except (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt):
-                    stopped = True
-                    raise
                 finally:
                     try:
                         await stream.aclose()
@@ -418,7 +414,7 @@ class AgentNotificationMixin:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
-                    if flow is not None and flow.settle_owed_wake(stopped=stopped or self._abort_admitted):
+                    if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"

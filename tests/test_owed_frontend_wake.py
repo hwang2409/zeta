@@ -248,16 +248,16 @@ ROWS = {
     "acked": Row(_acked, wakes=0, pending=False),
     "released unsent": Row(_released_unsent, wakes=1, pending=True, errors=("harness_error",)),
     "request failure": Row(_request_failure, wakes=1, pending=True, errors=("backend_error",)),
-    "cancel in claim staging": Row(_park_in_store_staging, wakes=0, pending=True, cancel=True),
-    "cancel in request admission": Row(_park_in_admission, wakes=0, pending=True, cancel=True),
-    "cancel in provider send": Row(_park_in_provider, wakes=0, pending=True, cancel=True),
+    "cancel in claim staging": Row(_park_in_store_staging, wakes=1, pending=True, cancel=True),
+    "cancel in request admission": Row(_park_in_admission, wakes=1, pending=True, cancel=True),
+    "cancel in provider send": Row(_park_in_provider, wakes=1, pending=True, cancel=True),
     "overflow defer": Row(_overflow_defer, wakes=1, pending=True, errors=("backend_error",)),
     "steering": Row(_steering, wakes=0, pending=False),
     "max_turns stop": Row(
         _max_turns, wakes=0, pending=False, errors=("max_turns",), max_turns=2, turns=(TOOL, TOOL, TOOL),
     ),
     "duplicate input": Row(_duplicate_input, wakes=0, pending=False),
-    "restart after cancel": Row(_park_in_provider, wakes=0, pending=True, cancel=True, restart=True),
+    "restart after cancel": Row(_park_in_provider, wakes=1, pending=True, cancel=True, restart=True),
 }
 
 
