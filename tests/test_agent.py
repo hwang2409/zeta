@@ -6579,7 +6579,7 @@ async def test_child_registry_agent_schema_uses_its_catalog_snapshot(
             live_config_home=tmp_path,
             live_config_project_dir=tmp_path,
         )
-        await loop.refresh_live_config(force=True, publish=False)
+        await loop.refresh_live_config()
         schema = child.definition_reference("agent").schema()
         properties = schema["parameters"]["properties"]
         assert properties["agent_type"]["enum"] == ["nested"]
@@ -10451,7 +10451,7 @@ async def test_agent_model_override_with_custom_profile(
     with ConversationStore(tmp_path) as store:
         loop = AgentLoop(
             backend, store, max_turns=1, skill_catalog=SkillCatalog.empty(),
-            agent_catalog=AgentCatalog((preset,)), freeze_live_config=True,
+            agent_catalog=AgentCatalog((preset,)),
             configured_model="gpt-5.6-luna",
         )
         try:
