@@ -556,7 +556,6 @@ async def _build_child_loop(
             live_config_project_dir=(
                 child_scope.project_dir if child_scope is not None else None
             ),
-            freeze_live_config=child_scope is None or preset.harness is not None,
             configured_model=loop.configured_model,
             telemetry=loop.telemetry,
             capture_recorder=loop.capture_recorder,
@@ -564,8 +563,6 @@ async def _build_child_loop(
 
         if not recovering:
             child_loop.agent_profile = preset.name
-            if preset.harness is None:
-                await child_loop.refresh_live_config(publish=False)
 
         inherited_prompt = cwd_override is None or same_physical_path(
             cwd_override, loop.store.cwd
