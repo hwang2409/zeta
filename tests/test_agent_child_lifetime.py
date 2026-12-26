@@ -19,7 +19,7 @@ from zeta.skills import SkillCatalog
 
 SETUP_POINTS = (
     "lineage", "append_child_run_started_async", "start_lifecycle",
-    "build_child_loop", "base_system_prompt", "refresh_live_config", "step_delivery",
+    "build_child_loop", "base_system_prompt", "step_delivery",
 )
 BEFORE_MARKER = (
     "resolve_cwd", "resolve_child_backend", "ensure_mcp", "open_child_store", "activate_runtime_lease",
@@ -123,8 +123,6 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
                 return await original_persist(*args, **kwargs)
 
             monkeypatch.setattr(ChildRunTransitionOwner, "cancel", persist)
-        if point == "refresh_live_config":
-            monkeypatch.setattr(AgentLoop, "refresh_live_config", pause)
         if point == "step_delivery":
             # test-contract: seam pause step delivery before setup releases ownership.
             monkeypatch.setattr(AgentLoop, "_ensure_step_delivery", pause)

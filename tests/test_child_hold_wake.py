@@ -82,7 +82,11 @@ def _usage_limit_reached(resets_at: int) -> BaseException:
 
 
 class HeldChildBackend(PerActorFakeBackend):
-    """The child's first requests fail; the first hold wait blocks until released."""
+    """The child's first requests fail; the first hold wait blocks until released.
+
+    A background child's first failure waits for ``parent_idle``: the hold lands after
+    the root's start turn, so it stays pending and wakes the frontend (ZETA-592).
+    """
 
     provider = "codex"
 
@@ -107,6 +111,8 @@ class HeldChildBackend(PerActorFakeBackend):
             parent_waits_for_children=False,
         )
         self.failures = failures
+        self.background = background
+        self.parent_idle = asyncio.Event()
         self.waits: list[float] = []
         self.held = asyncio.Event()
         self.release = asyncio.Event()
@@ -123,6 +129,8 @@ class HeldChildBackend(PerActorFakeBackend):
     async def complete(self, messages, tool_schemas):
         prompt = _public_input_prompt(messages, {*self.parent_prompts, *self.children})
         if prompt == "inspect" and self.failures:
+            if self.background:
+                await await_or_fail(self.parent_idle.wait(), what="root start turn end")
             raise self.failures.pop(0)
         async for event in PerActorFakeBackend.complete.__wrapped__(
             self, messages, tool_schemas
@@ -156,6 +164,7 @@ class HeldTree:
 
     async def start_and_hold(self, *, wait_for_wake: bool = False) -> None:
         await _collect(self.loop.run_turn("start", origin=MessageOrigin.USER))
+        self.backend.parent_idle.set()
         self.child_ended = asyncio.ensure_future(
             asyncio.wait_for(self.loop._background_owner.wait(), 10)
         )
@@ -303,6 +312,45 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
 
     assert len(backend.waits) > 1, "the second probe must re-enter the hold"
     assert len(tree.holds(pending_only=False)) == 1, "a re-probe is the same hold"
+
+
+@pytest.mark.asyncio
+async def test_hold_that_lands_in_the_root_turn_is_delivered_there_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from zeta.tools.registry import ToolRegistry
+
+    backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=2)
+    backend.parent_idle.set()  # the child may hold at once
+    tree = await asyncio.to_thread(HeldTree, tmp_path, backend)
+    execute = ToolRegistry.execute
+
+    async def agent_then_hold(self, tool_call, *args, **kwargs):
+        result = await execute(self, tool_call, *args, **kwargs)
+        if tool_call.name == "agent":
+            await await_or_fail(backend.held.wait(), what="child hold")
+        return result
+
+    # test-contract: seam keeps the root's start turn open until the child's hold is published
+    monkeypatch.setattr(ToolRegistry, "execute", agent_then_hold)
+    try:
+        events = await await_or_fail(
+            _collect(tree.loop.run_turn("start", origin=MessageOrigin.USER)),
+            what="root start turn",
+        )
+        delivered = [
+            event
+            for event in events
+            if event.type is StreamEventType.AGENT_NOTIFICATION
+            and event.data.get("kind") == "child_hold"
+        ]
+        assert len(delivered) == 1, "the turn delivers the hold at its next step"
+        assert tree.holds() == [], "the in-turn delivery acks the hold"
+        assert len(tree.holds(pending_only=False)) == 1
+        assert tree.wakes == 0, "an acked in-turn hold owes no frontend wake"
+    finally:
+        backend.release.set()
+        await tree.close()
 
 
 @pytest.mark.asyncio

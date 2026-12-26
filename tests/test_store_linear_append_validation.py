@@ -760,3 +760,124 @@ def test_mcp_memory_exclusion_epoch_gate_in_single_and_batch_append(
         assert results[3].content_blocks[1]["resource"]["text"] == "secret-res"
     finally:
         reopened.close()
+
+
+def _request(store: ConversationStore, request_id: str, *, answered: bool = False) -> None:
+    call = ToolCall(request_id, "bash", {"cmd": "pwd"})
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    if answered:
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent("ok")],
+                tool_result=ToolResult(request_id, "ok"),
+            )
+        )
+
+
+def _count_approval_row_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count payload reads (decode or resident copy) of approval-bearing rows."""
+    count = [0]
+    original = ResidentRows.entry
+
+    def counted(self: ResidentRows, ref: object) -> object:
+        if ref.type == "approval_resolution" or (
+            ref.type == "message" and ref.facts.approval_request_ids
+        ):
+            count[0] += 1
+        return original(self, ref)
+
+    # test-contract: complexity approval row reads are the O(approvals) cost this pins
+    monkeypatch.setattr(ResidentRows, "entry", counted)
+    return count
+
+
+def test_kth_approval_append_reads_no_prior_approval_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="approval-reads")
+    reads = _count_approval_row_reads(monkeypatch)
+    counted: list[int] = []
+    try:
+        store.append_message(_user("start"))
+        for index in range(60):
+            measured = index in {10, 59}
+            before = reads[0]
+            _request(store, f"call-{index}")
+            store.append_approval_resolution(f"call-{index}", "allow")
+            with store._append_lock():
+                store._append_many_unlocked(
+                    [("message", {"message": _assistant(f"after {index}").to_dict()})]
+                )
+            if measured:
+                counted.append(reads[0] - before)
+
+        # only the tip row is read (the history index facts), never the prior approvals
+        assert counted[0] == counted[1] <= 3, counted
+    finally:
+        store.close()
+
+
+def _approval_index(store: ConversationStore) -> tuple[object, ...]:
+    fold = store._delivery_fold
+    return (dict(fold.approval_decisions), dict(fold.approval_request_seqs))
+
+
+def test_approval_index_matches_a_fresh_load_across_appends_and_forks(
+    tmp_path: Path,
+) -> None:
+    owner = ConversationStore(tmp_path, session_id="approval-index")
+    external = ConversationStore(tmp_path, session_id="approval-index")
+
+    def assert_matches_fresh_load() -> None:
+        fresh = ConversationStore(tmp_path, session_id="approval-index")
+        try:
+            assert _approval_index(owner) == _approval_index(fresh)
+        finally:
+            fresh.close()
+
+    try:
+        owner.append_message(_user("start"))
+        for index in range(12):
+            _request(owner, f"call-{index}", answered=True)
+            if index % 3 == 0:
+                owner.append_approval_resolution(f"call-{index}", "allow")
+            elif index % 3 == 1:
+                owner.append_many(
+                    [("approval_resolution", {"request_id": f"call-{index}", "decision": "deny"})]
+                )
+        checkpoint = owner.append_checkpoint("cp")
+        # an external tail reaches the owner through the incremental reload
+        external.refresh()
+        _request(external, "call-external", answered=True)
+        external.append_approval_resolution("call-external", "abort")
+        reloads = owner._full_reload_count
+        owner.refresh()
+        assert owner._full_reload_count == reloads
+        decisions, seqs = _approval_index(owner)
+        assert decisions["call-external"] == "abort"
+        assert decisions["call-2"] is None and decisions["call-1"] == "deny"
+        assert len(seqs) == 13
+        assert_matches_fresh_load()
+
+        # the fork drops every request after the checkpoint from the branch
+        _request(owner, "call-late", answered=True)
+        owner.append_fork(str(checkpoint.seq))
+        assert "call-late" not in owner._delivery_fold.approval_decisions
+        assert "call-external" not in owner._delivery_fold.approval_decisions
+        assert_matches_fresh_load()
+        assert not owner.resolve_approval("call-late", "allow")
+        before = owner.path.read_bytes()
+        assert _error(
+            lambda: owner.append_many(
+                [("approval_resolution", {"request_id": "call-late", "decision": "allow"})]
+            )
+        ) == "ConversationIntegrityError: approval resolution is not linked to request: call-late"
+        assert owner.path.read_bytes() == before
+        assert owner.resolve_approval("call-2", "allow")
+        assert_matches_fresh_load()
+    finally:
+        owner.close()
+        external.close()
