@@ -136,6 +136,8 @@ class DeliveryRequests:
                     and not control._turn_handoff_task.done()
                 ):
                     raise busy_error()
+                if (loop := control.runtime.loop) is not None:
+                    await loop.idle_compaction.preempt()
                 yield
 
     async def _send(

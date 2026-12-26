@@ -387,6 +387,20 @@ def test_invalid_types_are_dropped_with_notices(tmp_path: Path) -> None:
     assert "approval.deny" in notice_targets
 
 
+@pytest.mark.parametrize(
+    ("value", "loaded_value"), [(0, 0), (1, None), (999, None), (1000, 1000), (-1, None)]
+)
+def test_idle_compaction_tokens_is_off_or_at_least_1000(
+    tmp_path: Path, value: int, loaded_value: int | None
+) -> None:
+    home = tmp_path / "home"
+    _write(home, f"idle_compaction_tokens = {value}\n")
+    loaded = load_settings(home=home)
+    assert loaded.settings.idle_compaction_tokens == loaded_value
+    noticed = any("idle_compaction_tokens" in notice for notice in loaded.notices)
+    assert noticed is (loaded_value is None)
+
+
 def test_command_niceness_defaults_and_valid_range(tmp_path: Path) -> None:
     assert load_settings(home=tmp_path / "missing").settings.command_niceness == 10
 

@@ -13,6 +13,7 @@ from tests.support.login import isolated_logins
 from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
+from zeta.runtime.loop.idle_compaction import IdleCompaction
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.handlers.registry import RESOLVE, Resolve
 from zeta.server.handlers.resources import FAMILIES
@@ -89,6 +90,7 @@ _EXPECTED_OWNERSHIP = {
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
+        session_compact_v1:session_compact
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -293,6 +295,9 @@ _OWNER_FAILURE_CASES = {
         "zeta.server.handlers.resources.session_tree_budget._execute_set_budget",
         {"session_id": "0" * 32, "operation_id": "op-1", "budget": None},
     ),
+    "session_compact": (
+        "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
+    ),
 }
 
 
@@ -333,7 +338,10 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
             state=SimpleNamespace(home_instruction_revision=None),
-            loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
+            loop=SimpleNamespace(
+                _mcp_project_dir_value=tmp_path, tool_registry=None,
+                idle_compaction=IdleCompaction.__new__(IdleCompaction),
+            ),
         ),
         control=SimpleNamespace(
             _reject_if_unhealthy=lambda: None,

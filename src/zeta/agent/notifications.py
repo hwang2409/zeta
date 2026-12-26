@@ -312,6 +312,12 @@ class AgentNotificationMixin:
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
+        # an idle compaction never runs beside a turn: cancel it before the turn reads context
+        try:
+            await self.idle_compaction.preempt()
+        except BaseException:
+            self._turn_active = False
+            raise
         turn_id = None
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
@@ -416,6 +422,7 @@ class AgentNotificationMixin:
                     self._notification_hold.refresh(self)
                     if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()
+                    self.idle_compaction.turn_ended()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
                 settle(agent_span, outcome)
