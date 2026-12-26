@@ -428,6 +428,7 @@ class FeatureDescriptor(StrEnum):
     RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
     RESIDENT_HEALTH_V1 = "resident_health_v1"
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
+    SESSION_COMPACT_V1 = "session_compact_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -511,8 +512,10 @@ class EventDescriptor(StrEnum):
 
     AGENT_START = "agent_start"
     TURN_START = "turn_start"
-    COMPACTION_START = "compaction_start"
-    COMPACTION_END = "compaction_end"
+    COMPACTION_START = "compaction_start", _EventRoute(field_features={"cause": ("session_compact_v1",)})
+    COMPACTION_END = "compaction_end", _EventRoute(
+        field_features={"cause": ("session_compact_v1",), "outcome": ("session_compact_v1",)},
+    )
     MESSAGE_START = "message_start"
     ASSISTANT_DELTA = "assistant_delta"
     ASSISTANT_MESSAGE = "assistant_message"

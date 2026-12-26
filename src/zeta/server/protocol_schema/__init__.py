@@ -292,6 +292,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` '
         'before any file mutation'
     ),
+    FeatureDescriptor.SESSION_COMPACT_V1: (
+        'protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) '
+        'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
+        '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
+    ),
 }
 
 

@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
+from .context_parts.runs import compaction_operation, take_preparation
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
 from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
@@ -46,8 +47,8 @@ from ..context_eviction import (
 )
 from ..context_eviction import _fact_floor
 from ..context_eviction.notification_lanes import (
-    PendingQuestionSnapshot, RawNotificationSource, current_unresolved_tokens,
-    is_notification_receipt, notification_lane_candidate, parse_bundle, plan_bounded_reuse,
+    PendingQuestionSnapshot, RawNotificationSource,
+    is_notification_receipt, notification_lane_candidate, parse_bundle,
 )
 from ..compaction import (
     CompactionPolicy,
@@ -59,7 +60,7 @@ from ..compaction import (
 from ..protocol.usage import TOKEN_USAGE_KEYS
 from ..telemetry import SpanHandle, Telemetry
 from ..telemetry.fact_versions import decision
-from ..telemetry.facts import Decision, DecisionFact, Kind, LinkFact, Operation, OperationOutcome, PhaseFact, Result
+from ..telemetry.facts import Decision, DecisionFact, Kind, LinkFact, Operation, OperationOutcome, Result
 from ..telemetry.operation import OperationHandle
 from ..telemetry.recorder import ObservationRecorder
 from ..protocol.types import (
@@ -184,6 +185,8 @@ class ContextAssembler(ContextMarkerMixin):
             self._prompt_state,
         )
         self._display_tokens = self._stored_display_tokens()
+        # the running idle compaction; every foreground entry cancels it first
+        self.idle_task: asyncio.Task[Any] | None = None
 
     @property
     def capture_recorder(self) -> ObservationRecorder | None:
@@ -449,6 +452,7 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> bool:
         if reserved_estimator_tokens < 0:
             raise ValueError("reserved estimator tokens must be non-negative")
+        await self.preempt_idle_compaction()
         return await self._preparation_owner.prepare(
             force=force,
             reserved_estimator_tokens=reserved_estimator_tokens,
@@ -472,76 +476,46 @@ class ContextAssembler(ContextMarkerMixin):
         deterministic eviction pass without switching to model summarization.
         """
 
-        assembly_budget = self._preparation_owner.budget(reserved_estimator_tokens)
-        branch, preparation = await self._preparation_owner.prepare_and_take(
-            force=force,
-            reserved_estimator_tokens=reserved_estimator_tokens,
-            system_append=system_append,
+        await self.preempt_idle_compaction()
+        taken = await take_preparation(
+            self, force=force, reserved_estimator_tokens=reserved_estimator_tokens, system_append=system_append,
         )
-        prepared_context = preparation.context
-        bundles = preparation.notification_bundles
-        represented = bundles[0] if len(bundles) == 1 else None
-        has_tokens = represented is not None and bool(represented.unresolved)
-        lifecycle = self.notification_lifecycle(has_tokens)
-        if bundles and not lifecycle.recovery_ready:
-            raise RuntimeError("notification recovery is not ready for context assembly")
-        tokens = (
-            current_unresolved_tokens(*self.store.unresolved_notification_evidence(lifecycle.pending_ids))
-            if has_tokens else frozenset()
-        )
-        stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
-        fresh = bool(bundles) and represented is None
-        if has_tokens:
-            fresh = not await asyncio.to_thread(plan_bounded_reuse, represented, tokens)
-        if not self._notification_stamp_matches(stamp):
+        if taken is None:
             return await self.assemble_context(
                 backend=backend, force=force, bypass_eviction_hysteresis=bypass_eviction_hysteresis,
                 emergency=emergency, reserved_estimator_tokens=reserved_estimator_tokens,
                 system_append=system_append,
             )
+        assembly_budget, branch, preparation, fresh = taken
+        prepared_context = preparation.context
         if not preparation.should_compact and not fresh:
             self.last_context = prepared_context
             return prepared_context
         # the one compaction span for automatic, forced retry, and manual /compact
         # work; a branch-change retry inside _evict_context nests its own attempt
-        with self.telemetry.context_span(
-            emergency=emergency, tokens_before=prepared_context.token_count
-        ) as span:
-            op = (self.capture_recorder.begin_operation(Operation(Kind.COMPACTION))
-                  if self.capture_recorder is not None else None)
-            started = op.offset_ns() if op is not None else 0
-            result = Result.SUCCESS
-            count = None
-            try:
-                context = await self._compact(
-                    branch,
-                    preparation,
-                    assembly_budget,
-                    backend=backend,
-                    force=force,
-                    bypass_eviction_hysteresis=bypass_eviction_hysteresis or fresh,
-                    emergency=emergency,
-                    reserved_estimator_tokens=reserved_estimator_tokens,
-                    system_append=system_append,
-                    operation=op,
-                )
-                count = context.token_count
-            except asyncio.CancelledError:
-                result = Result.CANCELLED
-                raise
-            except BudgetExceeded:
-                result = Result.REFUSED
-                raise
-            except BaseException:
-                result = Result.FAILED
-                raise
-            finally:
-                if op is not None:
-                    op.phase(PhaseFact('execute', started, op.offset_ns()))
-                    op.finish(OperationOutcome(Kind.COMPACTION, result, count))
-            # telemetry only records values the code already has: no store reads here
-            span.set_compaction(tokens_after=context.token_count)
+        with compaction_operation(self, emergency=emergency, tokens_before=prepared_context.token_count) as (op, done):
+            context = await self._compact(
+                branch,
+                preparation,
+                assembly_budget,
+                backend=backend,
+                force=force,
+                bypass_eviction_hysteresis=bypass_eviction_hysteresis or fresh,
+                emergency=emergency,
+                reserved_estimator_tokens=reserved_estimator_tokens,
+                system_append=system_append,
+                operation=op,
+            )
+            done.count = context.token_count
         return context
+
+    async def preempt_idle_compaction(self) -> None:
+        """Cancel a running idle compaction; it settles in one loop hop, before any commit."""
+        task = self.idle_task
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.wait({task})
 
     def _summary_inference_span(self, backend: CompletionBackend) -> SpanHandle:
         return self.telemetry.inference_span(
@@ -868,6 +842,33 @@ class ContextAssembler(ContextMarkerMixin):
         **kwargs: Any,
     ) -> AssembledContext | None:
         """Plan eviction off-loop, then commit only a still-current plan."""
+        plan = await self.plan_and_commit_eviction(operation=operation, **kwargs)
+        if plan is None:
+            return await self.assemble_context(
+                backend=backend, force=force,
+                bypass_eviction_hysteresis=kwargs["bypass_hysteresis"],
+                emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
+                reserved_estimator_tokens=kwargs["reserved_estimator_tokens"], system_append=system_append,
+            )
+        if operation is not None and plan.outcome in {"reuse", "none-fallback"}:
+            operation.decision(DecisionFact(Decision.EVICTION_REUSED if plan.context is not None else Decision.EVICTION_FALLBACK,
+                                             after=plan.context.token_count if plan.context is not None else None))
+        if plan.outcome in {"marker", "reuse"}:
+            self.last_context = plan.context
+            return plan.context
+        return None
+
+    async def plan_and_commit_eviction(
+        self,
+        *,
+        operation: OperationHandle | None,
+        accept: Callable[[_EvictionPlan], bool] | None = None,
+        **kwargs: Any,
+    ) -> _EvictionPlan | None:
+        """Plan off-loop and commit a ``marker`` plan; ``None`` when the plan went stale.
+
+        A marker plan that ``accept`` refuses is returned as ``rejected``, uncommitted.
+        """
         snapshot = {
             **kwargs,
             "branch": tuple(kwargs["branch"]),
@@ -889,48 +890,37 @@ class ContextAssembler(ContextMarkerMixin):
                     notification_history=history, pending_question_ids=lifecycle.pending_ids,
                 )
         await asyncio.sleep(0)
-        stale = not self._notification_stamp_matches(stamp)
-        if not stale and plan.outcome == "marker":
+        if not self._notification_stamp_matches(stamp) or plan.outcome == "fresh-notifications":
+            return None
+        if plan.outcome == "marker" and accept is not None and not accept(plan):
+            return replace(plan, outcome="rejected")
+        if plan.outcome == "marker":
             if self.on_before_eviction is not None:
                 self.on_before_eviction(plan.source_start, plan.source_end)
-            if self._notification_stamp_matches(stamp):
-                try:
-                    marker_id = self.store.commit_compaction_marker(
-                        "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
-                        replaces=list(plan.replaces), pinned_message=plan.pinned_message,
-                        expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
-                        view=None if plan.stored_view else list(plan.view), stored_view=plan.stored_view,
-                        telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
-                    )
-                except ValueError:
-                    stale = True
-                else:
-                    if operation is not None:
-                        operation.link(LinkFact('source', f'seq-{plan.source_start}-{plan.source_end}'))
-                        operation.link(LinkFact('target', marker_id))
-                        operation.decision(DecisionFact(Decision.EVICTION_MARKER, after=plan.context.token_count))
-                        operation.decision(DecisionFact(Decision.CACHE_BREAK, after=plan.context.token_count))
-                        if plan.telemetry and (floor_tokens := plan.telemetry.get('fact_floor_tokens')) is not None:
-                            operation.decision(DecisionFact(Decision.FACT_FLOOR, after=floor_tokens))
-                    self._record_compaction_telemetry(plan.telemetry or {})
-                    self._request_budget.reset_provider_total()
-                    self._display_tokens = self.store.current_request_estimate()
-            else:
-                stale = True
-        if stale:
-            return await self.assemble_context(
-                backend=backend, force=force,
-                bypass_eviction_hysteresis=kwargs["bypass_hysteresis"],
-                emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
-                reserved_estimator_tokens=kwargs["reserved_estimator_tokens"], system_append=system_append,
-            )
-        if operation is not None and plan.outcome in {"reuse", "none-fallback"}:
-            operation.decision(DecisionFact(Decision.EVICTION_REUSED if plan.context is not None else Decision.EVICTION_FALLBACK,
-                                             after=plan.context.token_count if plan.context is not None else None))
-        if plan.outcome in {"marker", "reuse"}:
-            self.last_context = plan.context
-            return plan.context
-        return None
+            if not self._notification_stamp_matches(stamp):
+                return None
+            try:
+                marker_id = self.store.commit_compaction_marker(
+                    "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
+                    replaces=list(plan.replaces), pinned_message=plan.pinned_message,
+                    expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
+                    view=None if plan.stored_view else list(plan.view), stored_view=plan.stored_view,
+                    telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
+                )
+            except ValueError:
+                return None
+            if operation is not None:
+                operation.link(LinkFact('source', f'seq-{plan.source_start}-{plan.source_end}'))
+                operation.link(LinkFact('target', marker_id))
+                operation.decision(DecisionFact(Decision.EVICTION_MARKER, after=plan.context.token_count))
+                operation.decision(DecisionFact(Decision.CACHE_BREAK, after=plan.context.token_count))
+                if plan.telemetry and (floor_tokens := plan.telemetry.get('fact_floor_tokens')) is not None:
+                    operation.decision(DecisionFact(Decision.FACT_FLOOR, after=floor_tokens))
+            self._record_compaction_telemetry(plan.telemetry or {})
+            self._request_budget.reset_provider_total()
+            self._display_tokens = self.store.current_request_estimate()
+        return plan
+
     def _plan_eviction(
         self,
         *,
@@ -945,6 +935,7 @@ class ContextAssembler(ContextMarkerMixin):
         assembly_budget: int,
         reserved_estimator_tokens: int,
         view_zlib: bool,
+        target_tokens: int | None = None,
         notification_history: tuple[
             tuple[RawNotificationSource, ...],
             tuple[NotificationEvidence, ...],
@@ -1059,9 +1050,8 @@ class ContextAssembler(ContextMarkerMixin):
             target_tokens=floor_plan.target(
                 min(
                     assembly_budget,
-                    self._request_budget.target_budget(
-                        emergency=target_ratio == EMERGENCY_TARGET_RATIO
-                    ),
+                    self._request_budget.target_budget(emergency=target_ratio == EMERGENCY_TARGET_RATIO)
+                    if target_tokens is None else target_tokens,
                 )
             ),
             token_counter=self.token_counter,
