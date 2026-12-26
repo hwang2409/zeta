@@ -130,6 +130,8 @@ class ChildBackend(FakeBackend):
         self.block_wait = block_wait
         self.held = asyncio.Event()
         self.release = asyncio.Event()
+        # a test that pins the hold's wake sets this to the tree's parent_idle (ZETA-592)
+        self.parent_idle: asyncio.Event | None = None
         self.closed = False
         self._completion_wait = self._wait
 
@@ -149,6 +151,9 @@ class ChildBackend(FakeBackend):
     @owned_completion
     async def complete(self, messages, tool_schemas):
         if self.failures and (failure := self.failures.pop(0)) is not None:
+            if self.parent_idle is not None:
+                # the limit lands after the root's start turn, so the hold wakes the frontend
+                await await_or_fail(self.parent_idle.wait(), what="root start turn end")
             raise failure
         async for event in FakeBackend.complete.__wrapped__(self, messages, tool_schemas):
             yield event
@@ -209,18 +214,18 @@ class Tree:
         self.loop.account_context = context
         self.loop.tool_registry.account_context = context
         self.wakes = 0
-        self.woke = asyncio.Event()
+        self.parent_idle = asyncio.Event()
         self.loop._background_owner.set_wake_callback(self._woke)
         self.child_ended: asyncio.Future[object] | None = None
 
     def _woke(self) -> None:
         self.wakes += 1
-        self.woke.set()
 
     async def start(self) -> list[StreamEvent]:
         events = await await_or_fail(
             _collect(self.loop.run_turn("start", origin=MessageOrigin.USER)), what="parent turn"
         )
+        self.parent_idle.set()
         self.watch_child_end()
         return events
 
@@ -304,13 +309,13 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
     bodies: list[dict[str, object]] = []
     markers: list[dict[str, object]] = []
     wakes: list[int] = []
+    child.parent_idle = tree.parent_idle
 
     async def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         markers.append(tree.opened.store.agent_children()[tree.run_id()]["resume"])
-        # a hold that lands in the root's turn pays its wake at turn end, which can follow this request;
-        # the child cannot complete while this request is open, so every wake counted here is the hold's
-        await await_or_fail(tree.woke.wait(), what="hold wake")
+        # the hold lands after the root's turn and wakes at once; the child cannot complete
+        # while this request is open, so every wake counted here is the hold's
         wakes.append(tree.wakes)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
 
@@ -511,6 +516,7 @@ async def test_completed_switched_background_child_receipt_keeps_switched_from(
 
 
 async def _held_notice(tree: Tree, child: ChildBackend) -> dict[str, object]:
+    child.parent_idle = tree.parent_idle
     await tree.start()
     await await_or_fail(child.held.wait(), what="child hold")
     (hold,) = tree.holds()

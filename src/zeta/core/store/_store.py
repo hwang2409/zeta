@@ -838,13 +838,12 @@ class ConversationStore(
         if linear:
             # Stage the fold first: it raises the relation errors, and it is
             # swapped in only after the write.
+            approvals = _ApprovalValidationOverlay(self._delivery_fold.approval_decisions)
             fold = self._delivery_fold.staged()
             if validated_message is None:
-                fold.apply(entry)
+                fold.apply(entry, approvals)
             else:
-                fold.apply_validated(entry, None, validated_message)
-            if _ApprovalValidationOverlay.touched([entry]) or entry.type == "approval_request":
-                self._full_branch_approval_overlay().record(entry)
+                fold.apply_validated(entry, approvals, validated_message)
         else:
             # A fork re-selects the active branch, so the active-branch
             # index cannot seed a sibling branch. Validate the whole
@@ -1085,12 +1084,7 @@ class ConversationStore(
                 if parent_id is not None
                 else (current_refs[-1].id if current_refs else None)
             )
-            target_refs = (
-                current_refs
-                if current_refs and resolved_parent == current_refs[-1].id
-                else self._refs_to_parent(resolved_parent)
-            )
-            branch = list(self._approval_payloads(target_refs))
+            on_tip = bool(current_refs) and resolved_parent == current_refs[-1].id
             active_child_ref = next(
                 (
                     ref
@@ -1116,7 +1110,18 @@ class ConversationStore(
                     if existing_ids and existing_ids < request_ids:
                         entry = self._append_row_unlocked("message", data, parent_id)
                         return self._snapshot_entry(entry)
-            persisted_requests = self._approval_request_entries(branch)
+            if on_tip:
+                # The active tip: the fold indexes every request on this branch.
+                persisted_requests = {
+                    request["request_id"]: self.entry(ref)
+                    for request in request_data
+                    if (ref := self._approval_request_ref(request["request_id"]))
+                    is not None
+                }
+            else:
+                persisted_requests = self._approval_request_entries(
+                    self._approval_payloads(self._refs_to_parent(resolved_parent))
+                )
             missing_requests: list[dict[str, Any]] = []
             for request in request_data:
                 existing = persisted_requests.get(request["request_id"])
@@ -1227,30 +1232,27 @@ class ConversationStore(
         parent_id: str | None = None,
         reason: str | None = None,
     ) -> ConversationEntry | None:
-        branch = list(self.approval_payloads())
-        states = self._approval_states_from_branch(branch)
-        state = states.get(request_id)
-        if state is None or state[1] is not None:
+        fold = self._delivery_fold
+        if request_id not in fold.approval_decisions or fold.approval_decisions[request_id] is not None:
             return None
-        request_entry = self._request_entry(branch, request_id)
-        if request_entry is None:
-            return None
-        branch_refs = self.branch_refs()
-        active_ids = {ref.id for ref in branch_refs}
-        resolved_parent = parent_id or branch_refs[-1].id
-        if resolved_parent not in active_ids:
-            raise ConversationIntegrityError(
-                f"approval resolution parent is not on the active branch: {resolved_parent}"
-            )
-        by_id = {ref.id: ref for ref in branch_refs}
-        if resolved_parent != request_entry.id and not self._is_ancestor(
-            request_entry.id,
-            resolved_parent,
-            by_id,
-        ):
-            raise ConversationIntegrityError(
-                f"approval resolution parent is not descended from request: {request_id}"
-            )
+        # The request is on the active branch, so the tip descends from it; an
+        # explicit parent must be checked against the branch.
+        if parent_id:
+            request_ref = self._approval_request_ref(request_id)
+            assert request_ref is not None
+            branch_refs = self.branch_refs()
+            if parent_id not in {ref.id for ref in branch_refs}:
+                raise ConversationIntegrityError(
+                    f"approval resolution parent is not on the active branch: {parent_id}"
+                )
+            if parent_id != request_ref.id and not self._is_ancestor(
+                request_ref.id,
+                parent_id,
+                {ref.id: ref for ref in branch_refs},
+            ):
+                raise ConversationIntegrityError(
+                    f"approval resolution parent is not descended from request: {request_id}"
+                )
         data = {"request_id": request_id, "decision": decision}
         if reason is not None:
             data["reason"] = reason
@@ -1356,6 +1358,16 @@ class ConversationStore(
             ):
                 payloads.append(self.entry(ref))
         return tuple(payloads)
+
+    def _approval_request_ref(self, request_id: str) -> RowRef | None:
+        """Return the active-branch row that carries ``request_id``, from the fold."""
+        seq = self._delivery_fold.approval_request_seqs.get(request_id)
+        if seq is None:
+            return None
+        # Row seqs are validated contiguous from 1.
+        ref = self._resident_rows.rows[seq - 1]
+        assert ref.seq == seq
+        return ref
 
     def approval_payloads(self):
         """Return active approval relations and request-bearing messages."""
