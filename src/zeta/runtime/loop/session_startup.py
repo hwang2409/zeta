@@ -53,7 +53,7 @@ _RESIDENT_USAGE = "usage: /resident-budget [enable [no-assignment-ceiling] [no-t
 def _resident_target(tokens: list[str]) -> tuple[BudgetLimits, int] | None:
     """The resident ceilings `/resident-budget enable [no-...]` asks for; the default caps both."""
     flags = tokens[1:]
-    if tokens[:1] != ["enable"] or len(set(flags)) != len(flags) or not set(flags) <= set(_RESIDENT_FLAGS):
+    if tokens[:1] != ["enable"] or len(set(flags)) != len(flags) or any(f not in _RESIDENT_FLAGS for f in flags):
         return None
     return (
         resident_limits(token_ceiling="no-token-ceiling" not in flags),

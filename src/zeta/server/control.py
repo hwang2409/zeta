@@ -7,7 +7,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import ExitStack, aclosing, contextmanager
+from contextlib import ExitStack, aclosing, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from ..core.approval import (
@@ -366,17 +366,11 @@ class ServeControl:
 
     @contextmanager
     def resident_budget_guard(self) -> Iterator[Callable[[], bool]]:
-        """Hold wakes for a resident budget create and yield its idle-tree check.
-
-        A resident turn may use an identical existing configuration, but must
-        not start an unlimited dispatch while a first sidecar is being created.
-        """
+        """Hold wakes for a resident budget create; yield its idle-tree check (always busy if not idle)."""
         with self.hold_wake_start():
-            if self.holds_work() or self._session_swap_active:
-                yield lambda: True
-            else:
-                with self.reserve_session_swap():
-                    yield self.holds_work
+            idle = not (self.holds_work() or self._session_swap_active)
+            with self.reserve_session_swap() if idle else nullcontext():
+                yield self.holds_work if idle else (lambda: True)
 
     @contextmanager
     def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:

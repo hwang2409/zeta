@@ -266,7 +266,7 @@ def validate_resident_health(
     expected_session_id: str | None = None,
 ) -> ResidentHealth:
     """Validate one exact ``zeta.resident_health_v1`` object fail-closed."""
-    if type(payload) is not dict or payload.keys() - {_DEFERRED_KEY} != _TOP_KEYS:
+    if type(payload) is not dict or payload.keys() not in (_TOP_KEYS, _TOP_KEYS | {_DEFERRED_KEY}):
         raise ResidentHealthInvalidError("invalid resident health top-level shape")
     deferred = payload.get(_DEFERRED_KEY, 0)
     if type(deferred) is not int or deferred < 0:

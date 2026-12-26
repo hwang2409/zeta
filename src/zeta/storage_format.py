@@ -240,10 +240,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "notification_context_registered": frozenset({
         "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at", "terminal_source",
     }),
-    "zeta.session_tree_budget_windows_v1": frozenset({
-        "version", "root_session_id", "config", "current_window_id", "windows",
-        "in_flight_attempts", "outbox", "resident_reconciliation", "last_mutation",
-    }),
+    "zeta.session_tree_budget_windows_v1": frozenset({"version", "root_session_id", "config", "current_window_id",
+        "windows", "in_flight_attempts", "outbox", "resident_reconciliation", "last_mutation"}),
     "zeta.session_tree_budget_v4": frozenset({
         "version", "root_session_id", "state", "configuration_revision",
         "active_generation_id", "continuation_lineage_id",
