@@ -441,9 +441,15 @@ def _check_private_dir(fd: int) -> None:
         raise ResidentHealthInvalidError("unsafe resident health run directory")
 
 
-def _check_private_file(fd: int) -> os.stat_result:
+def _check_private_file(fd: int, *, opened_for_read: bool = False) -> os.stat_result:
+    """Require an owner-only regular file with no extra hard links.
+
+    A reader's fd may report ``st_nlink == 0`` when the writer's atomic replace
+    unlinked the file after the open: that fd still holds a complete snapshot.
+    """
     info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or info.st_nlink != 1:
+    links_ok = info.st_nlink in (0, 1) if opened_for_read else info.st_nlink == 1
+    if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or not links_ok:
         raise ResidentHealthInvalidError("unsafe resident health file")
     return info
 
@@ -586,7 +592,7 @@ def read_resident_health(
             except OSError as exc:
                 raise ResidentHealthInvalidError("resident health file is unsafe or unreadable") from exc
             try:
-                _check_private_file(file_fd)
+                _check_private_file(file_fd, opened_for_read=True)
                 chunks: list[bytes] = []
                 total = 0
                 while True:
