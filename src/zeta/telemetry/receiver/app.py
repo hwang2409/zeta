@@ -80,11 +80,9 @@ class IdleExitServer(uvicorn.Server):
 # sessions together, so one session refilling at 5/s (18,000/h) never drops in normal use, and the
 # 5,000 burst covers more than two producer trace bursts (2,000). A runaway session is held to 5/s.
 _SESSION_BUCKET = (5_000, 5.0)
-# All spans with no session share one bucket, so a producer cannot escape the bound by sending
-# each span in a new trace. zeta emits few such spans: on one home over 9.4 days, 318 of 332,334
-# spans had no session (all context_compact), at most 14 per hour and 2 per minute. 1,000 tokens
-# and 1/s (3,600/h) sit far above that; a sessionless runaway is held to 1/s.
-_SESSIONLESS_BUCKET = (1_000, 1.0)
+# All spans with no session share one bucket with the session numbers, so a producer cannot escape
+# the bound by sending each span in a new trace. serve and mcp spans carry no session and grow with
+# normal work, so this bucket must also sit above the 4.6/s home-wide peak for all spans.
 _rate_logger = logging.getLogger(__name__)
 
 
@@ -97,7 +95,7 @@ class _SessionSpanLimit:
     def __init__(self, clock: Callable[[], float]) -> None:
         self._clock = clock
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
-        self._sessionless = _Bucket(_SESSIONLESS_BUCKET[0], clock())
+        self._sessionless = _Bucket(_SESSION_BUCKET[0], clock())
         self._warned = float("-inf")
 
     def __len__(self) -> int:
@@ -110,7 +108,7 @@ class _SessionSpanLimit:
         for row in rows:
             session = row["session_id"]
             if session is None:
-                bucket, limit = self._sessionless, _SESSIONLESS_BUCKET
+                bucket, limit = self._sessionless, _SESSION_BUCKET
             else:
                 bucket, limit = _lru_bucket(self._buckets, session, _SESSION_BUCKET[0], now), _SESSION_BUCKET
             if bucket.refill(*limit, now):

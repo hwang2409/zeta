@@ -86,7 +86,7 @@ def test_runaway_session_is_bounded_without_touching_others_and_refills(limited)
 
 def test_spans_without_a_session_share_one_bound_across_traces(limited):
     client, app, _, database = limited
-    burst = app_module._SESSIONLESS_BUCKET[0]
+    burst = app_module._SESSION_BUCKET[0]
     spans = [_span(span_id, trace=span_id.to_bytes(16, "big")) for span_id in range(1, burst + 3)]
     for span in spans:
         del span.attributes[:]  # no session attribute, and each span in its own trace
