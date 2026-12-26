@@ -29,15 +29,15 @@ def _fresh(message: Message) -> Message:
 
 
 class _Projection:
-    __slots__ = ("decoded", "entry", "marker_items", "marker_key", "provider", "tokens")
+    __slots__ = ("decoded", "entry", "marker", "provider", "tokens")
 
     def __init__(self, entry: ConversationEntry) -> None:
         self.entry = entry
         self.decoded: Message | None = None
         self.provider: Message | None = None
         self.tokens: tuple[Callable[[Message], int], int] | None = None
-        self.marker_key: tuple[bool, int | None] | None = None
-        self.marker_items: tuple[_ContextItem, ...] = ()
+        # One tuple, so a concurrent pass never sees items of another key.
+        self.marker: tuple[tuple[bool, int | None], tuple[_ContextItem, ...]] | None = None
 
 
 class ProjectionCache:
@@ -94,15 +94,15 @@ class ProjectionCache:
     ) -> list[_ContextItem]:
         """Items projected for ``key`` (validity, pinned seq), projected once."""
         record = self._record(entry)
-        if record.marker_key != key:
-            record.marker_items = tuple(project())
-            record.marker_key = key
+        cached = record.marker
+        if cached is None or cached[0] != key:
+            cached = record.marker = (key, tuple(project()))
         return [
             _ContextItem(
                 item.entry, _fresh(item.message), item.fixed,
                 item.count_source, item.pinned_source_seq,
             )
-            for item in record.marker_items
+            for item in cached[1]
         ]
 
     def retain(self, entries: Sequence[ConversationEntry]) -> None:
