@@ -112,6 +112,7 @@ def capture_slash_status(
                 if loop.memory_reconciler is not None
                 else loop.automatic_memory_off
             ),
+            idle_compaction=loop.idle_compaction.status,
             transcript_index_failure=loop.transcript_index_failure(
                 transcript_session_id or session_id
             ),

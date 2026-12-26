@@ -1,9 +1,11 @@
 import asyncio
+import copy
 import json
 import random
 import re
 import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -12,6 +14,7 @@ import pytest
 
 import zeta.context_eviction as eviction_module
 from tests.support.branch_reads import branch_entries, branch_messages, marker_view
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent.tool_results import validated_tool_result
 from zeta.context_accounting import message_token_count
 from zeta.context_eviction import (
@@ -20,7 +23,9 @@ from zeta.context_eviction import (
     evict_messages,
     eviction_view,
     recall_history,
+    receipt_constructors,
 )
+from zeta.context_eviction.source_messages import SourceMessages
 from zeta.context_eviction.tool_exchange_fold import fold_consumed_tool_exchanges
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.context_parts.tool_results import truncate_tool_results
@@ -262,6 +267,368 @@ async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
         store.close()
 
 
+def _long_tool_session(store: ConversationStore, *, directory: str = "") -> None:
+    # More rows than the store's recent window, so covered rows live only on disk.
+    store.append_message(text(MessageRole.USER, "request"))
+    for index in range(60):
+        for message in tool_pair(
+            "read", f"read-{index}", f"output {index}\n" * 400, arguments={"path": f"{directory}file-{index}.md"}
+        ):
+            store.append_message(message)
+    store.append_message(text(MessageRole.USER, "latest"))
+
+
+@pytest.mark.asyncio
+async def test_forced_eviction_does_not_reread_current_receipt_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.store._rows import ResidentRows
+
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        first = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        assert first.compacted
+        receipts = {
+            item["seq"]
+            for item in marker_view(store, ContextAssembler._active_markers(branch_entries(store))[0])
+            if item["message"].get("metadata", {}).get("eviction_receipt") == "tool_result"
+        }
+        assert len(receipts) > 30
+        read: list[int] = []
+        decode = ResidentRows._decode
+
+        def counted(self: ResidentRows, fd: int, ref: Any) -> ConversationEntry:
+            read.append(ref.seq)
+            return decode(self, fd, ref)
+
+        # test-contract: complexity counts transcript rows read from disk, the cost under test.
+        monkeypatch.setattr(ResidentRows, "_decode", counted)
+        for message in tool_pair("read", "read-new", "new output\n" * 400, arguments={"path": "new.md"}):
+            store.append_message(message)
+        store.append_message(text(MessageRole.USER, "newest"))
+        second = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+
+        assert second.compacted
+        # A current receipt is rebuilt from nothing: its source row stays on disk.
+        assert not receipts & set(read), sorted(receipts & set(read))
+        assert len(read) < len(store.branch_refs()) // 2, (len(read), len(store.branch_refs()))
+    finally:
+        store.close()
+
+
+class _EveryBranchRow(SourceMessages):
+    """The planner input before lazy sources: every branch message row, every call."""
+
+    def __init__(self, messages: Mapping[int, Message]) -> None:
+        self._messages = dict(messages)
+
+    def __getitem__(self, seq: int) -> Message:
+        return self._messages[seq]
+
+    def __contains__(self, seq: object) -> bool:
+        return seq in self._messages
+
+    def __iter__(self) -> Any:
+        return iter(self._messages)
+
+    def __len__(self) -> int:
+        return len(self._messages)
+
+    def without(self, seqs: Any) -> SourceMessages:
+        dropped = set(seqs)
+        return _EveryBranchRow({seq: m for seq, m in self._messages.items() if seq not in dropped})
+
+    def calls(self, ids: Any) -> dict[str, ToolCall]:
+        return eviction_module._tool_calls(list(self._messages.values()))
+
+
+_semantic_receipt = receipt_constructors._semantic_result_receipt
+
+
+def _short_receipt(**fields: Any) -> Message:
+    receipt = _semantic_receipt(**fields)
+    assert receipt.tool_result is not None
+    return replace(
+        receipt,
+        tool_result=replace(receipt.tool_result, content=receipt.tool_result.content.split(". recall_history")[0]),
+    )
+
+
+def _reused_call_id_session(store: ConversationStore) -> None:
+    store.append_message(text(MessageRole.USER, "request"))
+    for message in tool_pair("read", "dup", "first output\n" * 400, arguments={"path": "first.md"}):
+        store.append_message(message)
+    for index in range(30):
+        for message in tool_pair(
+            "read", f"read-{index}", f"output {index}\n" * 400, arguments={"path": f"file-{index}.md"}
+        ):
+            store.append_message(message)
+    for message in tool_pair("grep", "dup", "second output\n" * 400, arguments={"pattern": "second"}):
+        store.append_message(message)
+    for index in range(30, 60):
+        for message in tool_pair(
+            "read", f"read-{index}", f"output {index}\n" * 400, arguments={"path": f"file-{index}.md"}
+        ):
+            store.append_message(message)
+    store.append_message(text(MessageRole.USER, "latest"))
+
+
+def _plan_bytes(plan: Any) -> bytes:
+    return json.dumps(
+        {
+            "outcome": plan.outcome,
+            "view": [dict(item) for item in plan.view],
+            "fact_floor": plan.fact_floor,
+            "pinned": None if plan.pinned_message is None else plan.pinned_message.to_dict(),
+            "replaces": list(plan.replaces),
+            "range": [plan.source_start, plan.source_end],
+        },
+        sort_keys=True,
+    ).encode() + _provider_message_bytes("anthropic", list(plan.context.messages))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["tool_rows", "stale_receipts", "reused_call_id"])
+async def test_forced_eviction_plan_equals_a_plan_from_every_branch_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        if scenario == "reused_call_id":
+            _reused_call_id_session(store)
+        else:
+            # Long arguments: calls get receipts, so a stale result's exchange is regenerable.
+            _long_tool_session(store, directory="deeply/nested/" * 12 if scenario == "stale_receipts" else "")
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        first = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        assert first.compacted
+        for message in tool_pair("read", "read-new", "new output\n" * 400, arguments={"path": "new.md"}):
+            store.append_message(message)
+        if scenario == "stale_receipts":
+            # A newer receipt format: every stored receipt is stale, and each plan
+            # rebuilds the shorter receipt from its covered source row.
+            for module in (eviction_module, receipt_constructors):
+                # test-contract: seam the receipt format is the version boundary under test.
+                monkeypatch.setattr(module, "_semantic_result_receipt", _short_receipt)
+        store.append_message(text(MessageRole.USER, "newest"))
+        owner = assembler._preparation_owner
+        branch, preparation = await owner.prepare_and_take(
+            force=True, reserved_estimator_tokens=0, system_append=""
+        )
+        every_row = {
+            entry.seq: Message.from_dict(entry.data["message"])
+            for entry in branch_entries(store)
+            if entry.type == "message"
+        }
+        plan_args = {
+            "operation": None,
+            "accept": lambda plan: False,
+            "branch": branch,
+            "branch_id": branch[-1].id,
+            "items": preparation.items,
+            "active_source_seqs": preparation.active_source_seqs,
+            "pinned_source_seqs": preparation.pinned_source_seqs,
+            "latest_user": preparation.latest_user,
+            "system_messages": preparation.system_messages,
+            "bypass_hysteresis": True,
+            "target_ratio": eviction_module.TARGET_RATIO,
+            "assembly_budget": owner.budget(0),
+            "reserved_estimator_tokens": 0,
+        }
+        rows_read = await assembler.plan_and_commit_eviction(sources=preparation.sources, **plan_args)
+        every = await assembler.plan_and_commit_eviction(sources=_EveryBranchRow(every_row), **plan_args)
+
+        assert rows_read is not None and every is not None
+        assert rows_read.outcome == every.outcome == "rejected"
+        assert _plan_bytes(rows_read) == _plan_bytes(every)
+        if scenario == "stale_receipts":
+            # The receipts rebuild from covered rows: context rows alone plan otherwise.
+            context_seqs = {ref.seq for ref in store.context_refs()}
+            context_only = _EveryBranchRow({seq: m for seq, m in every_row.items() if seq in context_seqs})
+            other = await assembler.plan_and_commit_eviction(sources=context_only, **plan_args)
+            assert other is not None and _plan_bytes(other) != _plan_bytes(every)
+        if scenario == "reused_call_id":
+            assert preparation.sources.calls({"dup"})["dup"].name == "grep"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_forced_eviction_sources_drop_excluded_rows(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        _, preparation = await assembler._preparation_owner.prepare_and_take(
+            force=True, reserved_estimator_tokens=0, system_append=""
+        )
+        sources = preparation.sources
+        messages = {ref.seq for ref in store.branch_refs() if ref.type == "message"}
+        call_seq = next(
+            entry.seq for entry in branch_entries(store)
+            if entry.type == "message" and "read-3" in json.dumps(entry.data)
+        )
+
+        view = await asyncio.to_thread(sources.without, [call_seq])
+
+        assert set(sources) == messages
+        assert call_seq not in view and set(view) == messages - {call_seq}
+        assert "read-3" in await asyncio.to_thread(sources.calls, {"read-3"})
+        assert await asyncio.to_thread(view.calls, {"read-3"}) == {}
+    finally:
+        store.close()
+
+
+def test_persisted_rebuild_names_the_call_of_the_source_it_rebuilds_from() -> None:
+    call, result = tool_pair("read", "read-1", "output\n" * 400, arguments={"path": "a.md"})
+    # A stale record whose result id no longer names its source row's call.
+    stale = Message(
+        MessageRole.TOOL_RESULT,
+        tool_result=ToolResult("legacy-id", "output\n" * 400),
+        metadata={"context_evicted": True},
+    )
+    sources = {1: call, 2: result}
+
+    def rebuild(source_messages: SourceMessages) -> list[tuple[int, Message]]:
+        return eviction_module._evict_persisted_records(
+            [(2, stale)], source_messages, estimated_tokens, eviction_module._EvictionEligibility(frozenset({2})),
+        )[0]
+
+    lazy = rebuild(SourceMessages.of(sources))
+
+    assert lazy == rebuild(_EveryBranchRow(sources))
+    assert lazy[0][1].tool_result is not None and "a.md" in lazy[0][1].tool_result.content
+
+
+@pytest.mark.asyncio
+async def test_forced_prepare_while_a_cancelled_plan_still_indexes_calls(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        first = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        assert (await first.assemble_context(force=True, bypass_eviction_hysteresis=True)).compacted
+        # A new assembler has no call index yet: its plan reads covered rows.
+        owner = ContextAssembler(store, token_budget=20000, retained_tail=8)._preparation_owner
+        _, preparation = await owner.prepare_and_take(
+            force=True, reserved_estimator_tokens=0, system_append=""
+        )
+        sources = preparation.sources
+        paused, resume, inserted = threading.Event(), threading.Event(), threading.Event()
+        read = sources._read
+
+        def gated(refs: Sequence[Any]) -> Any:
+            # The plan thread indexes one row, then waits inside its insert loop.
+            for index, entry in enumerate(read(refs)):
+                if index == 1:
+                    paused.set()
+                    assert resume.wait(hang_guard(10)), "the forced prepare never reached the index"
+                if index == 2:
+                    inserted.set()
+                yield entry
+
+        class Pruning(dict):  # type: ignore[type-arg]
+            """The shared index: iterating it lets the plan thread insert midway."""
+
+            def _iterate(self, view: Any) -> Any:
+                for index, item in enumerate(view):
+                    if index == 1:
+                        resume.set()
+                        assert inserted.wait(hang_guard(10)), "the plan thread never inserted"
+                    yield item
+
+            def items(self) -> Any:
+                return self._iterate(dict.items(self))
+
+            def keys(self) -> Any:
+                return self._iterate(dict.keys(self))
+
+            def values(self) -> Any:
+                return self._iterate(dict.values(self))
+
+            def __iter__(self) -> Any:
+                return self._iterate(dict.keys(self))
+
+        shared = Pruning(owner._call_rows)
+        owner._call_rows = sources._call_rows = shared
+        sources._read = gated
+        plan = asyncio.ensure_future(asyncio.to_thread(sources.calls, {"read-3"}))
+        try:
+            assert await asyncio.to_thread(paused.wait, hang_guard(10)), "the plan thread never started reading"
+            await owner.prepare(force=True, reserved_estimator_tokens=0, system_append="")
+        finally:
+            resume.set()
+            calls = await await_or_fail(plan, what="plan thread")
+
+        assert calls["read-3"].arguments == {"path": "file-3.md"}
+        assert owner._call_rows is not shared
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_every_prepare_drops_calls_of_rows_left_off_the_branch(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        owner = assembler._preparation_owner
+        assert owner._call_rows
+        # A row ref from a replaced transcript load: no branch row holds it.
+        gone = copy.copy(store.branch_refs()[1])
+        owner._call_rows[id(gone)] = (gone, ("gone",))
+
+        await owner.prepare(force=False, reserved_estimator_tokens=0, system_append="")
+
+        live = {id(ref) for ref in store.branch_refs()}
+        assert id(gone) not in owner._call_rows
+        assert set(owner._call_rows) <= live
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_plan_that_reads_a_rewritten_transcript_is_stale(tmp_path: Path) -> None:
+    from zeta.core.store._history_index import StaleHistorySnapshot
+
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        assembler = ContextAssembler(store, token_budget=20000, retained_tail=8)
+        owner = assembler._preparation_owner
+        branch, preparation = await owner.prepare_and_take(
+            force=True, reserved_estimator_tokens=0, system_append=""
+        )
+
+        def rewritten(refs: Sequence[Any]) -> Any:
+            raise StaleHistorySnapshot("conversation row generation changed")
+            yield
+
+        preparation.sources._read = rewritten
+        plan = await assembler.plan_and_commit_eviction(
+            operation=None,
+            branch=branch,
+            branch_id=branch[-1].id,
+            items=preparation.items,
+            active_source_seqs=preparation.active_source_seqs,
+            pinned_source_seqs=preparation.pinned_source_seqs,
+            sources=preparation.sources,
+            latest_user=preparation.latest_user,
+            system_messages=preparation.system_messages,
+            bypass_hysteresis=True,
+            target_ratio=eviction_module.TARGET_RATIO,
+            assembly_budget=owner.budget(0),
+            reserved_estimator_tokens=0,
+        )
+
+        assert plan is None
+        assert ContextAssembler._active_markers(branch_entries(store)) == []
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
@@ -454,10 +821,9 @@ def test_eviction_rejects_tool_pair_when_combined_regeneration_is_not_smaller() 
             return 20 if message.tool_result is not None else 5
         return 10
 
-    regenerated, changed = eviction_module._evict_persisted_records(
+    regenerated, changed, _ = eviction_module._evict_persisted_records(
         records,
-        dict(source_records),
-        eviction_module._tool_calls(dict(source_records).values()),
+        SourceMessages.of(dict(source_records)),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -498,10 +864,9 @@ def test_two_pass_eviction_keeps_current_call_and_raw_result_paired() -> None:
     assert first.messages[1].tool_result is not None
 
     mixed_records = list(zip(first.source_seqs, first.messages, strict=True))
-    persisted, changed = eviction_module._evict_persisted_records(
+    persisted, changed, _ = eviction_module._evict_persisted_records(
         mixed_records,
-        source,
-        eviction_module._tool_calls(source.values()),
+        SourceMessages.of(source),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -658,10 +1023,9 @@ def test_two_pass_eviction_keeps_raw_call_and_current_result_paired() -> None:
     assert first.messages[1].metadata.get("context_evicted")
 
     mixed_records = list(zip(first.source_seqs, first.messages, strict=True))
-    persisted, changed = eviction_module._evict_persisted_records(
+    persisted, changed, _ = eviction_module._evict_persisted_records(
         mixed_records,
-        source,
-        eviction_module._tool_calls(source.values()),
+        SourceMessages.of(source),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )

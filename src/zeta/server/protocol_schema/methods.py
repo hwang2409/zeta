@@ -858,7 +858,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 {"session_id": _TEXT, "agent_type": _TEXT, "task": _TEXT},
                 {
                     "cwd": _TEXT,
-                    "worktree": _params({"name": _TEXT, "base": _TEXT}, {"branch": _TEXT}),
+                    "worktree": _params({"name": _TEXT, "base": _TEXT}, {"branch": _TEXT, "repository": _TEXT}),
                     "background": {"const": True},
                     "model": _TEXT,
                     "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -997,6 +997,16 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "kind": STRING, "text": STRING, "remaining_seconds": INTEGER, "owner_pid": INTEGER,
             "owner_start_nonce": True,
         }))}),
+    },
+    "session_compact": {
+        "params": _params({"session_id": STRING}),
+        "result": {"oneOf": [
+            _object({"state": {"const": "disabled"}}, closed=True),
+            _object({
+                "state": _enum("started", "queued", "running", "not_needed"),
+                "token_count": INTEGER, "target_tokens": INTEGER,
+            }, closed=True),
+        ]},
     },
     "resident_health": {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),

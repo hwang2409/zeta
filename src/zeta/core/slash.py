@@ -269,7 +269,6 @@ def context_window(provider: str, model: str) -> int | None:
 
 def budget_for_model(provider: str, model: str) -> int:
     """Return the compaction budget to use for one model."""
-
     window = context_window(provider, model)
     if window is not None:
         return window
@@ -315,7 +314,6 @@ def context_fill_percent(
     model_window: int | None,
 ) -> int | None:
     """Return a bounded, whole-number context fill percentage."""
-
     if token_count is None or model_window is None or model_window <= 0:
         return None
     return max(0, min(100, round(token_count * 100 / model_window)))
@@ -561,6 +559,7 @@ class SlashStatus:
     model_window: int | None = None
     mcp_summary: str = "mcp: 0 mounted, 0 failed"
     automatic_memory: str = "off"
+    idle_compaction: str = "off"
     transcript_index_failure: str | None = None
     project_context_health: str | None = None
     relay_status: str | None = None
@@ -995,6 +994,7 @@ def _format_status(status: SlashStatus) -> str:
             "context_files: " + (", ".join(status.context_files) or "none"),
             "hooks: " + (", ".join(status.hooks) or "none"),
             "automatic_memory: " + status.automatic_memory,
+            "idle_compaction: " + status.idle_compaction,
             "transcript_index_failure: " + (status.transcript_index_failure or "none"),
             f"project_context_health: {status.project_context_health or 'healthy'}",
         ]
