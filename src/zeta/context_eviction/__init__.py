@@ -10,6 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ..core.store import ConversationEntry, ConversationStore
+from ..core.store.eviction_view import eviction_view_items
 from ..protocol.types import (
     Message,
     MessageRole,
@@ -528,14 +529,14 @@ def _evict_persisted_records(
 
 
 def valid_eviction_view(
-    entry: ConversationEntry, active_source_seqs: Collection[int]
+    entry: ConversationEntry,
+    active_source_seqs: Collection[int],
+    branch: Sequence[ConversationEntry],
 ) -> bool:
     """Accept only ordered source rows from earlier on the active branch."""
 
-    view = entry.data.get("view")
-    if not isinstance(view, list) or not all(
-        isinstance(item, Mapping) for item in view
-    ):
+    view = eviction_view_items(entry, branch)
+    if view is None or not all(isinstance(item, Mapping) for item in view):
         return False
     seqs = [item.get("seq") for item in view]
     if not (
@@ -577,23 +578,24 @@ def valid_eviction_view(
 
 
 def invalid_eviction_markers(
-    markers: Sequence[ConversationEntry], active_source_seqs: Collection[int]
+    markers: Sequence[ConversationEntry],
+    active_source_seqs: Collection[int],
+    branch: Sequence[ConversationEntry],
 ) -> tuple[list[ConversationEntry], list[ConversationEntry]]:
     """Separate invalid views from valid views with invalid fact floors."""
 
+    valid = [
+        marker for marker in markers
+        if valid_eviction_view(marker, active_source_seqs, branch)
+    ]
     invalid_floors = [
         marker
-        for marker in markers
-        if valid_eviction_view(marker, active_source_seqs)
-        and marker.data.get("fact_floor") is not None
+        for marker in valid
+        if marker.data.get("fact_floor") is not None
         and not validate_fact_floor(marker.data["fact_floor"])
     ]
-    invalid = [
-        marker
-        for marker in markers
-        if not valid_eviction_view(marker, active_source_seqs)
-        or marker in invalid_floors
-    ]
+    kept = {id(marker) for marker in valid} - {id(marker) for marker in invalid_floors}
+    invalid = [marker for marker in markers if id(marker) not in kept]
     return invalid, invalid_floors
 
 

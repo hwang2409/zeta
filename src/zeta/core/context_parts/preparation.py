@@ -179,12 +179,9 @@ class ContextPreparation:
                 )
                 if self._store.active_branch_head_id() != branch_id:
                     continue
-                source_seqs = self._store.context_source_seqs()
+                # Copy: the store returns its live set. Views are read off the loop.
+                active_source_seqs = frozenset(self._store.context_source_seqs())
                 markers = tuple(row for row in branch if row.type == "compaction")
-                active_source_seqs = frozenset(
-                    seq for marker in markers for item in marker.data.get("view", ())
-                    if isinstance(item, Mapping) and type(seq := item.get("seq")) is int and seq in source_seqs
-                )
                 pinned_source_seqs = self._pinned_source_seqs(markers)
                 if not force:  # a forced load reads the whole branch; keep context rows only
                     self._loaded = loaded
@@ -305,8 +302,10 @@ class ContextPreparation:
     ) -> Mapping[str, int | None]:
         known = self._pinned_seqs
         current: dict[int, tuple[ConversationEntry, int | None]] = {}
+        # A replaced marker (a delta base) is never projected.
+        replaced = {marker_id for marker in markers for marker_id in marker.data.get("replaces", ())}
         for marker in markers:
-            if marker.data.get("pinned_message") is None:
+            if marker.data.get("pinned_message") is None or marker.id in replaced:
                 continue
             hit = known.get(id(marker))
             current[id(marker)] = (

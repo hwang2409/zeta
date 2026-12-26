@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.branch_reads import branch_entries
+from tests.support.branch_reads import branch_entries, marker_view
 from zeta.core.context import ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -64,13 +64,13 @@ async def _evicted_store(store: ConversationStore, assembler: ContextAssembler) 
 
 
 def _assert_evicted(store: ConversationStore) -> None:
-    markers = _markers(store)
-    assert sum(marker.get("kind") == "evict" for marker in markers) >= 3
-    assert any(marker.get("pinned_message") for marker in markers)
+    markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
+    assert sum(marker.data.get("kind") == "evict" for marker in markers) >= 3
+    assert any(marker.data.get("pinned_message") for marker in markers)
     assert any(
         item["message"].get("metadata", {}).get("context_evicted")
         for marker in markers
-        for item in marker.get("view", ())
+        for item in marker_view(store, marker)
     )
 
 

@@ -9,6 +9,7 @@ from typing import Any
 from ...context_eviction.notification_lanes import BundleIdentities
 from ...protocol.types import Message
 from ..store import ConversationEntry
+from ..store.eviction_view import StoredEvictionView
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,3 +67,4 @@ class _EvictionPlan:
     view: tuple[Mapping[str, Any], ...] = ()
     telemetry: Mapping[str, Any] | None = None
     fact_floor: Mapping[str, Any] | None = None
+    stored_view: StoredEvictionView | None = None  # replaces the inline view at the zlib-view epoch
