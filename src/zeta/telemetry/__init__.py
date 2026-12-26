@@ -40,7 +40,7 @@ class ReceiverState:
     """One snapshot of the built-in receiver, as seen by this process's supervisor."""
 
     state: str  # starting | ready | stopped | error
-    error: str | None = None
+    error: str | None = None  # why it is in error, or how long a start has run and last progressed
     health: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
     capture: dict[str, Any] | None = None

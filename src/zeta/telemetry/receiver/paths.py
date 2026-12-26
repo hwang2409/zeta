@@ -6,6 +6,8 @@ RAW_DAYS = 14
 ROLLUP_DAYS = 90
 MAX_BYTES = 1 << 30
 SQLITE_FILE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+# Under telemetry/: the starting writer touches it while it migrates and catches up, and removes it when ready.
+STARTUP_PROGRESS = "receiver-startup"
 
 
 def database_path(home: Path) -> Path:
