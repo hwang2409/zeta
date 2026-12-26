@@ -47,6 +47,7 @@ from ..project_inbox import InboxError, ProjectInbox
 from ..project_memory_commands import run_memory_command
 from ..project_registry import ProjectRegistryError
 from ..resident.health import run_resident_health_slash
+from ..runtime.loop.live_config import refresh_result
 from ..runtime.status import capture_slash_status
 from ..session_retention import (
     disarm_retention,
@@ -448,6 +449,13 @@ class ServerSlashSession:
             return "compact: nothing to compact"
         return f"{row}; tokens after: {loop.context_assembler.display_context_tokens}"
 
+    async def slash_refresh(self, args: str) -> str:
+        del args
+        loop = self._runtime.loop
+        if loop is None:
+            return f"refresh {_UNAVAILABLE_NOTICE}"
+        return refresh_result(await loop.refresh_live_config())
+
     async def slash_vim(self, args: str) -> str:
         runtime = self._runtime
         requested = args.strip().lower()
@@ -610,10 +618,8 @@ def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
 async def registry_for_request(
     runtime: ServerRuntime, *, features: frozenset[str] = frozenset(),
 ) -> SlashCommandRegistry:
-    """Refresh live skills and build one registry for a serve request."""
+    """Build one registry for a serve request from the session's catalog snapshot."""
 
-    if runtime.loop is not None:
-        await runtime.loop.refresh_live_config()
     registry = await asyncio.to_thread(build_registry, runtime)
     registry.serve_features = features
     return registry

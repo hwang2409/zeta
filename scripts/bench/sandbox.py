@@ -26,6 +26,11 @@ from typing import Any, Self
 from urllib.parse import urlsplit
 
 import replay_primitives as _primitives
+from replay_attestation import (
+    ReplayAttestation,
+    ReplayAttestationError,
+    validate_replay_home,
+)
 from replay_primitives import (
     GUARD_SOURCE,
     StubOllama,
@@ -213,6 +218,69 @@ def copy_replay_home(
             not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
         ):
             raise ValueError(f"unsafe replay destination {path}: expected one regular link")
+
+
+def adopt_replay_session(session_id: str, *, worktree: Path, head: str) -> ReplayAttestation:
+    """Prepare one session of the wrapper-attested `$ZETA_HOME` in place.
+
+    Raises ReplayAttestationError unless `replay_session.py` attested this home
+    for `session_id` and the measured worktree is clean at `head`. Makes no copy:
+    the wrapper owns the copy and deletes it at exit. Receipts that name the
+    source session are pointed at the replay copy, so no probe reads the real
+    home, and the session is pinned to the local provider stub.
+    """
+    attestation = validate_replay_home(
+        session_id=session_id, requested_head=head, worktree=worktree
+    )
+    session = attestation.session_dir
+    source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
+    for root in (Path.home() / ".zeta", *([Path(source)] if source else [])):
+        if attestation.home.is_relative_to(root.resolve()):
+            raise ReplayAttestationError(f"replay home is inside a source home: {root}")
+    if source:
+        old = str(Path(source) / "sessions" / session_id).encode()
+        new = str(session).encode()
+        for name in ("conversation.jsonl", "session_state.json"):
+            for path in session.rglob(name):
+                raw = path.read_bytes()
+                if old in raw:
+                    path.write_bytes(raw.replace(old, new))
+    pin_stub_provider(session)
+    return attestation
+
+
+class RowCut:
+    """Cut one session transcript in place at a row fraction.
+
+    In-place cuts only shrink: order fractions from largest to smallest. A cut
+    at the current fraction drops rows a probe appended since the last cut.
+    Derived indexes are deleted unless `keep_index`, since they would describe
+    removed rows.
+    """
+
+    def __init__(self, session: Path) -> None:
+        self.session = session
+        self.path = session / "conversation.jsonl"
+        raw = self.path.read_bytes()
+        self.ends: list[int] = []
+        index = raw.find(b"\n")
+        while index >= 0:
+            self.ends.append(index + 1)
+            index = raw.find(b"\n", index + 1)
+        self.floor = len(self.ends)
+
+    def cut(self, fraction: float, *, keep_index: bool = False) -> None:
+        keep = max(1, int(len(self.ends) * fraction))
+        if keep > self.floor:
+            raise ValueError("in-place cuts only shrink; order fractions from largest")
+        if self.path.stat().st_size < self.ends[keep - 1]:
+            raise ValueError(f"{self.path} shrank below the cut")
+        os.truncate(self.path, self.ends[keep - 1])
+        self.floor = keep
+        if not keep_index:
+            for path in self.session.rglob("*.sqlite*"):
+                path.unlink(missing_ok=True)
+
 
 class Sandbox:
     def __init__(self, prefix: str) -> None:

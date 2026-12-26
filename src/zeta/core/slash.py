@@ -668,6 +668,8 @@ class SlashSession(Protocol):
 
     async def slash_compact(self) -> str: ...
 
+    async def slash_refresh(self, args: str) -> str: ...
+
     async def slash_checkpoint(self, args: str) -> str: ...
 
     def slash_fork(self, args: str) -> str | Awaitable[str]: ...
@@ -1299,6 +1301,9 @@ def _register_builtins(
             reason=native,
         )
     )
+    registry.register(safe(
+        "refresh", delegate("slash_refresh"), "reload skills and agent profiles", serve=ServeSlash(), reason=native,
+    ))
     for name, method, description, reason in (
         ("checkpoint", "slash_checkpoint", "save a checkpoint", native),
         ("fork", "slash_fork", "fork from a prior user message or checkpoint", native),

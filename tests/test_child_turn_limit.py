@@ -14,7 +14,7 @@ import zeta.agent.runner as agent_runner_module
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from zeta.agent import pending_delivery as pending_delivery_module
 from zeta.agent.background_lifecycle import (
     BackgroundAgentOwner,
@@ -642,6 +642,117 @@ async def test_turn_limit_writes_fallback_before_exposing_path(
         projection = parse_turn_limit_result(lifecycle["final_result"], path)
         assert projection is not None
     finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_background_child_with_pending_input_does_not_redeliver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZETA-469: input pending at exhaustion must not re-enter the child forever."""
+
+    completion_started = asyncio.Event()
+    release_completion = asyncio.Event()
+
+    class PausedChildBackend(FakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            if not self.calls:
+                completion_started.set()
+                await asyncio.wait_for(release_completion.wait(), timeout=hang_guard(10))
+            async for event in FakeBackend.complete.__wrapped__(
+                self, messages, tool_schemas
+            ):
+                yield event
+
+    child_backend = PausedChildBackend(
+        [ScriptedTurn([TextContent("last completion")])]
+        + [ScriptedTurn([TextContent("must not run")]) for _ in range(3)]
+    )
+    monkeypatch.setattr(
+        agent_runner_module,
+        "resolve_child_backend",
+        lambda _loop, _model: (child_backend, None),
+    )
+    child_entries = 0
+    original_run_turn = AgentLoop._run_turn
+
+    def counting_run_turn(self, *args, **kwargs):
+        nonlocal child_entries
+        if self.agent_instance_id is not None:
+            child_entries += 1
+            if child_entries > 50:
+                # the old consumer re-enters without bound; stop it instead of hanging
+                raise RuntimeError("child run re-entered without a turn")
+        return original_run_turn(self, *args, **kwargs)
+
+    # test-contract: seam each consumer pass opens one run; the spin opens runs that never reach a turn
+    monkeypatch.setattr(AgentLoop, "_run_turn", counting_run_turn)
+    call = ToolCall(
+        "agent-1",
+        "agent",
+        {
+            "prompt": "work",
+            "description": "limited child",
+            "agent_type": "limited",
+            "background": True,
+        },
+    )
+    store = ConversationStore(tmp_path / "session")
+    agents = tmp_path / "home" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "limited.md").write_text(
+        "---\nname: limited\ndescription: limited child\nexplicit_finish: true\n"
+        "accepts_follow_ups: true\nmax_turns: 1\n---\nlimited child\n",
+        encoding="utf-8",
+    )
+    registry = ToolRegistry(
+        store.cwd,
+        session_store=store,
+        skill_catalog=SkillCatalog.empty(),
+        agent_catalog=discover_session_agents(home=tmp_path / "home"),
+    )
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn(tool_calls=[call])]),
+        store,
+        registry=registry,
+        max_turns=1,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(completion_started.wait(), what="child final completion start")
+        channel = loop._background_owner.conversation_channel
+        (child_id,) = [key for key in channel._delivery_targets if key]
+        await channel.produce_to(
+            child_id,
+            pending_delivery_module.PromptInput(
+                "follow up after the last turn", MessageOrigin.AGENT_SEND, None
+            ),
+        )
+        release_completion.set()
+        await await_or_fail(
+            wait_background_owner(loop), what="exhausted child reaches terminal"
+        )
+        assert child_entries <= 2, f"child run entered {child_entries} times"
+        assert len(child_backend.calls) == 1
+        notices = [
+            entry.data
+            for entry in store.agent_notifications(pending_only=False)
+            if entry.data.get("child_instance_id") == child_id
+        ]
+        assert any(
+            notice.get("kind") == "child_idle"
+            and "input not delivered" in str(notice.get("text"))
+            for notice in notices
+        ), notices
+        lifecycle = load_session_json(
+            Path(notices[-1]["child_session_path"]) / "agent_lifecycle.json"
+        )
+        assert lifecycle["state"] == "completed"
+    finally:
+        release_completion.set()
         await loop.close()
         store.close()
 
