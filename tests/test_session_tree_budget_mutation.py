@@ -747,7 +747,7 @@ async def test_serve_negotiation_ownership_events_tui_and_whole_root_retention(
     try:
         hello_old = (await _hello(reader, writer, [FEATURE, WINDOW_FEATURE, SET_FEATURE]))["result"]
         assert SET_FEATURE not in hello_old["capabilities"]["features"]
-        assert hello_old["storage_upgrade"]["target_epoch"] == 23
+        assert hello_old["storage_upgrade"]["target_epoch"] == WRITER_EPOCH
         assert SET_FEATURE in hello_old["storage_upgrade"]["unavailable_features"]
         unneg = (await _request(reader, writer, 2, "session_tree_budget_set", {
             "session_id": _ROOT_ID, "operation_id": "x", "budget": None,

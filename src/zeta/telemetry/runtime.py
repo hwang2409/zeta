@@ -286,6 +286,18 @@ class _Bucket:
         return self.tokens >= 1.0
 
 
+def _lru_bucket(buckets: OrderedDict, key: object, burst: int, now: float) -> _Bucket:
+    """The bucket for ``key``, created full when new; past ``_RATE_KEYS_MAX`` keys the least recently used goes."""
+    bucket = buckets.get(key)
+    if bucket is None:
+        bucket = buckets[key] = _Bucket(burst, now)
+        if len(buckets) > _RATE_KEYS_MAX:
+            buckets.popitem(last=False)
+    else:
+        buckets.move_to_end(key)
+    return bucket
+
+
 class _SpanRateLimit:
     """Span processor in front of the exporting processor: drops ended spans past their token buckets.
 
@@ -322,8 +334,8 @@ class _SpanRateLimit:
         with self._lock:
             now = self._clock()
             # narrowest first, so a drop warns about the bucket closest to its cause
-            checks = [] if run_key is None else [(self._bucket(self._runs, run_key, run_limit[0], now), run_limit, f"{run_key[0]} run {run_key[1]}")]
-            checks.append((self._bucket(self._traces, trace_id, _TRACE_BUCKET[0], now), _TRACE_BUCKET, f"trace {trace_id:032x}"))
+            checks = [] if run_key is None else [(_lru_bucket(self._runs, run_key, run_limit[0], now), run_limit, f"{run_key[0]} run {run_key[1]}")]
+            checks.append((_lru_bucket(self._traces, trace_id, _TRACE_BUCKET[0], now), _TRACE_BUCKET, f"trace {trace_id:032x}"))
             checks.append((self._process, _PROCESS_BUCKET, "process"))
             full = [bucket.refill(*limit, now) for bucket, limit, _ in checks]
             kept = all(full)
@@ -341,17 +353,6 @@ class _SpanRateLimit:
         self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.RATE_LIMITED)
         if warn is not None:
             _rate_logger.warning("telemetry span rate limit reached for %s; dropping spans", warn)
-
-    @staticmethod
-    def _bucket(buckets: OrderedDict, key: object, burst: int, now: float) -> _Bucket:
-        bucket = buckets.get(key)
-        if bucket is None:
-            bucket = buckets[key] = _Bucket(burst, now)
-            if len(buckets) > _RATE_KEYS_MAX:
-                buckets.popitem(last=False)
-        else:
-            buckets.move_to_end(key)
-        return bucket
 
     def shutdown(self) -> None:
         self._delegate.shutdown()

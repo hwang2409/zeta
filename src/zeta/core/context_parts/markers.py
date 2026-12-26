@@ -18,6 +18,7 @@ from ...context_eviction import (
 from ...protocol.types import Message, MessageRole, TextContent
 from ..store import ConversationEntry
 from ..store._client_delivery import without_client_delivery_marker
+from ..store.eviction_view import eviction_view_items
 from .types import _ContextItem
 
 
@@ -128,7 +129,7 @@ class ContextMarkerMixin:
         cache: ProjectionCache | None = None,
     ) -> list[_ContextItem]:
         evict = entry.data.get("kind") == EVICTION_KIND
-        valid = not evict or valid_eviction_view(entry, active_source_seqs)
+        valid = not evict or valid_eviction_view(entry, active_source_seqs, source_entries)
         project = partial(
             ContextMarkerMixin._project_marker, entry, valid, source_entries, legacy_pinned_seq
         )
@@ -169,7 +170,7 @@ class ContextMarkerMixin:
                     _ContextItem(entry, pinned_message, pinned_source_seq=pinned_seq)
                 )
             return items
-        view = entry.data["view"]
+        view = eviction_view_items(entry, source_entries) or ()
         if valid:
             if pinned_message is not None:
                 pin_metadata = dict(pinned_message.metadata)

@@ -4,7 +4,9 @@
 # before any job code runs. The workflow file of a pull request comes from the PR itself, so a
 # fork can change its runs-on; this hook is the check a fork cannot edit. It reads only the event
 # payload GitHub wrote. Allowed: a push to main, and a pull_request whose head is a branch of this
-# repository, in the two macOS workflows. Everything else fails here.
+# repository, in the two macOS workflows, and a workflow_dispatch of ci-macos-main.yml on main
+# (the proof run; dispatch needs write access). Everything else fails here. install.sh copies it to a
+# root-owned folder, so a job (which runs as ghrunner) cannot change it.
 set -u
 repo=hwang2409/zeta
 
@@ -27,6 +29,13 @@ esac
 case "${GITHUB_EVENT_NAME:-}" in
   push)
     [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse "push to ${GITHUB_REF:-unset}, not main"
+    ;;
+  workflow_dispatch)
+    case "${GITHUB_WORKFLOW_REF:-}" in
+      "$repo/.github/workflows/ci-macos-main.yml@refs/heads/main") ;;
+      *) refuse "dispatch of ${GITHUB_WORKFLOW_REF:-unset}; only ci-macos-main.yml on main runs here" ;;
+    esac
+    [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse "dispatch on ${GITHUB_REF:-unset}, not main"
     ;;
   pull_request)
     head=$(field pull_request.head.repo.full_name) || refuse "pull request without a head repository (deleted fork)"

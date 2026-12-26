@@ -26,6 +26,7 @@ from ._client_delivery import (
     without_client_delivery_marker,
 )
 from ._delivery_fold import staged_notification_ids
+from .eviction_view import MAX_VIEW_BASE_DEPTH, drop_resolved_view
 
 _SENT_STATUS_EVENT = "project_inbox_sent_status"
 _MESSAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -293,12 +294,14 @@ def row_facts(
     if entry.type == "compaction":
         data = entry.data
         replaces = data.get("replaces")
-        return (
+        facts = (
             data.get("source_seq_start"),
             data.get("source_seq_end"),
             tuple(replaces) if isinstance(replaces, list) else replaces,
             data.get("kind"),
         )
+        # Only a delta marker has a fifth fact, so older sidecars keep four.
+        return (*facts, data["view_base"]) if "view_base" in data else facts
     if entry.type == "checkpoint":
         return (
             entry.data.get("label"),
@@ -391,6 +394,9 @@ class ResidentRows:
         self._context_source_seqs: set[int] = set()
         self._coverage_end = 0
         self.payloads: dict[int, ConversationEntry] = {}
+        # Raw rows a full load decoded for the history-index rebuild that
+        # follows it; each is read once, then the store drops the rest.
+        self._decoded: dict[int, dict[str, object]] = {}
         self._payload_sizes: dict[int, int] = {}
         self._pinned: set[int] = set()
         self._payload_lru: OrderedDict[int, int] = OrderedDict()
@@ -471,12 +477,17 @@ class ResidentRows:
 
     def append_loaded(
         self, entry: ConversationEntry, *, offset: int, length: int,
-        message_json: bytes | None,
+        message_json: bytes | None, decoded: dict[str, object] | None = None,
     ) -> None:
         self._append_row(
             entry, offset=offset, length=length, message_json=message_json
         )
+        if decoded is not None:
+            self._decoded[entry.seq] = decoded
         self._trim_payload_cache()
+
+    def drop_decoded(self) -> None:
+        self._decoded = {}
 
     def _append_row(
         self, entry: ConversationEntry, *, offset: int, length: int,
@@ -568,6 +579,7 @@ class ResidentRows:
         rows._context_source_seqs = set(self._context_source_seqs)
         rows._coverage_end = self._coverage_end
         rows.payloads = dict(self.payloads)
+        rows._decoded = {}
         rows._payload_sizes = dict(self._payload_sizes)
         rows._pinned = set(self._pinned)
         rows._payload_lru = OrderedDict(self._payload_lru)
@@ -653,8 +665,12 @@ class ResidentRows:
         return self._context_source_seqs
 
     @staticmethod
-    def _compaction_values(ref: RowRef) -> tuple[object, object, object, object]:
-        return ref.facts if isinstance(ref.facts, tuple) and len(ref.facts) == 4 else (None,) * 4
+    def _compaction_values(ref: RowRef) -> tuple[object, object, object, object, object]:
+        """(start, end, replaces, kind, view_base) of a compaction row."""
+        facts = ref.facts
+        if not isinstance(facts, tuple) or len(facts) not in (4, 5):
+            return (None,) * 5
+        return facts if len(facts) == 5 else (*facts, None)
 
     def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
         # Covered message payloads may not be resident when projecting a marker.
@@ -693,6 +709,13 @@ class ResidentRows:
         }
         live_markers = [ref for ref in markers if ref.id not in replaced]
         required.update(ref.seq for ref in live_markers)
+        required.update(self._view_base_chains(live_markers))
+        for marker_id in replaced:
+            # A replaced marker keeps no resolved view; only live markers do.
+            if (ref := self._rows_by_id.get(marker_id)) is not None and (
+                payload := self.payloads.get(ref.seq)
+            ) is not None:
+                drop_resolved_view(payload)
         coverage_end = max(
             (
                 value
@@ -712,6 +735,19 @@ class ResidentRows:
         )
         self._context_required = context_required | required
         return required
+
+    def _view_base_chains(self, live_markers: Sequence[RowRef]) -> set[int]:
+        """Seqs of the delta base rows a live marker's view resolves through."""
+        chain: set[int] = set()
+        for ref in live_markers:
+            base_id = self._compaction_values(ref)[4]
+            for _ in range(MAX_VIEW_BASE_DEPTH):
+                base = self._rows_by_id.get(base_id) if type(base_id) is str else None
+                if base is None or base.type != "compaction":
+                    break
+                chain.add(base.seq)
+                base_id = self._compaction_values(base)[4]
+        return chain
 
     def _rebalance_resident(self) -> None:
         required = self._required_payloads()
@@ -867,7 +903,7 @@ class ResidentRows:
         fd: int | None = None
         try:
             for ref in refs:
-                entry = self.payloads.get(ref.seq)
+                entry = self.payloads.get(ref.seq) or self._decoded.pop(ref.seq, None)
                 if entry is None:
                     fd = self._open_source() if fd is None else fd
                     entry = json.loads(self._raw(fd, ref))

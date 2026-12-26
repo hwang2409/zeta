@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from zeta.core.store._client_delivery import CLIENT_DELIVERY_METADATA
+from zeta.core.store.eviction_view import stored_view_length
 from zeta.memory.safety import contains_secret
 from zeta.protocol.host_context import HOST_CONTEXT_METADATA
 from zeta.protocol.types import (
@@ -375,10 +376,12 @@ def project_transcript_row(row: dict[str, Any]) -> dict[str, Any] | None:
         return None
     projected = row
     data = row.get("data")
-    if row.get("type") == "compaction" and isinstance(data, dict) and isinstance(data.get("view"), list):
+    if row.get("type") == "compaction" and isinstance(data, dict) and (
+        isinstance(data.get("view"), list) or "view_zlib" in data
+    ):
         projected = dict(row)
-        projected_data = dict(data)
-        projected_data["view"] = [{"omitted_compaction_entries": len(data["view"])}]
+        projected_data = {key: value for key, value in data.items() if key not in {"view_zlib", "view_base"}}
+        projected_data["view"] = [{"omitted_compaction_entries": stored_view_length(data)}]
         projected["data"] = projected_data
         data = projected_data
     if not isinstance(data, dict):

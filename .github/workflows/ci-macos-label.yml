@@ -54,12 +54,14 @@ jobs:
     needs: plan
     if: ${{ github.event.action != 'closed' && !cancelled() && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && needs.plan.outputs.covered != 'true' }}
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
-    # While the repository variable MACOS_RUNNER is `self-hosted`, a PR from a branch of this
-    # repository runs on the self-hosted macOS runner (ZETA-583). A fork PR, and every PR while the
-    # variable is unset or anything else, runs on GitHub's macos-latest.
+    # While the repository variable MACOS_RUNNER is `self-hosted` (scripts/ci_runner/supervise.sh sets
+    # it from cron while the ghrunner runner is idle), shard 1 of a PR from a branch of this repository runs on the
+    # self-hosted macOS runner (ZETA-583; one job at a time, so shard 2 stays hosted). A rerun (attempt 2 or later), a fork PR, and every PR while the variable is
+    # unset or anything else, run on GitHub's macos-latest: ci-macos-fallback.yml cancels and reruns
+    # a run whose self-hosted job waits too long, and the rerun then runs hosted.
     # The runner's own job hook (scripts/ci_runner/job_started.sh) refuses fork jobs too, because a
     # fork PR can edit this file. The job name stays: the merge gate matches it.
-    runs-on: ${{ (github.event.pull_request.head.repo.full_name == github.repository && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-neenerpro"]') || 'macos-latest' }}
+    runs-on: ${{ (matrix.shard == 1 && github.run_attempt == '1' && github.event.pull_request.head.repo.full_name == github.repository && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-mini"]') || 'macos-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false

@@ -36,6 +36,7 @@ from store_probes import (
     user_message,
 )
 
+from zeta.core.store.eviction_view import eviction_view_items
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.storage_format import advance
 
@@ -93,7 +94,9 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
         elapsed = (time.perf_counter_ns() - started) / 1e6
     marker = store.latest_compaction_marker()
     data = marker.data if marker is not None else {}
-    floor, view = data.get("fact_floor"), data.get("view")
+    floor = data.get("fact_floor")
+    branch = await asyncio.to_thread(lambda: tuple(store.stream_rows(store.branch_refs())))
+    view = None if marker is None else eviction_view_items(marker, branch)
     bytes_written = store.path.stat().st_size - size_before
     new_marker = store.compaction_marker_count() > markers_before
     # On-disk bytes of the compaction rows this event appended.
@@ -112,7 +115,7 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
             round(marker_bytes / max(1, bytes_written), 4) if new_marker else 0.0
         ),
         "fact_floor_bytes": len(json.dumps(floor)) if floor is not None else 0,
-        "view_items": len(view) if isinstance(view, list) else None,
+        "view_items": len(view) if view is not None else None,
         "context_messages": len(context.messages),
         "context_tokens": context.token_count,
         "log_rows": len(store.resident_refs()),
