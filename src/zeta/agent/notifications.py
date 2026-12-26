@@ -403,16 +403,17 @@ class AgentNotificationMixin:
                     self._turn_active = False
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
+                    requeued = False
                     if flow is not None:
+                        requeued = flow.active_prompt_id is not None or bool(flow.active_notification_ids)
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
-                    # input that arrived in this turn wakes the frontend once unless a claim
-                    # of this turn acknowledged it; a released claim leaves its edge pending
-                    if self.agent_instance_id is None and self._delivery_wake_pending:
+                    # a claim that took the owed wake and ended unsent gives it back
+                    claimed, self._delivery_wake_claimed = self._delivery_wake_claimed, False
+                    if self.agent_instance_id is None and (self._delivery_wake_pending or (claimed and requeued)):
                         self._delivery_wake_pending = False
-                        if flow is not None and flow.has_pending_edge:
-                            self._background_owner.notify_wake()
+                        self._background_owner.notify_wake()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
                 settle(agent_span, outcome)

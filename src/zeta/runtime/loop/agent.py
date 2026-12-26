@@ -276,6 +276,7 @@ class AgentLoop(
         self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._delivery_wake_pending = False
+        self._delivery_wake_claimed = False
         self._notification_hold = _NotificationHold()
         self.explicit_finish = False
         self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
@@ -959,6 +960,10 @@ class AgentLoop(
                                     yield result
                                 else:
                                     prepared_delivery = result
+                        if self._delivery_wake_pending:
+                            # this claim takes the owed wake; turn end gives it back if the claim is released
+                            self._delivery_wake_pending = False
+                            self._delivery_wake_claimed = True
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
