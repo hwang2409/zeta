@@ -25,7 +25,7 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.slash import compaction_row_text
+from ..core.slash import compaction_row_text, refresh_result
 from ..core.store._row_history import NOTIFICATION_MARKERS, settling_marker_ids
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -287,6 +287,13 @@ class CheckpointTranscriptMixin:
         if row is None:
             return "compact: nothing to compact"
         return StoredRowEcho(row)
+
+    async def slash_refresh(self) -> str:
+        """Apply skill and agent-profile edits to this session's prompt and tools."""
+
+        if self.active:
+            return "refresh unavailable while a turn is running"
+        return refresh_result(await self.loop.refresh_live_config())
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
         if refusal := self._branch_busy_refusal("fork"):

@@ -20,16 +20,14 @@ async def _load(registry: ToolRegistry, arguments: dict[str, str]) -> str:
     name = arguments["name"]
     recorder = current_tool_recorder()
     try:
-        try:
-            meta = registry.skill_catalog.find(name)
-        except ValueError:
-            await registry.refresh_live_config(force=True)
-            meta = registry.skill_catalog.find(name)
+        meta = registry.skill_catalog.find(name)
     except ValueError:
         if recorder is not None:
             versions(recorder, Kind.TOOL, (VersionFact(Dimension.SKILL, reason='skill_unavailable'),),
                      result=Result.FAILED)
-        raise
+        raise ValueError(
+            f"skill {name!r} is not in this session's catalog; run /refresh to load new skills"
+        ) from None
     try:
         text = load_skill_prompt(meta)
     except (OSError, ValueError):

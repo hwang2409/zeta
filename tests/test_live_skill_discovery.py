@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import threading
 from functools import partial
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.serve_close import close_serve
 from tests.test_server import (
@@ -23,13 +25,21 @@ from zeta.config.settings import load_settings, resolve
 from zeta.core.project_context import load_project_context
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin, MessageRole, TextContent
+from zeta.protocol.types import (
+    MessageOrigin,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+)
 from zeta.runtime.composition import compose_runtime
 from zeta.runtime.loop import AgentLoop, RuntimePrompt
 from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.runtime.prompt_resume import resume_prompt
 from zeta.server.server import ZetaServer
 from zeta.skills import SkillCatalog, discover_session_skills
+from zeta.skills.agent_catalog import discover_session_agents
+from zeta.tools import ToolRegistry
 from zeta.tui.app import TUIApp
 
 load_project_context = partial(
@@ -794,41 +804,100 @@ async def test_resume_replaces_live_skill_index_and_refreshes_memory(
         resumed.store.close()
 
 
+def _request_prefix(call: tuple[list, list]) -> tuple[bytes, bytes]:
+    messages, schemas = call
+    assert messages[0].role is MessageRole.SYSTEM
+    return (
+        json.dumps(messages[0].to_dict(), ensure_ascii=False).encode(),
+        json.dumps(schemas, ensure_ascii=False).encode(),
+    )
+
+
+def _skill_refresh_notices(store: ConversationStore) -> list[str]:
+    return [
+        block.text
+        for message in branch_messages(store)
+        if message.role is MessageRole.SYSTEM
+        for block in message.content
+        if isinstance(block, TextContent) and block.text.startswith("[zeta] skill refresh:")
+    ]
+
+
 @pytest.mark.asyncio
-async def test_live_reload_between_turns_updates_next_provider_prompt(tmp_path: Path) -> None:
+async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
+    skill = home / "skills" / "alpha.md"
+    _install_live_skill(home, "alpha", "old description")
+    skills = discover_session_skills(home=home, project_dir=project)
+    agents = discover_session_agents(home=home, project_dir=project)
     store = ConversationStore(tmp_path / "session", cwd=project)
-    old_skill = home / "skills" / "old-live-prompt.md"
-    _write_skill(old_skill, "old-live-prompt")
-    backend = FakeBackend(
-        [ScriptedTurn([TextContent("first")]), ScriptedTurn([TextContent("second")])]
-    )
+    backend = FakeBackend([ScriptedTurn([TextContent(f"reply {n}")]) for n in range(5)])
     loop = AgentLoop(
         backend,
         store,
-        skill_catalog=SkillCatalog.empty(),
-        live_config_home=home,
-        live_config_project_dir=project,
+        registry=ToolRegistry(
+            project, session_store=store, skill_catalog=skills, agent_catalog=agents
+        ),
+        skill_catalog=skills,
+        agent_catalog=agents,
+        runtime_prompt=_owned_runtime_prompt(f"identity\n\n{skills.index()}", skills),
+        **_live_skill_kwargs(home, project),
     )
+    events: list[StreamEvent] = []
+    loop.set_background_event_sink(events.append)
+
+    async def turn(text: str) -> None:
+        async for _ in loop.run_turn(text, origin=MessageOrigin.USER):
+            pass
+
     try:
-        await loop.refresh_live_config(force=True)
-        async for _ in loop.run_turn("first", origin=MessageOrigin.USER):
-            pass
-        old_skill.unlink()
-        _write_skill(home / "skills" / "new-live-prompt.md", "new-live-prompt")
-        await loop.refresh_live_config()
-        async for _ in loop.run_turn("second", origin=MessageOrigin.USER):
-            pass
-        prompt = "\n".join(
-            block.text
-            for message in backend.calls[1][0]
-            if message.role is MessageRole.SYSTEM
-            for block in message.content
-            if isinstance(block, TextContent)
+        await turn("one")
+        assert _skill_refresh_notices(store) == [], "turn 1 announced a change"
+        stat = skill.stat()
+        skill.write_bytes(skill.read_bytes())
+        os.utime(skill, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        await turn("two")
+        assert _skill_refresh_notices(store) == [], "a same-bytes touch announced a change"
+
+        _install_live_skill(home, "alpha", "new description")
+        profile = home / "agents" / "specialist.md"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(
+            "---\nname: specialist\ndescription: focused\n---\nspecialist body\n",
+            encoding="utf-8",
         )
-        assert "new-live-prompt" in prompt
+        await turn("three")
+        await turn("four")
+
+        first = _request_prefix(backend.calls[0])
+        assert _request_prefix(backend.calls[1]) == first
+        assert _request_prefix(backend.calls[2]) == first, (
+            "a skill or profile edit changed the running session's prompt prefix"
+        )
+        assert _request_prefix(backend.calls[3]) == first
+        assert _skill_refresh_notices(store) == [(
+            "[zeta] skill refresh: pending: skills changed: updated alpha · "
+            "agent profiles changed: added specialist · run /refresh to apply"
+        )]
+        assert events == []
+
+        assert await loop.refresh_live_config() == (
+            "skills changed: updated alpha\nagent profiles changed: added specialist"
+        )
+        await turn("five")
+
+        system, schemas = _request_prefix(backend.calls[4])
+        assert system != first[0] and schemas != first[1]
+        assert b"new description" in system and b"old description" not in system
+        agent = next(schema for schema in backend.calls[4][1] if schema["name"] == "agent")
+        assert "specialist" in agent["parameters"]["properties"]["agent_type"]["enum"]
+        assert _skill_refresh_notices(store)[1:] == [(
+            "[zeta] skill refresh: skills changed: updated alpha\n"
+            "agent profiles changed: added specialist"
+        )]
+        assert [event.type for event in events] == [StreamEventType.CONFIG_CHANGED]
     finally:
         await loop.close()
         store.close()

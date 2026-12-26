@@ -4295,8 +4295,13 @@ compares revisions there; it then publishes the file atomically (temporary
 file, fsync, rename), so a cancelled write leaves the old or the new file.
 Written files have mode `0600`. Paths are taken only from `name` and the
 loader: separators, `..`, and links that leave the catalog root are refused.
-Running sessions pick up the change at their next catalog refresh and send the
-existing `config_changed` event; there is no new event.
+A write does not change a running session: each session keeps the skill index,
+`agent` tool schema, and profiles it started with, so its prompt prefix stays
+byte-stable. At its next turn a root session adds one `[zeta] skill refresh:
+pending: ... · run /refresh to apply` transcript notice. The change applies at
+the slash command `/refresh`, at `home_instruction_refresh`, or in a new or
+resumed session; applying it sends the existing `config_changed` event. Children
+use the snapshot of the parent that spawned them. There is no new event.
 
 Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
 when `refuse_secrets: true` is negotiated and enabled and the document matches
@@ -4366,8 +4371,10 @@ committed base through the plan-mode-aware installer (preserving plan mode and
 `_plan_mode_prior_prompt`), updates the in-memory `active_revision`, publishes
 the existing `config_changed` event with optional
 `changes.home_instruction: {active_revision}` (stripped for connections that did
-not negotiate `home_instruction_v1`) and `message: "home instructions refreshed"`,
-and returns `{active_revision}`.
+not negotiate `home_instruction_v1`), the real skill and agent-profile deltas
+that the recomposition applied in `changes.skills` and `changes.agents`, and
+`message: "home instructions refreshed"` (followed by ` · ` and the change text
+when a catalog changed), and returns `{active_revision}`.
 
 Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
 when `refuse_secrets: true` is negotiated and enabled and the document matches
@@ -4725,8 +4732,8 @@ rejects unknown params.
 `SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`
 and `system_prompt` are the snapshot persisted at session start or the last
-resume. A running session refreshes its live skill catalog in memory at turn
-and slash-command boundaries when skill files change; those changes are not
+resume. A running session keeps its skill catalog until `/refresh` or
+`home_instruction_refresh`; `/refresh` changes it in memory only, it is not
 written back to this metadata, and a later resume rediscovers skills.
 `project_*` fields
 describe the project association and the owned project-memory block in
@@ -5639,7 +5646,11 @@ changing their bytes.
 
 The built-ins advertised as runnable are `/accounts`, `/compact`, `/help`,
 `/implement`, `/inbox`, `/init`, `/mcp`, `/memory`, `/model`, `/plan`,
-`/project`, `/project-instructions`, `/status`, and `/vim`. `/project` shows the current
+`/project`, `/project-instructions`, `/refresh`, `/status`, and `/vim`.
+`/refresh` applies skill and agent-profile edits to the session: it reloads both
+catalogs, installs the new skill index and `agent` tool schema, emits
+`config_changed`, and returns the change line or `refresh: no changes`. It is
+refused with `-32004` while a turn is running. `/project` shows the current
 association, and `/project init` discovers the working directory and associates
 this session. The mutating
 form is rejected while a turn, child, or approval is active. Runnable user
@@ -5688,7 +5699,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
 | `list_sessions_paging` | none | none | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
 | `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
-| `live_config_changed` | none | none | live skill, agent-profile, and home-instruction reloads emit `config_changed` |
+| `live_config_changed` | none | none | `/refresh` and `home_instruction_refresh` reloads of skills, agent profiles, and home instructions emit `config_changed` |
 | `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
 | `assistant_reset` | none | none | enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt output before replacement deltas |
 | `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |

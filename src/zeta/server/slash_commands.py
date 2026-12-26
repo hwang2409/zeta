@@ -37,6 +37,7 @@ from ..core.slash import (
     build_slash_status,
     compaction_row_text,
     create_slash_registry,
+    refresh_result,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
 from ..mcp.prompt_commands import SlashPromptError
@@ -446,6 +447,12 @@ class ServerSlashSession:
             return "compact: nothing to compact"
         return f"{row}; tokens after: {loop.context_assembler.display_context_tokens}"
 
+    async def slash_refresh(self) -> str:
+        loop = self._runtime.loop
+        if loop is None:
+            return f"refresh {_UNAVAILABLE_NOTICE}"
+        return refresh_result(await loop.refresh_live_config())
+
     async def slash_vim(self, args: str) -> str:
         runtime = self._runtime
         requested = args.strip().lower()
@@ -601,10 +608,8 @@ def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
 async def registry_for_request(
     runtime: ServerRuntime, *, features: frozenset[str] = frozenset(),
 ) -> SlashCommandRegistry:
-    """Refresh live skills and build one registry for a serve request."""
+    """Build one registry for a serve request from the session's catalog snapshot."""
 
-    if runtime.loop is not None:
-        await runtime.loop.refresh_live_config()
     registry = await asyncio.to_thread(build_registry, runtime)
     registry.serve_features = features
     return registry
