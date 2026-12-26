@@ -167,12 +167,16 @@ class _FullLoadValidator:
         self.by_id: dict[str, RowRef] = {}
         self.rows_by_id: dict[str, _PhysicalRow] = {}
         self.header_seen = False
-        self._warm_branch_ids = active_branch_ids
+        # The semantic fold runs inline along one path of the log: each folded row
+        # is a child of the previous one. A fresh index restricts the path to its
+        # active branch; otherwise the path is the linear chain from the root.
+        # `_select_branch` reuses the fold when the selected branch is this path.
         self._warm_branch_set = (
             frozenset(active_branch_ids) if active_branch_ids is not None else None
         )
-        self._warm_approvals = _ApprovalValidationOverlay()
-        self._warm_semantic_error: tuple[_PhysicalRow, ConversationIntegrityError] | None = None
+        self._inline_path: list[str] = []
+        self._inline_approvals = _ApprovalValidationOverlay()
+        self._inline_semantic_error: tuple[_PhysicalRow, ConversationIntegrityError] | None = None
 
     def _error(
         self,
@@ -277,19 +281,19 @@ class _FullLoadValidator:
         if reason_code is not None:
             raise self._error(row, kind="broken_links", reason_code=reason_code)
 
-        if (
-            self._warm_branch_set is not None
-            and entry.id in self._warm_branch_set
-            and self._warm_semantic_error is None
-        ):
-            try:
-                self.state._apply_to_working_fold(
-                    entry,
-                    self._warm_approvals,
-                    validated_payload if isinstance(validated_payload, Message) else None,
-                )
-            except ConversationIntegrityError as exc:
-                self._warm_semantic_error = (row, exc)
+        if entry.parent_id == (
+            self._inline_path[-1] if self._inline_path else None
+        ) and (self._warm_branch_set is None or entry.id in self._warm_branch_set):
+            self._inline_path.append(entry.id)
+            if self._inline_semantic_error is None:
+                try:
+                    self.state._apply_to_working_fold(
+                        entry,
+                        self._inline_approvals,
+                        validated_payload if isinstance(validated_payload, Message) else None,
+                    )
+                except ConversationIntegrityError as exc:
+                    self._inline_semantic_error = (row, exc)
         # One encode of the message serves its identity digest and its line.
         message_json = (
             encode_json(entry.data["message"]) if entry.type == "message" else None
@@ -364,10 +368,9 @@ class _FullLoadValidator:
         while current is not None:
             branch.append(current)
             current = self.by_id.get(current.parent_id) if current.parent_id else None
-        selected_ids = tuple(ref.id for ref in reversed(branch))
-        if self._warm_branch_ids == selected_ids:
-            if self._warm_semantic_error is not None:
-                row, error = self._warm_semantic_error
+        if [ref.id for ref in reversed(branch)] == self._inline_path:
+            if self._inline_semantic_error is not None:
+                row, error = self._inline_semantic_error
                 raise self._error(
                     row,
                     kind="broken_links",
@@ -375,6 +378,7 @@ class _FullLoadValidator:
                 ) from error
             self.state._entry_ids = entry_ids
             return
+        # A forked log selects a branch other than the inline path: fold it again.
         self.state._reset_incremental_validation_state()
         self.state._entry_ids = entry_ids
         approvals = _ApprovalValidationOverlay()
