@@ -21,6 +21,7 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts/merge_gate.py"
 GUARD = 20
+CEILING = 240  # a gate run that keeps making progress: under faulthandler_timeout, so the test fails, not its worker
 # verify --deadline-min on the fake clock (FAKE_CLOCK), which verify polls in 20 s steps: WAITS stops a verify that
 # must stop waiting after 2 polls, SETTLES leaves 30; every gh call keeps at least 10 s of its timeout either way
 WAITS, SETTLES = "0.5", "10"
@@ -215,8 +216,10 @@ PENDING = runs_reply(*[(name, "in_progress", None) for name in REQUIRED])
 class Run:
     """One gate process with its output read by a thread, so waits are bounded by GUARD."""
 
-    def __init__(self, proc: subprocess.Popen) -> None:
+    def __init__(self, proc: subprocess.Popen, gh_log_size: Callable[[], int] = lambda: 0) -> None:
         self.proc = proc
+        self.gh_log_size = gh_log_size
+        self.read = 0  # lines the reader took from the gate; with gh_log_size, the gate's progress
         self.lines: list[str] = []
         self.queue: queue.Queue[str | None] = queue.Queue()
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -224,6 +227,7 @@ class Run:
 
     def _read(self) -> None:
         for line in self.proc.stdout:
+            self.read += 1
             self.queue.put(line)
         self.queue.put(None)
 
@@ -234,13 +238,33 @@ class Run:
             self.lines.append(line)
 
     def finish(self) -> int:
-        code = self.proc.wait(timeout=GUARD)
+        # a real-clock run is dozens of sequential gh and git processes, and a loaded CI runner slows each one:
+        # fail when a whole GUARD passes with no progress (no gate line, no gh call), or past CEILING for a gate that loops
+        start, mark = time.monotonic(), (self.read, self.gh_log_size())
+        while True:
+            try:
+                code = self.proc.wait(timeout=GUARD)
+                break
+            except subprocess.TimeoutExpired:
+                seen = (self.read, self.gh_log_size())
+                if seen != mark and time.monotonic() - start < CEILING:
+                    mark = seen
+                    continue
+                self.proc.kill()
+                self.proc.wait(timeout=GUARD)
+                self.reader.join(timeout=GUARD)
+                self._drain()
+                pytest.fail(f"gate still running after {time.monotonic() - start:.0f}s, its last {GUARD}s without "
+                            f"a gate line or gh call or past {CEILING}s:\n{self.output}")
         self.reader.join(timeout=GUARD)
+        self._drain()
+        return code
+
+    def _drain(self) -> None:
         while not self.queue.empty():
             line = self.queue.get_nowait()
             if line is not None:
                 self.lines.append(line)
-        return code
 
     @property
     def output(self) -> str:
@@ -297,13 +321,16 @@ class Harness:
             take_flags = {"poll_seconds": 0.02, "queue_grace_seconds": 900, "hold_seconds": 900, **intervals}
             command += [f"--{k.replace('_', '-')}={v}" for k, v in take_flags.items()]
         run = Run(subprocess.Popen(command, cwd=self.repo.work, env=self.env, text=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT), self.gh_log_size)
         self.runs.append(run)
         return run
 
     def run(self, *args: str, fake_clock: bool = False, **intervals: float) -> tuple[int, str]:
         run = self.start(*args, fake_clock=fake_clock, **intervals)
         return run.finish(), run.output
+
+    def gh_log_size(self) -> int:
+        return self.log_path.stat().st_size if self.log_path.exists() else 0
 
     def calls(self) -> list[dict]:
         if not self.log_path.exists():
