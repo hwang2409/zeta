@@ -51,7 +51,7 @@ from .capacity import (
     CapacitySnapshot,
     CapacityTimer,
 )
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, STARTUP_PROGRESS, StartupProgress
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 log = logging.getLogger(__name__)
@@ -249,11 +249,12 @@ def _connect(path: Path, **options: Any) -> sqlite3.Connection:
     return connection
 
 
-def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns) -> None:
+def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns, progress: StartupProgress | None = None) -> None:
     """Create or migrate the database to ``SCHEMA_VERSION``; the receiver's writer thread calls it before serving."""
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(descriptor); os.chmod(path, 0o600)
     connection = _connect(path)
+    if progress is not None: progress.watch(connection)
     try:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if not 0 <= version <= SCHEMA_VERSION: raise RuntimeError(f"telemetry database schema {version} is not supported (expected {SCHEMA_VERSION})")
@@ -811,7 +812,7 @@ class Writer:
             },
         }
 
-    def _catch_up(self) -> None:
+    def _catch_up(self, progress: StartupProgress) -> None:
         try:
             self._control(control.Request("sweep"))
         except control.ControlRefused:
@@ -820,10 +821,10 @@ class Writer:
         self.committed_sequence = self._connection.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
         # Finish before serving so reads never see partial projections and ingest never replays a backfilled span.
         while not self._stopping.is_set() and not self._backfill_step(self._clock_ns()):
-            self._capacity.sample("commit")
+            self._capacity.sample("commit"); progress.touch()
         sweep = content.Sweep(self._home, clock=self._sweep_clock)
         while not self._stopping.is_set() and not sweep.step(self._connection):
-            self._capacity.sample("reclaim")
+            self._capacity.sample("reclaim"); progress.touch()
         self._next_sweep = self._sweep_clock() + content.SWEEP_INTERVAL_SECONDS
         deadline = time.monotonic() + STARTUP_SECONDS
         while not self._stopping.is_set() and time.monotonic() < deadline:
@@ -840,6 +841,8 @@ class Writer:
 
     def _run_writer(self) -> None:
         self._volume.bind_writer_thread()
+        progress = StartupProgress(self._path.parent / STARTUP_PROGRESS)
+        progress.touch()
         try:
             pre_layout = _probe_layout(self._path)
             if pre_layout is not None:
@@ -849,8 +852,9 @@ class Writer:
                     page_size=pre_layout[2],
                 )
                 self._capacity.sample("startup")
-            open_database(self._path, self._clock_ns)
+            open_database(self._path, self._clock_ns, progress)
             self._connection = _connect(self._path)
+            progress.watch(self._connection)
             try:
                 self._capacity.set_require_db(True)
                 self._incremental = self._connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
@@ -859,16 +863,18 @@ class Writer:
                 self._update_sql_meta(startup_ns)
                 startup_snap = self._capacity.sample("startup")
                 self._volume.start_segment(self._connection, startup_ns, startup_snap)
-                self._catch_up()
+                self._catch_up(progress)
                 try:
                     facts.startup(self._connection, self._home, SCHEMA_VERSION)
                 except (OSError, RuntimeError, ValueError, sqlite3.Error):
                     self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
                 self._fact_capacity = self._capacity.snapshot()
+                self._connection.set_progress_handler(None, 0)
             except BaseException: self._connection.close(); raise
         except BaseException as exc:  # noqa: BLE001 - start() re-raises it to the lifespan
             self._startup_error = exc; return
-        finally: self._ready.set()
+        finally:
+            progress.close(); self._ready.set()
         try:
             while True:
                 reclaim_active = self._reclaim_should_continue()

@@ -16,6 +16,11 @@ started it and it is idle. Then the supervisor waits for its lock to free and la
 build's receiver. Any other mismatch shows in the state as ``receiver_version_mismatch`` with
 the action that fixes it; captures meanwhile find no socket of their protocol and are counted
 as ``receiver_unavailable``, never sent to a receiver that would refuse them.
+
+A launched receiver that is still starting is never killed for being slow: its migration and
+retention catch-up grow with the database. Its writer touches ``telemetry/receiver-startup``
+while that work moves; only when the mark has not changed for ``STARTUP_STALL_SECONDS`` does the
+supervisor that launched it kill it (its own child only) and count a failed launch.
 """
 
 from __future__ import annotations
@@ -23,11 +28,13 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import os
+import signal
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
-from subprocess import DEVNULL, Popen
+from subprocess import DEVNULL, Popen, TimeoutExpired
 from typing import Any
 
 from ...core.process_env import subprocess_env
@@ -35,11 +42,15 @@ from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
 from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process
+from .paths import STARTUP_PROGRESS, startup_progress_mark
 from .process import MISMATCH, _home_id, open_receiver_lock
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
 STARTUP_POLL_SECONDS = 0.2
+# A start whose progress mark has not changed for this long is hung, not slow: the writer touches it
+# about once a second while it moves, so ten minutes is far past any I/O stall of a loaded machine.
+STARTUP_STALL_SECONDS = 600.0
 MAX_LAUNCHES = 5  # consecutive failed launches before the supervisor only watches
 MAX_BACKOFF_SECONDS = 30.0
 # A retired receiver drains its capture threads (5 s + 5 s) and closes its writer (2 x 5 s) before its lock frees.
@@ -221,13 +232,35 @@ class ReceiverSupervisor:
             return False
         # the child outlives this call and maybe this process; while this process lives, reap it when it exits
         threading.Thread(target=child.wait, name="zeta-otel-reaper", daemon=True).start()
-        deadline = time.monotonic() + STARTUP_SECONDS
+        launched = progressed = time.monotonic()
+        deadline = launched + STARTUP_SECONDS
+        marker = self._home / "telemetry" / STARTUP_PROGRESS
+        mark = startup_progress_mark(marker)
         while not self._stopped.is_set():
             if _health() is not None:  # this home's receiver, or another home's that the next check reports
                 return True
-            # a live child is still starting (slowly on a loaded machine): a relaunch could only lose its lock.
-            # A launch that lost the lock exits at once; watch until the deadline, the winner may still be starting.
-            if child.poll() is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if child.poll() is not None:
+                # A launch that lost the lock exits at once; watch until the deadline, the winner may still be starting.
+                if now >= deadline:
+                    return False
+            elif (seen := startup_progress_mark(marker)) != mark:
+                mark, progressed = seen, now
+            elif now - progressed >= STARTUP_STALL_SECONDS:
+                _kill(child)  # a live child that stopped progressing is hung; a slow one keeps touching the mark
                 return False
+            self._state = replace(self._state, error=f"for {now - launched:.0f}s, last progress {now - progressed:.0f}s ago")
             self._stopped.wait(STARTUP_POLL_SECONDS)
         return False
+
+
+def _kill(child: Popen) -> None:
+    """End the hung receiver and its process group (it leads its own session); the reaper thread reaps it."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:  # it exited meanwhile
+        return
+    try:
+        child.wait(timeout=STARTUP_SECONDS)  # its lock is free before the next launch
+    except TimeoutExpired:
+        pass
