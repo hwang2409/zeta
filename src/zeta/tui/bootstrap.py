@@ -59,6 +59,7 @@ from ..tools._shared.process import (
     BackgroundTaskShutdownNotice,
 )
 from ..tools.code._guest import missing_runtime_notice
+from . import early_keys
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
 from .layout import content_width, resume_picker_line
@@ -345,9 +346,10 @@ def _create_app_with_root(
             for index, preview in enumerate(previews, start=1):
                 print(resume_picker_line(format_picker_row(index, preview), width))
             try:
-                choice = input(
-                    resume_picker_line("select a session:", width - 1) + " "
-                ).strip()
+                with early_keys.cooked():
+                    choice = input(
+                        resume_picker_line("select a session:", width - 1) + " "
+                    ).strip()
                 selected = int(choice)
                 if not 1 <= selected <= len(previews):
                     raise ValueError("selection out of range")
