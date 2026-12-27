@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,7 +29,7 @@ from tests.telemetry.test_serve_propagation import (  # noqa: F401 - traced is a
 )
 from zeta.telemetry import OTLP_URL, ReceiverState, Telemetry
 from zeta.telemetry.health import live_view
-from zeta.telemetry.receiver import autostart, process
+from zeta.telemetry.receiver import autostart, paths, process
 from zeta.telemetry.receiver.process import receiver_ready
 from zeta.telemetry.spool import CAPTURE_PROTOCOL
 
@@ -182,6 +184,95 @@ def test_a_receiver_that_starts_slower_than_the_startup_deadline_is_not_killed(t
         for child in children:
             child.kill()
             child.wait(timeout=hang_guard())
+
+
+def _receiver_stand_in(script: str, children: list[subprocess.Popen]) -> Callable[..., subprocess.Popen]:
+    """A launch that runs ``script`` with the real launch options: alive, holding no port, never serving."""
+    popen = subprocess.Popen
+
+    def launch(command: list[str], **options: object) -> subprocess.Popen:
+        child = popen([sys.executable, "-c", script], **options)
+        children.append(child)
+        return child
+
+    return launch
+
+
+def test_a_receiver_start_that_makes_no_progress_is_killed_and_launched_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    children: list[subprocess.Popen] = []
+    monkeypatch.setattr(autostart, "Popen", _receiver_stand_in("import time; time.sleep(60)", children))  # hung before serving
+    # test-contract: seam a short stall window stands in for ten minutes without progress
+    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 0.5, raising=False)  # absent before ZETA-607
+    checks = Checks(monkeypatch, health=lambda: None)
+    supervisor = autostart.supervisor_for(home, OTLP_URL)
+    try:
+        supervisor.start()
+        checks.until(lambda: len(children) >= 2, "the hung receiver is killed and launched again")
+
+        assert children[0].wait(timeout=hang_guard()) == -signal.SIGKILL, "the hung receiver was not killed"
+    finally:
+        supervisor.stop()
+        for child in children:
+            child.kill()
+            child.wait(timeout=hang_guard())
+
+
+def test_a_receiver_start_that_keeps_progressing_is_never_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    marker = home / "telemetry" / "receiver-startup"
+    children: list[subprocess.Popen] = []
+    touching = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(marker)!r}).touch(); time.sleep(0.4)"
+    monkeypatch.setattr(autostart, "Popen", _receiver_stand_in(touching, children))  # a long migration
+    # test-contract: seam a short stall window; the start below runs four windows long. The stand-in touches
+    # slower than the 0.2 s poll, like the real writer, so most polls see no change and the stall clock must reset.
+    monkeypatch.setattr(autostart, "STARTUP_STALL_SECONDS", 1.5, raising=False)  # absent before ZETA-607
+    serving = threading.Event()
+    late_checks: list[ReceiverState] = []
+
+    def health() -> dict | None:
+        if children and time.monotonic() >= started + 4 * autostart.STARTUP_STALL_SECONDS:
+            late_checks.append(supervisor.snapshot())
+        return {"home_id": supervisor.home_id, "capture_protocol": CAPTURE_PROTOCOL} if serving.is_set() else None
+
+    checks = Checks(monkeypatch, health=health)
+    supervisor = autostart.supervisor_for(home, OTLP_URL)
+    started = time.monotonic()
+    try:
+        supervisor.start()
+        checks.until(lambda: len(late_checks) >= 3, "the start runs four stall windows")
+        serving.set()  # the migration ends and the receiver answers
+        checks.until(lambda: supervisor.snapshot().state == "ready", "the slow receiver is seen")
+
+        assert len(children) == 1, "a receiver that kept progressing was killed and launched again"
+        assert children[0].poll() is None, "the progressing receiver was killed"
+        assert late_checks[2].state == "starting"
+        assert re.fullmatch(r"for \d+s, last progress \d+s ago", late_checks[2].error or ""), late_checks[2].error
+    finally:
+        supervisor.stop()
+        for child in children:
+            child.kill()
+            child.wait(timeout=hang_guard())
+
+
+def test_one_long_startup_statement_moves_the_progress_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "receiver-startup"
+    marker.touch()
+    os.utime(marker, ns=(0, 0))
+    # test-contract: seam every handler call may touch, so one fast statement shows it
+    monkeypatch.setattr(paths, "PROGRESS_TOUCH_SECONDS", 0.0)
+    progress = paths.StartupProgress(marker)
+    connection = sqlite3.connect(":memory:")
+    try:
+        progress.watch(connection)
+        rows = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100000) SELECT count(*) FROM n"
+        assert connection.execute(rows).fetchone() == (100000,)
+
+        assert marker.stat().st_mtime_ns > 0, "a long statement did not touch the progress mark"
+        progress.close()
+        assert not marker.exists(), "the progress mark outlived startup"
+    finally:
+        connection.close()
 
 
 def test_stop_waits_for_the_in_flight_health_check_and_launches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

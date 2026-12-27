@@ -166,6 +166,8 @@ _RAW_DELETION = {
     ("tui/stderr_capture.py", "_open_capture", "unlink"),
     ("tui/stderr_capture.py", "_retain_logs", "unlink"),
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
+    # The transient receiver-startup progress mark, removed by the writer that made it.
+    ("telemetry/receiver/paths.py", "close", "unlink"),
     # Producer markers: own temp and files at exit, and a dead producer's files (free lock) by readers.
     ("telemetry/receiver/process.py", "_unlink", "unlink"),
     # Ephemeral capture socket and receiver-owned 0600 spool files only.
