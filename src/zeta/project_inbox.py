@@ -813,21 +813,33 @@ class ProjectInbox:
         self, project: str, message_id: str, *, resolve_body: bool = True
     ) -> tuple[str, dict[str, Any]] | None:
         """Find one message of a project id in new, claimed, or done; None once it is gone."""
-        name = f"{_id(message_id)}.json"
+        return self.messages(project, (message_id,), resolve_body=resolve_body).get(message_id)
+
+    def messages(
+        self, project: str, message_ids: Iterable[str], *, resolve_body: bool = True
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        """Find messages of a project id in new, claimed, or done under one read lock.
+
+        Ids that are gone are absent from the result.
+        """
+        names = {message_id: f"{_id(message_id)}.json" for message_id in message_ids}
+        found: dict[str, tuple[str, dict[str, Any]]] = {}
         with _storage_errors(), self._lock(project, exclusive=False) as project_fd:
             try:
                 with self._directory_handles(project_fd, create=False) as dirs:
-                    for index, status in enumerate(("new", "claimed", "done")):
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=resolve_body
-                            )
-                        except FileNotFoundError:
-                            continue
-                        return status, record
+                    for message_id, name in names.items():
+                        for index, status in enumerate(("new", "claimed", "done")):
+                            try:
+                                record = self._read_record(
+                                    dirs[index], name, dirs[3], resolve_body=resolve_body
+                                )
+                            except FileNotFoundError:
+                                continue
+                            found[message_id] = (status, record)
+                            break
             except _InboxNotFound:
                 pass
-        return None
+        return found
 
     def _read_tracked_message(
         self,
