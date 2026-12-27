@@ -591,6 +591,7 @@ def _version(state: str, action: str | None, *, relaunched: bool = False, stale:
                    version=_version("receiver_version_mismatch", "restart_session", relaunched=True)),
      (f"· the receiver this process launched ({sys.executable}) still speaks protocol 2; restart this session",)),
     (ReceiverState("starting", version=_version("replacing", None)), ("starting (replacing receiver protocol 2), last export",)),
+    (ReceiverState("starting", "for 42s, last progress 3s ago"), ("starting (for 42s, last progress 3s ago), last export",)),
     (ReceiverState("ready", version=_version("compatible", None, stale=1)),
      ("ready, last export ok", "· at least 3 captures not recorded by subscription_proxy pid 4000 (protocol 0); restart it")),
 ])

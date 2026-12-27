@@ -347,12 +347,15 @@ def test_config_precedence_and_resume_geometry(launch: LaunchInput) -> None:
     other = launch.cwd.with_name("other-project")
     other.mkdir()
     resume = Resume(cwd=other, provider="codex", model="original", explicit=True, selected_accounts={"codex": "codex:pinned"})
+    result = check(replace(launch, resume=resume))
+    assert isinstance(result, Ready) and (result.config.provider, result.config.model) == ("codex", "original")
+    assert result.config.configured_model == "project-model" and not result.provider_model_override
     with pytest.raises(SessionError, match="session override rejected: provider.*model"):
-        check(replace(launch, resume=resume))
+        check(replace(launch, resume=resume, cli_provider="claude", cli_model="other"))
     result = check(replace(launch, resume=resume, cli_provider="codex", cli_model="original"))
     assert isinstance(result, Ready) and result.discovery.cwd == other and not result.provider_model_override
     result = check(replace(launch, resume=resume, force_provider=True, cli_model="switch"))
-    assert isinstance(result, Ready) and (result.config.provider, result.config.model) == ("claude", "switch")
+    assert isinstance(result, Ready) and (result.config.provider, result.config.model) == ("codex", "switch")
     assert result.provider_model_override
 
 

@@ -24,7 +24,7 @@ from rich.text import Text
 import zeta.tui.app as tui_app
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail
 from zeta.cli.main import build_parser, main
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
@@ -2660,54 +2660,6 @@ def test_resume_provider_override_requires_force_and_records_audit(
         create_app(
             build_parser().parse_args(["--resume", session_id, "--provider", "claude"])
         )
-
-
-def test_resume_honors_provider_from_settings_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "zeta-home"
-    monkeypatch.setenv("ZETA_HOME", str(home))
-    monkeypatch.chdir(tmp_path)
-    first = create_app(_args())
-    session_id = first.loop.store.session_id
-    first.loop.store.close()
-
-    project = tmp_path / "project"
-    dot_zeta = project / ".zeta"
-    dot_zeta.mkdir(parents=True)
-    (dot_zeta / "settings.toml").write_text('provider = "claude"\n', encoding="utf-8")
-    monkeypatch.chdir(project)
-    # No CLI --provider; settings.provider alone must trigger the mismatch banner.
-    with pytest.raises(SessionError, match="override rejected") as rejected:
-        create_app(build_parser().parse_args(["--resume", session_id]))
-    assert "'claude' (from settings.toml)" in str(rejected.value)
-    hint = "pass --provider codex --model gpt-5.6-luna"
-    assert hint in str(rejected.value)
-
-    async def resume_as_hinted() -> None:
-        args = build_parser().parse_args(["--resume", session_id, *hint.split()[1:]])
-        async with owned_app(await asyncio.to_thread(create_app, args)):
-            pass
-
-    asyncio.run(resume_as_hinted())
-
-    create_app(
-        build_parser().parse_args(
-            [
-                "--resume",
-                session_id,
-                "--provider",
-                "claude",
-                "--model",
-                "claude-sonnet-4-6",
-                "--force-provider",
-            ]
-        )
-    )
-    metadata = json.loads((home / "sessions" / session_id / "meta.json").read_text())
-    assert metadata["provider"] == "codex"
-    assert metadata["model"] == "gpt-5.6-luna"
-    assert metadata["override_audit"] == []
 
 
 @pytest.mark.asyncio

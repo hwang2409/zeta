@@ -19897,8 +19897,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
         async with owned_app(app) as owner:
             session = app._make_session()
             owner.task(asyncio.create_task(app.run(session)))
-            # Startup replay redraws the transcript; a command answered before it ends is lost.
-            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            await wait_until(lambda: app._input_loop_active)
             pipe.send_text("/model\r")
             await wait_until(lambda: "no openai models in the catalog" in _openai_visible(session))
 
@@ -19967,6 +19966,46 @@ async def test_openai_provider_errors_reach_full_screen_as_safe_receipts(tmp_pat
         assert "login required · auth_error" in visible
         assert "insufficient_credits" in visible
         assert "provider body must stay private" not in visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [False, True])
+async def test_panel_command_output_sent_during_startup_replay_stays_visible(tmp_path, monkeypatch, stored):
+    """ZETA-608: a panel command answered while startup replay runs keeps its answer on screen."""
+
+    store = ConversationStore(tmp_path / "sessions")
+    if stored:
+        store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("remembered")]), MessageOrigin.USER))
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="openai", model="openai:local/custom", model_catalog_loader=lambda _: frozenset(),
+    )
+    replay_started = asyncio.Event()
+    release_replay = asyncio.Event()
+    rebuild = app._rebuild_transcript_async
+
+    async def held_rebuild(*, batch_size: int = 1) -> bool:
+        replay_started.set()
+        await await_or_fail(release_replay.wait(), what="release startup replay")
+        return await rebuild(batch_size=batch_size)
+
+    # test-contract: seam hold startup replay before its first history read; the real rebuild runs after.
+    monkeypatch.setattr(app, "_rebuild_transcript_async", held_rebuild)
+    answer = "no openai models in the catalog"
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with owned_app(app) as owner:
+            session = app._make_session()
+            owner.task(asyncio.create_task(app.run(session)))
+            try:
+                await await_or_fail(replay_started.wait(), what="startup replay")
+                await wait_until(lambda: app._input_loop_active)
+                assert not app.interaction_ready()
+                pipe.send_text("/model\r")
+                await wait_until(lambda: answer in _openai_visible(session))
+            finally:
+                release_replay.set()
+            await wait_until(lambda: app.interaction_ready() and (not stored or "remembered" in _openai_visible(session)))
+            assert answer in _openai_visible(session), "the /model answer left the screen when startup replay ended"
 
 
 @pytest.mark.asyncio

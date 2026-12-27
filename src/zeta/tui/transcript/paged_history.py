@@ -224,18 +224,26 @@ class PagedTranscriptHistory:
         self.source = None
         await asyncio.sleep(0)
 
-    def reset(self, *, endpoint_id: str | None = None) -> None:
+    def reset(self, *, endpoint_id: str | None = None, keep_live: bool = False) -> None:
+        """Drop the resident pages; ``keep_live`` keeps the printed rows.
+
+        A kept live segment pages older from its position, so the next read
+        loads the stored rows before it.
+        """
+
         self.generation += 1
         for task in self._loads.values():
             task.cancel()
         self._loads.clear()
+        live = [d for d in self._segments if d.key.startswith("live:")] if keep_live else []
         self._segments.clear()
-        self._older = self._newer = None
+        self._segments.extend(live)
         self._unread_tail = 0
         self._frozen_endpoint = endpoint_id
         self.endpoint_id = endpoint_id
         self._anchor = None
         self._reveal_target = None
+        self._refresh_edges()
 
     def _refresh_edges(self) -> None:
         if not self._segments:
