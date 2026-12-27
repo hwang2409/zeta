@@ -32,11 +32,11 @@ _cooked: list | None = None
 
 
 @contextmanager
-def hold(interactive: bool) -> Iterator[None]:
+def hold() -> Iterator[None]:
     """Keep startup keys unechoed and unbuffered; restore the terminal on every exit."""
 
     global _cooked
-    if not interactive:
+    if not os.isatty(_STDIN):
         yield
         return
     cooked = termios.tcgetattr(_STDIN)

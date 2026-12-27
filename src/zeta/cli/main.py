@@ -1141,9 +1141,8 @@ def _run_tui_command(
     original_argv: list[str],
 ) -> int:
     from ..tui import early_keys
-    from ..tui.stderr_capture import sys_isatty
 
-    with early_keys.hold(sys_isatty()):
+    with early_keys.hold():
         exit_status, restart_session_id = _run_tui_lifecycle_captured(args)
     if restart_session_id is not None:
         return _exec_restart(entrypoint, original_argv, restart_session_id)
