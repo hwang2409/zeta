@@ -375,17 +375,26 @@ def _inspect_inbox_record_sync(
             inbox._recover_stale(
                 *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
             )
-    found = inbox.message(project_id, assignment_id, resolve_body=False)
-    if found is None:
-        return None
-    status, record = found
-    decorated = inbox.decorate(project_id, record)
-    trusted = decorated.get("origin") == RELAY_ORIGIN and is_trusted(decorated)
-    return _InboxRecordState(
-        status=status,  # type: ignore[arg-type]
-        record=decorated,
-        trusted=trusted,
-    )
+    return _inspect_inbox_records_sync(inbox, project_id, (assignment_id,)).get(assignment_id)
+
+
+def _inspect_inbox_records_sync(
+    inbox: ProjectInbox,
+    project_id: str,
+    assignment_ids: Sequence[str],
+) -> dict[str, _InboxRecordState]:
+    """Read many records under one inbox lock; ids that are gone are absent."""
+    found = inbox.messages(project_id, assignment_ids, resolve_body=False)
+    # Lock order: the inbox lock is released before decorate() takes session metadata locks.
+    states: dict[str, _InboxRecordState] = {}
+    for aid, (status, record) in found.items():
+        decorated = inbox.decorate(project_id, record)
+        states[aid] = _InboxRecordState(
+            status=status,  # type: ignore[arg-type]
+            record=decorated,
+            trusted=decorated.get("origin") == RELAY_ORIGIN and is_trusted(decorated),
+        )
+    return states
 
 
 class ResidentExecutionOwner:
@@ -485,15 +494,15 @@ class ResidentExecutionOwner:
     async def _order_reconciliation_records(
         self, records: tuple[ResidentReconciliation, ...]
     ) -> list[tuple[ResidentReconciliation, _InboxRecordState | None]]:
-        inbox = self._inbox()
+        states = await asyncio.to_thread(
+            _inspect_inbox_records_sync,
+            self._inbox(),
+            self._session.project_id,
+            [rec.assignment_id for rec in records],
+        )
         inspected: list[tuple[int, str, ResidentReconciliation, _InboxRecordState | None]] = []
         for rec in records:
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync,
-                inbox,
-                self._session.project_id,
-                rec.assignment_id,
-            )
+            state = states.get(rec.assignment_id)
             order_ns = self._reconciliation_order_ns(rec, state)
             inspected.append((order_ns, rec.assignment_id, rec, state))
         inspected.sort(key=lambda item: (item[0], item[1]))

@@ -1683,7 +1683,7 @@ async def test_qualification_utc_rollover_token_boundary_and_backward_clock(tmp_
 
 @pytest.mark.asyncio
 async def test_qualification_outage_515_backlog_mixed_states_utc_rollover_and_restart_drain(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = _MutableClock(_DAY_1)
     home, _, session_id, project_id, relay_address = await _create_resident_fixture_async(tmp_path)
@@ -1787,11 +1787,24 @@ async def test_qualification_outage_515_backlog_mixed_states_utc_rollover_and_re
 
     wire.handler = gated_handle  # type: ignore[assignment]
 
+    # Each pass orders all 512 records; reading them must not take one inbox lock per record.
+    read_locks = 0
+    orig_lock = ProjectInbox._lock
+
+    def counting_lock(self: ProjectInbox, project: str, *, exclusive: bool) -> Any:
+        nonlocal read_locks
+        read_locks += not exclusive
+        return orig_lock(self, project, exclusive=exclusive)
+
+    # test-contract: complexity inbox read locks per settle must not scale with backlog size
+    monkeypatch.setattr(ProjectInbox, "_lock", counting_lock)
     resident = await ResidentSession.open(
         home, session_id, project_id, relay_transport=wire, clock=clock, heartbeat_interval=0
     )
     try:
         await await_or_fail(resident.wait_until_idle(), what="day2 outage settled at 512 cap")
+        assert read_locks < 64, f"{read_locks} inbox read locks to settle a 512-record backlog"
+        monkeypatch.undo()
         h_outage = resident.health()
         assert h_outage.process["state"] == "degraded"  # live & degraded, never exits 70!
         assert h_outage.assignments["window_id"] == "2027-07-02"
