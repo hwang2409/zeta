@@ -20,6 +20,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from .. import storage_format
 from ..core.gc_policy import tui_heap_policy
 from ..core.session import env_home
+from . import early_keys
 
 _TUI_STDERR_MAX_BYTES = 50 * 1024 * 1024
 _TUI_STDERR_TEMP_MAX_AGE_NS = 60 * 60 * 1_000_000_000
@@ -215,6 +216,7 @@ def run_tui_session(
             # prompt_toolkit temporarily proxies stderr to the terminal; incidental
             # diagnostics must keep using the already redirected descriptor.
             sys.stderr = sys.__stderr__
+            early_keys.hand_over()
             return asyncio.run(run())
     finally:
         storage_format.NOTICE_SINK = sink

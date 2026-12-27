@@ -1140,7 +1140,10 @@ def _run_tui_command(
     entrypoint: str,
     original_argv: list[str],
 ) -> int:
-    exit_status, restart_session_id = _run_tui_lifecycle_captured(args)
+    from ..tui import early_keys
+
+    with early_keys.hold():
+        exit_status, restart_session_id = _run_tui_lifecycle_captured(args)
     if restart_session_id is not None:
         return _exec_restart(entrypoint, original_argv, restart_session_id)
     return exit_status
