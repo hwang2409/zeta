@@ -151,6 +151,18 @@ def _websearch_summary(call: ToolCall, structured: object) -> str | None:
     return f'"{query}" · {backend} · {count} results'
 
 
+def _generated_image_label(structured: object) -> str | None:
+    """One line for a generate_image result: its size, format, and saved path."""
+
+    if not isinstance(structured, dict):
+        return None
+    fields = [structured.get(key) for key in ("size", "format", "path")]
+    if not all(isinstance(value, str) and value for value in fields):
+        return None
+    size, image_format, path = (_strip_terminal_controls(str(value)) for value in fields)
+    return f"generated {size} {image_format} -> {path}"
+
+
 def _receipt_arguments(
     call: ToolCall,
     content: str,
@@ -836,6 +848,8 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"todo · {label}"
     elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
         line = f"skill {_strip_terminal_controls(skill)}"
+    elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
+        line = label
     else:
         return _tool_receipt(event, scan)
     return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
