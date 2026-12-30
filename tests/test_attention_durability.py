@@ -43,13 +43,14 @@ async def test_cancelled_call_commits_once_and_its_replay_returns_the_answered_i
     opened = await asyncio.to_thread(_session, tmp_path)
     registry = ToolRegistry(tmp_path, session_store=opened.store, skill_catalog=SkillCatalog.empty())
     store = _store(opened)
-    entered, release = threading.Event(), threading.Event()
+    entered, release, written = threading.Event(), threading.Event(), threading.Event()
     write_at = AttentionStore._write_at
 
     def gated_write(attention_fd, record):
         entered.set()
         release.wait(hang_guard())
         write_at(attention_fd, record)
+        written.set()
 
     # test-contract: seam hold the durable write open to cancel the call mid-commit
     monkeypatch.setattr(AttentionStore, "_write_at", staticmethod(gated_write))
@@ -61,10 +62,7 @@ async def test_cancelled_call_commits_once_and_its_replay_returns_the_answered_i
         with pytest.raises(asyncio.CancelledError):
             await await_or_fail(call, what="cancelled call")
         release.set()
-        for _ in range(200):
-            if store.list():
-                break
-            await asyncio.sleep(0.05)
+        assert await await_or_fail(asyncio.to_thread(written.wait, hang_guard()), what="detached commit")
         (committed,) = store.list()
         await asyncio.to_thread(_answer, opened, committed.id)
 
