@@ -32,7 +32,7 @@ from ..core.transcript_recovery import RepairTarget, classify_recovery_records
 from ..memory.reconciliation_state import classify_reconciliation_records
 from ..project_inbox import InboxError, validate_inbox_record
 from ..project_inbox_sent import SentMessageTracker, _Broken, _Loaded
-from ..storage_format import StorageFormatError, validate_retention_reservation
+from ..storage_format import StorageFormatError
 from . import (
     _AGENTS_DIRNAME,
     _ATTENTION_FORK_NAME,
@@ -53,6 +53,7 @@ from . import (
 from . import (
     RetentionPlannerError as PlannerError,
 )
+from .shapes import validate_retention_reservation
 
 _descend = descend_directory
 _TRANSCRIPT_NAME = "conversation.jsonl"

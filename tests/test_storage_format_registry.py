@@ -95,6 +95,14 @@ from zeta.remote_sync.project_publish import (
     _manifest_payloads,
     _validate_format_two_payload,
 )
+from zeta.session_retention.shapes import (
+    validate_retention_arm,
+    validate_retention_history,
+    validate_retention_manifest,
+    validate_retention_preview,
+    validate_retention_reservation,
+    validate_retention_state,
+)
 from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
     StorageFormatError,
@@ -102,12 +110,6 @@ from zeta.storage_format import (
     compare_registry_dumps,
     open_writer,
     reject_unknown_keys,
-    validate_retention_arm,
-    validate_retention_history,
-    validate_retention_manifest,
-    validate_retention_preview,
-    validate_retention_reservation,
-    validate_retention_state,
     verify,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive

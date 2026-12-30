@@ -37,12 +37,7 @@ from ..core.session_files import (
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
-from ..models.catalog import (
-    CatalogRoute,
-    EndpointSource,
-    HomeIdentity,
-    forget_account_listings,
-)
+from ..models.catalog import forget_account_listings
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -51,7 +46,6 @@ from ..oauth import (
     OAuthTokens,
     classify_oauth_refresh_failure,
     credential_file_lock,
-    raise_if_out_of_files,
     raise_if_unreadable,
 )
 from ..storage_format import (
@@ -60,11 +54,11 @@ from ..storage_format import (
     ReplacedHome,
     SetValue,
     StorageFeature,
-    StorageFormatError,
     feature_enabled,
     open_writer,
 )
 from . import availability, pins, publication
+from .catalog_login import _CatalogLoginIds
 from .files import (
     exists as _exists,
 )
@@ -144,7 +138,7 @@ class AccountLoopThreadLockError(AccountError):
     """A blocking account lock was requested on an asyncio loop thread."""
 
 
-class AccountStore(_AccountRegistry):
+class AccountStore(_AccountRegistry, _CatalogLoginIds):
     """Own the durable account catalog, credentials, and process locks."""
 
     def __init__(self, home: str | Path, *, refreshes: _RefreshTasks | None = None) -> None:
@@ -682,74 +676,6 @@ class AccountStore(_AccountRegistry):
             value["catalog_login_ids"][key] = secrets.token_hex(16)
         value["defaults"].setdefault(account.provider, key)
         self._write_registry(home_fd, value)
-
-    # A catalog_login_id names one login instance for model listings. Every new
-    # credential instance gets a new random one; token refreshes keep it. It is
-    # never derived from a credential, and nothing here reads one.
-
-    def _catalog_login_ids_enabled(self) -> bool:
-        with open_writer(self.home, expected_identity=self._expected_identity) as lease:
-            return feature_enabled(lease.observed_epoch, StorageFeature.CATALOG_LOGIN_ID)
-
-    def _catalog_home(self, home_fd: int) -> HomeIdentity:
-        device, inode = home_identity(home_fd)
-        return HomeIdentity(device, inode, os.path.realpath(self.home))
-
-    def _replace_catalog_login_id(
-        self, home_fd: int, account: AccountId, value: dict[str, Any] | None = None
-    ) -> None:
-        """Give a registered account a new login instance before its credential is replaced.
-
-        Hold the registry lock. The new ID is published first, so a crash before the
-        credential write leaves the old credential with an unused ID: listings are lost,
-        never wrongly reused.
-        """
-        value = value or self._read_registry(home_fd)
-        if str(account) in value["accounts"] and self._catalog_login_ids_enabled():
-            value["catalog_login_ids"][str(account)] = secrets.token_hex(16)
-            self._write_registry(home_fd, value)
-        forget_account_listings(self._catalog_home(home_fd), str(account))
-
-    def catalog_route(
-        self, account: AccountId, *, endpoint: EndpointSource | None = None
-    ) -> CatalogRoute | None:
-        """Read the account's current route for model listings, off the event loop.
-
-        None means the login instance is unknown: the home is below the feature's
-        epoch, the account has no ID yet, or the registry cannot be read. Callers
-        then make no decision from listings. Reads only accounts.json.
-        """
-        try:
-            with self._read_home() as home_fd:
-                home = self._catalog_home(home_fd)
-                login_id = self._read_registry(home_fd)["catalog_login_ids"].get(str(account))
-            if login_id is None or not self._catalog_login_ids_enabled():
-                return None
-        except (AccountError, OSError, StorageFormatError) as exc:
-            raise_if_out_of_files(exc, "account registry")
-            return None
-        return _catalog_route(home, account, login_id, endpoint)
-
-    def publish_catalog_route(
-        self, account: AccountId, *, endpoint: EndpointSource | None = None
-    ) -> CatalogRoute | None:
-        """Return the route, first giving a registered account without an ID a new one.
-
-        For accounts registered before the feature's epoch. It holds the registry and
-        lifecycle locks, rechecks the record, and never reads or refreshes a credential.
-        The ID is new and random, so no listing published before can match it.
-        """
-        with self.credential_guard(account, timeout=credential_wait_timeout_seconds()) as home_fd:
-            if not self._catalog_login_ids_enabled():
-                return None
-            value = self._read_registry(home_fd)
-            key = str(account)
-            if key not in value["accounts"]:
-                return None
-            if key not in value["catalog_login_ids"]:
-                value["catalog_login_ids"][key] = secrets.token_hex(16)
-                self._write_registry(home_fd, value)
-            return _catalog_route(self._catalog_home(home_fd), account, value["catalog_login_ids"][key], endpoint)
 
     def migrate(self) -> tuple[str, ...]:
         warnings: list[str] = []
@@ -1292,15 +1218,6 @@ class AccountCredentials:
             yield lease
         finally:
             await lease.aclose()
-
-
-def _catalog_route(
-    home: HomeIdentity, account: AccountId, login_id: str, endpoint: EndpointSource | None
-) -> CatalogRoute | None:
-    if (endpoint is None) == (account.provider == "openai"):
-        return None
-    provider = "claude" if account.provider == "anthropic" else account.provider
-    return CatalogRoute(home, provider, str(account), login_id, endpoint)
 
 
 @contextmanager
