@@ -312,8 +312,15 @@ async def test_oversize_finish_completes_and_shows_truncation_in_serve_and_tui(
         assert result["tool_call_id"] == "finish-long"
         assert result["is_error"] is False, result["content"]
         assert "[summary truncated]" in result["structured_content"]["summary"]
-        events = await _until(observer, "sub_agent_receipt")
-        report = events[-1]["data"]
+        ended = await _until(observer, "child_ended", f"{serve.session_id}:1")
+        assert ended[-1]["child"]["status"] == "completed"
+        history = await observer.request(serve.request_id(), "session_history", {
+            "session_id": serve.session_id,
+        })
+        report, = (
+            row["notification"] for row in history["result"]["messages"]
+            if row.get("notification", {}).get("report_status") == "done"
+        )
         assert report.get("report_status") == "done", report
         assert report["status"] == "completed"
         assert report["verdict"] == "pass"
