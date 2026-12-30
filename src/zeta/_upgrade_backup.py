@@ -35,7 +35,7 @@ _RUNTIME_DIRS = {
     ('account-locks',),
 }
 _RUNTIME_FILES = {
-    ('.storage-format.lock',),
+    *((name,) for name in storage._WRITER_RUNTIME_FILES),
     ('.upgrade.lock',),
     ('.upgrade-receipt.json',),
     ('telemetry', 'receiver.lock'),

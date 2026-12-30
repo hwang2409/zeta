@@ -478,6 +478,7 @@ RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 _MANIFEST = "storage-format.json"
 _LOCK = ".storage-format.lock"
+_WRITER_RUNTIME_FILES = frozenset({_LOCK})
 _BOOTSTRAP_WAIT_SECONDS = 10.0
 _BOOTSTRAP_NOTICE_SECONDS = 1.0
 
