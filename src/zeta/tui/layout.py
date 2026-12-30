@@ -220,7 +220,7 @@ class _InsetSplit(VSplit):
             if extra >= 0 and dimensions[i].weight > 0:
                 sizes[i] = min(sizes[i] + extra, dimensions[i].max)
                 return sizes
-        # Keep the normal too-small window and capped-width fill behaviour.
+        # Fall back for too-small windows or layouts without one growing child.
         return super()._divide_widths(width)
 
 

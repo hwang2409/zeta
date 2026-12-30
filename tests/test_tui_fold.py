@@ -6,8 +6,15 @@ from io import StringIO
 from types import SimpleNamespace
 
 import pytest
+from prompt_toolkit.application import Application
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.data_structures import Point
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.layout import Layout
+from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+from prompt_toolkit.layout.screen import Screen, WritePosition
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 
@@ -192,7 +199,7 @@ def test_click_that_opens_a_card_at_the_tail_keeps_following_new_output() -> Non
     _live(presenter)
     height = 6
     for opened, fresh in (([False, False, True], "echo fresh"), ([False, False, False], "echo later")):
-        assert _click(widget, _row(widget, "echo 2", height)) is None
+        assert _paint_clicks(widget, height=40)("echo 2") is None
         assert _shown(widget) == opened
         widget.create_content(WIDTH, height)
         assert widget.follow_tail, "a toggle at the tail must keep following the tail"
@@ -376,7 +383,7 @@ def test_finished_successful_card_is_one_line_that_opens(call: ToolCall, result:
     widget = _finished(call, result)
     assert _plain(widget) == line
 
-    assert _click(widget, 0) is None
+    assert _paint_clicks(widget)(line) is None
     assert len(_plain(widget).splitlines()) > 1, "a click opens the full card"
 
 
@@ -462,7 +469,7 @@ def test_grep_line_is_the_receipt_and_opens_to_its_matches() -> None:
     widget = _finished(call, result)
     assert _plain(widget) == _tool_receipt(event).plain, "the folded line is the receipt main showed"
 
-    _click(widget, 0)
+    _paint_clicks(widget)('grep "needle"')
     assert "b.py:2:needle" in _plain(widget)
 
 
@@ -568,3 +575,62 @@ def test_a_timed_result_shows_its_duration_live_and_after_reload() -> None:
         _click(widget, _row(widget, "echo 1"))
         assert "1.2s" in _plain(widget) and "out-1" in _plain(widget), "the opened card keeps the duration"
         _click(widget, _row(widget, "echo 1"))
+
+
+def _paint_clicks(widget: TranscriptWidget, height: int = 12):
+    """Dispatch releases through the Window and row translation of a single paint."""
+    window = widget.window()
+    app = Application(layout=Layout(window), input=DummyInput(), output=DummyOutput())
+    screen, handlers = Screen(), MouseHandlers()
+    with set_app(app):
+        window.write_to_screen(screen, handlers, WritePosition(0, 0, WIDTH, height), "", False, None)
+    rows = ["".join(screen.data_buffer[y][x].char for x in range(WIDTH)) for y in range(height)]
+
+    def release(text: str):
+        y = next(y for y, row in enumerate(rows) if text in row)
+        x = rows[y].index(text)
+        with set_app(app):
+            return handlers.mouse_handlers[y][x](
+                MouseEvent(Point(x, y), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
+            )
+
+    return release
+
+
+def _fold(label: str) -> Fold:
+    return Fold(label, Text(label), Text(f"{label}\nopen {label}"), default_open=False)
+
+
+def test_painted_fold_click_after_noop_release() -> None:
+    widget = TranscriptWidget()
+    widget.append(_fold("offscreen card"))
+    for i in range(20):
+        widget.append(Text(f"history {i}"))
+    widget.append(_fold("visible card"))
+    widget.append(Text("plain text"))
+    widget.append(_StreamingText(style="", palette_role="body"))
+
+    release = _paint_clicks(widget)
+    assert release("plain text") is NotImplemented
+    release("visible card")
+    assert "open visible card" in _plain(widget), "the second release must open the painted card"
+    assert "open offscreen card" not in _plain(widget)
+
+
+def test_painted_fold_click_after_growth_below_header() -> None:
+    widget = TranscriptWidget()
+    for i in range(20):
+        widget.append(Text(f"history {i}"))
+    widget.append(_fold("clicked card"))
+    widget.append(_fold("neighbor card"))
+    later = widget.append(_fold("growing card"))
+    call = ToolCall("worker", "agent", {"description": "worker"})
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    widget.start_tool(call.id, call, render_event(start), start)
+
+    release = _paint_clicks(widget)
+    widget.replace(later, Fold("growing card", Text("growing card\nnew row"), Text("full"), False))
+    release("clicked card")
+    plain = _plain(widget)
+    assert "open neighbor card" not in plain, "growth below the click must not open the neighbor"
+    assert "open clicked card" in plain

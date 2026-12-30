@@ -29,6 +29,8 @@ from .transcript_search import (
     highlight_fragments,
 )
 
+PaintProjection = tuple[list[list[tuple[str, str]]], list[tuple[Any | None, int]]]
+
 _LAZY_TAIL_MIN_UNITS = 128
 _VIRTUAL_MARGIN_SCREENS = 1
 _ANSI_SENTINEL = "\ue000"
@@ -719,7 +721,6 @@ class TranscriptVirtualMixin:
         self._virtual_height = height
         self._virtual_revision = self._revision
         self._virtual_unit_count = len(self._units)
-        self._lazy_viewport = True
         self._line_locations = locations
         self._locations_revision = self._revision
         self._anchor = locations[0] if locations and not self._follow_tail else None
@@ -729,6 +730,12 @@ class TranscriptVirtualMixin:
         if self._search_active and self._search_query:
             self._indexed_search_matches()
             self._highlight_virtual_search(lines, locations, unit_line_numbers)
+
+        self._snapshot_fold_rows(
+            width,
+            0,
+            [(unit, row) for (unit, _), row in zip(locations[:height], unit_line_numbers[:height])],
+        )
 
         def get_line(line: int) -> list[tuple[str, str]]:
             return lines[line] if 0 <= line < len(lines) else []
@@ -763,37 +770,54 @@ class TranscriptVirtualMixin:
         lines = ansi_lines(ansi) if ansi else [[]]
         return base_offset, lines
 
+    def _assembled_projection(self, width: int) -> PaintProjection:
+        """Apply the same trims and line limits to fragments and painted rows."""
+
+        rows = []
+        for unit in self._units:
+            lines = [[]] if unit is None else self._unit_parsed_lines(unit, width)
+            rows.extend((line, (unit, local)) for local, line in enumerate(lines))
+        while rows and not rows[-1][0]:
+            rows.pop()
+        while rows and not "".join(fragment[1] for fragment in rows[0][0]):
+            rows.pop(0)
+        rows = self._limit_lines(
+            rows or [([], (None, 0))],
+            first_line=lambda row: "".join(fragment[1] for fragment in row[0]),
+            marker=lambda text: ([(theme.DIM, text)], (None, 0)),
+        )
+        return [line for line, _ in rows], [location for _, location in rows]
+
     def _tail_lines(
         self, width: int, height: int, *, streaming_tail: bool
-    ) -> list[list[tuple[str, str]]]:
+    ) -> PaintProjection:
         """Render only enough newest units to fill a follow-tail viewport."""
 
         lines: list[list[tuple[str, str]]] = []
+        rows: list[tuple[Any | None, int]] = []
         trimming_trailing_blanks = True
-        reached_start = True
         for unit in reversed(self._units):
             if unit is None:
                 unit_lines = [[]]
             elif streaming_tail and isinstance(unit.value, StreamingText):
-                _base_offset, unit_lines = self._streaming_tail_lines(
-                    unit.value, width, height
-                )
+                _base_offset, unit_lines = self._streaming_tail_lines(unit.value, width, height)
             else:
                 unit_lines = self._unit_parsed_lines(unit, width)
+            end = len(unit_lines)
             if trimming_trailing_blanks:
-                unit_lines = list(unit_lines)
-                while unit_lines and not unit_lines[-1]:
-                    unit_lines.pop()
-                trimming_trailing_blanks = not unit_lines
-            if unit_lines:
-                lines[:0] = unit_lines
-            if len(lines) >= height and not trimming_trailing_blanks:
-                reached_start = False
+                while end and not unit_lines[end - 1]:
+                    end -= 1
+                trimming_trailing_blanks = not end
+            start = max(0, end - (height - len(lines)))
+            lines[:0] = unit_lines[start:end]
+            rows[:0] = [(unit, local) for local in range(start, end)]
+            if len(lines) >= height:
                 break
-        if reached_start:
+        else:
             while lines and not "".join(fragment[1] for fragment in lines[0]):
                 lines.pop(0)
-        return lines[-height:] or [[]]
+                rows.pop(0)
+        return lines or [[]], rows
 
     @staticmethod
     def _plain_lines(rendered: str) -> list[str]:

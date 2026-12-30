@@ -1668,7 +1668,6 @@ def test_lazy_tail_disabled_when_max_lines_set() -> None:
     content = transcript.create_content(80, 10)
     actual = [content.get_line(index) for index in range(content.line_count)]
 
-    assert not transcript._lazy_viewport
     assert actual == ([[]] * (10 - len(expected))) + expected
     assert marker in "".join(text for _, text in expected[0])
     assert content.line_count == 10

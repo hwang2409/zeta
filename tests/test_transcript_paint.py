@@ -246,7 +246,7 @@ def test_search_highlight_path_still_paints_matches() -> None:
     transcript.end_search()
 
     assert "bg:" not in style_at(transcript._parsed_lines(72)[match_line], column)
-    assert transcript._parsed_lines(72) == transcript._assembled_lines(72)
+    assert transcript._parsed_lines(72) == transcript._assembled_projection(72)[0]
 
 
 def test_live_card_tail_formats_only_visible_changed_units(monkeypatch) -> None:
