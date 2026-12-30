@@ -588,6 +588,8 @@ class AgentLoop(
     ) -> tuple[str, ...]:
         """Close owned resources and return task ids killed during close."""
         self._closed = True
+        if self._runtime_watches is not None:
+            await self._runtime_watches.close()
         killed: tuple[str, ...] = ()
         await self.idle_compaction.close()
         try:

@@ -27,13 +27,13 @@ class WatchDispatch:
     authorize: Callable[[Record], bool]
     cursor: str = ""
 
-    def _read(self) -> tuple[tuple[Record, ...], bool]:
+    def _read(self) -> tuple[tuple[Record, ...], int]:
         with self.owner.open(self.lease) as ledger:
             rows = ledger.records(lambda row: row.state == "pending" or row.result is not None)
-        return rows, any(row.state == "pending" and self.authorize(row) for row in rows)
+        return rows, sum(row.state == "pending" and self.authorize(row) for row in rows)
 
-    async def reconcile(self) -> bool:
-        """Run at activation and periodically, returning whether work is still pending.
+    async def reconcile(self) -> int:
+        """Run at activation and periodically, returning the count of pending authorized watches.
 
         Authorization must revalidate the bound principal and grant, including
         permission to keep the conversation in that audience. Execute it

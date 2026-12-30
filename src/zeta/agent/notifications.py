@@ -33,6 +33,7 @@ from ..telemetry.facts import (
     OperationOutcome,
     Result,
 )
+from ..watch.runtime import RuntimeWatches
 from .pending_delivery import (
     DeliveryPublications,
     PreparedRequest,
@@ -116,6 +117,7 @@ class AgentNotificationMixin:
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
+    _runtime_watches: RuntimeWatches | None = None
     _notification_hold: _NotificationHold
     _inbox_delivery_in_flight: set[str] | None
 
@@ -220,6 +222,7 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             await flow.initialize()
+            await self._start_runtime_watches(flow)
             return flow
         flow = StepDeliveryFlow(
             self.store,
@@ -235,7 +238,17 @@ class AgentNotificationMixin:
         flow.initialize_resident_edges()
         self.step_delivery = flow
         await flow.admit_terminal("idle_wake")
+        await self._start_runtime_watches(flow)
         return flow
+
+    async def _start_runtime_watches(self, flow: StepDeliveryFlow) -> None:
+        if self._closed or not self.store.child_park_enabled or self._runtime_watches is not None:
+            return
+        instance_id = self.agent_instance_id
+        session_id = run_row_identity(instance_id)[0] if instance_id else self.store.session_id
+        watches = RuntimeWatches(flow, session_id, instance_id, self._wake_consumer)
+        self._runtime_watches = watches
+        await watches.start()
 
     def notify_background_persisted(self) -> None:
         """Arm an external durable notification and wake only an idle loop."""

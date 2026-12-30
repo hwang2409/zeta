@@ -149,7 +149,9 @@ def owned_work_descriptions(child_loop: object) -> tuple[str, ...]:
         for task in child_loop.tool_registry.background_tasks.snapshot()
         if task.running
     )
-    return tuple(description for _, description in (*children, *tasks))
+    watches = getattr(child_loop, "_runtime_watches", None)
+    pending = watches.pending_count if watches is not None else 0
+    return tuple(description for _, description in (*children, *tasks)) + ("watch",) * pending
 
 
 def register_handoff(child_loop: object) -> None:

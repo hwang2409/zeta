@@ -24,6 +24,7 @@ import zeta
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
+from tests.support.storage_homes import initialize_storage_home
 from tests.support.tui_child_view_home import (
     CHILD_ID,
     CHILD_PROMPT,
@@ -2865,3 +2866,46 @@ async def test_agent_list_down_from_the_composer_always_lands_on_the_first_child
         assert navigation.entries[navigation.selected_index].path.name == "1", "Down must land on the first child every time"
         await _send_keys(pipe, processed, "w", 1)
         assert session.layout.has_focus(buffer) and buffer.text == "w", "a letter typed in the agent list was dropped"
+
+
+@pytest.mark.asyncio
+async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_path: Path) -> None:
+    from zeta.agent.presets import AgentCatalog, AgentPreset
+
+    home = initialize_storage_home(tmp_path)
+    preset = AgentPreset("parker", None, "Wait on owned work.", "park test", accepts_follow_ups=True, explicit_finish=True)
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[ToolCall("owner", "agent", {
+            "prompt": "owner work", "description": "parked owner", "background": True, "preset": "parker",
+        })]), ScriptedTurn(content=[TextContent("delegated")])],
+        {
+            "owner work": [ScriptedTurn(tool_calls=[ToolCall("owned", "agent", {
+                "prompt": "owned work", "description": "active child", "background": True,
+            })]), ScriptedTurn(content=[TextContent("waiting")])],
+            "owned work": [ScriptedTurn(content=[TextContent("done")])],
+        },
+        parent_prompt="start work", gated_child_prompts={"owned work"}, parent_waits_for_children=False,
+    )
+    opened = SessionManager(home).create(provider="claude", model="claude-haiku-4-5", cwd=tmp_path)
+    loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog((preset,)))
+    loop.explicit_finish = True
+    app = TUIApp(loop, provider="claude", model="claude-haiku-4-5", zeta_home=home)
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="ready TUI")
+            assert app._submit_input("start work")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await await_or_fail(backend.child_started["owned work"].wait(), what="owned work in flight")
+            await _enter_child(app, pipe, child_id="1")
+            await _wait_for_screen(app, "parked on 1 item", "child parked status")
+            bar = (await _terminal_text(app)).splitlines()[-1]
+            assert "parked on 1 item" in bar, bar
+            assert "parent:" in bar and "parent: parked" not in bar, bar
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="parked TUI shutdown")
+            opened.store.close()
