@@ -67,7 +67,7 @@ def _native_counter() -> Callable[[], int]:
 
 
 class _Rate:
-    """Sample no more than once per tick; keep the oldest sample still inside the window."""
+    """Include the sample at or just before the boundary so a burst cannot fall between ticks."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -79,7 +79,7 @@ class _Rate:
             return (_COUNTER, 0) if last is None or now - last[0] >= COUNTER_TIMEOUT else None
         if not 0 <= value <= _MAX_BYTES or (last is not None and value < last[1]):
             return _COUNTER, 0
-        while self.samples and self.samples[0][0] < now - WINDOW:
+        while len(self.samples) > 1 and self.samples[1][0] <= now - WINDOW:
             self.samples.popleft()
         self.samples.append((now, value))
         delta = value - self.samples[0][1]
@@ -161,7 +161,7 @@ def _detail(record: dict | None) -> str | None:
         return None
     reason = record["reason"]
     if reason == _BUDGET:
-        reason += f": {record['bytes']} bytes written in {WINDOW}s (limit {record['limit']})"
+        reason += f": {record['bytes']} bytes written across {WINDOW}s plus the sampling gap (limit {record['limit']})"
     until = datetime.fromtimestamp(retry, UTC).isoformat(timespec="seconds")
     return f"{reason}; receiver auto-start paused until {until}; run `zeta otel receiver` to recover manually"
 
@@ -226,6 +226,10 @@ class WriteGuard:
             if self._trip is not None:
                 return False
             if self._sample_by is not None and now >= self._sample_by:
+                self._latch(_COUNTER, 0)
+                return False
+            # Without a valid final sample, shutdown writes were never checked.
+            if final and value is None:
                 self._latch(_COUNTER, 0)
                 return False
             if (trip := self._rate.sample(now, value)) is not None:

@@ -21,15 +21,24 @@ from zeta.telemetry.receiver import write_guard as guard
 def test_rolling_counter_window_and_inclusive_limit() -> None:
     rate = guard._Rate(100)
     assert rate.sample(0, 9000) is None  # startup uses a baseline, not the process total
-    assert rate.sample(59.75, 9040) is None
+    assert rate.sample(0.25, 9040) is None
     assert rate.sample(60, 9099) is None
-    assert rate.sample(60.25, 9100) is None  # the startup sample is outside the window
+    assert rate.sample(60.25, 9100) is None  # the first 40 bytes are before the boundary
     assert rate.sample(60.5, 9140) == ("write_budget_exceeded", 100)
 
     quiet = guard._Rate(100)
     for tick in range(1000):
         assert quiet.sample(tick * guard.INTERVAL, 9140) is None
     assert len(quiet.samples) == 241
+
+
+def test_bursts_less_than_a_window_apart_cannot_hide_between_samples() -> None:
+    rate = guard._Rate(100)
+    assert rate.sample(0, 0) is None
+    # The first burst arrived at 0.24s, the second at 60.05s.
+    for tick in range(1, 241):
+        assert rate.sample(tick * guard.INTERVAL, 99) is None
+    assert rate.sample(60.25, 198) == ("write_budget_exceeded", 198)
 
 
 def test_counter_failure_preserves_history_and_fails_closed() -> None:
@@ -217,7 +226,7 @@ from zeta.telemetry.receiver import process, write_guard
 home, phase, marker_stalls = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == 'True'
 write_guard.COUNTER_TIMEOUT = 0.25
 write_guard.HARD_TIMEOUT = 0.5
-write_guard.INTERVAL = {'final': 10, 'idle': 0.6}.get(phase, 0.1)
+write_guard.INTERVAL = {'final': 10, 'final-error': 10, 'idle': 0.6}.get(phase, 0.1)
 second_read = threading.Event()
 
 def stall():
@@ -236,6 +245,9 @@ def load():
             if calls == 2:
                 second_read.set()
         elif calls > 1 or phase == 'baseline':
+            if phase == 'final-error':
+                print('final counter error', flush=True)
+                raise OSError('injected final read error')
             stall()
         return 0
     return read
@@ -284,6 +296,19 @@ def test_stalled_counter_cannot_hold_receiver_ownership(tmp_path: Path, phase: s
         assert record["state"] == "armed"
     else:
         assert record["reason"] == "write_counter_unavailable"
+
+
+@pytest.mark.platform
+def test_failed_final_sample_keeps_receiver_cooldown(tmp_path: Path) -> None:
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    home = tmp_path / "home"
+    directory = _home(home)
+    stopped = subprocess.run([sys.executable, "-c", _STALL, str(home), "final-error", "False"],
+                             capture_output=True, check=False, timeout=hang_guard(10))
+    assert b"entered serve" in stopped.stdout and b"final counter error" in stopped.stdout
+    assert stopped.returncode == guard.EXIT_CODE, stopped
+    assert json.loads((directory / guard.MARKER).read_bytes())["reason"] == "write_counter_unavailable"
 
 
 @pytest.mark.platform
