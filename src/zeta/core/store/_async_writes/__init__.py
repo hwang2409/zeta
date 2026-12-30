@@ -36,17 +36,13 @@ from .._pending_prompts import (
 )
 from .._step_delivery import TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
-from ._write_gate import _MutationCancellation
+from ._write_gate import ConversationStoreClosedError, _MutationCancellation
 
 if TYPE_CHECKING:
     from ...checkpoints import ConversationEntry
     from .._log import _DetachedLogState
     from .._mutation_effect import StoreMutationEffect
     from .._store import ConversationStore
-
-
-class ConversationStoreClosedError(ValueError):
-    """The store closed admission before the mutation could be submitted."""
 
 
 _PATCH_FIELDS = (
