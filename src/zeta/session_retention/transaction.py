@@ -37,14 +37,16 @@ from ..storage_format import (
     StorageFormatError,
     WriterLease,
     mapping_mutations,
+)
+from ..transcript_search.index import TranscriptIndexError, remove_indexed_sessions
+from ..watch.references import has_watch_references
+from . import CoordinatorToken
+from ._format import (
     validate_retention_arm,
     validate_retention_manifest,
     validate_retention_reservation,
     validate_retention_state,
 )
-from ..transcript_search.index import TranscriptIndexError, remove_indexed_sessions
-from ..watch.references import has_watch_references
-from . import CoordinatorToken
 
 _ARM_NAME = "retention-arm.json"
 _STATE_NAME = "retention-state.json"

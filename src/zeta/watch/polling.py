@@ -12,7 +12,12 @@ from dataclasses import dataclass
 
 from ..core.session_files import atomic_publish_file, read_session_file
 from ..locking import domain_authority
-from ..storage_format import StorageFeature, WriterLease, feature_enabled
+from ..storage_format import (
+    ACCEPTED_KEY_SETS,
+    StorageFeature,
+    WriterLease,
+    feature_enabled,
+)
 from .github import _repo
 
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", re.ASCII)
@@ -59,7 +64,7 @@ class _Cadence:
             raw = json.loads(read_session_file(fd, path, limit=4096))
         except FileNotFoundError:
             return cls("", 0, False)
-        if type(raw) is not dict or set(raw) != {"v", "cursor", "next_allowed", "in_flight"} or raw["v"] != 1:
+        if type(raw) is not dict or set(raw) != ACCEPTED_KEY_SETS["watch_cadence"] or raw["v"] != 1:
             raise ValueError("unrecognized watch cadence record")
         cursor, due, in_flight = raw["cursor"], raw["next_allowed"], raw["in_flight"]
         if (type(cursor) is not str or len(cursor) > 256 or type(due) not in (int, float)

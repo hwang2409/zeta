@@ -38,7 +38,8 @@ from ..core.session import _preview_text
 from ..core.slash import context_window
 from ..models.catalog import OpenAIModelMetadata, provider_for_model
 from . import theme
-from .agent_card import AgentNavigation, child_model_label
+from .agent_card import AgentNavigation
+from .agent_view_state import child_model_label
 from .cards.picker_card import PickerCardControl
 from .composer import status_formatted_text, vim_state_label
 from .render import format_status

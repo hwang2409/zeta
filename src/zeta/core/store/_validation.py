@@ -19,7 +19,7 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import ACCEPTED_KEY_SETS, reject_unknown_keys
 from ...watch.ledger import encode_watch_result, encode_watch_scope
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
@@ -344,14 +344,14 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
 
 def validate_watch_result_data(data: Mapping[str, Any]) -> None:
     """Validate the accepted, owner-scoped result in the existing input log."""
-    if set(data) != {"kind", "origin", "result_id", "owner", "scope", "result"}:
+    if set(data) != ACCEPTED_KEY_SETS["watch_result"]:
         raise ValueError("invalid watch result input fields")
     if data["kind"] != "watch_result" or data["origin"] != "notification":
         raise ValueError("invalid watch result input origin")
     if type(data["result_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", data["result_id"]) is None:
         raise ValueError("invalid watch result ID")
     owner = data["owner"]
-    if (type(owner) is not dict or set(owner) != {"session_id", "incarnation_id", "run_id"}
+    if (type(owner) is not dict or set(owner) != ACCEPTED_KEY_SETS["watch_result.owner"]
         or type(owner["session_id"]) is not str or not 0 < len(owner["session_id"]) <= 256
         or type(owner["incarnation_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", owner["incarnation_id"]) is None
         or owner["run_id"] is not None and (type(owner["run_id"]) is not str or not 0 < len(owner["run_id"]) <= 256)):

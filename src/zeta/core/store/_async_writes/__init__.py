@@ -38,6 +38,11 @@ from .._pending_prompts import (
 )
 from .._step_delivery import AdmittedWatchInput, TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
+from ._values import (
+    _AsyncWriteLock,
+    _ResidentMutationBaseline,
+    _SubmittedMutationOutcome,
+)
 from ._write_gate import _MutationCancellation
 
 if TYPE_CHECKING:
@@ -841,35 +846,6 @@ async def _submit_durable_mutation[DurableT, ResultT](
     if was_cancelled or (task is not None and task.cancelling() > 0):
         raise asyncio.CancelledError
     return result
-
-
-@dataclass(frozen=True, slots=True)
-class _ResidentMutationBaseline:
-    generation: int
-    cursor: tuple[tuple[int, int, int] | None, int, int | None, bytes | None, bytes]
-    patch: Mapping[str, object]
-    child_markers: Mapping[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class _SubmittedMutationOutcome:
-    prelude: CommittedDelta[Any] | None
-    delta: CommittedDelta[Any] | None
-    error: BaseException | None
-    receipts: Any
-    # The durable writer's child-marker changes; the owner merges them per key.
-    child_markers: Mapping[str, Any] | None = None
-
-
-class _AsyncWriteLock(asyncio.Lock):
-    def __init__(self, queued: Callable[[], None]) -> None:
-        super().__init__()
-        self._queued = queued
-
-    async def acquire(self) -> bool:
-        if self.locked():
-            self._queued()
-        return await super().acquire()
 
 
 class AsyncDurableWritesMixin:

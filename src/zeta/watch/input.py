@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.store._validation import validate_watch_result_data
 from ..protocol.types import Message, harness_notice
+from ..storage_format import ACCEPTED_KEY_SETS
 from .ledger import WatchResultTooLarge, _encode, encode_watch_json, encode_watch_result
 
 if TYPE_CHECKING:
@@ -42,7 +43,7 @@ def _result_message(watch_id: str, result: dict[str, Any], *, legacy_ascii: bool
 
 
 def validate_committed_input(entry: ConversationEntry, message: object) -> None:
-    if not isinstance(message, Message) or set(entry.data) != {"message", "watch_input", "watch_route"}:
+    if not isinstance(message, Message) or set(entry.data) != ACCEPTED_KEY_SETS["watch_input_row"]:
         raise ValueError("invalid watch input row")
     data = entry.data["watch_input"]
     validate_watch_result_data(data)

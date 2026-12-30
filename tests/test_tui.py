@@ -2057,7 +2057,10 @@ def test_task_safety_kill_renders_cause() -> None:
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
 def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
-    payload = _notification_payloads()[kind]
+    from zeta.agent.turn_limit import project_notification_data
+
+    # the loop publishes the projected row (a watch result is only its accepted receipt)
+    payload = project_notification_data(_notification_payloads()[kind])
     if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
         assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
     else:
@@ -2190,6 +2193,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
     from zeta.tools.finish import register as register_finish
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
+    from zeta.tools.watch import register as register_watch
 
     # Exercise config-gated tools in the same render contract as unconditional built-ins.
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
@@ -2251,6 +2255,13 @@ async def test_every_session_mode_tool_renders_start_and_end(
     attention_fork.unregister("request_attention")
     register_fork(attention_fork)
     register_relay(top_level, lambda: pytest.fail("tool rendering must not access relay"))
+
+    async def no_watch_action(_arguments: dict[str, object]) -> list[dict[str, object]]:
+        pytest.fail("tool rendering must not run watch actions")
+
+    # The loop registers watch on every session registry it owns.
+    for registry in (top_level, foreground_child, background_child, explicit_child):
+        register_watch(registry, action=no_watch_action)
     registries = {
         "top-level": top_level,
         "serve": top_level,

@@ -55,7 +55,8 @@ from .session_publication import (
 )
 from .session_operation import (
     OPERATION_FILE, OperationIdentity, SessionGeneration,
-    SessionGenerationChangedError, SessionOperationCollisionError, prove_directory, read_operation,
+    SessionGenerationChangedError, SessionOperationCollisionError, operation_artifact_token, prove_directory,
+    read_operation,
 )
 from .session_operation.transaction import (
     OpenedOperationSession, PreparedInitialSession, check_epoch, create_or_recover, finalize, pin_directory, prove,
@@ -1192,7 +1193,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     with session_root(self.sessions_dir) as root_fd:
                         fd = pin.enter_context(child_directory(root_fd, full_id))
                     identity = os.fstat(fd)
-                    artifact = _delete_artifact_token(full_id, fd)
+                    artifact = operation_artifact_token(full_id, fd)
                 # Keep the inode pin (not a directory flock) across admission.
                 with owned_publication_attempt(self.home, self._storage_lease, full_id) as attempt:
                     return self._delete_generation(full_id, attempt, expected=identity, artifact=artifact)
@@ -1219,7 +1220,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 session_fd,
             ):
                 if expected is not None and (not os.path.samestat(expected, os.fstat(session_fd))
-                        or (artifact is not None and artifact != _delete_artifact_token(full_id, session_fd))):
+                        or (artifact is not None and artifact != operation_artifact_token(full_id, session_fd))):
                     raise SessionGenerationChangedError("session generation changed; retry")
                 try:
                     project_id = self._read(full_id, directory_fd=session_fd).project_id
@@ -1447,18 +1448,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             authority=kwargs.pop("authority", None),
             after_shape=kwargs.pop("after_shape", None),
         )
-
-
-def _delete_artifact_token(session_id: str, directory_fd: int) -> tuple:
-    try:
-        generation, _ = read_operation(session_id, directory_fd)
-        return (generation.artifact,)
-    except SessionError:
-        try:
-            info = os.stat(OPERATION_FILE, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return (None,)
-        return (info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
 async def persist_metadata_change[T](

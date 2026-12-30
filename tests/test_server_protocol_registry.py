@@ -91,6 +91,7 @@ _EXPECTED_OWNERSHIP = {
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact
+        watch_v1:watch
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -301,6 +302,7 @@ _OWNER_FAILURE_CASES = {
     "session_compact": (
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
+    "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
 }
 
 
@@ -344,6 +346,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             loop=SimpleNamespace(
                 _mcp_project_dir_value=tmp_path, tool_registry=None,
                 idle_compaction=IdleCompaction.__new__(IdleCompaction),
+                store=SimpleNamespace(session_id="test-session"),
             ),
         ),
         control=SimpleNamespace(
@@ -1755,6 +1758,12 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"session tree budget storage failure","data":{"code":"session_tree_budget_storage_error"}}}\n',
     ),
+    (
+        ErrorDescriptor.WATCH_ACCESS_REFUSED,
+        "watch is unavailable to this caller",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32012,"message":"watch is unavailable to this caller","data":{"code":"watch_access_refused"}}}\n',
+    ),
 )
 
 
@@ -1930,7 +1939,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         storage_gated_off,
         storage_upgrade_signal,
     )
-    from zeta.storage_format import StorageFeature, storage_upgrade
+    from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, storage_upgrade
 
     feature = FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1
     assert feature.value == "idempotent_child_run_spawn_v1"
@@ -1956,6 +1965,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "watch_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -1964,6 +1974,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "watch_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
@@ -1971,16 +1982,19 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "openai_account_import_v1",
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
+        "watch_v1",
     ]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.WATCH_INPUT,
+        StorageFeature.CHILD_PARK,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.EVICTION_VIEW_ZLIB,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
     assert "openai_account_import_v1" in storage_gated_off(24)
@@ -1989,13 +2003,26 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "resident_budget_ceiling_v1" not in storage_gated_off(26)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
-        StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.OPENAI_ACCOUNTS, StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
-    assert upgrade_25.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
-    assert storage_upgrade(26) is None
+    assert upgrade_25.features == (
+        StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+    )
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "watch_v1"]
+    # feature-branch dev epochs (renumbered to main+1 at port): CHILD_PARK gates watch_v1, and the
+    # next epoch's WATCH_INPUT changes no serve feature
+    park, watch_input = FEATURE_EPOCHS[StorageFeature.CHILD_PARK], FEATURE_EPOCHS[StorageFeature.WATCH_INPUT]
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
+    before_park = storage_upgrade(park - 1)
+    assert before_park is not None and before_park.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert storage_upgrade_signal(before_park)["unavailable_features"] == ["watch_v1"]
+    before_input = storage_upgrade(park)
+    assert before_input is not None and before_input.features == (StorageFeature.WATCH_INPUT,)
+    assert storage_upgrade_signal(before_input)["unavailable_features"] == []
+    assert storage_upgrade(watch_input) is None

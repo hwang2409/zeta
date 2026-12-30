@@ -16,7 +16,12 @@ from typing import Any, Literal
 
 from ..core.session_files import atomic_publish_file, read_session_file
 from ..locking import domain_authority
-from ..storage_format import StorageFeature, WriterLease, feature_enabled
+from ..storage_format import (
+    ACCEPTED_KEY_SETS,
+    StorageFeature,
+    WriterLease,
+    feature_enabled,
+)
 
 WATCH_RETRY_SECONDS = 24 * 60 * 60
 _MAX_OPERATIONS = 128
@@ -138,7 +143,7 @@ class Record:
         if not _UUID.fullmatch(watch_id) or type(row) is not dict:
             raise ValueError("invalid watch record")
         required = {"state", "spec", "binding", "result"}
-        if not required <= set(row) <= required | {"admission", "destination"}:
+        if not required <= set(row) <= ACCEPTED_KEY_SETS["watch_ledger.record"]:
             raise ValueError("invalid watch record fields")
         state, spec, binding, result = row["state"], row["spec"], row["binding"], row["result"]
         if (state not in {"pending", "settled", "canceled"} or type(spec) is not dict or not spec
@@ -170,7 +175,7 @@ class _Operation:
 
 class _Rows:
     def __init__(self, owner: str, raw: Any) -> None:
-        if (type(raw) is not dict or set(raw) != {"version", "owner", "watches", "operations"}
+        if (type(raw) is not dict or set(raw) != ACCEPTED_KEY_SETS["watch_ledger"]
             or raw["version"] != 1 or raw["owner"] != owner):
             raise ValueError("watch ledger identity or version mismatch")
         watches, operations = raw["watches"], raw["operations"]
@@ -184,7 +189,7 @@ class _Rows:
         self.records = {key: Record.load(key, row) for key, row in watches.items()}
         for key, raw_op in operations.items():
             if (not _OP_ID.fullmatch(key) or type(raw_op) is not dict
-                or set(raw_op) != {"watches", "fingerprint"} or type(raw_op["watches"]) is not list
+                or set(raw_op) != ACCEPTED_KEY_SETS["watch_ledger.operation"] or type(raw_op["watches"]) is not list
                 or not raw_op["watches"] or any(type(key) is not str or key not in watches for key in raw_op["watches"])
                 or type(raw_op["fingerprint"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", raw_op["fingerprint"])):
                 raise ValueError("invalid watch operation record")

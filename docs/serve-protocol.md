@@ -559,7 +559,6 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `background_task_cancel` | `1.0` | `run_work` | `session_mutation` | no |
 | `child_run_list` | `1.0` | `child_runs` | `read` | no |
 | `child_run_send` | `1.0` | `child_runs` | `controller_write` | no |
-| `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 | `mcp_refresh_tools` | `1.0` | `mcp_refresh_tools` | `session_mutation` | no |
 | `state_sessions` | `1.0` | `state_read_v1` | `read` | no |
 | `state_session` | `1.0` | `state_read_v1` | `read` | no |
@@ -628,6 +627,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -5781,6 +5781,7 @@ The shared slash registry has this order and surface availability:
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
+| `watch` | no | register, list or cancel watches for this view |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |

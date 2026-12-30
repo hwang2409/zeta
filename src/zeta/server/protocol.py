@@ -741,7 +741,6 @@ class MethodDescriptor(Enum):
     )
     CHILD_RUN_LIST = ("child_run_list", None, "child_runs", Access.READ)
     CHILD_RUN_SEND = ("child_run_send", None, "child_runs", Access.CONTROLLER_WRITE)
-    WATCH = ("watch", "1.2", "watch_v1", Access.CONTROLLER_WRITE)
     MCP_REFRESH_TOOLS = (
         "mcp_refresh_tools",
         None,

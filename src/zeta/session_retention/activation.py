@@ -14,7 +14,6 @@ from ..storage_format import (
     StorageFeature,
     StorageFormatError,
     feature_enabled,
-    validate_retention_arm,
 )
 from . import (
     _ARM_FILENAME,
@@ -30,6 +29,7 @@ from . import (
     retention_result,
     same_retention_result,
 )
+from ._format import validate_retention_arm
 from .handshake import ensure_handshake_files, planner_active, planner_request_pending
 
 

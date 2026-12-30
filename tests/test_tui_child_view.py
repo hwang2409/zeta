@@ -2490,7 +2490,7 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
     two workers: ``reentry`` runs every real re-entry and the top of history,
     ``pages`` runs the show_pages check at every row of the sweep."""
 
-    from zeta.tui.agent_card import _anchored_pages
+    from zeta.tui.agent_view_state import _anchored_pages
 
     fixture = child_view_fixture
     store = await asyncio.to_thread(
@@ -2925,7 +2925,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 from zeta.agent.pending_delivery import send_to_run
                 from zeta.core.store._async_writes import _ChildSuspensionCommand
                 from zeta.protocol.types import MessageOrigin
-                from zeta.server.handlers.registry import watch as serve_watch
+                from zeta.server.handlers.resources.watch import watch as serve_watch
                 from zeta.watch.effects import WatchEffects
                 from zeta.watch.ledger import new_operation_id
                 from zeta.watch.service import WatchService
