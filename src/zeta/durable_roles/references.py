@@ -40,6 +40,20 @@ class RoleBrief:
     facts: tuple[RefFact, ...]
 
 
+def authorize_roots(
+    anchors: tuple[str, ...],
+    refs: tuple[RoleRef, ...],
+    permit: Permit,
+) -> list[str]:
+    roots = sorted(set(anchors) | {ref.source_root for ref in refs})
+    # Do not look at any original until the request is authorized in full.
+    if any(permit(root, None) is not True for root in roots) or any(
+        permit(ref.source_root, ref) is not True for ref in refs
+    ):
+        raise RoleError("role reference unavailable")
+    return roots
+
+
 @contextmanager
 def open_roots(
     home: Path,
@@ -48,12 +62,7 @@ def open_roots(
     refs: tuple[RoleRef, ...],
     permit: Permit,
 ) -> Iterator[dict[str, int]]:
-    roots = sorted(set(anchors) | {ref.source_root for ref in refs})
-    # Do not look at any original until the request is authorized in full.
-    if any(permit(root, None) is not True for root in roots) or any(
-        permit(ref.source_root, ref) is not True for ref in refs
-    ):
-        raise RoleError("role reference unavailable")
+    roots = authorize_roots(anchors, refs, permit)
     sessions = home / "sessions"
     with ExitStack() as pins:
         fds = {}

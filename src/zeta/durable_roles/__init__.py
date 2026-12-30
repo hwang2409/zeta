@@ -38,7 +38,14 @@ from .records import (
     decode,
     encode,
 )
-from .references import Permit, RoleBrief, open_roots, render_brief, resolve_refs
+from .references import (
+    Permit,
+    RoleBrief,
+    authorize_roots,
+    open_roots,
+    render_brief,
+    resolve_refs,
+)
 
 __all__ = ["RoleBusy", "RoleConflict", "RoleError", "RoleRecord", "RoleRef", "claim_role"]
 
@@ -153,6 +160,20 @@ class _RoleClaim:
         with self._document(exclusive=False) as (_, roles):
             return roles.get(self._role_id)
 
+    def _confirm_replay(
+        self,
+        expected: RoleRecord,
+        anchors: tuple[str, ...],
+        canonical: tuple[RoleRef, ...],
+        permit: Permit,
+    ) -> RoleRecord:
+        authorize_roots(anchors, canonical, permit)
+        with self._document(exclusive=True) as (fd, roles):
+            if roles.get(self._role_id) != expected:
+                raise RoleConflict("role CAS conflict")
+            os.fsync(fd)
+        return expected
+
     def switch(
         self,
         *,
@@ -180,32 +201,30 @@ class _RoleClaim:
             self._role_id, new_root, expected.generation + 1 if expected else 1,
             Handoff(switch_id, previous or new_root, previous, canonical),
         )
+        anchors = (previous, new_root) if previous is not None else (new_root,)
         current = self.read()
-        replay = current is not None and current.handoff.switch_id == switch_id
-        if current != (next_record if replay else expected):
+        if current is not None and current.handoff.switch_id == switch_id:
+            if current != next_record:
+                raise RoleConflict("role CAS conflict")
+            return self._confirm_replay(next_record, anchors, canonical, permit)
+        if current != expected:
             raise RoleConflict("role CAS conflict")
 
         # Pin originals and take *fresh* execution leases in root order, without
         # holding the project-domain lock. A resident owner is not our owner.
-        anchors = (previous, new_root) if previous is not None else (new_root,)
         with open_roots(self._home, self._project_id, anchors, canonical, permit) as fds, ExitStack() as execution:
             leases = []
-            if not replay:
-                for root, root_fd in fds.items():
-                    try:
-                        lease = SessionExecutionLease.acquire(
-                            root_fd, session_id=root, owner=OwnerHint("recovery"),
-                            require_unowned=True, home=self._home,
-                        )
-                    except SessionOwnedError as exc:
-                        raise RoleBusy("role source or target is busy") from exc
-                    execution.callback(lease.close)
-                    leases.append(lease)
+            for root, root_fd in fds.items():
+                try:
+                    lease = SessionExecutionLease.acquire(
+                        root_fd, session_id=root, owner=OwnerHint("recovery"),
+                        require_unowned=True, home=self._home,
+                    )
+                except SessionOwnedError as exc:
+                    raise RoleBusy("role source or target is busy") from exc
+                execution.callback(lease.close)
+                leases.append(lease)
             resolve_refs(fds, canonical, self._project_id)
-            if replay:
-                if self.read() != next_record:
-                    raise RoleConflict("role CAS conflict")
-                return next_record
             for lease in leases:
                 lease.assert_owned()
             with self._document(exclusive=True) as (fd, roles):

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -65,13 +68,13 @@ def _adopt(claim, refs=()):
     return claim.switch(expected=None, switch_id=ADOPT, new_root=SOURCE, refs=refs, permit=allow)
 
 
-def _attention(home, project, *, item_id=ATTENTION, **changes):
+def _attention(home, project, *, item_id=ATTENTION, root=SOURCE, **changes):
     record = AttentionRecord(
-        id=item_id, created_at=STAMP, session_id=SOURCE, project_id=project,
+        id=item_id, created_at=STAMP, session_id=root, project_id=project,
         entry_id=None, entry_seq=None, lane="test", title="do not copy this title",
         why="do not copy this prompt", options=(), recommendation=None, status="open",
     )
-    return _write(home / "sessions" / SOURCE / "attention" / f"{item_id}.json", {
+    return _write(home / "sessions" / root / "attention" / f"{item_id}.json", {
         **record.to_dict(), **changes,
     })
 
@@ -206,6 +209,107 @@ def test_switch_cas_and_latest_exact_retry(authority, monkeypatch):
         assert saved["handoff"]["switch_id"] == REPLACE
         assert ADOPT not in document.read_text()
         assert "do not copy" not in document.read_text()
+
+
+def test_exact_retry_fsyncs_project_directory_under_lock_after_fsync_failure(authority, monkeypatch):
+    registry, project, _ = authority
+    project_stat = os.stat(registry.root / project)
+    project_identity = (project_stat.st_dev, project_stat.st_ino)
+    real_project_lock = registry._project_lock
+    real_fsync = os.fsync
+    held_locks: list[tuple[str, str, bool]] = []
+    dir_fsyncs: list[tuple[tuple[str, str, bool], ...]] = []
+    fail_remaining = 2
+
+    @contextmanager
+    def tracked_project_lock(project_id, domain, *, exclusive):
+        entry = (project_id, domain, exclusive)
+        with real_project_lock(project_id, domain, exclusive=exclusive) as fd:
+            held_locks.append(entry)
+            try:
+                yield fd
+            finally:
+                held_locks.pop()
+
+    def tracked_fsync(fd):
+        nonlocal fail_remaining
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == project_identity:
+            dir_fsyncs.append(tuple(held_locks))
+            if fail_remaining > 0:
+                fail_remaining -= 1
+                raise OSError("directory fsync failed")
+        return real_fsync(fd)
+
+    with claim_role(registry, project, ROLE) as claim:
+        adopted = _adopt(claim)
+        monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
+        monkeypatch.setattr(os, "fsync", tracked_fsync)
+        args = {"expected": adopted, "switch_id": REPLACE, "new_root": TARGET, "refs": (), "permit": allow}
+        with pytest.raises(OSError, match="directory fsync failed"):
+            claim.switch(**args)
+        committed = claim.read()
+        assert committed is not None
+        assert committed.current_root == TARGET
+        assert committed.generation == 2
+        with pytest.raises(OSError, match="directory fsync failed"):
+            claim.switch(**args)
+        assert claim.switch(**args) == committed
+        assert len(dir_fsyncs) == 3
+        assert all((project, "durable-roles", True) in locks for locks in dir_fsyncs)
+
+
+def test_exact_committed_retry_succeeds_after_unreferenced_source_deleted(authority, monkeypatch):
+    registry, project, home = authority
+    publish = role_module.atomic_publish_file
+
+    def lost_reply(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise OSError("lost reply")
+
+    def unexpected_publish(*_args, **_kwargs):
+        raise AssertionError("exact committed retry must not republish")
+
+    with claim_role(registry, project, ROLE) as claim:
+        adopted = _adopt(claim)
+        args = {"expected": adopted, "switch_id": REPLACE, "new_root": TARGET, "refs": (), "permit": allow}
+        monkeypatch.setattr(role_module, "atomic_publish_file", lost_reply)
+        with pytest.raises(OSError, match="lost reply"):
+            claim.switch(**args)
+        committed = claim.read()
+        assert committed is not None
+        assert committed.current_root == TARGET
+        assert committed.generation == 2
+        shutil.rmtree(home / "sessions" / SOURCE)
+        monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.switch(**{**args, "new_root": THIRD})
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.switch(**{**args, "expected": None})
+        with pytest.raises(RoleError, match="reference unavailable"):
+            claim.switch(**{**args, "permit": lambda root, _ref: root != TARGET})
+        with pytest.raises(RoleError, match="reference unavailable"):
+            claim.switch(**{**args, "permit": lambda root, _ref: root != SOURCE})
+        assert claim.switch(**args) == committed
+
+        carried_ref = RoleRef("attention", TARGET, ATTENTION)
+        att_path = _attention(home, project, root=TARGET)
+        second_args = {
+            "expected": committed, "switch_id": "e" * 32, "new_root": THIRD,
+            "refs": (carried_ref,), "permit": allow,
+        }
+        monkeypatch.setattr(role_module, "atomic_publish_file", lost_reply)
+        with pytest.raises(OSError, match="lost reply"):
+            claim.switch(**second_args)
+        committed_with_ref = claim.read()
+        assert committed_with_ref is not None
+        assert committed_with_ref.current_root == THIRD
+        assert committed_with_ref.generation == 3
+        att_path.unlink()
+        monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
+        with pytest.raises(RoleError, match="reference unavailable"):
+            claim.switch(**{**second_args, "permit": lambda _root, item: item != carried_ref})
+        assert claim.switch(**second_args) == committed_with_ref
 
 
 @pytest.mark.parametrize("change", ["unknown", "duplicate", "generation", "version", "root", "handoff", "oversize"])
