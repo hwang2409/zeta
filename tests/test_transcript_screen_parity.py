@@ -91,10 +91,10 @@ def _fold(label, opened=False):
     return Fold(label, Text(label), Text(f'{label}\nopen {label}'), opened)
 
 
-def _fixture(view, seed, children):
+def _fixture(view, seed, children, history):
     rng = Random(seed)
     w, p = view.widget, view.presenter
-    for i in range(42):
+    for i in range(history):
         w.append(Text(f'history {i}: ' + '界🙂 café e\u0301 ' * rng.randint(1, 65)))
         if rng.choice((False, True)):
             w.append_blank()
@@ -123,8 +123,13 @@ def _point(rows, text):
 
 @pytest.mark.parametrize('size', [(80, 24), (120, 40), (200, 50)])
 @pytest.mark.parametrize('surface', ['root', 'remote', 'child'])
-@pytest.mark.parametrize('seed,children', [(2604, 0), (1807, 11), (43, 30)])
-def test_random_transcript_screen_parity(size, seed, children, surface, tmp_path, monkeypatch):
+@pytest.mark.parametrize('seed,children,history,virtual', [
+    pytest.param(2604, 0, 42, False, id='full-0-children'),
+    pytest.param(1807, 11, 42, False, id='full-11-children'),
+    pytest.param(43, 30, 29, False, id='full-30-children'),
+    pytest.param(43, 30, 42, True, id='shared-virtual-30-children'),
+])
+def test_random_transcript_screen_parity(size, seed, children, history, virtual, surface, tmp_path, monkeypatch):
     monkeypatch.setattr(agent, 'time', SimpleNamespace(monotonic=lambda: 20.0))
     with ExitStack() as cleanup:
         views = []
@@ -143,8 +148,10 @@ def test_random_transcript_screen_parity(size, seed, children, surface, tmp_path
                 widget = cls()
                 container = widget.window()
             view = View(widget, container, size)
-            _fixture(view, seed, children)
+            _fixture(view, seed, children, history)
             views.append(view)
+            # test-contract: seam ensure both sides take the advertised projection
+            assert widget._uses_virtual_history() is virtual
 
         # The nested receipt is the lowest visible fold. The real chord must
         # toggle its parent, not the receipt or an offscreen agent card.
@@ -160,6 +167,8 @@ def test_random_transcript_screen_parity(size, seed, children, surface, tmp_path
             view.widget.append_blank()
             view.widget.append(Text('plain row'))
             view.presenter.append_assistant('stream start: 界 and café')
+            # test-contract: seam live additions must not bypass the full oracle
+            assert view.widget._uses_virtual_history() is virtual
         rows = _pair(views, 'live tail at bottom')
         point = _point(rows, 'click this card')
         plain = _point(rows, 'plain row')
@@ -252,3 +261,62 @@ def test_incremental_ascii_prose_matches_full_wrap():
         for view in views:
             view.presenter.append_assistant(delta)
         _pair(views, f'incremental ASCII wrap {i}')
+
+
+_STREAM_PARAGRAPH = (
+    '## notes: café, 界🙂 and e\u0301\n'
+    'The queue drains once the reader is ready. See https://example.test/guide?mode=fast '
+    'for **details**, or try `status` first. A second reader can verify the result.\n\n'
+)
+
+
+@pytest.mark.parametrize('paragraph_breaks', [True, False], ids=['paragraphs', 'one-paragraph'])
+def test_streaming_delta_wrap_work_stays_bounded(paragraph_breaks, monkeypatch):
+    widget = TranscriptWidget()
+    view = View(widget, widget.window(), (80, 24))
+    paragraph = _STREAM_PARAGRAPH if paragraph_breaks else _STREAM_PARAGRAPH.replace('\n', ' ')
+    value = paragraph * (20_000 // len(paragraph) + 1)
+    wrapped_rows = 0
+    wrap = Text.wrap
+
+    def count_wrapped_rows(self, *args, **kwargs):
+        nonlocal wrapped_rows
+        rows = wrap(self, *args, **kwargs)
+        wrapped_rows += len(rows)
+        return rows
+
+    # test-contract: seam count real Rich wrapping work, including the eager path
+    monkeypatch.setattr(Text, 'wrap', count_wrapped_rows)
+    for offset in range(0, 20_000, 20):
+        view.presenter.append_assistant(value[offset:offset + 20])
+        wrapped_rows = 0
+        view.paint()
+        if offset >= 1980:
+            assert wrapped_rows <= 64, f'{offset + 20} chars: wrapped {wrapped_rows} rows for one delta'
+
+
+@pytest.mark.parametrize('stream', ['append_assistant', 'append_thinking'])
+def test_long_stream_matches_full_projection(stream):
+    size = (80, 24)
+    views = [View(widget, widget.window(), size) for widget in (TranscriptWidget(), FullTranscript())]
+    append = [getattr(view.presenter, stream) for view in views]
+    rng = Random(2604)
+    text = _STREAM_PARAGRAPH * 40 + _STREAM_PARAGRAPH.replace('\n', ' ') * 50
+    text += '\tlate tab after a wrapped cut\n\nCheck https://example.test/a?x=1.'
+    offset = 0
+    while offset < len(text):
+        end = offset + rng.randint(1, 420)
+        for send in append:
+            send(text[offset:end])
+        _pair(views, f'{stream}: delta ending at {end}')
+        offset = end
+
+    for width, height in [(61, 28), (120, 40), size]:
+        for view in views:
+            view.app.output.size = Size(rows=height, columns=width)
+        _pair(views, f'{stream}: resize to {width}x{height}')
+
+    for delta in ('more', '\x1b[31m control text', '\nlast row 界🙂'):
+        for send in append:
+            send(delta)
+        _pair(views, f'{stream}: fallback after control text')

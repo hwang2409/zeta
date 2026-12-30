@@ -3,16 +3,41 @@
 from __future__ import annotations
 
 import re
+from collections import deque
+from dataclasses import dataclass
 from typing import Literal
 
 from rich._wrap import divide_line
 from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, RenderResult
+from rich.control import strip_control_codes
 from rich.text import Text
 
 from ..hyperlinks import linkify
 
-_SIMPLE_WRAP = re.compile(r"[a-zA-Z0-9 ]*")
+# These can affect ANSI parsing or introduce a line break after Rich wraps.
+_UNSAFE_TAIL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+_COMPLETE_WORD = re.compile(r"\S+\s")
+
+
+@dataclass
+class _TailWrap:
+    width: int
+    stable: deque[Text]
+    consumed: int = 0
+    stable_count: int = 0
+    pending: str = ""
+    cut_in_paragraph: bool = False
+    first_ink: int | None = None
+
+    def commit(self, rows: list[Text]) -> None:
+        if self.first_ink is None:
+            self.first_ink = next(
+                (index for index, row in enumerate(rows, self.stable_count) if row.plain.rstrip(" ")),
+                None,
+            )
+        self.stable_count += len(rows)
+        self.stable.extend(rows)
 
 
 class StreamingText:
@@ -24,7 +49,8 @@ class StreamingText:
         self.style = style
         self.palette_role = palette_role
         self.revision = 0
-        self.has_simple_wrap = True
+        self._tail_safe = True
+        self._tail_wrap: _TailWrap | None = None
         self._chunks: list[str] = []
         self._plain_chunks: list[str] = []
         self._text = Text("", style=style)
@@ -37,8 +63,9 @@ class StreamingText:
 
     def append(self, value: str) -> None:
         raw_value = value
-        if self.has_simple_wrap and _SIMPLE_WRAP.fullmatch(value) is None:
-            self.has_simple_wrap = False
+        if self._tail_safe and _UNSAFE_TAIL.search(strip_control_codes(value)):
+            self._tail_safe = False
+            self._tail_wrap = None
         self._plain_chunks.append(raw_value)
         expanded: list[str] = []
         for character in value:
@@ -62,6 +89,7 @@ class StreamingText:
             self.style = style
             self._text.style = style
             self._wraps.clear()
+            self._tail_wrap = None
             self.revision += 1
 
     def __rich_console__(
@@ -72,6 +100,57 @@ class StreamingText:
     @staticmethod
     def _wrapped(console: Console, value: str, width: int, style: str) -> list[Text]:
         return list(linkify(Text(value, style=style)).wrap(console, width))
+
+    def exact_tail(
+        self, console: Console, width: int, height: int
+    ) -> tuple[int, list[Text], bool] | None:
+        """Wrap only unsettled text, returning rows and proof of earlier ink.
+
+        LF ends a Rich paragraph and a link. Within a paragraph, a Rich row
+        break between complete words can also be kept; the unfinished word
+        (including any unfinished URL) always stays in the mutable suffix.
+        """
+        if not self._tail_safe:
+            return None
+        cache = self._tail_wrap
+        if cache is None or cache.width != width or cache.stable.maxlen != height:
+            cache = _TailWrap(width, deque(maxlen=height))
+        delta = strip_control_codes("".join(self._plain_chunks[cache.consumed:]))
+        if cache.cut_in_paragraph and "\t" in delta.partition("\n")[0]:
+            # Rich expands tabs relative to the original paragraph, not its
+            # wrapped rows. Rebuild once with that paragraph's full context.
+            cache = _TailWrap(width, deque(maxlen=height))
+            delta = strip_control_codes(self.plain)
+        *completed, pending = (cache.pending + delta).split("\n")
+        for paragraph in completed:
+            cache.commit(self._wrapped(console, paragraph, width, self.style))
+        if completed:
+            cache.cut_in_paragraph = False
+
+        wrapped = self._wrapped(console, pending, width, self.style)
+        if len(wrapped) > 1 and "\t" not in pending:
+            offsets = divide_line(pending, width)
+            # A folded word is not a restart point. Pick a break before a
+            # complete word that fits on its own, with no link/tab crossing it.
+            if len(offsets) == len(wrapped) - 1:
+                for index in range(len(offsets) - 1, -1, -1):
+                    cut = offsets[index]
+                    word = _COMPLETE_WORD.match(pending, cut)
+                    if pending[cut - 1] != " " or not word or cell_len(word[0][:-1]) > width:
+                        continue
+                    cache.commit(wrapped[:index + 1])
+                    cache.cut_in_paragraph = True
+                    pending = pending[cut:]
+                    wrapped = wrapped[index + 1:]
+                    break
+        cache.pending = pending
+        cache.consumed = len(self._plain_chunks)
+        self._tail_wrap = cache
+
+        visible = [*cache.stable, *wrapped][-height:]
+        start = cache.stable_count + len(wrapped) - len(visible)
+        earlier_ink = cache.first_ink is not None and cache.first_ink < start
+        return start, visible, earlier_ink
 
     def tail_with_offset(
         self, console: Console, width: int, height: int
