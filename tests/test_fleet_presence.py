@@ -556,6 +556,62 @@ sys.stdin.read()
     assert first_results == [False]
 
 
+@pytest.mark.asyncio
+async def test_marker_io_does_not_block_other_root_activation(tmp_path: Path, monkeypatch) -> None:
+    from zeta.core.session_execution import lifetime
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    opened = []
+    loops = []
+    parked = threading.Event()
+    release = threading.Event()
+    escaped = threading.Event()
+    first_task = None
+    publish = lifetime.publish
+
+    try:
+        for _ in range(2):
+            root = await asyncio.to_thread(
+                manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False
+            )
+            opened.append(root)
+            loop = AgentLoop(
+                FakeBackend([]), root.store, skill_catalog=SkillCatalog.empty(), budget_home=home
+            )
+            loop.session_metadata = root.metadata
+            loops.append(loop)
+        first_epoch = opened[0].store.execution_lease.epoch
+
+        def park_marker(directory_fd, epoch, surface):
+            if epoch == first_epoch:
+                parked.set()
+                # The worker, not a timer on the event loop, must break a deadlock.
+                if not release.wait(hang_guard()):
+                    escaped.set()
+            return publish(directory_fd, epoch, surface)
+
+        # test-contract: seam hold one root's marker I/O without holding fleet index I/O
+        monkeypatch.setattr(lifetime, "publish", park_marker)
+        first_task = asyncio.create_task(loops[0].activate())
+        assert await asyncio.to_thread(parked.wait, hang_guard())
+        await await_or_fail(loops[1].activate(), what="unrelated root activation")
+        assert loops[1].fleet_presence is not None
+        assert not escaped.is_set(), "unrelated root could not activate while marker I/O was parked"
+    finally:
+        release.set()
+        if first_task is not None:
+            await await_or_fail(first_task, what="parked root activation cleanup")
+        for loop in loops:
+            await loop.close()
+        for root in opened:
+            await asyncio.to_thread(root.store.close)
+        await asyncio.to_thread(manager._storage_lease.close)
+        if manager.project_registry is not None:
+            await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
 def test_fleet_list_page_bounds_presence_probes(tmp_path: Path, monkeypatch) -> None:
     from zeta.fleet import presence
 
@@ -666,7 +722,10 @@ async def test_tui_slash_fleet_real_render_and_child_view_isolation(
             assert line in rendered
 
         assert await app.slash_fleet("list") == expected
-        assert await app.slash_fleet("unknown-subcmd") == "usage: /fleet [list]"
+        assert await app.slash_fleet("unknown-subcmd") == "usage: /fleet [list [cursor]]"
+        assert await app.slash_fleet("list not-a-cursor") == (
+            "fleet: invalid cursor\nusage: /fleet [list [cursor]]"
+        )
 
         # Child view must not mislabel the parent root as "(this)".
         child_dir = opened.store.session_dir / "agents" / "1"
@@ -680,6 +739,88 @@ async def test_tui_slash_fleet_real_render_and_child_view_isolation(
         await asyncio.to_thread(manager._storage_lease.close)
         if manager.project_registry is not None:
             await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_fleet_slash_continues_past_stale_page(tmp_path: Path) -> None:
+    from zeta.fleet.presence import DEFAULT_PAGE_LIMIT
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+
+    def leave_stale_prefix() -> None:
+        for i in range(DEFAULT_PAGE_LIMIT):
+            sid = f"!stale-{i:03}"
+            session = home / "sessions" / sid
+            session.mkdir(parents=True)
+            fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                lease = SessionExecutionLease.acquire(fd, session_id=sid, owner=OwnerHint("headless"))
+                try:
+                    lease.activate_runtime()
+                    activate_root_presence(home, sid, execution_epoch=lease.epoch, surface="headless")
+                finally:
+                    lease.close()
+            finally:
+                os.close(fd)
+
+    await asyncio.to_thread(leave_stale_prefix)
+    contract = await ServeContract.start(tmp_path, "unix")
+    try:
+        ctrl = await contract.connect()
+        await ctrl.request("hello", "hello", {"protocol_version": "1.2", "features": ["fleet_read_v1"]})
+        live = (await ctrl.request("new", "new_session", {}))["result"]["session"]["session_id"]
+        page = (await ctrl.request("page", "fleet.list", {}))["result"]
+        assert page["items"] == [] and page["next_cursor"]
+        next_command = f"/fleet list {page['next_cursor']}"
+
+        async def serve_slash(request_id: str, text: str) -> str:
+            reply = await ctrl.request(request_id, "slash_run", {"session_id": live, "text": text})
+            assert reply["result"]["kind"] == "output"
+            return reply["result"]["text"]
+
+        serve_first = await serve_slash("first", "/fleet")
+        serve_next = await serve_slash("next", next_command)
+
+        manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+        try:
+            opened = await asyncio.to_thread(
+                manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False
+            )
+            loop = AgentLoop(
+                FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty(), budget_home=home
+            )
+            loop.session_metadata = opened.metadata
+            app = TUIApp(
+                loop, provider="codex", model="offline", zeta_home=home,
+                console=Console(file=StringIO(), force_terminal=True, width=300),
+            )
+            try:
+                session = app._make_session()
+                app._active_session = session
+                app._install_full_screen_layout(session)
+                await loop.activate()
+                app._submit_input("/fleet")
+                await await_submission_pipeline(app)
+                tui_first = "\n".join(app._transcript.lines(300))
+                app._submit_input(next_command)
+                await await_submission_pipeline(app)
+                tui_next = "\n".join(app._transcript.lines(300))
+            finally:
+                await app.close()
+        finally:
+            await asyncio.to_thread(manager._storage_lease.close)
+            if manager.project_registry is not None:
+                await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+        assert next_command in serve_first and next_command in tui_first, (
+            "both slash surfaces must render a copyable next command on the empty page"
+        )
+        assert live not in serve_first and live not in tui_first
+        assert live in serve_next and live in tui_next
+        assert "more candidates" not in serve_next
+    finally:
+        await contract.close()
 
 
 @pytest.mark.asyncio

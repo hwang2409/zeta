@@ -311,7 +311,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
     FeatureDescriptor.FLEET_READ_V1: (
-        'enables read-only `fleet.list`, `/fleet [list]`, and sessionless `role: "fleet_controller"` hello '
+        'enables read-only `fleet.list`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello '
         'over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature)'
     ),
 }

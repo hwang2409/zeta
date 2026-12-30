@@ -183,37 +183,58 @@ def _active_root(owned: _OwnedLease, expected_epoch: str | None) -> bool:
 
 
 def publish_runtime_lifetime(directory_fd: int, *, epoch: str, surface: OwnerSurface) -> bool:
-    """Publish proof only for this process's activated, exact root lease."""
+    """Off-loop: publish proof only for this process's activated, exact root lease."""
     info = os.fstat(directory_fd)
-    with _REGISTRY_LOCK:
-        local = _REGISTRY.get((info.st_dev, info.st_ino))
-        if (local is None or local.pid != os.getpid()
-                or local.surface != surface or not _active_root(local, epoch)):
-            return False
-        if local.lifetime_fd is None:
-            local.lifetime_fd = lifetime.publish(directory_fd, epoch, surface)
-        return True
+    identity = (info.st_dev, info.st_ino)
+    with lifetime.marker_guard(identity):
+        with _REGISTRY_LOCK:
+            local = _REGISTRY.get(identity)
+            if (local is None or local.pid != os.getpid()
+                    or local.surface != surface or not _active_root(local, epoch)):
+                return False
+            if local.lifetime_fd is not None:
+                return True
+            # Pin the writer flock during publication, even if the last runtime
+            # closes. A later process must not race this publisher or its stage.
+            local.refs += 1
+        marker_fd = None
+        try:
+            marker_fd = lifetime.publish(directory_fd, epoch, surface)
+            with _REGISTRY_LOCK:
+                if not _active_root(local, epoch):
+                    return False
+                local.lifetime_fd, marker_fd = marker_fd, None
+            return True
+        finally:
+            try:
+                if marker_fd is not None:
+                    os.close(marker_fd)
+            finally:
+                _release_reference(local)
 
 
 def probe_runtime_execution_lease(
     directory_fd: int, *, expected_epoch: str | None = None
 ) -> ExecutionLeaseProbe:
-    """Check active root liveness without opening or competing for runtime.lease."""
+    """Off-loop: check exact root liveness without competing for runtime.lease."""
     info = os.fstat(directory_fd)
-    # POSIX record locks are process-owned. Do not open/close our own marker:
-    # any close of that inode by the owner would release its record lock.
-    with _REGISTRY_LOCK:
-        local = _REGISTRY.get((info.st_dev, info.st_ino))
-        if local is not None and local.pid == os.getpid():
-            if _active_root(local, expected_epoch):
-                return ExecutionLeaseProbe(True, "owned", local.surface, local.epoch)
-            return ExecutionLeaseProbe(False)
+    identity = (info.st_dev, info.st_ino)
+    with lifetime.marker_guard(identity):
+        # POSIX record locks are process-owned; closing any fd for our own
+        # marker inode would release its lock. Check local ownership and pin
+        # the external marker before a local publisher can expose a new inode.
+        with _REGISTRY_LOCK:
+            local = _REGISTRY.get(identity)
+            if local is not None and local.pid == os.getpid():
+                if _active_root(local, expected_epoch):
+                    return ExecutionLeaseProbe(True, "owned", local.surface, local.epoch)
+                return ExecutionLeaseProbe(False)
         try:
             fd = lifetime.open_marker(directory_fd)
         except (OSError, SessionError):
             return ExecutionLeaseProbe(False)
-    # A later local owner publishes on a fresh inode. This fd cannot release
-    # that owner's lock, and neither the query nor closing it delays resume.
+    # Local publication always uses a fresh inode, so a parked F_GETLK or
+    # the subsequent close cannot affect that publication or delay resume.
     try:
         proof = lifetime.probe(fd, expected_epoch)
     except (OSError, UnicodeError):
@@ -239,6 +260,24 @@ def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
     os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
     write_all(fd, record)
+
+
+def _release_reference(owned: _OwnedLease) -> None:
+    with _REGISTRY_LOCK:
+        owned.refs -= 1
+        if owned.refs:
+            return
+        owned.state = "releasing"
+        fd = owned.fd
+        try:
+            os.ftruncate(fd, 0)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        if _REGISTRY.get(owned.identity) is owned:
+            del _REGISTRY[owned.identity]
+        owned.fd = -1
+    os.close(fd)
 
 
 class SessionExecutionLease:
@@ -267,12 +306,12 @@ class SessionExecutionLease:
         drain_releases()  # a lease this process dropped must not refuse its next owner
         stat = os.fstat(directory_fd)
         identity = (stat.st_dev, stat.st_ino)
-        with _REGISTRY_LOCK:
+        with ExitStack() as inherited, _REGISTRY_LOCK:
             local = _REGISTRY.get(identity)
             if local is not None and local.pid != os.getpid():
                 os.close(local.fd)
                 if local.lifetime_fd is not None:
-                    os.close(local.lifetime_fd)
+                    inherited.callback(os.close, local.lifetime_fd)
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
@@ -472,23 +511,17 @@ class SessionExecutionLease:
             if self._runtime_active:
                 owned.active_runtimes -= 1
                 self._runtime_active = False
-            if not owned.active_runtimes and owned.lifetime_fd is not None:
-                os.close(owned.lifetime_fd)
-                owned.lifetime_fd = None
-            owned.refs -= 1
-            if owned.refs:
-                return
-            owned.state = "releasing"
-            fd = owned.fd
-            try:
-                os.ftruncate(fd, 0)
-            except OSError:
-                pass
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            if _REGISTRY.get(owned.identity) is owned:
-                del _REGISTRY[owned.identity]
-            owned.fd = -1
-        os.close(fd)
+            marker_fd = None
+            if not owned.active_runtimes:
+                marker_fd, owned.lifetime_fd = owned.lifetime_fd, None
+        # The reference still pins the writer (and keeps probes from opening
+        # this inode) until the detached marker fd is closed. No marker guard
+        # is needed: any concurrent publication uses a different inode.
+        try:
+            if marker_fd is not None:
+                os.close(marker_fd)
+        finally:
+            _release_reference(owned)
 
 
 class StoreRuntimeLeaseMixin:

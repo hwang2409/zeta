@@ -4,7 +4,9 @@ import fcntl
 import os
 import struct
 import sys
+import threading
 from contextlib import suppress
+from weakref import WeakValueDictionary
 
 from ..fsio import write_all
 from ..session_files import open_session_file
@@ -14,6 +16,23 @@ RUNTIME_LIFETIME_STAGE = ".runtime.live.tmp"
 # Darwin orders struct flock differently from Linux. Both use 64-bit off_t
 # on the supported runtimes; include the trailing padding/sysid on Linux.
 _FLOCK = struct.Struct("@qqihh" if sys.platform == "darwin" else "@hh4xqqii")
+
+
+_ROOT_GUARDS: WeakValueDictionary[tuple[int, int], threading.Lock] = WeakValueDictionary()
+_ROOT_GUARDS_LOCK = threading.Lock()
+
+
+def marker_guard(identity: tuple[int, int]) -> threading.Lock:
+    """Serialize marker publication and descriptor opening per session directory.
+
+    Only off-loop callers take the returned lock. The guard map lock never
+    waits on those callers or covers filesystem work.
+    """
+    with _ROOT_GUARDS_LOCK:
+        guard = _ROOT_GUARDS.get(identity)
+        if guard is None:
+            guard = _ROOT_GUARDS[identity] = threading.Lock()
+        return guard
 
 
 def publish(directory_fd: int, epoch: str, surface: str) -> int:

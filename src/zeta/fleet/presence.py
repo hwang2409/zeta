@@ -497,10 +497,12 @@ def _read_page(
 
 
 def list_active_fleet_roots(
-    home: Path, *, project_id: str | None = None, role: str | None = None,
+    home: Path, *, project_id: str | None = None, role: str | None = None, cursor: str | None = None,
 ) -> FleetListSnapshot:
-    """Read the same bounded first page that fleet.list uses by default."""
-    page = _read_page(home, {"project_id": project_id, "role": role}, lambda _: True, wire=False)
+    """Read one bounded page with the same defaults and cursor as fleet.list."""
+    page = _read_page(
+        home, {"project_id": project_id, "role": role, "cursor": cursor}, lambda _: True, wire=False
+    )
     return FleetListSnapshot(page["machine_id"], page["hostname"], tuple(page["items"]), page["next_cursor"])
 
 
