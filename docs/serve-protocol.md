@@ -4682,19 +4682,33 @@ I/O and the Git check run off the event loop.
 `resume_candidates` takes `{}` and returns up to three sessions the TUI first screen
 offers to resume, newest first. It reads only compact state (session metadata, the
 runtime owner hint, child markers, child lifecycles, and cancel markers), never a
-transcript, off the event loop:
+transcript:
 
 ```json
-{"sessions":[{"session_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","updated_at":"2026-12-30T08:00:00+00:00","resumable_children":2,"latest_child":"model-registry lead"}]}
+{"sessions":[{"session_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","updated_at":"2026-12-30T08:00:00+00:00","unfinished_children":2,"latest_child":"model-registry lead"}],"complete":true}
 ```
 
-A row is a session of serve's launch project (by the [session visibility](#session-visibility)
-project rule), or, for a project-less launch, a session stored at serve's launch
-directory. No live process owns it, and at least one child, at any depth, is one the restart
-recovery keeps: a background child with a resume descriptor that was not canceled and has
-not finished or accepted its finish report. `resumable_children` counts them;
-`latest_child` is the newest one's description. A row is a hint, not a reservation:
-`resume` takes the execution lease, and another process may claim the session first.
+- **Visibility:** a row is emitted only when the [session visibility](#session-visibility)
+  rule lets this connection read the session (the `in_scope` rule, one registry
+  snapshot). A project-less launch also keeps only sessions stored at serve's launch
+  directory. When the launch scope or the registry cannot be read, the request fails
+  with `-32005 state_unavailable`; it never falls back to stored ids.
+- **Rows:** no live process owns the session, and restart recovery would take up at
+  least one of its children: a background child with a resume descriptor that was not
+  canceled and has not finished or started its finish, at any depth. Recovery's subtree
+  rule applies: when any node under an immediate child is owned by another process or
+  has an unreadable lifecycle or state, recovery leaves that whole subtree, and none of
+  it counts. `unfinished_children` is a count from compact state: a completion notice
+  or an accepted finish report lives only in transcripts, so recovery may still settle
+  a counted child. `latest_child` is the description of the most recently started one
+  (a child not started yet comes first).
+- **Bounds:** one call reads at most 4096 child nodes and 64 MiB of state, 4 MiB per
+  file. `complete: false` means a bound stopped the scan: the rows returned are whole,
+  and older sessions were not checked.
+- **Execution:** concurrent calls share one scan on its own thread, not a serve read
+  worker. When no call waits any longer, the scan stops at its next file read.
+- A row is a hint, not a reservation: `resume` takes the execution lease, and another
+  process may claim the session first.
 
 ### idle-time compaction (`session_compact_v1` feature)
 

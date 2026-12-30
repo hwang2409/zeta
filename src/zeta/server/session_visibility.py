@@ -149,6 +149,12 @@ class ListedSessions:
         except ProjectRegistryError:
             return metadata.project_id
 
+    def scope_project(self) -> str | None:
+        """The scope's project (None: project-less). Raise ``ProjectRegistryError`` when unknown."""
+        if not self._scope_known:
+            raise ProjectRegistryError("cannot resolve the read scope")
+        return self._scope_id
+
     def in_scope(self, metadata: SessionMetadata) -> bool | None:
         """Whether the rule lets this connection read the session; None when unknown."""
         if not self._scope_known:

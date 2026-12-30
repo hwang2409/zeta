@@ -28,7 +28,7 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
     resolve_prompt_argument,
 )
-from ..core.resume_candidates import resume_candidates
+from ..core.resume_candidates import project_filter, read_projects, resume_candidates
 from ..core.session import (
     SessionError,
     SessionManager,
@@ -725,8 +725,8 @@ def _create_app_with_root(
     subscribe_tui_update_notice(app)
     if not resuming and not ephemeral and getattr(args, "prompt", None) is None:
         app.resume_choices = ResumeChoices(lambda cancelled: resume_candidates(
-            manager, project_id=metadata.project_id, cwd=metadata.cwd, exclude=metadata.session_id,
-            cancelled=cancelled,
+            manager, exclude=metadata.session_id, cancelled=cancelled,
+            visible=project_filter(read_projects(manager), metadata.project_id, metadata.cwd),
         ))
     return app
 

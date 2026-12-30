@@ -2,9 +2,19 @@
 
 Reads only compact state: session metadata, the runtime owner hint, each node's
 ``session_state.json`` child markers, and each child's ``agent_lifecycle.json`` and
-cancel marker. It never reads a conversation transcript. A row counts the children the
-restart recovery rule keeps (``marker_resumes``), at any depth: a recoverable child under
-a settled one is re-homed by recovery, so it still resumes.
+cancel marker. It never reads a conversation transcript.
+
+A row counts the children the restart recovery rule keeps (``marker_resumes``), at any
+depth, and follows recovery's subtree decision: an immediate child of the root whose
+subtree has a node another process owns, or a node whose lifecycle or state cannot be
+read, is left as it is by recovery, so none of that subtree counts. A recoverable child
+under a settled one is re-homed by recovery, so it still counts. What only transcripts
+record (a completion notice, an accepted finish report) is not checked: a counted child
+is unfinished by compact state, and recovery may still settle it.
+
+Every scan is bounded (tree nodes and state bytes in total) and stops at once when
+``cancelled`` turns true, between any two file reads. A scan that hits a bound returns
+the rows it finished with ``complete`` false; it never returns a partly counted row.
 """
 
 from __future__ import annotations
@@ -20,22 +30,44 @@ from typing import Any
 from ..project_context.session_project import SessionProjects
 from ..project_registry import Project, ProjectRegistryError
 from .agent_state import (
+    BrokenAgentLifecycle,
     LoadedAgentLifecycle,
-    MissingAgentLifecycle,
     _parse_agent_state,
     read_agent_lifecycle_state,
 )
 from .checkpoints import load_session_json
 from .child_runs import marker_resumes
-from .session import SessionManager
+from .session import SessionManager, list_session_metadata_read_only
 from .session_execution import session_owner_status
-from .session_files import child_directory, read_session_file, session_directory
+from .session_files import (
+    SessionFileTooLarge,
+    child_directory,
+    read_session_file,
+    session_directory,
+)
+from .session_metadata import SessionMetadata
 
 logger = logging.getLogger(__name__)
 
 RESUME_CANDIDATE_LIMIT = 3
-# Bounds one tree walk; deeper or wider trees are not read further.
-_MAX_TREE_NODES = 2048
+# Per scan, over every session it reads.
+SCAN_NODE_BUDGET = 4096
+SCAN_BYTE_BUDGET = 64 * 1024 * 1024
+STATE_LIMIT = 4 * 1024 * 1024
+
+Visible = Callable[[SessionMetadata], bool]
+
+
+class ScanCancelled(Exception):
+    """The caller gave up the scan; no result exists."""
+
+
+class _BudgetSpent(Exception):
+    pass
+
+
+class _Deferred(Exception):
+    """Recovery leaves this immediate-child subtree as it is."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,118 +75,184 @@ class ResumeCandidate:
     session_id: str
     name: str
     updated_at: str
-    resumable_children: int
-    # The newest resumable child's own description: names what the session runs.
+    unfinished_children: int
+    # The most recently started unfinished child's description (an unstarted one first).
     latest_child: str
 
     def to_dict(self) -> dict[str, object]:
         return {
             "session_id": self.session_id, "name": self.name, "updated_at": self.updated_at,
-            "resumable_children": self.resumable_children, "latest_child": self.latest_child,
+            "unfinished_children": self.unfinished_children, "latest_child": self.latest_child,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeScan:
+    sessions: tuple[ResumeCandidate, ...]
+    # False when a bound stopped the scan before it read every session it needed.
+    complete: bool
+
+
+def project_filter(projects: Sequence[Project] | None, project_id: str | None, cwd: str) -> Visible:
+    """The sessions that count as ``project_id`` by the shared session project rule, with
+    one registry snapshot; with no project, only those stored at ``cwd`` too. An unknown
+    registry or an unresolvable session is not visible (fail closed)."""
+    if projects is None:
+        return lambda metadata: False
+    resolver = SessionProjects(projects)
+    here = os.path.realpath(cwd)
+
+    def visible(metadata: SessionMetadata) -> bool:
+        try:
+            if resolver.project(metadata.project_id, metadata.cwd) != project_id:
+                return False
+        except ProjectRegistryError:
+            return False
+        return project_id is not None or os.path.realpath(metadata.cwd) == here
+
+    return visible
+
+
+def read_projects(manager: SessionManager) -> Sequence[Project] | None:
+    registry = manager.project_registry
+    try:
+        return registry.list_projects_read_only() if registry is not None else None
+    except (ProjectRegistryError, OSError, ValueError):
+        return None
 
 
 def resume_candidates(
     manager: SessionManager,
     *,
-    project_id: str | None,
-    cwd: str,
+    visible: Visible,
     exclude: str = "",
     cancelled: Callable[[], bool] = lambda: False,
-) -> tuple[ResumeCandidate, ...]:
-    """The newest three sessions of ``project_id`` (by the shared session project rule),
-    or with no project the sessions stored at ``cwd``, that no process owns and that have
-    children a resume recovers. ``cancelled`` stops the walk between sessions."""
+) -> ResumeScan:
+    """The newest three ``visible`` sessions that no process owns and that have
+    unfinished children a resume recovers. Raise ``ScanCancelled`` once ``cancelled``."""
 
-    projects = _projects(manager)
-    resolver = SessionProjects(projects) if projects is not None else None
-    registered = {project.project_id for project in projects or ()}
-    here = os.path.realpath(cwd) if cwd else None
+    def check() -> None:
+        if cancelled():
+            raise ScanCancelled
+
+    budget = _Budget(check)
     candidates: list[ResumeCandidate] = []
-    for metadata in manager.list_sessions_read_only():
-        if cancelled() or len(candidates) == RESUME_CANDIDATE_LIMIT:
+    for metadata in list_session_metadata_read_only(manager.sessions_dir, check=check):
+        check()
+        if len(candidates) == RESUME_CANDIDATE_LIMIT:
             break
-        if metadata.session_id == exclude:
+        if metadata.session_id == exclude or not visible(metadata):
             continue
-        known = metadata.project_id in registered
-        if project_id is None:
-            if here is None or os.path.realpath(metadata.cwd) != here:
-                continue
-        elif known and metadata.project_id != project_id:
-            continue
-        found = _resumable_children(manager.sessions_dir, metadata.session_id)
-        if found is None:
-            continue
-        if project_id is not None and not known and not _in_project(resolver, metadata, project_id):
-            continue
-        candidates.append(ResumeCandidate(metadata.session_id, metadata.name, metadata.updated_at, *found))
-    return tuple(candidates)
+        try:
+            found = _unfinished_children(manager.sessions_dir, metadata.session_id, budget)
+        except _BudgetSpent:
+            return ResumeScan(tuple(candidates), complete=False)
+        if found:
+            candidates.append(ResumeCandidate(
+                metadata.session_id, metadata.name, metadata.updated_at, len(found), _latest(found),
+            ))
+    return ResumeScan(tuple(candidates), complete=True)
 
 
-def _projects(manager: SessionManager) -> Sequence[Project] | None:
-    registry = manager.project_registry
-    try:
-        return registry.list_projects_read_only() if registry is not None else None
-    except (ProjectRegistryError, OSError, ValueError):
-        return None  # unknown: stored project ids decide, as serve's list filter does
+class _Budget:
+    def __init__(self, check: Callable[[], None]) -> None:
+        self.check = check
+        self.nodes = SCAN_NODE_BUDGET
+        self.bytes = SCAN_BYTE_BUDGET
+
+    def node(self) -> None:
+        self.check()
+        self.nodes -= 1
+        if self.nodes < 0:
+            raise _BudgetSpent
+
+    def read(self, directory_fd: int, name: str) -> bytes:
+        self.check()
+        data = read_session_file(directory_fd, name, limit=min(STATE_LIMIT, max(self.bytes, 0)))
+        self.bytes -= len(data)
+        return data
 
 
-def _in_project(resolver: SessionProjects | None, metadata: Any, project_id: str) -> bool:
-    if resolver is None:
-        return metadata.project_id == project_id
-    try:
-        return resolver.project(metadata.project_id, metadata.cwd) == project_id
-    except ProjectRegistryError:
-        return metadata.project_id == project_id
+# (started_at or None for a child not started yet, description)
+_Found = list[tuple[str | None, str]]
 
 
-def _resumable_children(sessions_dir: Path, session_id: str) -> tuple[int, str] | None:
-    """Count and newest description of the children a resume recovers; None when there
-    are none, another process owns the session, or its state cannot be read."""
+def _latest(found: _Found) -> str:
+    unstarted = [description for started, description in found if started is None]
+    if unstarted:
+        return unstarted[-1]
+    return max((item for item in found), key=lambda item: item[0] or "")[1]
+
+
+def _unfinished_children(sessions_dir: Path, session_id: str, budget: _Budget) -> _Found:
     path = sessions_dir / session_id
+    found: _Found = []
     try:
-        with session_directory(sessions_dir, session_id) as (_, directory_fd):
-            if session_owner_status(directory_fd)[0]:
-                return None
-            found: list[str] = []
-            _walk(directory_fd, path, _state(directory_fd, path), found, [0])
+        with session_directory(sessions_dir, session_id) as (_, root_fd):
+            if session_owner_status(root_fd)[0]:
+                return []
+            for marker in _markers(root_fd, path, budget).values():
+                subtree: _Found = []
+                try:
+                    _child(root_fd, path, marker, subtree, budget)
+                except _Deferred:
+                    continue
+                found.extend(subtree)
+    except SessionFileTooLarge:
+        raise _BudgetSpent from None
+    except (ScanCancelled, _BudgetSpent):
+        raise
     except (OSError, TypeError, ValueError) as exc:
         if not isinstance(exc, FileNotFoundError):
             logger.warning("Skipping resume candidate %s: %s", session_id, exc)
-        return None
-    return (len(found), found[-1]) if found else None
+        return []
+    return found
 
 
-def _walk(node_fd: int, node_path: Path, state: dict[str, Any], found: list[str], visited: list[int]) -> None:
-    markers = _parse_agent_state(state, node_path / "session_state.json")["agent_children"]
-    for marker in markers.values():
-        visited[0] += 1
-        name = Path(marker["child_session_path"]).name
-        if visited[0] > _MAX_TREE_NODES or not (name.isascii() and name.isdecimal()):
-            continue
-        child_path = node_path / "agents" / name
-        with ExitStack() as scope:
-            try:
-                agents_fd = scope.enter_context(child_directory(node_fd, "agents"))
-                child_fd = scope.enter_context(child_directory(agents_fd, name))
-            except FileNotFoundError:
-                if marker_resumes(marker, None, canceled=False):
-                    found.append(marker["description"])  # registered, not started: recovery starts it
-                continue
-            lifecycle = read_agent_lifecycle_state(child_fd, child_path / "agent_lifecycle.json")
-            child_state = _state(child_fd, child_path)
-            loaded = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
-            if (loaded is not None or isinstance(lifecycle, MissingAgentLifecycle)) and marker_resumes(
-                marker, loaded, canceled=child_state.get("agent_canceled") is not None,
-            ):
-                found.append(marker["description"])
-            # A settled child's recoverable descendants move up on recovery and resume.
-            _walk(child_fd, child_path, child_state, found, visited)
+def _child(parent_fd: int, parent_path: Path, marker: dict[str, Any], found: _Found, budget: _Budget) -> None:
+    """Add this child and its descendants; raise ``_Deferred`` as recovery's subtree
+    lease does (``acquire_recovery_subtree``) when any node of it cannot be decided."""
+    budget.node()
+    name = Path(marker["child_session_path"]).name
+    if not (name.isascii() and name.isdecimal()):
+        return  # recovery opens no store for it and settles the marker
+    path = parent_path / "agents" / name
+    with ExitStack() as scope:
+        try:
+            agents_fd = scope.enter_context(child_directory(parent_fd, "agents"))
+            child_fd = scope.enter_context(child_directory(agents_fd, name))
+        except FileNotFoundError:
+            if marker_resumes(marker, None, canceled=False):
+                found.append((None, marker["description"]))  # registered, not started yet
+            return
+        if session_owner_status(child_fd)[0]:
+            raise _Deferred
+        budget.check()
+        lifecycle = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
+        if isinstance(lifecycle, BrokenAgentLifecycle):
+            raise _Deferred
+        try:
+            state = _state(child_fd, path, budget)
+            markers = _parse_agent_state(state, path / "session_state.json")["agent_children"]
+        except SessionFileTooLarge:
+            raise _BudgetSpent from None
+        except (TypeError, ValueError):
+            raise _Deferred from None
+        loaded = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
+        if marker_resumes(marker, loaded, canceled=state.get("agent_canceled") is not None):
+            started = loaded.get("started_at") if loaded is not None else None
+            found.append((started if type(started) is str else None, marker["description"]))
+        for nested in markers.values():
+            _child(child_fd, path, nested, found, budget)
 
 
-def _state(node_fd: int, node_path: Path) -> dict[str, Any]:
+def _markers(node_fd: int, node_path: Path, budget: _Budget) -> dict[str, dict[str, Any]]:
+    return _parse_agent_state(_state(node_fd, node_path, budget), node_path / "session_state.json")["agent_children"]
+
+
+def _state(node_fd: int, node_path: Path, budget: _Budget) -> dict[str, Any]:
     try:
-        value = load_session_json(read_session_file(node_fd, "session_state.json"))
+        value = load_session_json(budget.read(node_fd, "session_state.json"))
     except FileNotFoundError:
         return {}
     if type(value) is not dict:

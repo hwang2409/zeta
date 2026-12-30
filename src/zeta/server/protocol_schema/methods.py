@@ -1002,8 +1002,8 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         "params": _params(),
         "result": _object({"sessions": _array(_object({
             "session_id": STRING, "name": STRING, "updated_at": STRING,
-            "resumable_children": INTEGER, "latest_child": STRING,
-        }, closed=True))}, closed=True),
+            "unfinished_children": INTEGER, "latest_child": STRING,
+        }, closed=True)), "complete": BOOLEAN}, closed=True),
     },
     "session_compact": {
         "params": _params({"session_id": STRING}),

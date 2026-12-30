@@ -16,7 +16,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, Window
 
-from ...core.resume_candidates import ResumeCandidate
+from ...core.resume_candidates import ResumeCandidate, ResumeScan, ScanCancelled
 from ...session_display import format_relative_age, preview_text
 from .. import theme
 from ..layout import CONTENT_MARGIN, content_width
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 # ctrl+x is the existing chord leader; a printable key alone would eat typing.
 RESUME_KEY_LABEL = "ctrl+x"
 
-Loader = Callable[[Callable[[], bool]], tuple[ResumeCandidate, ...]]
+Loader = Callable[[Callable[[], bool]], ResumeScan]
 
 
 class ResumeChoices:
@@ -41,6 +41,7 @@ class ResumeChoices:
     def __init__(self, loader: Loader | None = None) -> None:
         self._loader = loader
         self._candidates: tuple[ResumeCandidate, ...] = ()
+        self._complete = True
         self._dismissed = False
         self._stop = threading.Event()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -55,13 +56,16 @@ class ResumeChoices:
         loader = self._loader
 
         async def load() -> None:
+            # The scan checks ``_stop`` between file reads, so an exit never waits on it.
             try:
-                candidates = await asyncio.to_thread(loader, self._stop.is_set)
+                scan = await asyncio.to_thread(loader, self._stop.is_set)
+            except ScanCancelled:
+                return
             except Exception as exc:  # noqa: BLE001 - optional view; never stops the TUI
                 logger.warning("resume choices unavailable: %s", exc)
                 return
             if not self._dismissed:
-                self._candidates = candidates
+                self._candidates, self._complete = scan.sessions, scan.complete
                 invalidate()
 
         return self._track(load())
@@ -132,9 +136,9 @@ class ResumeChoices:
         fragments: StyleAndTextTuples = [(f"fg:{theme.CHROME}", f"{indent}resume a session")]
         for number, candidate in enumerate(self._candidates, start=1):
             key = f"{RESUME_KEY_LABEL} {number}  "
-            children = candidate.resumable_children
+            children = candidate.unfinished_children
             facts = (
-                f"  {children} child{'ren' if children != 1 else ''} to resume · "
+                f"  {children} unfinished child{'ren' if children != 1 else ''} · "
                 f"{format_relative_age(candidate.updated_at)}"
             )
             label = candidate.name or candidate.session_id[:8]
@@ -147,6 +151,8 @@ class ResumeChoices:
                 (f"fg:{theme.DIM}", preview_text(label, limit=room)),
                 (f"fg:{theme.CHROME}", facts),
             ]
+        if not self._complete:
+            fragments += [("", "\n"), (f"fg:{theme.DIM}", f"{indent}older sessions not checked: zeta --resume lists them")]
         return fragments
 
     def container(self, composer_empty: Callable[[], bool]) -> ConditionalContainer:

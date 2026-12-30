@@ -6,7 +6,9 @@ import asyncio
 import io
 import shutil
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.application.current import create_app_session
@@ -18,12 +20,19 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 import zeta.cli.main as cli_main_module
+import zeta.core.resume_candidates as candidates_module
+import zeta.server.handlers.resources.resume_candidates as serve_candidates
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.test_server_session_list_scope import connect
 from tests.test_server_session_read import Harness
-from zeta.core.resume_candidates import resume_candidates
+from zeta.core.resume_candidates import (
+    ResumeScan,
+    ScanCancelled,
+    project_filter,
+    resume_candidates,
+)
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.project_registry import ProjectRegistry
@@ -261,7 +270,7 @@ async def test_an_accepted_submission_retires_the_keys_during_startup(tmp_path: 
         console=Console(file=io.StringIO(), force_terminal=False, width=120),
     )
     try:
-        app.resume_choices = ResumeChoices(lambda *_: ())
+        app.resume_choices = ResumeChoices(lambda *_: ResumeScan((), True))
         app.resume_choices._candidates = (object(),)  # one painted row
         app._startup_replay_active = True
         app._input_loop_active = True
@@ -329,8 +338,9 @@ async def test_serve_returns_the_rows_the_tui_paints(tmp_path: Path, monkeypatch
         client = await connect(harness, ["resume_candidates_v1"])
         reply = await client.request("candidates", "resume_candidates", {})
         assert "result" in reply, reply
-        served = [(row["name"], row["resumable_children"], row["latest_child"]) for row in reply["result"]["sessions"]]
+        served = [(row["name"], row["unfinished_children"], row["latest_child"]) for row in reply["result"]["sessions"]]
         assert served == [("tagged-root", 1, "worker"), ("untagged-root", 1, "lead")]
+        assert reply["result"]["complete"] is True
         refused = await client.request("extra", "resume_candidates", {"limit": 3})
         assert refused["error"]["code"] == -32602
         tui = await asyncio.to_thread(_bootstrap, harness.server.home, launch, monkeypatch)
@@ -343,8 +353,159 @@ async def test_serve_returns_the_rows_the_tui_paints(tmp_path: Path, monkeypatch
         await close_serve(harness.server, *harness.writers)
 
 
-def test_a_cancelled_scan_stops_before_reading_any_session(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_project_less_serve_lists_only_rows_its_scope_may_read(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False)
+    launch = harness.server.controllers.attached().runtime.cwd
+    elsewhere = tmp_path / "elsewhere"
+
+    def seed() -> None:
+        elsewhere.mkdir()
+        manager = SessionManager(harness.server.home)
+        _session(manager, launch, "here-root", ("lead", "running"), project_id=None, auto_project=False)
+        # stored at the launch directory, but linked to a registered project: out of scope
+        _session(manager, launch, "linked-root", ("secret lead", "running"), project_id=harness.other_project, auto_project=False)
+        _session(manager, elsewhere, "elsewhere-root", ("lead", "running"), project_id=None, auto_project=False)
+
+    await asyncio.to_thread(seed)
+    try:
+        await harness.server.start()
+        client = await connect(harness, ["resume_candidates_v1"])
+        reply = await client.request("candidates", "resume_candidates", {})
+        assert "result" in reply, reply
+        assert [row["name"] for row in reply["result"]["sessions"]] == ["here-root"]
+        assert "secret lead" not in str(reply)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+def _visible_here(tmp_path: Path):
+    return project_filter((), None, str(tmp_path))
+
+
+def test_a_subtree_recovery_leaves_as_it_is_counts_nothing(tmp_path: Path) -> None:
     manager = SessionManager(tmp_path / "home")
-    _session(manager, tmp_path, "root", ("lead", "running"))
-    assert resume_candidates(manager, project_id=None, cwd=str(tmp_path)) != ()
-    assert resume_candidates(manager, project_id=None, cwd=str(tmp_path), cancelled=lambda: True) == ()
+    opened = manager.create(provider="codex", model="offline", cwd=tmp_path, name="root", auto_project=False)
+    try:
+        blocked = _child(opened.store, "blocked lead")
+        broken = _child(blocked, "broken grandchild")
+        broken_path = broken.agent_lifecycle_path
+        broken.close()
+        blocked.close()
+        _child(opened.store, "free lead").close()
+    finally:
+        opened.store.close()
+    broken_path.write_text("{not json")
+    scan = resume_candidates(manager, visible=_visible_here(tmp_path))
+    assert [(row.unfinished_children, row.latest_child) for row in scan.sessions] == [(1, "free lead")]
+
+
+def test_a_scan_bound_returns_whole_rows_and_says_it_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = SessionManager(tmp_path / "home")
+    _session(manager, tmp_path, "older", ("a", "running"), ("b", "running"), auto_project=False)
+    _session(manager, tmp_path, "newer", ("c", "running"), auto_project=False)
+    full = resume_candidates(manager, visible=_visible_here(tmp_path))
+    assert [row.name for row in full.sessions] == ["newer", "older"] and full.complete
+    monkeypatch.setattr(candidates_module, "SCAN_NODE_BUDGET", 2)
+    bounded = resume_candidates(manager, visible=_visible_here(tmp_path))
+    assert [(row.name, row.unfinished_children) for row in bounded.sessions] == [("newer", 1)]
+    assert bounded.complete is False
+
+
+def test_cancellation_stops_the_scan_at_every_file_read(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path / "home")
+    for name in ("one", "two"):
+        root = manager.create(provider="codex", model="offline", cwd=tmp_path, name=name, auto_project=False)
+        try:
+            child = _child(root.store, f"{name} lead")
+            _child(child, f"{name} grandchild").close()
+            child.close()
+        finally:
+            root.store.close()
+    checks = 0
+
+    def count() -> bool:
+        nonlocal checks
+        checks += 1
+        return False
+
+    assert len(resume_candidates(manager, visible=_visible_here(tmp_path), cancelled=count).sessions) == 2
+    assert checks > 8  # metadata listing and every tree node check it
+    for stop_at in range(1, checks + 1):
+        seen = 0
+
+        def cancelled(stop_at: int = stop_at) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen >= stop_at
+
+        with pytest.raises(ScanCancelled):
+            resume_candidates(manager, visible=_visible_here(tmp_path), cancelled=cancelled)
+        assert seen == stop_at  # nothing more was read after the stop
+
+
+@pytest.mark.asyncio
+async def test_serve_shares_one_scan_off_the_read_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch = harness.server.controllers.attached().runtime.cwd
+    await asyncio.to_thread(
+        _session, SessionManager(harness.server.home), launch, "root", ("lead", "running"), project_id=harness.project,
+    )
+    release, calls = threading.Event(), []
+    real = serve_candidates.read_candidates
+
+    def gated(*args, **kwargs):
+        calls.append(1)
+        assert release.wait(hang_guard())
+        return real(*args, **kwargs)
+
+    # test-contract: seam hold the shared scan open while other reads run.
+    monkeypatch.setattr(serve_candidates, "read_candidates", gated)
+    try:
+        await harness.server.start()
+        first = await connect(harness, ["resume_candidates_v1"])
+        second = await connect(harness, ["serve_observers", "resume_candidates_v1"], role="observer")
+        reader = await connect(harness, role="observer")
+        waiting = [
+            asyncio.create_task(first.request("a", "resume_candidates", {})),
+            asyncio.create_task(second.request("b", "resume_candidates", {})),
+        ]
+        for index in range(3):  # more reads than serve has read workers
+            listed = await await_or_fail(reader.request(f"l{index}", "list_sessions", {}), what="list while scanning")
+            assert "result" in listed, listed
+        release.set()
+        replies = await await_or_fail(asyncio.gather(*waiting), what="shared scan")
+        assert [[row["name"] for row in reply["result"]["sessions"]] for reply in replies] == [["root"], ["root"]]
+        assert len(calls) == 1
+    finally:
+        release.set()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_serve_stops_the_scan_when_no_request_waits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.server.session_visibility import ReadScope
+
+    started, stopped = threading.Event(), threading.Event()
+
+    def scan(manager, *, visible, cancelled):
+        started.set()
+        # ``cancelled`` is the shared scan's stop flag (a bound ``Event.is_set``)
+        if cancelled.__self__.wait(hang_guard()):
+            stopped.set()
+        raise ScanCancelled
+
+    # test-contract: seam observe the stop flag the scan reads between file reads.
+    monkeypatch.setattr(serve_candidates, "read_candidates", scan)
+    server = SimpleNamespace(
+        read_scope=lambda: ReadScope(None, launch_cwd=str(tmp_path)),
+        manager=SimpleNamespace(project_registry=ProjectRegistry(tmp_path / "projects")),
+    )
+    request = asyncio.create_task(serve_candidates.resume_candidates(SimpleNamespace(server=server), 1, {}, None))
+    assert await await_or_fail(asyncio.to_thread(started.wait, hang_guard()), what="scan started")
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await await_or_fail(request, what="cancelled request")
+    assert await await_or_fail(asyncio.to_thread(stopped.wait, hang_guard()), what="scan stopped")

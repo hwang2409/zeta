@@ -16554,6 +16554,9 @@
       "result": {
         "additionalProperties": false,
         "properties": {
+          "complete": {
+            "type": "boolean"
+          },
           "sessions": {
             "items": {
               "additionalProperties": false,
@@ -16564,11 +16567,11 @@
                 "name": {
                   "type": "string"
                 },
-                "resumable_children": {
-                  "type": "integer"
-                },
                 "session_id": {
                   "type": "string"
+                },
+                "unfinished_children": {
+                  "type": "integer"
                 },
                 "updated_at": {
                   "type": "string"
@@ -16577,8 +16580,8 @@
               "required": [
                 "latest_child",
                 "name",
-                "resumable_children",
                 "session_id",
+                "unfinished_children",
                 "updated_at"
               ],
               "type": "object"
@@ -16587,6 +16590,7 @@
           }
         },
         "required": [
+          "complete",
           "sessions"
         ],
         "type": "object"
