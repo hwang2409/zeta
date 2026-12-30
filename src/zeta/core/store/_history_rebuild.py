@@ -4,17 +4,22 @@ catch-up, and the one background owner that rebuilds a lost sidecar."""
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
 from ...storage_format import StorageFeature, feature_enabled
+from .. import session_files
 from ..checkpoints import ConversationEntry
+from ..session_execution import RUNTIME_LEASE_NAME
 from ..transcript_recovery import recovery_status
 from . import _row_history
 from ._history_index import (
@@ -58,6 +63,45 @@ def rebuild_history_index(store: ConversationStore) -> None:
             writer._sync_history_index(rows.stream_rows(rows.rows))
     finally:
         writer.close()
+
+
+def recover_closed_history(path: Path, directory_fd: int) -> bool | None:
+    """Rebuild a known finished store's index, without opening a runtime.
+
+    None means no rebuild was attempted: a runtime or append writer may be
+    active. Hold both existing lock files through validation and publication;
+    a momentary observation that a writer is absent is not sufficient.
+    """
+    from ._store import ConversationStore
+
+    session_files.require_off_loop_lock("closed history recovery")
+    directory = os.fstat(directory_fd)
+    with ExitStack() as locks:
+        try:
+            for name in (RUNTIME_LEASE_NAME, ".lock"):
+                fd = session_files.open_session_file(directory_fd, name, os.O_RDWR)
+                locks.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, FileNotFoundError):
+            return None
+        with ConversationStore(
+            path.parent, session_id=path.name, _read_only=True, _must_exist=True,
+            _expected_directory=directory,
+        ) as observer:
+            index = HistoryIndex(path, observer.directory_fd)
+            try:
+                _sync_validated_history(observer, index)
+                return index.available
+            finally:
+                index.close()
+
+
+def _sync_validated_history(store: ConversationStore, index: HistoryIndex) -> None:
+    refs = store._resident_rows.resident_refs()
+    index.sync_validated(
+        store._history_index_facts(), refs,
+        lambda: store._resident_rows.stream_validated_rows(refs),
+    )
 
 
 def _run(store: ConversationStore) -> None:
@@ -295,12 +339,7 @@ class HistoryPageStoreMixin:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            refs = self._resident_rows.resident_refs()
-            self._history_index.sync_validated(
-                self._history_index_facts(),
-                refs,
-                lambda: self._resident_rows.stream_validated_rows(refs),
-            )
+            _sync_validated_history(self, self._history_index)
         else:
             self._defer_history_index_for_board()
 

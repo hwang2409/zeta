@@ -11,14 +11,16 @@ from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from ..core import session_files
 from ..core.store._child_runs import child_run_segments
 from ..core.store._history_index import HistoryIndex, HistoryIndexError
+from ..core.store._history_rebuild import recover_closed_history
 from ._ci import child_components
 
 _NAME = 'fleet-board-v1.sqlite3'
-PROJECTION_VERSION = 3
+PROJECTION_VERSION = 4
 ROOT_TRANSCRIPT = ''
 SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
@@ -97,13 +99,14 @@ def _prepare(db: sqlite3.Connection) -> None:
     # One checkpoint per indexed transcript: '' is the root, otherwise the full
     # ID of a descendant lead whose transcript holds its own children's facts.
     db.execute('CREATE TABLE IF NOT EXISTS source (transcript TEXT PRIMARY KEY, '
-               'watermark TEXT, through INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0)')
+               'watermark TEXT, through INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0, revision TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS child (child_id TEXT PRIMARY KEY, '
                'lifecycle TEXT, hold TEXT, issue TEXT, terminal INTEGER NOT NULL DEFAULT 0)')
     db.execute('CREATE TABLE IF NOT EXISTS question (child_id TEXT NOT NULL, question_id TEXT NOT NULL, '
-               'row_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, acknowledged INTEGER NOT NULL, '
+               'row_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, depth INTEGER NOT NULL, '
+               'acknowledged INTEGER NOT NULL, withdrawn INTEGER NOT NULL, '
                'PRIMARY KEY(child_id,question_id))')
-    db.execute('CREATE INDEX IF NOT EXISTS question_latest ON question(child_id,seq DESC)')
+    db.execute('CREATE INDEX IF NOT EXISTS question_latest ON question(child_id,depth,seq DESC) WHERE withdrawn=0')
     db.execute(f'PRAGMA user_version = {PROJECTION_VERSION}')
     db.execute("INSERT OR IGNORE INTO source(transcript) VALUES('')")
 
@@ -132,9 +135,13 @@ def has_children(directory_fd: int) -> bool:
         return False
 
 
-def _latest(db: sqlite3.Connection, child: str, column: str, value: tuple | None) -> None:
-    db.execute(f'UPDATE child SET {column}=? WHERE child_id=?',
-               (json.dumps(value) if value is not None else None, child))
+def _latest(db: sqlite3.Connection, child: str, column: str, depth: int, value: tuple | None) -> None:
+    # Ownership can only move up the original ancestry. Rows within one
+    # owner's transcript arrive in sequence order; sequence numbers from
+    # different owners are incomparable. Keep the rank even for a clear.
+    db.execute(f"UPDATE child SET {column}=? WHERE child_id=? "
+               f"AND ({column} IS NULL OR json_extract({column}, '$[0]')>=?)",
+               (json.dumps((depth, value)), child, depth))
 
 
 def _fold(
@@ -163,15 +170,16 @@ def _fold(
         db.execute('INSERT OR IGNORE INTO source(transcript) VALUES(?)', (child,))
     if db.execute('SELECT terminal FROM child WHERE child_id=?', (child,)).fetchone()[0]:
         return  # A run ID is never reused or revived after a terminal receipt.
+    depth = transcript.count(':')
     source = (seq, row_id)
     match notice:
         case 'child_run_started' | 'child_recovered' | 'child_suspended':
             state = {'child_run_started': 'starting', 'child_recovered': 'running',
                      'child_suspended': 'suspended'}[notice]
-            _latest(db, child, 'lifecycle', (*source, state, None))
+            _latest(db, child, 'lifecycle', depth, (*source, state, None))
             if notice == 'child_recovered':
-                _latest(db, child, 'hold', None)
-                _latest(db, child, 'issue', None)
+                _latest(db, child, 'hold', depth, None)
+                _latest(db, child, 'issue', depth, None)
         case 'agent_completion':
             status = {'error': 'failed', 'completed': 'completed', 'canceled': 'canceled'}.get(data.get('status'))
             raw_category = data.get('child_category')
@@ -181,11 +189,10 @@ def _fold(
                 reported = None
             state = (status or 'completed') if category == 'blocked' else (category or status)
             if state is not None:
-                _latest(db, child, 'lifecycle', (*source, state, reported))
-                db.execute('UPDATE child SET terminal=1 WHERE child_id=?', (child,))
-                _latest(db, child, 'hold', None)
                 blocked = category == 'blocked' or (category is None and reported == 'blocked')
-                _latest(db, child, 'issue', (*source, 'blocked') if blocked else None)
+                db.execute('UPDATE child SET terminal=1,lifecycle=?,hold=NULL,issue=? WHERE child_id=?',
+                           (json.dumps((depth, (*source, state, reported))),
+                            json.dumps((depth, (*source, 'blocked'))) if blocked else None, child))
                 db.execute('DELETE FROM question WHERE child_id=?', (child,))
         case 'child_hold':
             reason = data.get('reason')
@@ -193,33 +200,34 @@ def _fold(
             raw_category = data.get('child_category')
             auto = _HOLD_AUTO_RECOVERY.get(raw_category) if type(raw_category) is str else None
             if isinstance(switch, dict) and switch.get('state') in ('moved', 'switched'):
-                _latest(db, child, 'hold', None)
+                _latest(db, child, 'hold', depth, None)
             elif reason in ('rate_limit', 'subscription_limit') or auto is not None:
                 hold_kind = reason if reason in ('rate_limit', 'subscription_limit') else 'provider_hold'
                 until = data.get('until')
                 until = until if isinstance(until, str) and len(until) <= 64 and until.isprintable() else None
-                _latest(db, child, 'hold', (*source, hold_kind, until, auto))
+                _latest(db, child, 'hold', depth, (*source, hold_kind, until, auto))
         case 'child_stall':
-            _latest(db, child, 'issue', (*source, 'stall'))
+            _latest(db, child, 'issue', depth, (*source, 'stall'))
         case 'child_question' | 'child_question_withdrawn':
             question = data.get('question_id')
             if not isinstance(question, str) or not 1 <= len(question) <= 256 or not question.isprintable():
                 return
-            if notice == 'child_question':
-                db.execute('INSERT INTO question VALUES(?,?,?,?,0) '
-                           'ON CONFLICT(child_id,question_id) DO UPDATE SET '
-                           'row_id=excluded.row_id,seq=excluded.seq,acknowledged=0', (child, question, row_id, seq))
-            else:
-                db.execute('DELETE FROM question WHERE child_id=? AND question_id=?', (child, question))
+            # Keep withdrawals so an older question in the spawner's
+            # transcript cannot reopen the card on a later replay batch.
+            db.execute('INSERT INTO question VALUES(?,?,?,?,?,0,?) '
+                       'ON CONFLICT(child_id,question_id) DO UPDATE SET '
+                       'row_id=excluded.row_id,seq=excluded.seq,depth=excluded.depth,'
+                       'acknowledged=0,withdrawn=excluded.withdrawn WHERE excluded.depth<=question.depth',
+                       (child, question, row_id, seq, depth, notice == 'child_question_withdrawn'))
         case 'child_idle':
             # Only fold closed typed categories; legacy idle is catalog-only and
             # never inferred from message text or disposition flags.
             raw_category = data.get('child_category')
             if type(raw_category) is str:
                 if raw_category == 'idle':
-                    _latest(db, child, 'lifecycle', (*source, 'idle', None))
+                    _latest(db, child, 'lifecycle', depth, (*source, 'idle', None))
                 elif raw_category in _IDLE_ISSUES:
-                    _latest(db, child, 'issue', (*source, raw_category))
+                    _latest(db, child, 'issue', depth, (*source, raw_category))
 
 
 def _batch(
@@ -317,6 +325,7 @@ def _advance(
                 return None
             db.execute('UPDATE source SET watermark=?,through=? WHERE transcript=?',
                        (json.dumps(astuple(target)), end, transcript))
+            db.execute("UPDATE source SET revision=? WHERE transcript=''", (uuid4().hex,))
             db.execute('RELEASE fold')
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, SourceNotCurrent):
         return None
@@ -326,8 +335,8 @@ def _advance(
     return False
 
 
-def _apply(path: Path, fd: int) -> bool | None:
-    """One batch of every open transcript, deepest lead first, then the root."""
+def _apply(path: Path, fd: int) -> bool | None | list[str]:
+    """One batch per source; return candidates for closed-index recovery when stalled."""
     with database(path, fd, write=True) as db:
         _prepare(db)
         unindexed = unindexed_live_children(db)
@@ -335,16 +344,25 @@ def _apply(path: Path, fd: int) -> bool | None:
             if leads(fd, path.name, child):
                 db.execute('INSERT OR IGNORE INTO source(transcript) VALUES(?)', (child,))
         sources = open_sources(db)
+        selected = sources[:SOURCE_LIMIT]
         outcomes = []
-        for transcript, previous in [*sources[:SOURCE_LIMIT], (ROOT_TRANSCRIPT, checkpoint(db))]:
+        for transcript, previous in [*selected, (ROOT_TRANSCRIPT, checkpoint(db))]:
             outcome = _advance(db, path, fd, transcript, previous)
             if outcome == 'reset':
                 return False  # A rewritten prefix replays every transcript.
             outcomes.append(outcome)
-        if False in outcomes or len(open_sources(db)) > len(sources):
+        known = {transcript for transcript, _ in sources}
+        if False in outcomes or any(transcript not in known for transcript, _ in open_sources(db)):
             return False  # Progress, or a newly started lead to index.
         complete = len(sources) <= SOURCE_LIMIT and len(unindexed) <= SOURCE_LIMIT
-        return True if complete and all(outcomes) else None
+        if complete and all(outcomes):
+            return True
+        if outcomes[-1] is True:
+            return [transcript for (transcript, _), outcome in zip(selected, outcomes[:-1], strict=True)
+                    if outcome is None and db.execute(
+                        'SELECT terminal FROM child WHERE child_id=?', (transcript,),
+                    ).fetchone() == (1,)]
+        return None
 
 
 def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None:
@@ -354,7 +372,23 @@ def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> b
             stat_ = os.fstat(fd)
             if identity is not None and identity != (stat_.st_dev, stat_.st_ino):
                 return None
-            return _apply(root_path, fd)
+            outcome = _apply(root_path, fd)
+            if not isinstance(outcome, list):
+                return outcome
+            # No board write transaction during validation. Try at most one
+            # transcript rebuild per pass; busy sources cost only lock probes.
+            for transcript in outcome:
+                with transcript_directory(fd, root_path.name, transcript) as child_fd:
+                    path = root_path.joinpath(*child_components(root_path.name, transcript))
+                    recovered = recover_closed_history(path, child_fd)
+                    if recovered:
+                        # Only continue the worker if we can actually consume
+                        # the index. Failed or raced recovery must not spin.
+                        with committed_history(path, child_fd):
+                            return False
+                if recovered is False:
+                    return None
+            return None
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
         return None
 
@@ -362,7 +396,7 @@ def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> b
 def refresh_board(root_path: Path) -> bool:
     """Off-loop only. Advance at most one batch per indexed transcript.
 
-    False means more batches or newer/unavailable history; never rebuild a
-    transcript here. Published writable roots maintain this projection automatically.
+    May recover one closed lead's derived index, never the transcript itself.
+    Published writable roots maintain this projection automatically.
     """
     return advance_board(root_path) is True

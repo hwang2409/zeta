@@ -433,3 +433,75 @@ def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Pa
         _refreshed(root)
         _child(root, 'root:3:1')
         assert read_board(root).status is BoardStatus.PARTIAL
+
+
+def test_handoff_replay_matches_incremental_across_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # test-contract: complexity a cold pass reaches the new owner before the old owner's stall.
+    monkeypatch.setattr('zeta.fleet_board._projection._BATCH', 1)
+    root = _root(tmp_path)
+    lead_id, child = 'root:1', 'root:1:2'
+    lead_path = _child(root, lead_id)
+    child_path = _child(root, child)
+    (child_path / 'agent_lifecycle.json').unlink()  # Read the projected lifecycle, not a live overlay.
+    with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
+        with ConversationStore(root / 'agents', session_id='1', cwd=tmp_path) as lead:
+            store.append_child_run_started(lead_id, None, None, 'offline', NOW)
+            lead.append_child_run_started(child, lead_id, None, 'offline', NOW)
+            lead.append_many((('notification', {
+                'origin': 'notification', 'kind': 'child_stall', 'status': 'stalled',
+                'child_instance_id': child, 'child_session_path': str(child_path),
+                'description': 'offline', 'last_progress_at': NOW, 'stalled_seconds': 300, 'text': 'stall',
+            }),))
+            _refreshed(root)
+            before = next(c for c in read_board(root).children if c.child_instance_id == child)
+            assert before.issue is not None and before.issue.kind == 'stall'
+
+        # After handoff, the original ancestry in the run ID is unchanged, but
+        # recovery goes to the adopter's transcript, not the spawner's.
+        recovered, _ = store.append_many((
+            ('notification', {'origin': 'notification', 'kind': 'child_recovered', 'episode': 1,
+                              'logical_id': f'child-recovered:{child}:1', 'display_only': True,
+                              'child_instance_id': child, 'child_session_path': str(child_path),
+                              'description': 'offline', 'text': 'recovered'}),
+            ('notification', {'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+                              'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+                              'description': 'offline', 'text': 'finished'}),
+        ))
+        _refreshed(root)
+        incremental = read_board(root)
+        entry = next(c for c in incremental.children if c.child_instance_id == child)
+        assert entry.lifecycle is not None and entry.lifecycle.source == RowSource(recovered.seq, recovered.id)
+        assert entry.issue is None
+
+        (root / 'fleet-board-v1.sqlite3').unlink()
+        _refreshed(root)
+        rebuilt = read_board(root)
+        assert rebuilt.children == incremental.children, 'cold replay restored a pre-adoption fact'
+
+
+def test_cursor_rejects_descendant_only_advancement(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    lead_id, child = 'root:1', 'root:1:2'
+    _child(root, child)
+    with (
+        ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store,
+        ConversationStore(root / 'agents', session_id='1', cwd=tmp_path) as lead,
+    ):
+        store.append_child_run_started(lead_id, None, None, 'offline', NOW)
+        lead.append_child_run_started(child, lead_id, None, 'offline', NOW)
+        _refreshed(root)
+        first = read_board(root, limit=1)
+        assert first.next_cursor is not None
+        assert read_board(root, cursor=first.next_cursor).status is BoardStatus.CURRENT
+
+        lead.append_many((_ask(child, 'new-question'),))
+        _refreshed(root)
+        current = read_board(root, limit=1)
+        assert current.status is BoardStatus.CURRENT and current.watermark == first.watermark
+        stale = read_board(root, cursor=first.next_cursor)
+        assert stale.status is BoardStatus.PARTIAL and not stale.children, 'old cursor accepted a new lead snapshot'
+        assert current.next_cursor is not None
+        (entry,) = read_board(root, cursor=current.next_cursor).children
+        assert [q.question_id for q in entry.questions] == ['new-question']

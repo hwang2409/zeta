@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import threading
 from pathlib import Path
@@ -22,6 +23,7 @@ from zeta.fleet_board import (
     _projection,
     publish_ci,
     read_board,
+    refresh_board,
     reserve_ci,
 )
 
@@ -226,5 +228,74 @@ async def test_live_lead_commits_reach_the_root_board_and_replay(
         page = await _board_until(root, ready, has_question)
         assert page.status is BoardStatus.CURRENT and has_question(page), \
             'restart replay lost the grandchild question'
+    finally:
+        await asyncio.to_thread(reopened.store.close)
+
+
+async def test_restart_recovers_finished_lead_history_without_opening_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settled = threading.Event()
+    advance = _maintenance.advance_board
+
+    # test-contract: seam signal on the last batch, including a stuck projection.
+    def observe_advance(path, identity):
+        outcome = advance(path, identity)
+        if outcome is not False:
+            settled.set()
+        return outcome
+
+    monkeypatch.setattr(_maintenance, 'advance_board', observe_advance)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store = opened.store
+    root = store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    try:
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        try:
+            await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        finally:
+            await asyncio.to_thread(lead.close)
+        settled.clear()
+        store.append_many((('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+        def terminal(page: BoardPage) -> bool:
+            return any(entry.child_instance_id == lead_id and entry.lifecycle is not None
+                       and entry.lifecycle.state == 'completed' for entry in page.children)
+
+        assert terminal(await _board_until(root, settled, terminal))
+    finally:
+        await asyncio.to_thread(store.close)
+
+    journal = lead_path / 'conversation.jsonl'
+    lease = lead_path / 'runtime.lease'
+    originals = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (journal, lease)}
+    history = lead_path / 'history-index.sqlite3'
+    history.unlink()
+    (root / 'fleet-board-v1.sqlite3').unlink(missing_ok=True)
+    assert not await asyncio.to_thread(refresh_board, root)  # Rediscover the lead.
+    for lock_path in (lease, lead_path / '.lock'):
+        with lock_path.open('r+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not await asyncio.to_thread(refresh_board, root)
+            assert not history.exists(), f'recovery raced a writer holding {lock_path.name}'
+    settled.clear()
+    reopened = await asyncio.to_thread(manager.open, root.name)
+    try:
+        assert await asyncio.to_thread(settled.wait, hang_guard())
+        page = await asyncio.to_thread(read_board, root)
+        assert page.status is BoardStatus.CURRENT, 'finished lead with missing history left the board partial'
+        assert {entry.child_instance_id for entry in page.children} == {lead_id, child}
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in originals} == originals
     finally:
         await asyncio.to_thread(reopened.store.close)

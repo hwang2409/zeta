@@ -94,6 +94,7 @@ class ChildBoardEntry:
 class BoardCursor:
     watermark: SourceWatermark
     after_child: str
+    revision: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +143,7 @@ def _questions(db: sqlite3.Connection, child: str) -> list[Question]:
     return [Question(q, RowSource(seq, row), None if ack else True)
             for q, seq, row, ack in db.execute(
                 'SELECT question_id,seq,row_id,acknowledged FROM question WHERE child_id=? '
-                'ORDER BY seq DESC LIMIT ?', (child, _QUESTION_LIMIT + 1),
+                'AND withdrawn=0 ORDER BY depth,seq DESC LIMIT ?', (child, _QUESTION_LIMIT + 1),
             )]
 
 
@@ -255,13 +256,17 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
                 if (not version_ok or through != watermark.sequence or not watermark.current(fd)
                         or cursor is not None and cursor.watermark != watermark):
                     return BoardPage(root, BoardStatus.PARTIAL, watermark, through if version_ok else 0)
-                rows = db.execute('SELECT child_id,lifecycle,hold,issue FROM child WHERE child_id>? '
+                revision, = db.execute("SELECT revision FROM source WHERE transcript=''").fetchone()
+                if cursor is not None and cursor.revision != revision:
+                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+                rows = db.execute("SELECT child_id,json_extract(lifecycle,'$[1]'),json_extract(hold,'$[1]'),"
+                                  "json_extract(issue,'$[1]') FROM child WHERE child_id>? "
                                   'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
                 children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
                 if (not _matches_committed_history(root_path, fd, watermark)
                         or not _descendants_current(db, root, fd)):
                     return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
-                next_cursor = BoardCursor(watermark, rows[limit - 1][0]) if len(rows) > limit else None
+                next_cursor = BoardCursor(watermark, rows[limit - 1][0], revision) if len(rows) > limit else None
                 return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
