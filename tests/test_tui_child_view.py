@@ -2916,25 +2916,48 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
             assert "parked on 1 item" in bar, bar
             assert "parent: parked" not in bar, bar
             if block_watch:
+                from dataclasses import replace
+                from threading import get_ident
                 from types import SimpleNamespace
 
-                from tests.test_watch_acceptance import _fixture_result
+                from tests.test_watch_authority import ATTEMPT, RUN_GRANT, Provider
+                from tests.test_watch_reader_surfaces import install_offline_grant
                 from zeta.agent.pending_delivery import send_to_run
                 from zeta.core.store._async_writes import _ChildSuspensionCommand
                 from zeta.protocol.types import MessageOrigin
                 from zeta.server.handlers.registry import watch as serve_watch
-                from zeta.watch.service import WatchAccess, WatchService
+                from zeta.watch.effects import WatchEffects
+                from zeta.watch.ledger import new_operation_id
+                from zeta.watch.service import WatchService
 
                 run_id = app._agent_navigation.child_instance_id()
                 child = loop._background_owner.loop_for_run(run_id)
                 assert child is not None and child._runtime_watches is not None
                 runtime = child._runtime_watches
                 dispatch = runtime.flow.watch_dispatch
-                assert dispatch is not None
-                dispatch.authorize = lambda _: True
-                monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
+                assert dispatch is not None and runtime.service is not None
+                provider = Provider(RUN_GRANT)
+                effects = WatchEffects(lambda owner, selector: (
+                    provider.issuer if (owner, selector) == (dispatch.owner, ATTEMPT) else None
+                ))
+                authorized = replace(runtime.service, effects=effects)
+                # test-contract: enter through the existing protected watch-side hooks with a mock provider.
+                monkeypatch.setattr(dispatch, "prepare", authorized.prepare)
+                revoked = install_offline_grant(monkeypatch)
                 child.set_token_budget(1)
-                watch_id, evidence = await asyncio.to_thread(_fixture_result, child.store, dispatch.owner)
+                spec = {"selector": "gh_run", "repo": ATTEMPT.repo, "run_id": ATTEMPT.run_id, "attempt": ATTEMPT.attempt}
+                evidence = {
+                    **spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable",
+                    "jobs": [{"job_id": 40, "name": "job 40", "conclusion": "failure"}],
+                }
+
+                def settled_watch():
+                    [row] = authorized.register(new_operation_id(), spec)
+                    with dispatch.owner.open(dispatch.lease) as ledger:
+                        assert ledger.settle(row, evidence)
+                    return row.watch_id
+
+                watch_id = await asyncio.to_thread(settled_watch)
                 calls_before = backend.child_calls["owner work"]
                 await dispatch.reconcile()
                 await _wait_for_screen(app, "watch_no_capacity", "viewed child watch action card")
@@ -2944,7 +2967,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 controller = SimpleNamespace(runtime=SimpleNamespace(loop=loop, session_id=opened.metadata.session_id))
                 projection = await serve_watch(None, None, {"action": "list", "child_run_id": run_id}, controller)
                 assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
-                    "spec": {k: evidence[k] for k in ("selector", "repo", "run_id", "attempt")}}]}
+                    "spec": spec, "result": evidence}]}
                 await dispatch.reconcile()
                 assert not dispatch.ready and backend.child_calls["owner work"] == calls_before
 
@@ -2977,23 +3000,31 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 await _wait_for_screen(app, "watch_no_capacity", "viewed child watch card after returning")
 
                 # Missing access hides status and never leaks result.
-                with monkeypatch.context() as patch:
-                    patch.setattr(WatchAccess, "permits", lambda *_: False)
-                    app._schedule_watch_projection_refresh()
-                    await _wait_until(
-                        lambda: "watch_no_capacity" not in _drawn_terminal_text(app),
-                        what="unauthorized watch hidden from viewed child",
-                    )
-                    assert "job 40" not in await _terminal_text(app)
+                revoked.set()
+                app._schedule_watch_projection_refresh()
+                await _wait_until(
+                    lambda: "watch_no_capacity" not in _drawn_terminal_text(app),
+                    what="unauthorized watch hidden from viewed child",
+                )
+                assert await serve_watch(None, None, {"action": "list", "child_run_id": run_id}, controller) == {
+                    "watches": [],
+                }
+                assert "job 40" not in await _terminal_text(app)
+                revoked.clear()
                 app._schedule_watch_projection_refresh()
                 await _wait_for_screen(app, "watch_no_capacity", "restored access watch card")
 
                 # UI-loop read uses cached durable projection with zero blocking ledger I/O.
                 with monkeypatch.context() as patch:
-                    def no_ui_io(_self):
-                        raise AssertionError("UI loop performed blocking watch ledger I/O")
+                    ui = get_ident()
+                    project = WatchService.project
 
-                    patch.setattr(WatchService, "list", no_ui_io)
+                    def no_ui_io(watches, render):
+                        assert get_ident() != ui, "UI loop performed blocking watch ledger I/O"
+                        return project(watches, render)
+
+                    # test-contract: seam detect blocking projection on the UI loop.
+                    patch.setattr(WatchService, "project", no_ui_io)
                     cached_rows = app._viewed_watch_rows()
                     assert cached_rows == tuple(projection["watches"])
 

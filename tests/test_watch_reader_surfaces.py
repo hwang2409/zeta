@@ -97,8 +97,7 @@ def _seed_detached(store):
                  settled_child.watch_id: "settled"}, hidden.watch_id
 
 
-@pytest.fixture
-def offline_grant(monkeypatch):
+def install_offline_grant(monkeypatch):
     revoked = Event()
     project = reader._project_owner
 
@@ -114,6 +113,11 @@ def offline_grant(monkeypatch):
     # test-contract: seam supply fixture authority at the protected watch-side entry.
     monkeypatch.setattr(reader, "_project_owner", admitted)
     return revoked
+
+
+@pytest.fixture
+def offline_grant(monkeypatch):
+    return install_offline_grant(monkeypatch)
 
 
 @pytest.mark.platform
