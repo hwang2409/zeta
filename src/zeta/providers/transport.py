@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 from uuid import uuid4
@@ -375,12 +376,11 @@ class CompletionBody:
             owned and isinstance(response, httpx.Response) and response.http_version == "HTTP/1.1"
             and response.headers.get("content-encoding", "identity").lower() == "identity"
         )
-        self._chunks = response.aiter_bytes()
         self.at_chunk_end = False
 
-    @property
+    @cached_property
     def chunks(self) -> AsyncIterator[bytes]:
-        return self._chunks
+        return self._response.aiter_bytes()
 
     def offer_framing(self) -> bool:
         return (
@@ -393,7 +393,7 @@ class CompletionBody:
         # byte chunk leaves it unconsumed so ordinary response close discards it.
         try:
             async with asyncio.timeout(_RESPONSE_FRAMING_BOUND):
-                await anext(self._chunks, None)
+                await anext(self.chunks, None)
         except Exception:
             # Ordinary response close still runs; cancellation is not suppressed.
             return
@@ -412,7 +412,7 @@ class CompletionBody:
         buffer: list[str] = []
         trailing_cr = False
         async def texts() -> AsyncIterator[tuple[str, bool]]:
-            async for chunk in self._chunks:
+            async for chunk in self.chunks:
                 text = decoder.decode(chunk)
                 if text:
                     yield text, not decoder.getstate()[0]
