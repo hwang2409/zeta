@@ -10,6 +10,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from zeta.attention_decisions import (
     CLOSED_DAYS,
     FULL_SCAN_BACKSTOP,
@@ -230,3 +232,73 @@ def test_gate_refuses_symlinked_inputs_and_unsettled_or_old_stamps(tmp_path: Pat
     target.mkdir()
     attention.symlink_to(target)
     assert decisions_scan_stamp(home, sid, now_ns=later) is None
+
+
+
+def _outcome(scan) -> object:
+    try:
+        return scan()
+    except Exception as exc:  # a scan that fails shows an error; reuse must not hide it
+        return type(exc)
+
+
+def _rewrite(path: Path, edit) -> None:
+    raw = path.read_bytes()
+    temp = path.with_name(f".{path.name}.tmp")
+    temp.write_bytes(edit(raw))
+    temp.chmod(path.stat().st_mode & 0o777)
+    os.replace(temp, path)
+
+
+def _meta_only_join(state: _Home, owner: str, project: str) -> None:
+    # The metadata half of `associate_project`, with no registry write.
+    state.manager._mutate(owner, lambda item: setattr(item, "project_id", project) or item)
+
+
+# Each edit changes one stamp input alone and changes what a full scan returns.
+_SOLE_INPUT_EDITS = {
+    "root meta": lambda state, owner, alpha: _meta_only_join(state, owner, alpha),
+    "own meta": lambda state, owner, alpha: _meta_only_join(state, state.roots[-1], state.projects[1]),
+    "storage manifest": lambda state, owner, alpha: _rewrite(
+        state.home / "storage-format.json",
+        lambda raw: raw.replace(f"{state.epoch}".encode(), f"{state.epoch + 1}".encode(), 1),
+    ),
+    "projects dir": lambda state, owner, alpha: (state.home / "projects").chmod(0o755),
+    "project record": lambda state, owner, alpha: (
+        state.home / "projects" / alpha / "project.json"
+    ).chmod(0o644),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(_SOLE_INPUT_EDITS))
+def test_a_change_to_one_stamp_input_alone_forces_the_next_poll_to_scan(tmp_path: Path, edit: str) -> None:
+    home = tmp_path / "home"
+    state = _Home(home, random.Random(3))
+    owner = state.roots[2]
+    alpha, beta = state.projects
+    # The owner has no project, so its alpha record is in no queue until the owner joins alpha.
+    state.store(owner).request(
+        session_id=owner, project_id=alpha, entry_id=None, entry_seq=None,
+        title="moved", why="because", kind="decision",
+    )
+    # An open decision of another project shows that project's name.
+    other = state.roots[1]
+    state.store(other).request(
+        session_id=other, project_id=beta, entry_id=None, entry_seq=None,
+        title="elsewhere", why="because", kind="decision",
+    )
+    state.add_root(None)
+    viewed = state.roots[-1]
+    if edit != "own meta":
+        _meta_only_join(state, viewed, alpha)
+    later = time.time_ns() + 10**12
+    now = datetime.now(UTC)
+    gate = DecisionsScanGate()
+    gate.record(decisions_scan_stamp(home, viewed, now_ns=later), now=0.0)
+    cached = _shared_scan(home, viewed, now)
+    _SOLE_INPUT_EDITS[edit](state, owner, alpha)
+    fresh = _outcome(lambda: _old_scan(home, viewed, now))
+    assert fresh != cached, "the edit must change what a full scan returns"
+    stamp = decisions_scan_stamp(home, viewed, now_ns=later)
+    poll = cached if gate.reusable(stamp, now=1.0) else _outcome(lambda: _shared_scan(home, viewed, now))
+    assert poll == fresh, f"reuse hid a {edit} change"

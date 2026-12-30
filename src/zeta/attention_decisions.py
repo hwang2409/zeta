@@ -490,12 +490,13 @@ def decisions_scan_stamp(
 
     Every zeta writer of these inputs publishes by temp file plus rename (or
     unlinks), so each write changes a stamped directory. The key covers the
-    storage manifest, project records, the sessions directory, the viewed
-    session's meta, and each root's attention/, attention/staged/ and meta.
+    storage manifest, the projects directory and records, the viewed session's
+    meta, and each root's attention/, attention/staged/ and meta. The sessions
+    directory needs no stamp: the key names every entry.
     """
     home = Path(home)
     sessions = home / "sessions"
-    paths = [home / "storage-format.json", home / "projects", sessions, sessions / session_id / "meta.json"]
+    paths = [home / "storage-format.json", home / "projects", sessions / session_id / "meta.json"]
     try:
         projects = sorted(os.listdir(home / "projects"))
     except (FileNotFoundError, NotADirectoryError):
