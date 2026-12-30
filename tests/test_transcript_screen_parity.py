@@ -320,3 +320,13 @@ def test_long_stream_matches_full_projection(stream):
         for send in append:
             send(delta)
         _pair(views, f'{stream}: fallback after control text')
+
+
+
+def test_long_ascii_fold_gains_unicode_and_link():
+    size = (61, 24)
+    views = [View(widget, widget.window(), size) for widget in (TranscriptWidget(), FullTranscript())]
+    for i, delta in enumerate(('abcd' * 600, 'http', 's://example.test/a', '界 e\u0301', '\nlast row')):
+        for view in views:
+            view.presenter.append_assistant(delta)
+        _pair(views, f'folded ASCII gains context: delta {i}')
