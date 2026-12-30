@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.notification_fixtures import seed_completion
-from zeta.core.store import ConversationStore
+from zeta.core.store import ConversationEntry, ConversationStore
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -594,3 +594,84 @@ async def test_session_history_projection_constructed_once_off_event_loop() -> N
 
     assert len(snapshot_threads) == 1
     assert snapshot_threads[0] is not threading.main_thread()
+
+
+def _legacy_join(store, **options):
+    return history.replay_history(
+        _runtime(store), include_delivery_id=False, fidelity=True,
+        content_read=False, served_turn_end=True, **options,
+    )
+
+
+def _large_history_store(entries):
+    store = _HistoryStore(entries)
+    store._log_offset = entries[0].length = 64 * 1024 * 1024
+    return store
+
+
+@pytest.fixture
+def small_history_frame(monkeypatch):
+    # Keep a real backward cursor and frame sizing without megabytes of fixture rows.
+    monkeypatch.setattr(history_projection, "MAX_FRAME_BYTES", 32_000)
+
+
+def test_large_legacy_join_preserves_reference_page(small_history_frame):
+    entries = [_entry(i, "older " * 8_000) for i in range(24)]
+    entries.extend([
+        ConversationEntry(
+            25, "card", None, "main", "notification",
+            {"kind": "agent_completion", "text": "done", "payload": "payload"},
+        ),
+        ConversationEntry(26, "ack", "card", "main", "notification_ack", {"notification_id": "card"}),
+        ConversationEntry(27, "compact", "ack", "main", "compaction", {"summary": "older context"}),
+        SimpleNamespace(
+            seq=28, id="tool", type="message", data={"message": {
+                "role": "tool_result", "content": [],
+                "tool_result": {"tool_call_id": "call", "content": "result", "is_error": False},
+            }},
+        ),
+    ])
+    reference_store = _HistoryStore(entries.copy())
+    reference = _legacy_join(reference_store)
+    store = _large_history_store(entries)
+    result = _legacy_join(store)
+    page, seq, row_id = result
+    assert page["next_before"] is not None
+    assert [row["id"] for row in page["messages"]][-2:] == ["card", "tool"]
+    assert (seq, row_id) == (28, "tool")
+    assert FrameCodec().response(1, reference[0]) == FrameCodec().response(1, page)
+    assert result[1:] == reference[1:]
+    assert _legacy_join(store, supplied_validator=page["history_validator"]) == result
+
+    new_entry = _entry(29, "new head")
+    store.entries.append(new_entry)
+    store._log_offset += 1
+    assert _legacy_join(store)[0]["messages"][-1]["id"] == new_entry.id
+    reference_store.entries.append(new_entry)
+    reference_store._log_offset += 1
+    validator = page["history_validator"]
+    assert _legacy_join(store, supplied_validator=validator) == _legacy_join(
+        reference_store, supplied_validator=validator,
+    )
+    assert _legacy_join(store)[0]["messages"][-1]["id"] == new_entry.id
+
+
+def test_large_legacy_join_sizes_only_tail_then_reuses_page(monkeypatch, small_history_frame):
+    entries = [_entry(i, "text " * 8_000) for i in range(100)]
+    store = _large_history_store(entries)
+    calls = 0
+    encode = history_projection._history_group_body_size
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return encode(*args)
+
+    # test-contract: complexity count real group sizing encodes through the join path
+    monkeypatch.setattr(history_projection, "_history_group_body_size", count)
+    result = _legacy_join(store)
+    # One sized group per row, plus the open group and the first non-fitting group.
+    assert 0 < calls <= len(result[0]["messages"]) + 2
+    calls = 0
+    assert _legacy_join(store) == result
+    assert calls == 0
