@@ -351,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     accounts_parser.add_argument("--profile")
     accounts_parser.add_argument("--paste", action="store_true")
     from .decisions import add_subcommand as _add_decisions_subcommand
+    from .fleet import add_subcommand as _add_fleet_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -359,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_fleet_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -1340,6 +1342,10 @@ def _main(argv: list[str] | None = None) -> int:
         from .inbox import run as _run_inbox
 
         return _run_inbox(args)
+    if args.command == "fleet":
+        from .fleet import run as _run_fleet
+
+        return _run_fleet(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission

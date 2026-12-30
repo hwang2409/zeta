@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from ...agent.receipt import encode_json
 from .. import history_status, session_files
@@ -20,6 +20,9 @@ from ..checkpoints import ConversationEntry
 from . import _row_history
 from .notification_context import history as association_history
 from .notification_context.fold import AssociationFold
+
+if TYPE_CHECKING:
+    from ...fleet_board._maintenance import BoardMaintenance, BoardSource
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,6 +128,32 @@ class HistoryIndex:
         self._generation = 0
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
         self._warm_active_ids: tuple[str, ...] | None = None
+        self._board: BoardMaintenance | BoardSource | None = None
+
+    def start_board_maintenance(self, history_ready: Callable[[], bool]) -> None:
+        """Enroll only a published, writable root. Shared writers use this same index."""
+        from ...fleet_board._maintenance import BoardMaintenance
+
+        if self._board is None:
+            stat = os.fstat(self._directory_fd)
+            self._board = BoardMaintenance(self.path.parent, (stat.st_dev, stat.st_ino), history_ready)
+            self.request_board_maintenance(catch_up=True)
+
+    def start_board_source(self, history_ready: Callable[[], bool]) -> None:
+        """Enroll a writable descendant store; it signals its root's board once it leads."""
+        from ...fleet_board._maintenance import board_source
+
+        if self._board is None and not self._observer:
+            self._board = board_source(self.path.parent, self._directory_fd, history_ready)
+
+    def mark_board_source(self) -> None:
+        """This store started a child, so its transcript now holds board facts."""
+        if self._board is not None:
+            self._board.mark_source()
+
+    def request_board_maintenance(self, *, catch_up: bool = False) -> None:
+        if self._board is not None:
+            self._board.request(catch_up=catch_up)
 
     @property
     def available(self) -> bool:
@@ -730,7 +759,10 @@ class HistoryIndex:
     ) -> bool:
         """Append only rows after a matching indexed boundary."""
         with self._lock:
-            return self._catch_up_unlocked(source_facts, validated_rows)
+            done = self._catch_up_unlocked(source_facts, validated_rows)
+        if done:
+            self.request_board_maintenance()
+        return done
 
     def _catch_up_unlocked(
         self, source_facts: object, validated_rows: Sequence[object]
@@ -776,6 +808,9 @@ class HistoryIndex:
         """Make the disposable index match validated authority without retaining it."""
         with self._lock:
             self._sync_unlocked(source_facts, row_refs, validated_rows)
+            published = self._available and not self._observer
+        if published:
+            self.request_board_maintenance()
 
     def _sync_unlocked(
         self,
@@ -888,7 +923,9 @@ class HistoryIndex:
                 return None
             if not done:
                 self._available = False
-            return done
+        if done:
+            self.request_board_maintenance()
+        return done
 
     def _stored_after(self, facts: Mapping[str, object]) -> bool:
         """Whether the sidecar already records rows past ``facts``."""
@@ -1277,6 +1314,8 @@ class HistoryIndex:
         self._rebuilds_cancelled = True
 
     def close(self) -> None:
+        if self._board is not None:
+            self._board.close()
         with self._lock:
             self._closed = True
 

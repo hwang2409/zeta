@@ -109,6 +109,8 @@ _MODULES = {
     "zeta.fleet.machine": SOCKETS,
     "zeta.fleet.presence": FILE_LOCKS,
     "zeta.machine_identity": FILE_LOCKS,
+    "zeta.fleet_board.watch_ci": PROCESSES,
+    "zeta.cli.fleet": SIGNALS,
     "zeta.core.login_flow": SOCKETS,
     "zeta.remote.descriptor": SOCKETS,
     "zeta.server.diagnostics": SOCKETS,
