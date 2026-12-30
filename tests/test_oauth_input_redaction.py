@@ -1,6 +1,7 @@
 """Only synthetic callback inputs; failure messages never interpolate their values."""
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import os
@@ -10,11 +11,14 @@ import sys
 from io import StringIO
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.serve_close import close_serve
 from tests.support.tui_render import render_full_screen
 from tests.test_server_delivery import (
@@ -24,6 +28,7 @@ from tests.test_server_delivery import (
     _request,
     _socket_path,
 )
+from tests.test_tui import wait_until
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -63,27 +68,29 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             AgentLoop(FakeBackend([ScriptedTurn(content=[TextContent("done")])]), store, skill_catalog=SkillCatalog.empty()),
             provider="codex", model="offline", console=Console(file=StringIO()),
         )
-        session = app._make_session()
-        app._active_session = session
-        try:
-            session.default_buffer.insert_text(text)
-            await app._draft.flush_pending()
-            draft = app._draft.load()
-            await app._handle_prompt_value(session.default_buffer.text)
-            session.default_buffer.reset()
-            if app._active_task is not None:
-                await await_or_fail(app._active_task, what="TUI callback turn")
-            rendered = render_full_screen(session, 100, 30)
-            screen = "\n".join(
-                "".join(row[i].char for i in range(100))
-                for row in rendered.data_buffer.values()
-            )
-            _safe(draft, code, "composer draft")
-            _safe(screen, code, "TUI screen")
-            _safe(repr(branch_messages(store)), code, "TUI transcript")
-            assert "[OAuth callback redacted]" in screen
-        finally:
-            await app.loop.close()
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            async with owned_app(app) as owner:
+                session = app._make_session()
+                owner.task(asyncio.create_task(app.run(session)))
+                await wait_until(app.interaction_ready)
+                pipe.send_text("\x1b[200~" + text + "\x1b[201~")
+                await wait_until(lambda: session.default_buffer.text.endswith(" after"))
+                await app._draft.flush_pending()
+                draft = app._draft.load()
+                pipe.send_text("\r")
+                await wait_until(lambda: any(m.role is MessageRole.USER for m in branch_messages(store)))
+
+                def screen_text():
+                    screen = render_full_screen(session, 100, 30)
+                    return "\n".join(
+                        "".join(screen.data_buffer[y][x].char for x in range(100))
+                        for y in range(30)
+                    )
+
+                _safe(draft, code, "composer draft")
+                _safe(repr(branch_messages(store)), code, "TUI transcript")
+                await wait_until(lambda: "[OAuth callback redacted]" in screen_text())
+                _safe(screen_text(), code, "TUI screen")
     else:
         backend = BlockingBackend()
         server = ZetaServer(
