@@ -3931,6 +3931,75 @@ async def test_background_timeout_sends_term_while_registry_write_is_held(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.platform
+@pytest.mark.parametrize("trigger", ["deadline", "close"])
+async def test_spawned_task_gets_term_before_its_initial_row_commits(tmp_path, monkeypatch, trigger):
+    with ConversationStore(tmp_path / "session") as store:
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        entered = threading.Event()
+        release = threading.Event()
+        writes = []
+        stops = []
+        notices = []
+        real_persist = tasks._persist
+        real_terminate = tasks._terminate_owned
+        closing = None
+
+        def persist(rows):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(2 * hang_guard())
+            real_persist(rows)
+            writes.extend((row["task_id"], row["running"], row["terminal_phase"]) for row in rows)
+
+        async def terminate(processes):
+            stops.extend(process.pid for process in processes)
+            await real_terminate(processes)
+
+        # test-contract: durability hold the real initial row write before publication.
+        monkeypatch.setattr(tasks, "_persist", persist)
+        # test-contract: seam count group-stop ownership at the terminator.
+        monkeypatch.setattr(tasks, "_terminate_owned", terminate)
+        # test-contract: seam capture notices at the registry publication boundary.
+        tasks._notice_sink = notices.append
+        limits = {"timeout": 2} if trigger == "deadline" else {}
+        starting = asyncio.create_task(tasks.start(
+            _term_worker("initial", signal_exit=trigger == "close"), tmp_path, **limits,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, hang_guard())
+            await read_pid_file(tmp_path / "initial.ready")
+            if trigger == "close":
+                closing = asyncio.create_task(tasks.close())
+            try:
+                await read_pid_file(tmp_path / "initial.term", timeout=hang_guard())
+            except AssertionError:
+                pytest.fail(f"{trigger} must send TERM before its own initial write finishes")
+            assert not starting.done() and not writes and not notices
+            assert not tasks.snapshot()
+            if closing is not None:
+                assert not closing.done()
+            release.set()
+            task_id, pid = await await_or_fail(starting, what="initial row commit")
+            if closing is not None:
+                assert await await_or_fail(closing, what="close spawned task") == (task_id,)
+            else:
+                assert (await await_or_fail(tasks.wait(task_id), what="deadline terminal"))["exit_code"] == 0
+                await await_or_fail(tasks.close(), what="close after deadline")
+            phase = "task_timeout" if trigger == "deadline" else "session_shutdown"
+            assert writes[:3] == [(task_id, True, None), (task_id, True, phase), (task_id, False, phase)]
+            assert [notice.phase for notice in notices if getattr(notice, "task_id", None) == task_id] == [
+                "started", phase,
+            ]
+            assert stops == [pid]
+        finally:
+            release.set()
+            jobs = [job for job in (starting, closing) if job is not None]
+            await await_or_fail(asyncio.gather(*jobs, return_exceptions=True), what="finish start and close")
+            await await_or_fail(tasks.close(), what="close initial-write test registry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
 async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monkeypatch):
     receipts = []
 
@@ -3972,14 +4041,14 @@ async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monk
         closing = asyncio.create_task(tasks.close())
         try:
             await read_pid_file(tmp_path / "a.term", timeout=3)
+            await read_pid_file(tmp_path / "b.term", timeout=3)
         except AssertionError:
-            pytest.fail("close must send TERM while the unrelated start write is held")
+            pytest.fail("close must send TERM to both tasks while the start write is held")
         assert not closing.done() and not published.is_set()
         # test-contract: durability inspect committed state at the persistence barrier.
         assert tasks._records[a].terminal_phase is None
         release_write.set()
         await asyncio.wait_for(published.wait(), hang_guard())
-        await read_pid_file(tmp_path / "b.term", timeout=3)
         assert not pending.done() and not closing.done()
         release_start.set()
         b, _ = await asyncio.wait_for(pending, hang_guard())
@@ -3998,6 +4067,90 @@ async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monk
         jobs = [job for job in (pending, closing) if job is not None]
         await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), hang_guard())
         await tasks.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_drain_keeps_chunk_in_flight_to_log(tmp_path, monkeypatch):
+    with ConversationStore(tmp_path / "session") as store:
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        tasks.output_limit = 4
+        write_entered = threading.Event()
+        release_write = threading.Event()
+        reader_cut = asyncio.Event()
+        holder_file = tmp_path / "holder.pid"
+        holder_pid = closing = None
+        handles = []
+        init_writer = _OrderedLogWriter.__init__
+        read_output = tasks._read_output
+
+        def init(self, handle):
+            handles.append(handle)
+
+            def write(data):
+                write_entered.set()
+                assert release_write.wait(hang_guard())
+                return handle.write(data)
+
+            init_writer(self, SimpleNamespace(write=write, flush=handle.flush))
+
+        async def read(*args):
+            reader = asyncio.current_task()
+            cancel = reader.cancel
+
+            def cancel_reader(*args, **kwargs):
+                reader_cut.set()
+                return cancel(*args, **kwargs)
+
+            reader.cancel = cancel_reader
+            await read_output(*args)
+
+        # test-contract: seam hold the actual queued write and observe the pipe cutoff.
+        monkeypatch.setattr(_OrderedLogWriter, "__init__", init)
+        # test-contract: seam observe reader cancellation before releasing the write.
+        monkeypatch.setattr(tasks, "_read_output", read)
+        # test-contract: seam expire the pipe drain without a wall-clock delay.
+        monkeypatch.setattr(process_module, "BACKGROUND_OUTPUT_DRAIN_TIMEOUT", 0.0)
+        command = _direct_python_worker(
+            "import pathlib, signal, subprocess, sys; "
+            "holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "start_new_session=True); "
+            f"pathlib.Path({str(holder_file)!r}).write_text(str(holder.pid)); "
+            "print('abcdefgh', end='', flush=True); "
+            "signal.pause()"
+        )
+        try:
+            task_id, _ = await tasks.start(command, tmp_path, max_output=4)
+            holder_pid = await read_pid_file(holder_file)
+            assert await asyncio.to_thread(write_entered.wait, hang_guard())
+            closing = asyncio.create_task(tasks.close())
+            await await_or_fail(reader_cut.wait(), what="cut off the held pipe before releasing the writer")
+            assert not closing.done() and not handles[0].closed
+            release_write.set()
+            assert await await_or_fail(closing, what="join writer before closing log and archive") == (task_id,)
+            assert handles[0].closed
+            assert not (store.session_dir / f"background-{task_id}.log").exists()
+        finally:
+            release_write.set()
+            if holder_pid is None and holder_file.exists():
+                holder_pid = await read_pid_file(holder_file)
+            if holder_pid is not None:
+                kill_group_if_present(holder_pid)
+            if closing is not None:
+                await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="settle close")
+            await await_or_fail(tasks.close(), what="close drain test registry")
+
+        resumed = process_module.background_tasks_for_session(store, command_niceness=10)
+        try:
+            first = await resumed.output(task_id)
+            assert (first["output"], first["cursor"], first["total_bytes"]) == ("abcd", 4, 8), (
+                "pipe cutoff must not lose bytes already read and queued to the log"
+            )
+            last = await resumed.output(task_id, first["cursor"])
+            assert (last["output"], last["cursor"], last["has_more"]) == ("efgh", 8, False)
+            assert owner_module.OUTPUT_CUTOFF_NOTE in last["note"]
+        finally:
+            await await_or_fail(resumed.close(), what="close resumed registry")
 
 
 @pytest.mark.asyncio
