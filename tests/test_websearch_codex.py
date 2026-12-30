@@ -15,7 +15,7 @@ import pytest
 from rich.console import Console
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountId, AccountStore
 from zeta.accounts.store import AccountCredentials
 from zeta.codex import (
@@ -259,7 +259,7 @@ async def test_websearch_serial_codex_503_and_ddg_timeout_report_safe_causes(
     from zeta.tui.render import render_event
 
     output = StringIO()
-    console = Console(file=output, width=160, color_system=None)
+    console = Console(file=output, width=80, color_system=None)
     receipt = render_event(event)
     assert receipt is not None
     console.print(receipt)
@@ -332,7 +332,7 @@ async def test_websearch_ddg_stalled_route_stops_without_lite(
         calls.append(url)
         if abort:
             signal.abort()
-        await await_or_fail(asyncio.Event().wait(), what="DDG route cancellation")
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=hang_guard())
 
     monkeypatch.setattr(codex, "search", no_login)
     monkeypatch.setattr(websearch, "get_response", stalled)

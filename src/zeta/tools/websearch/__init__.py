@@ -307,7 +307,7 @@ async def _ddg_search(
             # Only the existing HTML page failures have evidence for using Lite.
             if not isinstance(exc, (SearchProviderChallengeError, SearchParserError)):
                 break
-    raise WebsearchError("; ".join(causes))
+    raise WebsearchError("\n".join(causes))
 
 
 async def _websearch(
@@ -372,7 +372,7 @@ async def _websearch(
     except WebsearchError as exc:
         if codex_reason is None:
             codex_reason = "not signed in; sign in to use hosted search"
-        raise WebsearchError(f"Codex: {codex_reason}; {exc}") from None
+        raise WebsearchError(f"Codex: {codex_reason}\n{exc}") from None
     _check_abort(abort_signal)
     fallback: dict[str, Any] = {"backend": "duckduckgo", "results": results}
     if codex_reason is not None:
