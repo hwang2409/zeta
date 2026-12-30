@@ -1153,15 +1153,6 @@ class TUIApp(
 
         asyncio.create_task(load())
 
-    def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
-        self._agent_navigation.transcript_control.prompt_history.append(
-            self._viewed_session_path(), redact_oauth_callbacks(value)
-        )
-        if draft_revision is None:
-            self._draft.clear()
-        else:
-            self._draft.clear_submitted(draft_revision)
-
     def _insert_paste_token(self, token: str) -> None:
         if isinstance(self._active_session, FullScreenPromptSession):
             self._active_session.app.current_buffer.insert_text(token)

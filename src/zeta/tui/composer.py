@@ -897,6 +897,15 @@ class SubmissionMixin:
             return "nothing queued; type a message and press shift+enter"
         return ""
 
+    def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
+        self._agent_navigation.transcript_control.prompt_history.append(
+            self._viewed_session_path(), redact_oauth_callbacks(value)
+        )
+        if draft_revision is None:
+            self._draft.clear()
+        else:
+            self._draft.clear_submitted(draft_revision)
+
     def _submit_input(
         self, value: str, *, internal: bool = False, steer: bool = False
     ) -> None:

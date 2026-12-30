@@ -7,13 +7,21 @@ import json
 import os
 import re
 import secrets
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+from .._unix_permissions import Absent, private_dir
 from ..input_redaction import redact_oauth_callbacks
-from ..storage_format import offline_maintenance
+from ..storage_format import (
+    _LOCK,
+    WRITER_EPOCH,
+    StorageFormatError,
+    _read_manifest,
+    drain_releases,
+)
 from .checkpoints import ConversationEntry, load_session_json
 from .session_execution import RUNTIME_LEASE_NAME
 from .session_files import open_session_file
@@ -48,14 +56,11 @@ def scrub_sessions(home: Path) -> int:
     stage = "opening the home"
     try:
         with (
-            offline_maintenance(home) as home_fd,
+            _offline_maintenance(home) as home_fd,
             _directory(home_fd, "sessions", optional=True) as sessions,
         ):
             stage = "checking session ownership"
-            # Retention owns quarantined generations and their recorded fingerprints.
-            with _directory(home_fd, "session-trash", optional=True) as trash:
-                if trash is not None and any(_ROOT_ID.fullmatch(name) for name in os.listdir(trash)):
-                    raise SessionScrubError("finish pending session retention before scrubbing")
+            _require_no_quarantined_sessions(home_fd)
             # Refuse unsafe sources/owners before invalidating even a cache.
             for _ in _sessions(sessions, _check_store):
                 pass
@@ -72,6 +77,37 @@ def scrub_sessions(home: Path) -> int:
             f"scrub stopped while {stage}: incompatible, unsafe, or unreadable storage; "
             "some files may already be scrubbed"
         ) from None
+
+
+@contextmanager
+def _offline_maintenance(home: Path) -> Iterator[int]:
+    """Pin an existing compatible home and exclude all storage writers."""
+    drain_releases()
+    directory = private_dir(home.absolute(), create=False)
+    if isinstance(directory, Absent):
+        raise StorageFormatError("stored-format home is missing")
+    with directory:
+        fd = os.open(_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            ):
+                raise StorageFormatError("stored-format lock is not private")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _read_manifest(home, directory.fd) > WRITER_EPOCH:
+                raise StorageFormatError("stored format is newer than this writer")
+            yield directory.fd
+        finally:
+            os.close(fd)
+
+
+def _require_no_quarantined_sessions(home_fd: int) -> None:
+    # Retention owns quarantined generations and their recorded fingerprints.
+    with _directory(home_fd, "session-trash", optional=True) as trash:
+        if trash is not None and any(_ROOT_ID.fullmatch(name) for name in os.listdir(trash)):
+            raise SessionScrubError("finish pending session retention before scrubbing")
 
 
 def _private(info: os.stat_result) -> None:
