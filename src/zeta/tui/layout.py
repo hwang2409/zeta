@@ -33,6 +33,7 @@ import zeta
 
 from ..core.session_tree_budget import BudgetWindowSnapshot, ceiling_percent, format_count
 from ..runtime.update_notice import process_update_monitor
+from ..watch.ledger import WATCH_RETRY_HINTS
 from ..core.session import _preview_text
 from ..core.slash import context_window
 from ..models.catalog import OpenAIModelMetadata, provider_for_model
@@ -800,7 +801,19 @@ def full_screen_content(
         ),
         Condition(lambda: bool(viewed_queue().messages or viewed_queue().main_waiting)),
     )
-    bottom_rows = [spacer, todo_panel, queued_rows]
+    def viewed_watch_card() -> str:
+        child = agent_navigation.child_metadata() if agent_navigation is not None else None
+        if child is None or child.get("state") != "idle":
+            return ""
+        status = child.get("current_step")
+        hint = WATCH_RETRY_HINTS.get(status) if isinstance(status, str) else None
+        return f"  watch · {status} · {hint}" if hint else ""
+
+    watch_card = ConditionalContainer(
+        Window(FormattedTextControl(viewed_watch_card), height=1, style="class:status-bar"),
+        Condition(lambda: bool(viewed_watch_card())),
+    )
+    bottom_rows = [spacer, todo_panel, queued_rows, watch_card]
     picker_row: AnyContainer | None = None
 
     def rows_left_for_picker_and_composer() -> int:

@@ -46,6 +46,13 @@ def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class StagedWatchInput:
+    message: Message
+    route: tuple[str, str]
+    source: tuple[str, int]
+
+
+@dataclass(frozen=True, slots=True)
 class StagedNotificationBatch:
     message: Message
     notification_ids: tuple[str, ...]
@@ -118,6 +125,7 @@ class DeliveryFold:
         "recoveries_by_id",
         "report_status_by_child",
         "staged_notification_batches",
+        "staged_watch_inputs",
         "tool_result_receipts",
         "tool_result_seqs",
         "watch_results",
@@ -135,6 +143,7 @@ class DeliveryFold:
         self.notification_ids: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
+        self.staged_watch_inputs: dict[str, StagedWatchInput] = {}
         self.watch_results: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
         self.report_status_by_child: dict[str, str] = {}
@@ -195,6 +204,7 @@ class DeliveryFold:
         new.notification_ids = set(self.notification_ids)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
+        new.staged_watch_inputs = dict(self.staged_watch_inputs)
         new.watch_results = dict(self.watch_results)
         new.completions_by_child = dict(self.completions_by_child)
         new.report_status_by_child = dict(self.report_status_by_child)
@@ -273,6 +283,7 @@ class DeliveryFold:
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
             del self.active_notifications[notification_id]
+            self.staged_watch_inputs.pop(notification_id, None)
             self.staged_notification_batches = self.staged_notification_batches.acknowledged(
                 notification_id
             )
@@ -359,6 +370,9 @@ class DeliveryFold:
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])
+        if "watch_input" in entry.data:
+            provider, model = entry.data["watch_route"]
+            self.staged_watch_inputs[entry.id] = StagedWatchInput(message, (provider, model), (entry.id, entry.seq))
         self.last_message = message
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:

@@ -30,13 +30,16 @@ async def refuse(flow: StepDeliveryFlow, prepared: PreparedRequest) -> ErrorInfo
     claim = prepared.watch
     dispatch = flow.watch_dispatch
     assert claim is not None and dispatch is not None
-    if not await dispatch.authorize_claim(claim):
-        return ErrorInfo("watch_access_refused", "watch grant or candidate changed")
-    if claim.route is not None or claim.row.watch_id in flow.store.delivery_fold.watch_results:
-        await dispatch.settle(claim, "watch_delivery_blocked")
-        return ErrorInfo("watch_delivery_blocked", "watch input retained; restore the provider route and retry the watch")
-    await dispatch.settle(claim, "watch_no_capacity")
-    return ErrorInfo("watch_no_capacity", "watch result does not fit; change capacity and retry the watch")
+    retained = claim.route is not None or claim.row.watch_id in flow.store.delivery_fold.watch_results
+    status = "watch_delivery_blocked" if retained else "watch_no_capacity"
+    try:
+        if not await dispatch.settle(claim, status):
+            return ErrorInfo("watch_access_refused", "watch grant or candidate changed")
+    except OSError:
+        return ErrorInfo("watch_delivery_interrupted", "watch admission status did not settle")
+    if retained:
+        return ErrorInfo(status, "watch input retained; restore the provider route and retry the watch")
+    return ErrorInfo(status, "watch result does not fit; change capacity and retry the watch")
 
 
 class WatchDispatchRefused(Exception):
@@ -90,6 +93,8 @@ async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared:
             raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch grant or candidate changed"))
     except ConversationGenerationConflict as exc:
         raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch request generation changed")) from exc
+    except OSError as exc:
+        raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch input write did not settle")) from exc
     except (LookupError, ValueError) as exc:
         raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch owner, grant, or candidate changed")) from exc
     # The off-loop fenced write may have raced a route/limit/authority change.

@@ -376,7 +376,7 @@ class AgentNotificationMixin:
             background=self.agent_background,
             run_id=run_id,
             parent_run_id=None if run_id is None else run_row_identity(run_id)[1],
-        ) as agent_span, ExitStack() as delivery_scope:
+        ) as agent_span, ExitStack() as delivery_scope, ExitStack() as watch_scope:
             stream = self._run_turn_impl(
                 user_text,
                 origin=origin,
@@ -391,6 +391,7 @@ class AgentNotificationMixin:
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
                 delivery_scope=delivery_scope,
+                watch_scope=watch_scope,
                 before_dispatch=before_dispatch,
             )
             try:
@@ -429,6 +430,7 @@ class AgentNotificationMixin:
                         await stream.aclose()
                     except BaseException:  # noqa: BLE001, S110 - preserve turn cleanup
                         pass
+                    watch_scope.close()
                     if self.child_turn_control is not None:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()

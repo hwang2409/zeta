@@ -2869,7 +2869,10 @@ async def test_agent_list_down_from_the_composer_always_lands_on_the_first_child
 
 
 @pytest.mark.asyncio
-async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("block_watch", [False, True])
+async def test_child_status_bar_shows_parked_count_without_parking_parent(
+    tmp_path: Path, block_watch: bool,
+) -> None:
     from zeta.agent.presets import GENERAL_PRESET, AgentPreset
     from zeta.skills.agent_catalog import AgentCatalog
 
@@ -2882,7 +2885,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_pa
         {
             "owner work": [ScriptedTurn(tool_calls=[ToolCall("owned", "agent", {
                 "prompt": "owned work", "description": "active child", "background": True,
-            })]), ScriptedTurn(content=[TextContent("waiting")])],
+            })]), ScriptedTurn(content=[TextContent("waiting")]), ScriptedTurn(content=[TextContent("watch resumed")])],
             "owned work": [ScriptedTurn(content=[TextContent("done")])],
         },
         parent_prompt="start work", gated_child_prompts={"owned work"}, parent_waits_for_children=False,
@@ -2905,6 +2908,39 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_pa
             bar = (await _terminal_text(app)).splitlines()[-1]
             assert "parked on 1 item" in bar, bar
             assert "parent: parked" not in bar, bar
+            if block_watch:
+                from types import SimpleNamespace
+
+                from tests.test_watch_acceptance import _fixture_result
+                from zeta.server.handlers.registry import watch as serve_watch
+                from zeta.watch.service import WatchService
+
+                run_id = app._agent_navigation.child_instance_id()
+                child = loop._background_owner.loop_for_run(run_id)
+                assert child is not None and child._runtime_watches is not None
+                runtime = child._runtime_watches
+                dispatch = runtime.flow.watch_dispatch
+                assert dispatch is not None
+                dispatch.authorize = lambda _: True
+                runtime.service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: True))
+                child.set_token_budget(1)
+                watch_id, evidence = await asyncio.to_thread(_fixture_result, child.store, dispatch.owner)
+                calls_before = backend.child_calls["owner work"]
+                await dispatch.reconcile()
+                await _wait_for_screen(app, "watch_no_capacity", "viewed child watch action card")
+                assert "job 40" not in await _terminal_text(app)
+                assert loop._background_owner.loop_for_run(run_id) is child
+                controller = SimpleNamespace(runtime=SimpleNamespace(loop=loop, session_id=opened.metadata.session_id))
+                projection = await serve_watch(None, None, {"action": "list", "child_run_id": run_id}, controller)
+                assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
+                    "spec": {k: evidence[k] for k in ("selector", "repo", "run_id", "attempt")}}]}
+                await dispatch.reconcile()
+                assert not dispatch.ready and backend.child_calls["owner work"] == calls_before
+                child.set_token_budget(32_000)
+                await serve_watch(None, None, {"action": "retry", "child_run_id": run_id, "watch_id": watch_id}, controller)
+                await _wait_for_screen(app, "watch resumed", "same child handled the retried watch")
+                assert backend.child_calls["owner work"] == calls_before + 1
+                assert "watch_no_capacity" not in await _terminal_text(app)
         finally:
             backend.release_children.set()
             app.request_exit()

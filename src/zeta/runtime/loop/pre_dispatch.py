@@ -95,6 +95,7 @@ async def prepare_delivery(
     scope: ExitStack,
     foreground: DeliveryPolicyBinding | None,
     options: DeliveryPreparation,
+    watch_scope: ExitStack,
 ) -> AsyncIterator[StreamEvent | PreparedRequest]:
     """Bind registry work to one exact claim, including any context rebuilds."""
     assembler = loop.context_assembler
@@ -102,7 +103,7 @@ async def prepare_delivery(
         await owner.repair_before_replay()
     loop._set_pre_dispatch_step("claiming delivery")
     if flow.watch_dispatch is not None and options.cause != "retry":
-        watch = await watchdog.wait("watch claim", "claiming delivery", flow.watch_dispatch.claim)
+        watch = await watchdog.wait("watch claim", "claiming delivery", partial(flow.watch_dispatch.claim, watch_scope))
         if watch is not None:
             async for result in _prepare_watch(loop, flow, watchdog, scope, foreground, options, watch):
                 yield result

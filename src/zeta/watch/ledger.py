@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
@@ -28,7 +29,15 @@ _UUID = re.compile(r"[a-f0-9]{32}")
 _OP_ID = re.compile(r"([1-9][0-9]{0,12})\.([a-f0-9]{32})")
 
 WatchState = Literal["pending", "settled", "canceled"]
-AdmissionStatus = Literal["watch_no_capacity", "watch_delivery_blocked"]
+AdmissionStatus = Literal["watch_no_capacity", "watch_delivery_blocked", "watch_evidence_too_large"]
+WATCH_RETRY_HINTS = {
+    "watch_no_capacity": "change capacity, then /watch retry",
+    "watch_delivery_blocked": "input retained; restore route, then /watch retry",
+}
+
+
+def _encode_utf8(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
 
 
 def _encode(value: object) -> bytes:
@@ -79,12 +88,14 @@ class Record:
             or type(binding) is not dict or not binding or len(_encode([spec, binding])) > _MAX_SPEC_BYTES
             or state != "settled" and result is not None
             or state == "settled" and result is not None and (
-                type(result) is not dict or not result or len(_encode(result)) > _MAX_RESULT_BYTES
+                type(result) is not dict or not result or len(_encode_utf8(result)) > _MAX_RESULT_BYTES
             )):
             raise ValueError("invalid watch record values")
         admission = row.get("admission")
-        if admission is not None and (admission not in ("watch_no_capacity", "watch_delivery_blocked")
-                                      or result is None or spec.get("selector") == "child"):
+        if admission is not None and (
+            spec.get("selector") == "child" or state != "settled"
+            or (admission != "watch_evidence_too_large" if result is None else admission not in WATCH_RETRY_HINTS)
+        ):
             raise ValueError("invalid watch admission status")
         return cls(watch_id, state, spec, binding, result, admission)
 
@@ -117,7 +128,7 @@ class _Rows:
                 raise ValueError("invalid watch operation record")
 
     def save(self, fd: int) -> None:
-        data = _encode({
+        data = _encode_utf8({
             "version": 1, "owner": self.owner, "watches": self.watches, "operations": self.operations,
         })
         if len(data) > _MAX_LEDGER_BYTES:
@@ -175,6 +186,11 @@ class Ledger:
         """List a coherent snapshot with no hint/display dependency."""
         return tuple(row for row in self._read().records.values() if authorize(row))
 
+    def confirm_publication(self) -> None:
+        """Confirm a rename whose directory fsync could not be acknowledged."""
+        with self._mutation():
+            os.fsync(self._fd)
+
     def register(
         self, operation_id: str, specs: tuple[Mapping[str, Any], ...], binding: Mapping[str, Any], *,
         publish_refs: Callable[[tuple[Record, ...]], None], now: float | None = None,
@@ -226,14 +242,20 @@ class Ledger:
 
     def settle(self, record: Record, result: Mapping[str, Any]) -> bool:
         """CAS pending to terminal; return true only after fsync. Do not hint here."""
-        encoded = _encode(result)
-        if not result or len(encoded) > _MAX_RESULT_BYTES:
-            raise ValueError("watch result is empty or exceeds reserved space")
+        if not result:
+            raise ValueError("watch result is empty")
+        encoded = _encode_utf8(result)
+        oversized = len(encoded) > _MAX_RESULT_BYTES
+        if oversized and record.spec.get("selector") == "child":
+            raise ValueError("child watch result exceeds reserved space")
         with self._mutation() as rows:
             current = rows.records.get(record.watch_id)
             if current != record or current.state != "pending":
                 return False
-            rows.watches[record.watch_id].update(state="settled", result=json.loads(encoded))
+            saved = rows.watches[record.watch_id]
+            saved.update(state="settled", result=None if oversized else json.loads(encoded))
+            if oversized:
+                saved["admission"] = "watch_evidence_too_large"
             rows.save(self._fd)
             return True
 

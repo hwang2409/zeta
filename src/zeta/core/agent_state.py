@@ -1394,6 +1394,6 @@ class AgentStateMixin:
         self._storage_lease.publish_json(
             self.directory_fd,
             "agent_lifecycle.json",
-            mapping_mutations(value, delete=(key for key in _SUSPENSION_FIELDS if key not in value)),
+            mapping_mutations(value, delete=(key for key in (*_SUSPENSION_FIELDS, "parked_count") if key not in value)),
             write_session_file,
         )

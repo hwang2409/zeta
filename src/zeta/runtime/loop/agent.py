@@ -791,6 +791,7 @@ class AgentLoop(
         origin: MessageOrigin,
         inbox_delivery: set[str],
         delivery_scope: ExitStack,
+        watch_scope: ExitStack,
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
@@ -888,6 +889,7 @@ class AgentLoop(
             or nudge_turn_pending
             or recovering_output_limit
         ):
+            watch_scope.close()
             new_request = redispatch is None
             retrying_context = redispatch == "context"
             if redispatch != "provider":
@@ -963,7 +965,7 @@ class AgentLoop(
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
                                 retrying_context, overflow_context_tokens,
-                            ),
+                            ), watch_scope,
                         )) as preparation:
                             async for result in preparation:
                                 if isinstance(result, StreamEvent):
@@ -1199,12 +1201,12 @@ class AgentLoop(
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error
                 inference.error = None if provider_error is None else provider_error_source or provider_error
-            if provider_error is not None and prepared_delivery is not None and prepared_delivery.watch is not None:
-                error = await refuse_watch(step_delivery, prepared_delivery)
-                step_delivery.release_active(stopped=True)
-                yield StreamEvent(StreamEventType.ERROR, error=error)
-                yield StreamEvent(StreamEventType.AGENT_END)
-                return
+                if provider_error is not None and prepared_delivery is not None and prepared_delivery.watch is not None:
+                    error = await refuse_watch(step_delivery, prepared_delivery)
+                    step_delivery.release_active(stopped=True)
+                    yield StreamEvent(StreamEventType.ERROR, error=error)
+                    yield StreamEvent(StreamEventType.AGENT_END)
+                    return
             if provider_error is not None and can_retry_context(
                 provider_error, retrying_context, partial_blocks, assistant_message
             ):

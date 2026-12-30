@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -29,6 +30,7 @@ from ...checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
+from ...session_files import open_session_file
 from ...session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 from .._pending_prompts import (
     PendingPromptsClosedError,
@@ -92,8 +94,20 @@ class _StoreMutationCommand:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _RefreshCommand(_StoreMutationCommand):
+    confirm_watch_input: bool = False
+
     def apply(self, store: Any) -> None:
-        store.refresh()
+        if not self.confirm_watch_input:
+            store.refresh()
+            return
+        # A failed append fsync can leave a complete row readable. Confirm it
+        # under the writer fence before using it as acceptance or replaying it.
+        with store._append_lock():
+            fd = open_session_file(store.directory_fd, "conversation.jsonl", os.O_RDWR)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1302,8 +1316,10 @@ class AsyncDurableWritesMixin:
             )
         return delta.result
 
-    async def _refresh_off_loop(self: ConversationStore) -> None:
-        await self._commit_storage_command(_RefreshCommand(accept_external_generation=True))
+    async def _refresh_off_loop(self: ConversationStore, *, confirm_watch_input: bool = False) -> None:
+        await self._commit_storage_command(_RefreshCommand(
+            accept_external_generation=True, confirm_watch_input=confirm_watch_input,
+        ))
 
     async def warm_step_delivery_writer(self: ConversationStore) -> None:
         await self._commit_storage_command(_WarmStepDeliveryCommand())

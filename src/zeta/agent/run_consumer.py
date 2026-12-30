@@ -21,9 +21,12 @@ from ..protocol.types import (
     harness_notice,
 )
 from ..tools.agent import agent_stats
+from ..watch.ledger import WATCH_RETRY_HINTS
 from .conversation_channel import child_stalled_prefix
 from .explicit_finish import (
-    IdleNudgeLifecycle, _wait_for_idle_wake, kill_tasks_after_deadline,
+    IdleNudgeLifecycle,
+    _wait_for_idle_wake,
+    kill_tasks_after_deadline,
     owned_work_descriptions,
 )
 from .finish_gate import FinishGateState, hold_back_pending
@@ -479,6 +482,19 @@ async def consume_run(
                     notification_turn=True,
                     **kwargs,
                 )
+                continue
+            recovery_code = recoverable_error.get("code") if isinstance(recoverable_error, dict) else None
+            if settled is None and (recovery_code in WATCH_RETRY_HINTS or recovery_code in {
+                "watch_delivery_interrupted", "watch_access_refused",
+            }):
+                await child_store._commit_storage_command(_ChildActivityCommand(
+                    state="idle", current_step=recovery_code if recovery_code in WATCH_RETRY_HINTS else None,
+                ))
+                channel = child_loop._background_owner.conversation_channel
+                if running_tasks:
+                    start_task_deadline()
+                while not flow.has_pending_edge:
+                    await idle_wait(partial(channel.wait, child_loop.agent_instance_id), None)
                 continue
             if (
                 idle and settled is None and child_store.child_park_enabled

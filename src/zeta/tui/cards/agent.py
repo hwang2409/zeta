@@ -44,6 +44,7 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
+from ...watch.ledger import WATCH_RETRY_HINTS
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -1283,10 +1284,8 @@ class AgentRunCommandMixin:
         lines = []
         for row in rows:
             state = row["state"]
-            hint = {
-                "watch_no_capacity": " · change capacity, then /watch retry",
-                "watch_delivery_blocked": " · input retained; restore route, then /watch retry",
-            }.get(state, "")
+            guidance = WATCH_RETRY_HINTS.get(state)
+            hint = f" · {guidance}" if guidance else ""
             lines.append(f"{row['watch_id']}  {state}  " + json.dumps(row["spec"], ensure_ascii=True) + hint)
         return "\n".join(lines)
 

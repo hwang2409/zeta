@@ -297,7 +297,7 @@ def _crash_after_watch_commit(home, sid, owner):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_watch_restarts_after_fsync_before_provider(tmp_path):
+async def test_watch_restarts_after_fsync_before_provider(tmp_path, monkeypatch):
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from zeta.protocol.types import TextContent
 
@@ -328,14 +328,142 @@ async def test_watch_restarts_after_fsync_before_provider(tmp_path):
     backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
     loop, dispatch = await _fake_watch_loop(store, owner, backend)
     try:
-        [committed] = [store.entry(ref) for ref in store.branch_refs() if ref.id == watch_id]
+        real_claim = WatchDispatch.claim
+
+        async def cold_claim(*args):
+            def no_history_scan(*_):
+                raise AssertionError("watch reclaim scanned the transcript")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ConversationStore, "branch_refs", no_history_scan)
+                patch.setattr(ConversationStore, "entry", no_history_scan)
+                return await real_claim(*args)
+
+        monkeypatch.setattr(WatchDispatch, "claim", cold_claim)
         assert [notice.id for notice in store.agent_notifications()] == [watch_id]
         await dispatch.reconcile()
         [event async for event in loop.run_notification_turn()]
+        [committed] = [store.entry(ref) for ref in store.branch_refs() if ref.id == watch_id]
         [(messages, _)] = backend.calls
         assert [m.to_dict() for m in messages if m.metadata.get("zeta.step_delivery")] == [committed.data["message"]]
         assert not store.agent_notifications()
         assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
     finally:
         await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "lost_receipt", "uncertain_fsync"])
+async def test_abandoned_watch_reconciles_on_same_owner(tmp_path, monkeypatch, interruption):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import TextContent
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    store = opened.store
+    root = current_owner(home, opened.metadata.session_id)
+    assert root is not None
+    owner = WatchOwner(root)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
+    loop, dispatch = await _fake_watch_loop(store, owner, backend)
+    try:
+        watch_id, _ = _fixture_result(store, owner)
+        await dispatch.reconcile()
+
+        async def interrupt(*_):
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            if interruption == "lost_receipt":
+                real_commit = WatchDispatch.commit
+
+                async def lose_ack(*args):
+                    await real_commit(*args)
+                    raise OSError("lost watch commit receipt")
+
+                patch.setattr(WatchDispatch, "commit", lose_ack)
+                [event async for event in loop.run_notification_turn()]
+            elif interruption == "uncertain_fsync":
+                from zeta.core.store import _log
+
+                real_fsync = _log.os.fsync
+                failed = False
+
+                def fail_watch_append(fd):
+                    nonlocal failed
+                    # The buffered append is visible, but fsync has not run yet.
+                    if not failed and store.path.is_file() and _log.os.path.samestat(
+                        _log.os.fstat(fd), store.path.stat()
+                    ) and b'"watch_input"' in store.path.read_bytes():
+                        failed = True
+                        raise OSError("uncertain watch input fsync")
+                    return real_fsync(fd)
+
+                patch.setattr(_log.os, "fsync", fail_watch_append)
+                [event async for event in loop.run_notification_turn()]
+                assert failed
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    [event async for event in loop.run_notification_turn(before_dispatch=interrupt)]
+        assert not backend.calls
+        assert (watch_id in store.delivery_fold.watch_results) == (interruption == "lost_receipt")
+        await dispatch.reconcile()
+        assert dispatch.ready == watch_id, "abandoned watch was hidden on its original owner"
+        [event async for event in loop.run_notification_turn()]
+        assert len(backend.calls) == 1
+        assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
+        assert not store.agent_notifications()
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkeypatch, oversized):
+    from contextlib import contextmanager
+
+    from zeta.watch import service
+    from zeta.watch.collector import WatchCollector
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    store = opened.store
+    try:
+        root = current_owner(home, opened.metadata.session_id)
+        assert root is not None
+        owner = WatchOwner(root)
+        spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+        evidence = {**spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable",
+                    "jobs": [{"job_id": i, "name": "\\" * 256 if oversized else "é" * 128, "conclusion": "failure"}
+                             for i in range(1, 41)]}
+        visits = []
+
+        @contextmanager
+        def authority(*_, **__):
+            yield None, None
+
+        def collect(*_):
+            visits.append(1)
+            return evidence
+
+        monkeypatch.setattr(service, "github_authority", authority)
+        monkeypatch.setattr(service, "collect_run_attempt", collect)
+        lease = store._storage_lease
+        row, = await asyncio.to_thread(owner.register, lease, new_operation_id(), (spec,),
+                                       {"github": {}, "audience": "host_owner"})
+        collector = WatchCollector(lease)
+        try:
+            await asyncio.to_thread(collector.step, clock=lambda: 100.0)
+            with owner.open(lease) as ledger:
+                [terminal] = ledger.records(lambda item: item.watch_id == row.watch_id)
+            assert terminal.state == "settled", "terminal evidence remained pending"
+            assert terminal.result == (None if oversized else evidence)
+            assert terminal.admission == ("watch_evidence_too_large" if oversized else None)
+            await asyncio.to_thread(collector.step, clock=lambda: 200.0)
+            assert visits == [1], "collector repolled settled terminal evidence"
+        finally:
+            collector.close()
+    finally:
         store.close()
