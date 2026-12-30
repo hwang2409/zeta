@@ -223,7 +223,8 @@ async def test_stream_owner_interleaving_parity(script: _Script) -> None:
     if (
         script.bound == "model" and script.wires > 1 and script.offset >= 6
         and script.action == "used" and expected.first_report is not None
-        and actual.first_report is None
+        and not any(kind is StreamEventType.MESSAGE_END and usage == expected.first_report
+                    for kind, _, usage in actual.events)
     ):
         # Repeated queued wire markers could prolong the base grace. The new
         # owner treats this as a model stall, including the same reset policy.
