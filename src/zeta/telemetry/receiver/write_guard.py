@@ -67,7 +67,7 @@ def _native_counter() -> Callable[[], int]:
 
 
 class _Rate:
-    """Include the sample at or just before the boundary so a burst cannot fall between ticks."""
+    """Bound every 60s write window ending between consecutive successful reads."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -79,8 +79,14 @@ class _Rate:
             return (_COUNTER, 0) if last is None or now - last[0] >= COUNTER_TIMEOUT else None
         if not 0 <= value <= _MAX_BYTES or (last is not None and value < last[1]):
             return _COUNTER, 0
-        while len(self.samples) > 1 and self.samples[1][0] <= now - WINDOW:
-            self.samples.popleft()
+        if last is not None:
+            # A window ending since last can start as early as last - WINDOW.
+            # Keep one baseline at/before that cutoff (or the first startup
+            # sample), and use now as the upper bound. The measured gaps at
+            # both ends conservatively cover writes we cannot time precisely.
+            cutoff = last[0] - WINDOW
+            while len(self.samples) > 1 and self.samples[1][0] <= cutoff:
+                self.samples.popleft()
         self.samples.append((now, value))
         delta = value - self.samples[0][1]
         return (_BUDGET, delta) if delta >= self.limit else None
@@ -161,7 +167,7 @@ def _detail(record: dict | None) -> str | None:
         return None
     reason = record["reason"]
     if reason == _BUDGET:
-        reason += f": {record['bytes']} bytes written across {WINDOW}s plus the sampling gap (limit {record['limit']})"
+        reason += f": {record['bytes']} bytes written across up to {WINDOW}s plus sampling gaps (limit {record['limit']})"
     until = datetime.fromtimestamp(retry, UTC).isoformat(timespec="seconds")
     return f"{reason}; receiver auto-start paused until {until}; run `zeta otel receiver` to recover manually"
 

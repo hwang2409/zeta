@@ -22,14 +22,21 @@ def test_rolling_counter_window_and_inclusive_limit() -> None:
     rate = guard._Rate(100)
     assert rate.sample(0, 9000) is None  # startup uses a baseline, not the process total
     assert rate.sample(0.25, 9040) is None
+    for tick in range(2, 240):
+        assert rate.sample(tick * guard.INTERVAL, 9040) is None
     assert rate.sample(60, 9099) is None
-    assert rate.sample(60.25, 9100) is None  # the first 40 bytes are before the boundary
-    assert rate.sample(60.5, 9140) == ("write_budget_exceeded", 100)
+    assert rate.sample(60.25, 9099) is None
+    assert rate.sample(60.5, 9100) is None  # the first 40 bytes expired by the previous read
+    assert rate.sample(60.75, 9140) == ("write_budget_exceeded", 100)
 
-    quiet = guard._Rate(100)
+
+def test_rolling_history_keeps_only_one_baseline_at_or_before_cutoff() -> None:
+    rate = guard._Rate(100)
     for tick in range(1000):
-        assert quiet.sample(tick * guard.INTERVAL, 9140) is None
-    assert len(quiet.samples) == 241
+        assert rate.sample(tick * guard.INTERVAL, 9140) is None
+        if tick > 240:
+            assert rate.samples[0][0] == (tick - 241) * guard.INTERVAL
+            assert len(rate.samples) == 242
 
 
 def test_bursts_less_than_a_window_apart_cannot_hide_between_samples() -> None:
@@ -39,6 +46,21 @@ def test_bursts_less_than_a_window_apart_cannot_hide_between_samples() -> None:
     for tick in range(1, 241):
         assert rate.sample(tick * guard.INTERVAL, 99) is None
     assert rate.sample(60.25, 198) == ("write_budget_exceeded", 198)
+
+
+def test_jitter_and_transient_counter_errors_preserve_unchecked_windows() -> None:
+    rate = guard._Rate(100)
+    assert rate.sample(0, 0) is None
+    for tick in range(1, 240):
+        assert rate.sample(tick * guard.INTERVAL, 99) is None
+    assert rate.sample(60.125, 99) is None
+    assert rate.sample(60.375, None) is None
+    assert rate.sample(60.625, None) is None
+
+    # Bursts at 0.20s and 60.15s fit in a window ending at 60.16s, between
+    # the last success and the first error. A late second burst at 60.86s
+    # would not fit, but gives the same readings, so stop conservatively.
+    assert rate.sample(60.875, 198) == ("write_budget_exceeded", 198)
 
 
 def test_counter_failure_preserves_history_and_fails_closed() -> None:
