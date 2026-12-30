@@ -25,11 +25,14 @@ from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import RUNTIME_LEASE_NAME, SessionOwnedError
 from zeta.durable_roles import RoleBusy, RoleRef, claim_role
+from zeta.memory.auto import AutoMemoryConfig
+from zeta.memory.reconciliation_state import ReconciliationState
 from zeta.project_inbox_sent import SentMessageTracker
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.role_resume import RoleResume, RoleSwitch
 from zeta.server.server import ZetaServer
 from zeta.skills import SkillCatalog
+from zeta.storage_format import open_writer
 from zeta.tui.bootstrap import create_app
 from zeta.tui.loop_errors import start_prompt_during_activation
 
@@ -235,7 +238,7 @@ async def test_frontend_role_claim(tmp_path, monkeypatch, surface, outcome):
 
 
 @pytest.mark.parametrize("surface", ["tui", "serve"])
-@pytest.mark.parametrize("stage", ["attention-recovery", "inbox-scanner"])
+@pytest.mark.parametrize("stage", ["attention-recovery", "inbox-scanner", "auto-memory"])
 async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, monkeypatch, surface, stage):
     home = tmp_path / "isolated"
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -284,7 +287,53 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
     writer_saw_busy = False
     armed = True
 
-    if stage == "attention-recovery":
+    if stage == "auto-memory":
+        position = home / "sessions" / root / "memory-reconcile.json"
+        with open_writer(home) as lease:
+            state = ReconciliationState(
+                position, project_id=project, session_id=root, storage_lease=lease,
+                diagnostics_path=home / "logs" / "memory-reconciliation.jsonl",
+            )
+            state.record_scanner_failure(seq=1, cause="fixture scanner failure", occurred_at="2026-01-01T00:00:00Z")
+        orig_publish = ReconciliationState._publish
+        activation_parked = asyncio.Event()
+        memory = None
+        orig_inbox = AgentLoop._activate_project_inbox
+
+        async def gated_inbox(loop):
+            nonlocal memory
+            if armed and loop.store.session_id == root:
+                memory = loop.memory_reconciler
+                assert memory is not None
+                await asyncio.wait_for(activation_parked.wait(), timeout=hang_guard(20))
+            await orig_inbox(loop)
+
+        # test-contract: seam intercept only the actual startup scanner-state publication.
+        def gated_publish(self, reason):
+            nonlocal armed, writer_saw_busy
+            if armed and self.path == position and reason == "transcript-scan-recovered":
+                armed = False
+                event_loop.call_soon_threadsafe(entered.set)
+                try:
+                    assert release_writer.wait(hang_guard(30)), "memory writer barrier timed out"
+                    try:
+                        read()
+                    except RoleBusy:
+                        writer_saw_busy = True
+                    return orig_publish(self, reason)
+                finally:
+                    writer_exited.set()
+            return orig_publish(self, reason)
+
+        # test-contract: seam hold a real scanner-state publication; park activation before ingress.
+        monkeypatch.setattr(ReconciliationState, "_publish", gated_publish)
+        # test-contract: seam park the shared activation before ingress.
+        monkeypatch.setattr(AgentLoop, "_activate_project_inbox", gated_inbox)
+        monkeypatch.setattr(
+            "zeta.runtime.composition.AutoMemoryConfig",
+            lambda **kw: AutoMemoryConfig(**kw, shutdown_grace_seconds=0.05),
+        )
+    elif stage == "attention-recovery":
         orig_recover = AttentionReplies.recover
 
         def gated_recover(self):
@@ -334,6 +383,28 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
         for _ in range(5):
             await asyncio.sleep(0)
 
+    async def assert_shutdown_excludes(activation, close_task):
+        await await_or_fail(wait_cancelled(activation), what=f"cancel reaches {surface} activation")
+        assert not writer_exited.is_set()
+        if stage == "auto-memory":
+            assert memory is not None
+            worker = memory._worker_task
+            assert worker is not None
+            # Observe actual cancellation at the end of grace, not the start of close.
+            await await_or_fail(wait_cancelled(worker), what="memory grace expires")
+            # Give detached shutdown a bounded chance to finish while the writer stays held.
+            await asyncio.wait({close_task}, timeout=hang_guard(10))
+            try:
+                await asyncio.to_thread(read)
+            except RoleBusy:
+                pass
+            else:
+                pytest.fail("competing role claim succeeded while the startup memory writer was held past grace")
+        else:
+            assert not activation.done()
+        assert not close_task.done()
+        await exclude()
+
     try:
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
@@ -347,11 +418,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
                 assert activation is not None
                 run_task.cancel()
                 close_task = owner.task(asyncio.create_task(app.close()))
-                await await_or_fail(wait_cancelled(activation), what="cancel reaches TUI activation")
-                assert not writer_exited.is_set()
-                assert not activation.done()
-                assert not close_task.done()
-                await exclude()
+                await assert_shutdown_excludes(activation, close_task)
                 release_writer.set()
                 await await_or_fail(asyncio.gather(run_task, return_exceptions=True), what="TUI run stops")
                 await await_or_fail(close_task, what="TUI close finishes after writer exit")
@@ -366,6 +433,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
             await server.start()
             client = await connect_replay(server, "unix")
             resume_task: asyncio.Task[object] | None = None
+            close_task = None
             try:
                 await negotiate(client)
                 resume_task = asyncio.create_task(client.request(2, "resume", {"session_id": root}))
@@ -378,11 +446,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
                 )
                 assert activation is not None
                 close_task = asyncio.create_task(server.close())
-                await await_or_fail(wait_cancelled(activation), what="cancel reaches serve activation")
-                assert not writer_exited.is_set()
-                assert not activation.done()
-                assert not close_task.done()
-                await exclude()
+                await assert_shutdown_excludes(activation, close_task)
                 release_writer.set()
                 await await_or_fail(close_task, what="serve close finishes after writer exit")
                 await await_or_fail(asyncio.gather(resume_task, return_exceptions=True), what="serve resume settles")
@@ -391,13 +455,15 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
             finally:
                 release_writer.set()
                 await client.close()
-                await await_or_fail(server.close(), what="serve cleanup")
+                await await_or_fail(server.close() if close_task is None else close_task, what="serve cleanup")
                 if resume_task is not None:
                     if not resume_task.done():
                         resume_task.cancel()
                     await await_or_fail(asyncio.gather(resume_task, return_exceptions=True), what="drain resume task")
 
         assert await asyncio.to_thread(read) == committed
+        if stage == "auto-memory":
+            assert json.loads(position.read_text())["reason"] == "transcript-scan-recovered"
         # Cold retry on the same frontend must succeed cleanly after release.
         async with AsyncExitStack() as frontend:
             if surface == "tui":
@@ -423,3 +489,5 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
         assert await asyncio.to_thread(read) == committed
     finally:
         release_writer.set()
+        if not armed:
+            assert await asyncio.to_thread(writer_exited.wait, hang_guard(10)), "writer did not exit during cleanup"

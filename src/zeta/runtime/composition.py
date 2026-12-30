@@ -29,6 +29,7 @@ from ..durable_roles.records import RoleError
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
 from ..memory.auto import AutoMemoryConfig, AutoMemoryReconciler
+from ..memory.auto_storage import AutoMemoryStorage
 from ..memory.provider import complete_reconciliation
 from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
@@ -455,6 +456,7 @@ def compose_runtime(
         if memory_off is not None:
             loop.automatic_memory_off = memory_off
         if memory_enabled:
+            memory_storage = AutoMemoryStorage(open_writer(home))
             memory_backend: CompletionBackend | None = None
             memory_backend_lock = asyncio.Lock()
 
@@ -468,7 +470,8 @@ def compose_runtime(
                     async with memory_backend_lock:
                         if memory_backend is None:
                             memory_provider = provider_for_model(config.memory_model)
-                            memory_backend, _ = await asyncio.to_thread(
+                            # Credential bootstrap during construction can write locally.
+                            memory_backend, _ = await memory_storage.run(
                                 backend_builder,
                                 memory_provider,
                                 config.memory_model,
@@ -492,7 +495,6 @@ def compose_runtime(
                 )
 
             assert project_registry is not None
-            memory_storage_lease = open_writer(home)
             memory_reconciler = AutoMemoryReconciler(
                 registry=project_registry,
                 project_id=metadata.project_id,
@@ -506,7 +508,7 @@ def compose_runtime(
                     idle_seconds=config.memory_idle_minutes * 60,
                 ),
                 notice=memory_notice,
-                storage_lease=memory_storage_lease,
+                storage=memory_storage,
                 credential_generation=(
                     functools.partial(
                         credential_fingerprint,
