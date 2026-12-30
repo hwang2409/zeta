@@ -11,6 +11,9 @@ const work = workspace((reload) => {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
   }
   if (reload && current) void loadSessions(current, [0]);
+}, (reclaiming) => {
+  if (!current?.connected) return;
+  setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
 });
 
 function node(tag, content, className) {
@@ -135,6 +138,7 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
           "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh.";
     if (state.offsets.length < 2 && state.next === null) hidePagination();
     else $("pagination").hidden = false;
+    work.syncRows(page.sessions);
     if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
   } catch {
     if (state !== current) return;
