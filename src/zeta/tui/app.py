@@ -745,6 +745,7 @@ class TUIApp(
         self._render_resident_history()
         if self.pending_approvals:
             self._approval_units.clear()
+            self._approval_warnings.clear()
             self._present_pending_approvals()
 
     def _request_history_edge(self, direction: str, *, keep_view: bool = False) -> None:
