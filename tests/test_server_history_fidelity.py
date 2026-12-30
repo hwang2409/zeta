@@ -1381,43 +1381,84 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
 
 @pytest.mark.asyncio
 @pytest.mark.platform
-async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy_issuer", [False, True])
+async def test_task_output_fidelity_socket_continuation_is_lossless(
+    tmp_path: Path, legacy_issuer: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = """import sys
+sys.stdout.buffer.write(bytes((255,240,159,152,128))*3800 + b'sentinel')
+sys.stdout.flush()
+sys.stdin.buffer.read(1)
+"""
     launch = ToolCall("launch-page", "run_background", {
-        "command": f"{shlex.quote(sys.executable)} -c " + shlex.quote(
-            "import sys; sys.stdout.buffer.write(bytes((255, 240, 159, 152, 128))*3800+b'sentinel')"
-        ),
+        "command": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(command)}",
         "max_output": 10000,
     })
     backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
     server, reader, writer, session_id = await _open(tmp_path, backend)
+    observer_writer = None
     try:
+        if legacy_issuer:
+            writer.close()
+            await writer.wait_closed()
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+            hello = (await request(reader, writer, 10, "hello", {"protocol_version": "1.1"}))[-1]["result"]
+            assert hello["protocol_version"] == "1.1"
+        observer_reader, observer_writer = await asyncio.open_unix_connection(str(server.socket_path))
+        observer_hello = (await request(observer_reader, observer_writer, 1, "hello", {
+            "protocol_version": "1.2", "features": ["session_history_fidelity", "session_replay_seq"],
+        }))[-1]["result"]
+        assert "session_history_fidelity" in observer_hello["capabilities"]["features"]
+        joined = (await request(observer_reader, observer_writer, 2, "session_history_and_subscribe", {
+            "session_id": session_id,
+        }))[-1]
+        assert "result" in joined, joined
         runtime = server.controllers.attached().runtime
         runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
-        await request(reader, writer, 101, "send", {"text": "launch"})
+        registry = runtime.loop.tool_registry.background_tasks
+        output_ready = asyncio.Event()
+        # test-contract: seam observe real output publication.
+        original_append = registry._append
+
+        def appended(record, chunk):
+            original_append(record, chunk)
+            if record.total_bytes == 19008:
+                output_ready.set()
+
+        # test-contract: seam observe real output publication; there is no public ready event.
+        monkeypatch.setattr(registry, "_append", appended)
+        start_send = (await request(reader, writer, 101, "send", {"text": "launch"}))[-1]
+        assert "result" in start_send, start_send
         start = (await event(reader, "tool_end"))["tool_result"]
         assert start.get("is_error") is not True, "the provider must be able to start with a page limit"
         task_id = start["structured_content"]["task_id"]
+        await event(observer_reader, "tool_end")
         await event(reader, "agent_end")
-        # Wait for the short process; tool execution and all projection remain real.
-        await asyncio.wait_for(runtime.loop.tool_registry.background_tasks.wait(task_id), hang_guard())
-        expected = "�😀" * 3800 + "sentinel"
+        await asyncio.wait_for(output_ready.wait(), hang_guard())
         cursor = 0
         text = ""
         pages = []
-        for index in range(10):
+        for index in range(4):
             backend.turns.extend([
                 ScriptedTurn(tool_calls=[ToolCall(f"page-{index}", "task_output", {
                     "task_id": task_id, "since": cursor,
                 })]), ScriptedTurn(),
             ])
-            await request(reader, writer, 102 + index, "send", {"text": "page"})
-            result = (await event(reader, "tool_end"))["tool_result"]
+            sent = (await request(reader, writer, 102 + index, "send", {"text": "page"}))[-1]
+            assert "result" in sent, sent
+            issuer = (await event(reader, "tool_end"))["tool_result"]
+            result = (await event(observer_reader, "tool_end"))["tool_result"]
+            assert not result["is_error"]
             data = result["structured_content"]
             page = data["output"]
+            assert issuer["structured_content"] == data
+            assert issuer["content"] == result["content"]
             assert result.get("structured_content_truncated") is not True
             assert len(result["content"].encode()) <= 8000 and page in result["content"]
             assert "[truncated" not in result["content"]
             assert data["cursor"] - cursor == len(page.encode()) - 2 * page.count("�")
+            assert data["total_bytes"] == 19008
+            assert data["remaining_bytes"] == 19008 - data["cursor"]
             if data["has_more"]:
                 assert f"next_cursor: {data['cursor']}" in result["content"]
             pages.append(data)
@@ -1426,10 +1467,13 @@ async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Pa
             await event(reader, "agent_end")
             if not data["has_more"]:
                 break
-        assert text == expected
-        assert len(pages) > 1
-        rows = await _history(reader, writer, session_id)
+        assert text == "�😀" * 3800 + "sentinel"
+        assert cursor == 19008 and len(pages) > 1
+        rows = await _history(observer_reader, observer_writer, session_id)
         assert [row["tool_result"]["structured_content"] for row in rows
                 if (row.get("tool_result") or {}).get("tool_call_id", "").startswith("page-")] == pages
     finally:
+        if observer_writer is not None:
+            observer_writer.close()
+            await observer_writer.wait_closed()
         await close_serve(server, writer)

@@ -20358,7 +20358,7 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
 
     launch = ToolCall("tui-launch", "run_background", {
         "command": "trap 'exit 0' TERM; printf abcdef; read -r line",
-        "timeout": 3, "max_output": 4,
+        "timeout": 5, "max_output": 4,
     })
     backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
     output = StringIO()
@@ -20382,7 +20382,7 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
                 assert not started.is_error, "the tui provider must be able to launch with limits"
                 task_id = started.structured_content["task_id"]
                 tasks = app.loop.tool_registry.background_tasks
-                await wait_until(lambda: tasks._records[task_id].total_bytes == 6)
+                await wait_until(lambda: tasks.snapshot()[0].output_bytes == 6)
                 cursor = 0
                 for index, expected in enumerate(("abcd", "ef")):
                     call_id = f"tui-page-{index}"
@@ -20399,11 +20399,35 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
                     cursor = page.structured_content["cursor"]
                 backend.turns.append(ScriptedTurn())
                 await asyncio.wait_for(tasks.wait(task_id), hang_guard())
-                await wait_until(lambda: "timed out" in output.getvalue())
-                assert "next_cursor: 4" in output.getvalue()
+                needle = f"task {task_id} timed out (0)"
+                def live_text():
+                    return Text.from_ansi(app._transcript.render(160)).plain + output.getvalue()
+                await wait_until(lambda: needle in live_text())
+                assert "next_cursor: 4" in live_text()
+                assert f"started background task {task_id}" in live_text()
+                assert "timed out" in app.slash_tasks("")
+                await wait_until(lambda: len(backend.calls) >= 7)
+                receipts = [entry for entry in store.agent_notifications(pending_only=False)
+                            if entry.data.get("kind") == "task_exited"]
+                assert len(receipts) == 1 and receipts[0].data["exit_code"] == 0
+                assert len(backend.calls) == 7
             finally:
                 app.request_exit()
                 await asyncio.wait_for(running, hang_guard())
     finally:
         await app.close()
         store.close()
+
+    reopened = ConversationStore(store.root_dir, session_id=store.session_id)
+    resumed = TUIApp(AgentLoop(FakeBackend([]), reopened, skill_catalog=SkillCatalog.empty()),
+                     provider="codex", model="offline",
+                     console=Console(file=StringIO(), force_terminal=False, width=160))
+    try:
+        await resumed._rebuild_transcript_async()
+        replay = Text.from_ansi(resumed._transcript.render(160)).plain
+        assert replay.count(needle) == 1
+        assert "timed out after 5s" in replay
+        assert "timed out" in resumed.slash_tasks("")
+    finally:
+        await resumed.close()
+        reopened.close()

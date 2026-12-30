@@ -14227,9 +14227,13 @@ async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path
     await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
     reader, writer = await asyncio.wait_for(open_serve_tcp(server), TIMEOUT)
     try:
-        await _request(reader, writer, 10, "hello", {"protocol_version": version})
+        hello = (await _request(reader, writer, 10, "hello", {
+            "protocol_version": version, "features": ["state_read_v1"] if version == "1.2" else [],
+        }))[-1]["result"]
+        assert hello["protocol_version"] == version
         server.controllers.attached().runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
-        await _request(reader, writer, 11, "send", {"text": "start a deadline"})
+        sent = (await _request(reader, writer, 11, "send", {"text": "start a deadline"}))[-1]
+        assert "result" in sent, sent
         started = (await _event(reader, "tool_end"))["tool_result"]
         assert started.get("is_error") is not True, "the live tool must accept limits"
         event_name = "task_exit_notification" if version == "1.2" else "sub_agent_receipt"
@@ -14241,5 +14245,25 @@ async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path
         exits = [row for row in rows if (row.get("notification") or {}).get("kind") == "task_exited"]
         assert len(exits) == 1
         assert "timed out" in exits[0]["content"][0]["text"]
+        assert terminal["task_id"] == started["structured_content"]["task_id"]
+        await _event(reader, "agent_end")
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
+        reader, writer = await asyncio.wait_for(open_serve_tcp(server), TIMEOUT)
+        await _request(reader, writer, 13, "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1"],
+        })
+        resumed = (await _request(reader, writer, 14, "resume", {"session_id": session_id}))[-1]
+        assert "result" in resumed, resumed
+        replay = (await _request(reader, writer, 15, "session_history", {"session_id": session_id}))[-1]
+        replay_exits = [row for row in replay["result"]["messages"]
+                        if (row.get("notification") or {}).get("kind") == "task_exited"]
+        assert replay_exits == exits
+        catalog = (await _request(reader, writer, 16, "state_background_tasks", {
+            "session_id": session_id,
+        }))[-1]
+        assert [(row["task_id"], row["status"]) for row in catalog["result"]["items"]] == [
+            (terminal["task_id"], "failed"),
+        ]
     finally:
         await close_serve(server, writer)

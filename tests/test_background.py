@@ -717,6 +717,7 @@ async def test_background_task_owner_state_table(
                         entered.set()
                         await await_or_fail(release.wait(), what="intent release")
                         return await original(claim)
+                    # test-contract: seam hold the intent writer while cancelling close.
                     monkeypatch.setattr(owner, "_persist_intent", finish)
                 elif row == "cancel-close-terminate":
                     original = registry.background_tasks._terminate_owned
@@ -4186,3 +4187,44 @@ async def test_background_timeout_receipt_recovers_once(tmp_path, running):
             assert receipt["background_phase"] == "task_timeout"
             assert receipt["exit_code"] == (None if running else 0)
             assert ("exit not observed" in receipt["note"]) == running
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("finish_scalar", [True, False])
+async def test_background_output_holds_live_partial_utf8_until_append_or_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finish_scalar: bool,
+) -> None:
+    tasks = BackgroundTaskRegistry()
+    ready = asyncio.Event()
+    # test-contract: seam observe the real reader consuming the partial scalar.
+    original_append = tasks._append
+
+    def append(record, chunk):
+        original_append(record, chunk)
+        if record.total_bytes == 2:
+            ready.set()
+
+    # test-contract: seam observe the real reader consuming the partial scalar.
+    monkeypatch.setattr(tasks, "_append", append)
+    command = _direct_python_worker(
+        "import sys\n"
+        "print('',end='')\n"
+        "sys.stdout.buffer.write(bytes((240,159))); sys.stdout.flush()\n"
+        "if sys.stdin.read(): sys.stdout.buffer.write(bytes((152,128)))\n"
+    )
+    try:
+        task_id, _ = await tasks.start(command, tmp_path, max_output=4, notify_on_exit=False)
+        await asyncio.wait_for(ready.wait(), hang_guard())
+        partial = await tasks.output_page(task_id, text_budget=8000)
+        assert partial.result["cursor"] == 0 and partial.result["output"] == ""
+        assert partial.result["remaining_bytes"] == 2 and partial.result["has_more"]
+        assert partial.result["no_new_output"] is True
+        assert "Completion wakes" in partial.content and "next_cursor" not in partial.content
+        await tasks.input(task_id, "complete" if finish_scalar else "", eof=True)
+        await _wait_for_exit(tasks, task_id)
+        terminal = await tasks.output(task_id, partial.result["cursor"])
+        assert (terminal["output"], terminal["cursor"]) == (("😀", 4) if finish_scalar else ("�", 2))
+        assert not terminal["has_more"]
+    finally:
+        await tasks.close()
