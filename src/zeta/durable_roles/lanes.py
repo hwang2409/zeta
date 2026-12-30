@@ -18,7 +18,7 @@ from typing import Literal
 from ..core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
 from ..core.store._child_runs import parse_child_run_id
 from ..project_schema import validate_project_id
-from .records import MAX_GENERATION, RoleConflict, RoleError, check_id
+from ._validation import MAX_GENERATION, RoleConflict, RoleError, check_id
 
 MAX_TICKETS = 128
 DIGEST_TICKETS = 24
@@ -38,6 +38,15 @@ def _token(value: str, pattern: re.Pattern[str], limit: int, label: str) -> None
 def _counter(value: int, minimum: int, label: str) -> None:
     if type(value) is not int or not minimum <= value <= MAX_GENERATION:
         raise RoleError(f"invalid {label}")
+
+
+def check_queue(queue: tuple[str, ...]) -> None:
+    if type(queue) is not tuple or len(queue) > MAX_TICKETS:
+        raise RoleError("invalid lane queue size or type")
+    for ticket in queue:
+        _token(ticket, _TICKET, 64, "ticket ID")
+    if len(set(queue)) != len(queue):
+        raise RoleError("duplicate lane tickets")
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,12 +199,7 @@ class LaneState:
         _token(self.profile_revision, _REF, 128, "profile revision")
         _token(self.model_policy_ref, _REF, 128, "model policy reference")
         _token(self.account_policy_ref, _REF, 128, "account policy reference")
-        if type(self.queue) is not tuple or len(self.queue) > MAX_TICKETS:
-            raise RoleError("invalid lane queue size or type")
-        for ticket in self.queue:
-            _token(ticket, _TICKET, 64, "ticket ID")
-        if len(set(self.queue)) != len(self.queue):
-            raise RoleError("duplicate lane tickets")
+        check_queue(self.queue)
         _counter(self.last_attempt, 0, "last lead attempt")
         if self.lead is not None:
             if type(self.lead) is not LeadSlot:

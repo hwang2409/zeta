@@ -1,10 +1,11 @@
-"""Transition contracts before the lane state is wired into role CAS."""
+"""Contracts for the pure lane transitions and digest projection."""
 
 from dataclasses import replace
 
 import pytest
 
 from zeta.core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
+from zeta.durable_roles._validation import MAX_GENERATION, RoleConflict, RoleError
 from zeta.durable_roles.lanes import (
     DIGEST_TICKETS,
     MAX_DIGEST_BYTES,
@@ -17,7 +18,6 @@ from zeta.durable_roles.lanes import (
     SpawnBinding,
     project_digest,
 )
-from zeta.durable_roles.records import MAX_GENERATION, RoleConflict, RoleError
 
 LANE = "a" * 32
 ROLE = "b" * 32

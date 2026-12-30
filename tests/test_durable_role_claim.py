@@ -10,6 +10,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,10 +19,29 @@ import zeta.durable_roles as role_module
 from tests.support.owned import hang_guard
 from tests.support.processes import child_handshake
 from zeta.attention_records import AttentionRecord
+from zeta.core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease
 from zeta.core.session_files import reservation_path, session_directory
 from zeta.core.session_metadata import SessionMetadata
 from zeta.durable_roles import RoleBusy, RoleConflict, RoleError, RoleRef, claim_role
+from zeta.durable_roles.lane_commands import (
+    ConfirmLead,
+    CreateLane,
+    EditQueue,
+    FinishLead,
+    ReserveLead,
+    SetLeadHold,
+    TransferLane,
+)
+from zeta.durable_roles.lanes import (
+    FinishReceipt,
+    FinishReport,
+    HoldReason,
+    LaneState,
+    LaneWorktree,
+    SpawnBinding,
+)
+from zeta.durable_roles.records import MAX_LANES
 from zeta.project_registry import ProjectRegistry
 from zeta.storage_format import advance, open_writer
 
@@ -321,13 +341,13 @@ def test_corrupt_document_is_never_treated_as_absent(authority, change):
         raw = document.read_bytes()
         match change:
             case "unknown":
-                bad = raw.replace(b'"version":1', b'"unknown":null,"version":1')
+                bad = raw.replace(b'"version":2', b'"unknown":null,"version":2')
             case "duplicate":
-                bad = raw.replace(b'"version":1', b'"version":1,"version":1')
+                bad = raw.replace(b'"version":2', b'"version":2,"version":2')
             case "generation":
                 bad = raw.replace(b'"generation":1', b'"generation":true')
             case "version":
-                bad = raw.replace(b'"version":1', b'"version":2')
+                bad = raw.replace(b'"version":2', b'"version":3')
             case "root":
                 bad = raw.replace(SOURCE.encode(), b"../outside")
             case "handoff":
@@ -406,3 +426,207 @@ def test_legacy_epoch_cannot_create_role_lock(tmp_path: Path):
         with pytest.raises(RoleError, match="named project locks"), claim_role(registry, project, ROLE):
             pytest.fail("claimed without named project locks")
         assert not list((registry.root / project).glob("*durable*"))
+
+
+LANE = "e" * 32
+OTHER_ROLE = "f" * 32
+FIRST, SECOND = "ZETA-629", "ZETA-630"
+
+
+def _lane():
+    return LaneState(
+        LANE, "léad", (FIRST, SECOND), ROLE,
+        LaneWorktree(
+            RepositoryIdentity("/private/repo", "/private/repo/.git", 1, 2),
+            WorktreeReservation("lead", "/private/repo/.worktrees/lead", "topic", "main", "4" * 40),
+            "5" * 64,
+        ),
+        "profile-v1", "models:pool", "accounts:pool",
+    )
+
+
+def _permit_lane(_role, _lane_id, _command, _root, _ref):
+    return True
+
+
+def _mutation(record, command, *, nonce="1", permit=_permit_lane):
+    return {
+        "lane_id": LANE, "expected_revision": record.revision,
+        "operation_id": f"{record.role_id}:{record.revision}:{nonce * 32}", "command": command, "permit": permit,
+    }
+
+
+def _canonical(doc):
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def test_v1_role_reads_without_rewrite_and_first_lane_command_upgrades(authority):
+    registry, project, _ = authority
+    document = registry.root / project / "durable_roles.json"
+    legacy = _canonical({
+        "version": 1, "project_id": project, "roles": {ROLE: {
+            "role_id": ROLE, "current_root": SOURCE, "generation": 3,
+            "handoff": {"source_root": TARGET, "previous_root": TARGET, "switch_id": REPLACE, "refs": []},
+        }},
+    })
+    document.touch(mode=0o600)
+    document.write_bytes(legacy)
+    with claim_role(registry, project, ROLE) as claim:
+        original = claim.read()
+        assert original.revision == original.generation == 3
+        assert original.lanes == ()
+        assert document.read_bytes() == legacy
+        committed = claim.mutate_lane(**_mutation(original, CreateLane(_lane())))
+        assert committed.generation == original.generation
+        assert committed.handoff == original.handoff
+    assert json.loads(document.read_bytes())["version"] == 2
+    with claim_role(registry, project, ROLE) as claim:
+        assert claim.read() == committed
+
+
+@pytest.mark.parametrize("change", ["owner", "lead", "worktree", "unknown", "receipt", "lane-limit", "revision"])
+def test_malformed_lane_document_fails_closed(authority, change):
+    registry, project, _ = authority
+    document = registry.root / project / "durable_roles.json"
+    with claim_role(registry, project, ROLE) as claim:
+        created = claim.mutate_lane(**_mutation(_adopt(claim), CreateLane(_lane())))
+        claim.mutate_lane(**_mutation(created, ReserveLead()))
+        doc = json.loads(document.read_bytes())
+        role = doc["roles"][ROLE]
+        lane = role["lanes"][0]
+        match change:
+            case "owner":
+                lane["owner_role"] = OTHER_ROLE
+            case "lead":
+                lane["lead"]["reservation"]["ticket"] = SECOND
+            case "worktree":
+                lane["worktree"]["target"]["base_sha"] = "wrong"
+            case "unknown":
+                lane["lead"]["other"] = None
+            case "receipt":
+                role["lane_receipt"]["operation_id"] = f"{ROLE}:1:{'1' * 32}"
+            case "lane-limit":
+                role["lanes"] = [dict(lane, lane_id=f"{i:032x}", lead=None) for i in range(MAX_LANES + 1)]
+            case "revision":
+                role["revision"] = True
+        bad = _canonical(doc)
+        document.write_bytes(bad)
+        with pytest.raises(RoleError, match="invalid durable role document"):
+            claim.read()
+        with pytest.raises(RoleError, match="invalid durable role document"):
+            claim.mutate_lane(**_mutation(created, EditQueue(())))
+        assert document.read_bytes() == bad
+
+
+def test_lane_replay_is_authorized_and_never_rewrites_or_rebases(authority, monkeypatch):
+    registry, project, _ = authority
+    with claim_role(registry, project, ROLE) as claim:
+        adopted = _adopt(claim)
+        create = _mutation(adopted, CreateLane(_lane()))
+        created = claim.mutate_lane(**create)
+        assert created.revision == adopted.revision + 1
+        assert (created.current_root, created.generation, created.handoff) == (
+            adopted.current_root, adopted.generation, adopted.handoff,
+        )
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.switch(expected=adopted, switch_id=REPLACE, new_root=TARGET, refs=(), permit=allow)
+
+    def unexpected_publish(*_args, **_kwargs):
+        pytest.fail("only a fresh authorized operation may publish")
+
+    with claim_role(registry, project, ROLE) as claim:
+        with monkeypatch.context() as patch:
+            patch.setattr(role_module, "atomic_publish_file", unexpected_publish)
+            with pytest.raises(RoleError, match="mutation unavailable"):
+                claim.mutate_lane(**dict(create, permit=lambda *_: False))
+            assert claim.mutate_lane(**create) == created
+            with pytest.raises(RoleConflict, match="intent mismatch"):
+                claim.mutate_lane(**dict(create, command=ReserveLead()))
+            with pytest.raises(RoleConflict, match="CAS conflict"):
+                claim.mutate_lane(**_mutation(adopted, ReserveLead(), nonce="2"))
+            with pytest.raises(RoleConflict, match="ID must match"):
+                claim.mutate_lane(**dict(create, expected_revision=created.revision))
+        edited = claim.mutate_lane(**_mutation(created, EditQueue((SECOND,))))
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.mutate_lane(**create)
+        assert claim.read() == edited
+
+
+def test_switch_preserves_lane_and_finish_replay_does_not_advance_twice(authority):
+    registry, project, _ = authority
+    with claim_role(registry, project, ROLE) as claim:
+        created = claim.mutate_lane(**_mutation(_adopt(claim), CreateLane(_lane())))
+        reserve = _mutation(created, ReserveLead())
+        pending = claim.mutate_lane(**reserve)
+        old = pending.lanes[0].pending_spawn
+        assert old.source_root == SOURCE
+        args = {"expected": pending, "switch_id": REPLACE, "new_root": TARGET, "refs": (), "permit": allow}
+        switched = claim.switch(**args)
+        assert switched.generation == pending.generation + 1
+        assert switched.revision == pending.revision + 1
+        assert switched.lanes == pending.lanes
+        assert claim.switch(**args) == switched
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.mutate_lane(**reserve)
+    with claim_role(registry, project, ROLE) as claim:
+        assert claim.read() == switched
+        held = claim.mutate_lane(**_mutation(switched, SetLeadHold(old, HoldReason.MANUAL)))
+        assert held.lanes[0].lead.hold_reason is HoldReason.MANUAL
+        assert held.lanes[0].pending_spawn is None
+        released = claim.mutate_lane(**_mutation(held, SetLeadHold(old, None)))
+        assert released.lanes[0].pending_spawn == old
+        binding = SpawnBinding(old, old.operation_id, f"{SOURCE}:1")
+        confirm = _mutation(released, ConfirmLead(binding))
+        with pytest.raises(RoleError, match="mutation unavailable"):
+            claim.mutate_lane(**dict(confirm, permit=lambda _role, _lane, _intent, _root, ref: ref is None))
+        active = claim.mutate_lane(**confirm)
+        assert claim.mutate_lane(**confirm) == active
+        wrong_binding = SpawnBinding(old, old.operation_id, f"{SOURCE}:2")
+        with pytest.raises(RoleConflict, match="intent mismatch"):
+            claim.mutate_lane(**dict(confirm, command=ConfirmLead(wrong_binding)))
+        done = FinishLead(FinishReceipt(binding, stopped=True, report=FinishReport.DONE))
+        finish = _mutation(active, done)
+        advanced = claim.mutate_lane(**finish)
+        assert claim.mutate_lane(**finish) == advanced
+        assert advanced.lanes[0].queue == (SECOND,)
+        next_spawn = advanced.lanes[0].pending_spawn
+        assert next_spawn.source_root == TARGET
+        assert next_spawn.attempt == old.attempt + 1
+        with pytest.raises(RoleConflict, match="intent mismatch"):
+            claim.mutate_lane(**dict(finish, command=FinishLead(replace(done.receipt, report=FinishReport.FAILED))))
+        unchanged = claim.mutate_lane(**_mutation(advanced, done))
+        assert unchanged.lanes == advanced.lanes
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.mutate_lane(**finish)
+        assert claim.read() == unchanged
+
+
+def test_vacant_lane_transfer_claims_and_commits_both_roles(authority):
+    registry, project, _ = authority
+    with claim_role(registry, project, OTHER_ROLE) as other:
+        target = other.switch(expected=None, switch_id=ADOPT, new_root=TARGET, refs=(), permit=allow)
+    with claim_role(registry, project, ROLE) as claim:
+        created = claim.mutate_lane(**_mutation(_adopt(claim), CreateLane(_lane())))
+        transfer = _mutation(created, TransferLane(OTHER_ROLE, target.revision))
+        with pytest.raises(RoleError, match="mutation unavailable"):
+            claim.mutate_lane(**dict(transfer, permit=lambda role, *_: role == ROLE))
+        with claim_role(registry, project, OTHER_ROLE) as other:
+            with pytest.raises(RoleBusy):
+                claim.mutate_lane(**transfer)
+            assert other.read() == target
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.mutate_lane(**dict(transfer, command=TransferLane(OTHER_ROLE, target.revision + 1)))
+        assert claim.read() == created
+        moved = claim.mutate_lane(**transfer)
+        assert moved.lanes == ()
+        assert moved.revision == created.revision + 1
+        assert claim.mutate_lane(**transfer) == moved
+    with claim_role(registry, project, OTHER_ROLE) as other:
+        received = other.read()
+        assert received.lanes == (_lane().change_owner(OTHER_ROLE),)
+        assert received.revision == target.revision + 1
+        assert received.generation == target.generation
+        occupied = other.mutate_lane(**_mutation(received, ReserveLead()))
+        with pytest.raises(RoleConflict, match="cannot transfer an occupied lane"):
+            other.mutate_lane(**_mutation(occupied, TransferLane(ROLE, moved.revision)))
+        assert other.read() == occupied

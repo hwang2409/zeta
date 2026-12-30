@@ -7,28 +7,34 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from ..core.child_spawn_operation import (
+    RepositoryIdentity,
+    WorktreeReservation,
+)
 from ..core.store._child_runs import parse_child_run_id
 from ..project_schema import validate_project_id
+from ._validation import (
+    MAX_GENERATION,
+    RoleConflict,
+    RoleError,
+    check_id,
+    check_revision,
+)
+from .lanes import (
+    MAX_TICKETS,
+    FinishReport,
+    HoldReason,
+    LaneState,
+    LaneWorktree,
+    LeadSlot,
+    Reservation,
+)
 
 MAX_RECORD_BYTES = 256 * 1024
 MAX_ROLES = 64
 MAX_REFS = 128
-MAX_GENERATION = (1 << 63) - 1
-_VERSION = 1
-_HEX = re.compile(r"[0-9a-f]{32}")
-
-
-class RoleError(ValueError):
-    """Invalid or unavailable role authority."""
-
-
-class RoleConflict(RoleError):
-    """The requested transition does not match the durable pointer."""
-
-
-def check_id(value: str) -> None:
-    if type(value) is not str or _HEX.fullmatch(value) is None:
-        raise RoleError("invalid role, switch, root or attention identity")
+MAX_LANES = 32  # Per role; the document byte limit also applies.
+_VERSION = 2
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -71,12 +77,38 @@ class Handoff:
             raise RoleError("role references are not in canonical order")
 
 
+def check_operation_id(operation_id: str, role_id: str, revision: int) -> None:
+    prefix = f"{role_id}:{revision}:"
+    if (
+        type(operation_id) is not str or len(operation_id) != len(prefix) + 32
+        or not operation_id.startswith(prefix)
+        or re.fullmatch(r"[0-9a-f]{32}", operation_id[len(prefix):]) is None
+    ):
+        raise RoleConflict("lane operation ID must match its role and expected revision")
+
+
+@dataclass(frozen=True, slots=True)
+class LaneMutationReceipt:
+    operation_id: str
+    intent_hash: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.intent_hash) is not str or len(self.intent_hash) != 64
+            or re.fullmatch(r"[0-9a-f]{64}", self.intent_hash) is None
+        ):
+            raise RoleError("invalid lane mutation intent hash")
+
+
 @dataclass(frozen=True, slots=True)
 class RoleRecord:
     role_id: str
     current_root: str
     generation: int
     handoff: Handoff
+    revision: int
+    lanes: tuple[LaneState, ...] = ()
+    lane_receipt: LaneMutationReceipt | None = None
 
     def __post_init__(self) -> None:
         check_id(self.role_id)
@@ -95,8 +127,23 @@ class RoleRecord:
         elif self.handoff.previous_root in {None, self.current_root}:
             raise RoleError("invalid replacement handoff")
 
+        check_revision(self.revision)
+        if self.revision < self.generation:
+            raise RoleError("role revision precedes root generation")
+        if type(self.lanes) is not tuple or len(self.lanes) > MAX_LANES:
+            raise RoleError("invalid role lane count")
+        if any(type(lane) is not LaneState or lane.owner_role != self.role_id for lane in self.lanes):
+            raise RoleError("invalid role lane owner")
+        ids = tuple(lane.lane_id for lane in self.lanes)
+        if ids != tuple(sorted(set(ids))):
+            raise RoleError("noncanonical role lanes")
+        if self.lane_receipt is not None:
+            if type(self.lane_receipt) is not LaneMutationReceipt or self.revision == self.generation:
+                raise RoleError("invalid lane mutation receipt")
+            check_operation_id(self.lane_receipt.operation_id, self.role_id, self.revision - 1)
 
-def encode(project_id: str, roles: dict[str, RoleRecord]) -> bytes:
+
+def _encode(project_id: str, roles: dict[str, RoleRecord], *, version: int) -> bytes:
     validate_project_id(project_id)
     if len(roles) > MAX_ROLES:
         raise RoleError("role limit reached")
@@ -104,22 +151,62 @@ def encode(project_id: str, roles: dict[str, RoleRecord]) -> bytes:
         raise RoleError("stored role identity mismatch")
     if len({role.current_root for role in roles.values()}) != len(roles):
         raise RoleConflict("current root already belongs to a role")
+    lanes = [lane for role in roles.values() for lane in role.lanes]
+    if len({lane.lane_id for lane in lanes}) != len(lanes):
+        raise RoleConflict("lane already belongs to a role")
+    if len({lane.worktree.target.path for lane in lanes}) != len(lanes):
+        raise RoleConflict("worktree already belongs to a lane")
+    records = {key: asdict(role) for key, role in roles.items()}
+    if version == 1:
+        for record in records.values():
+            for field in ("revision", "lanes", "lane_receipt"):
+                del record[field]
     raw = (json.dumps({
-        "version": _VERSION,
+        "version": version,
         "project_id": project_id,
-        "roles": {key: asdict(role) for key, role in roles.items()},
+        "roles": records,
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     if len(raw) > MAX_RECORD_BYTES:
         raise RoleError("role document limit reached")
     return raw
 
 
+def encode(project_id: str, roles: dict[str, RoleRecord]) -> bytes:
+    return _encode(project_id, roles, version=_VERSION)
+
+
+def _decode_lane(value: dict) -> LaneState:
+    worktree = value["worktree"]
+    lead = value["lead"]
+    queue = value["queue"]
+    if type(queue) is not list or len(queue) > MAX_TICKETS:
+        raise RoleError("invalid lane queue")
+    return LaneState(**{
+        **value,
+        "queue": tuple(queue),
+        "worktree": LaneWorktree(**{
+            **worktree,
+            "repository": RepositoryIdentity.from_mapping(worktree["repository"]),
+            "target": WorktreeReservation.from_mapping(worktree["target"]),
+        }),
+        "lead": None if lead is None else LeadSlot(**{
+            **lead,
+            "reservation": Reservation(**lead["reservation"]),
+            "hold_reason": None if lead["hold_reason"] is None else HoldReason(lead["hold_reason"]),
+            "terminal_report": None if lead["terminal_report"] is None else FinishReport(lead["terminal_report"]),
+        }),
+    })
+
+
 def decode(project_id: str, raw: bytes) -> dict[str, RoleRecord]:
+    if len(raw) > MAX_RECORD_BYTES:
+        raise RoleError("role document limit reached")
     try:
         doc = json.loads(raw.decode("ascii"))
         if type(doc) is not dict or type(doc.get("roles")) is not dict:
             raise RoleError("invalid role document")
-        if type(doc.get("version")) is not int or doc["version"] != _VERSION:
+        version = doc.get("version")
+        if type(version) is not int or version not in (1, _VERSION):
             raise RoleError("unsupported role document version")
         if doc.get("project_id") != project_id or len(doc["roles"]) > MAX_ROLES:
             raise RoleError("invalid role document identity or count")
@@ -129,13 +216,21 @@ def decode(project_id: str, raw: bytes) -> dict[str, RoleRecord]:
             refs = handoff["refs"]
             if type(refs) is not list or len(refs) > MAX_REFS:
                 raise RoleError("invalid role references")
-            roles[key] = RoleRecord(**{
-                **record, "handoff": Handoff(**{
-                    **handoff, "refs": tuple(RoleRef(**ref) for ref in refs),
-                }),
-            })
+            fields = {**record, "handoff": Handoff(**{
+                **handoff, "refs": tuple(RoleRef(**ref) for ref in refs),
+            })}
+            if version == 1:
+                fields["revision"] = record["generation"]
+            else:
+                lanes = record["lanes"]
+                if type(lanes) is not list or len(lanes) > MAX_LANES:
+                    raise RoleError("invalid role lanes")
+                receipt = record["lane_receipt"]
+                fields["lanes"] = tuple(_decode_lane(lane) for lane in lanes)
+                fields["lane_receipt"] = None if receipt is None else LaneMutationReceipt(**receipt)
+            roles[key] = RoleRecord(**fields)
         # Exact encoding also rejects duplicate/unknown keys and noncanonical scalars.
-        if encode(project_id, roles) != raw:
+        if _encode(project_id, roles, version=version) != raw:
             raise RoleError("noncanonical role document")
         return roles
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
