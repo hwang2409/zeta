@@ -24,9 +24,9 @@ from .child_exit import observe_child_exit
 logger = logging.getLogger(__name__)
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
-# Members already have SIGKILL pending; only a zombie nobody reaps outlives this.
-_KILLED_GROUP_EXIT_SECONDS = 1.0
-_KILLED_GROUP_POLL_SECONDS = 0.005
+# Allow signaled members to exit after the leader has been reaped.
+_GROUP_EXIT_SECONDS = 1.0
+_GROUP_POLL_SECONDS = 0.005
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
@@ -88,6 +88,7 @@ class _SpawnedProcess:
         self.stderr = stderr
         self.ready = ready
         self.returncode: int | None = None
+        self.reaped = False
 
         self.group_ready = False
         self._force: asyncio.TimerHandle | None = None
@@ -148,7 +149,8 @@ class _SpawnedProcess:
         if self._force is not None:
             self._force.cancel()
             self._force = None
-        self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        self.reaped = status is not None
+        self.returncode = os.waitstatus_to_exitcode(status) if self.reaped else 255
         if error is not None:
             # Close even inherited pipes, after asyncio finishes connecting them.
             self._transport._call(self._transport.close)
@@ -214,12 +216,11 @@ class ToolProcess(asyncio.subprocess.Process):
         await asyncio.shield(self._transport.owner._exited)
         return await super().wait()
 
-    async def stop(self, grace: float) -> None:
-        """Signal this owned group; return once its leader is reaped and a killed group is empty."""
+    async def stop(self, grace: float) -> bool:
+        """Stop the pinned group. True requires leader reap and no live group members."""
         owner = self._transport.owner
         await asyncio.shield(owner.begin_stop(grace))
-        if owner._killed:
-            await _wait_group_gone(self.pid)
+        return owner.reaped and owner.group_ready and await _wait_group_gone(self.pid)
 
     def close_pipes(self) -> None:
         """Discard local stdio after stopping, even if descendants hold it open."""
@@ -256,19 +257,39 @@ class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: i
         self.owner = self._proc = _posix_spawn(args, stdin, stdout, stderr, **kwargs)
 
 
-async def _wait_group_gone(pgid: int) -> None:
-    # The leader was reaped after the group got SIGKILL, so other members can still be
-    # exiting (seen under CPU load). Signal 0 only: the group id is no longer pinned.
+def _group_has_no_live_members(pgid: int) -> bool:
+    # Darwin can report EPERM for a group with only zombies. An independent
+    # process-table check can distinguish that case; failure is not proof.
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "pgid=,stat="], check=True, capture_output=True,
+            timeout=0.25, env=subprocess_env(),
+        )
+        rows = [line.split() for line in result.stdout.splitlines() if line.strip()]
+        return bool(rows) and all(
+            int(group) != pgid or state.startswith(b"Z") for group, state in rows
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+async def _wait_group_gone(pgid: int) -> bool:
+    # Signal 0 only: the group ID is no longer pinned after the leader was reaped.
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _KILLED_GROUP_EXIT_SECONDS
-    while loop.time() < deadline:
+    deadline = loop.time() + _GROUP_EXIT_SECONDS
+    while True:
         try:
             os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            # Darwin reports a group with no live members as EPERM.
-            return
-        await asyncio.sleep(_KILLED_GROUP_POLL_SECONDS)
-    logger.warning("killed tool process group %d still has members after %.1f s", pgid, _KILLED_GROUP_EXIT_SECONDS)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return await asyncio.to_thread(_group_has_no_live_members, pgid)
+        if loop.time() >= deadline:
+            if await asyncio.to_thread(_group_has_no_live_members, pgid):
+                return True
+            logger.warning("tool process group %d still has unverified members", pgid)
+            return False
+        await asyncio.sleep(_GROUP_POLL_SECONDS)
 
 
 async def _join_cleanup(future: asyncio.Future[None]) -> None:
