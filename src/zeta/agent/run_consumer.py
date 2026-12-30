@@ -21,8 +21,14 @@ from ..protocol.types import (
     harness_notice,
 )
 from ..tools.agent import agent_stats
+from ..watch.ledger import WATCH_RETRY_HINTS
 from .conversation_channel import child_stalled_prefix
-from .explicit_finish import IdleNudgeLifecycle, kill_tasks_after_deadline
+from .explicit_finish import (
+    IdleNudgeLifecycle,
+    _wait_for_idle_wake,
+    kill_tasks_after_deadline,
+    owned_work_descriptions,
+)
 from .finish_gate import FinishGateState, hold_back_pending
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
@@ -33,6 +39,7 @@ from .receipt import (
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+    from .pending_delivery import StepDeliveryFlow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,7 +118,8 @@ def _turn_limit_not_delivered(limit: int) -> str:
 
 
 async def _transition_running(child_loop: AgentLoop, child_store: ConversationStore) -> None:
-    if getattr(getattr(child_loop, "_child_run_owner", None), "recoverable", False):
+    if (getattr(getattr(child_loop, "_child_run_owner", None), "recoverable", False)
+        or (child_store.agent_lifecycle() or {}).get("state") == "parked"):
         await child_store._commit_storage_command(_ChildActivityCommand(state="running"))
     elif getattr(child_loop, "explicit_finish", False):
         child_store.update_agent_lifecycle(
@@ -262,9 +270,10 @@ async def consume_run(
     final_finish_lifecycle = finish_lifecycle
     first_turn_notice = kwargs.pop("harness_notice_message", None)
     idle_clock = kwargs.pop("idle_clock", None) or asyncio.get_running_loop().time
+    idle_wait = kwargs.pop("idle_wait", None) or _wait_for_idle_wake
     idle_lifecycle = IdleNudgeLifecycle(
         clock=idle_clock,
-        wait=kwargs.pop("idle_wait", None),
+        wait=idle_wait,
         nudge_seconds=kwargs.pop("idle_nudge_seconds", None),
     )
     no_turn_wait = kwargs.pop("no_turn_wait", None)
@@ -308,6 +317,37 @@ async def consume_run(
 
     def held_at_limit() -> bool:
         return bool(control is not None and control.exhausted and owner is not None and owner.settlement_due())
+
+    def start_task_deadline() -> None:
+        nonlocal safety_task
+        if safety_task is None or safety_task.done():
+            safety_task = asyncio.create_task(kill_tasks_after_deadline(
+                child_loop.tool_registry.background_tasks,
+                child_loop._background_owner.finish_gate_task_timeout,
+            ))
+
+    async def park_until_input(flow: StepDeliveryFlow) -> None:
+        # The channel has been registered since activation. Its event is latched;
+        # never clear it between the source snapshot and the durable park commit.
+        # Park lasts only while owned work runs: once the last source is gone
+        # without input, return so the ordinary no-work idle path runs.
+        channel = child_loop._background_owner.conversation_channel
+        instance_id = child_loop.agent_instance_id
+        while not flow.has_pending_edge:
+            count = len(owned_work_descriptions(child_loop, wake_sources_only=True))
+            state = child_store.agent_lifecycle() or {}
+            if not count:
+                if state.get("state") == "parked":
+                    await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
+                return
+            if state.get("state") != "parked" or state.get("parked_count") != count:
+                await child_store._commit_storage_command(
+                    _ChildActivityCommand(state="parked", parked_count=count)
+                )
+            if any(task.running for task in child_loop.tool_registry.background_tasks.snapshot()):
+                start_task_deadline()
+            if not flow.has_pending_edge:
+                await idle_wait(lambda: channel.wait(instance_id), None)
 
     async def wait_for_answers(*, settlement: bool = False):
         assert owner is not None
@@ -366,6 +406,8 @@ async def consume_run(
             result = await wait_for_answers()
         elif resumed_idle:
             flow = await child_loop._ensure_step_delivery()
+            if (child_store.agent_lifecycle() or {}).get("state") == "parked":
+                await park_until_input(flow)
             while not flow.has_pending_edge:
                 await child_loop._background_owner.conversation_channel.wait(child_loop.agent_instance_id)
             await _transition_running(child_loop, child_store)
@@ -442,6 +484,24 @@ async def consume_run(
                     notification_turn=True,
                     **kwargs,
                 )
+                continue
+            recovery_code = recoverable_error.get("code") if isinstance(recoverable_error, dict) else None
+            if settled is None and (recovery_code in WATCH_RETRY_HINTS or recovery_code in {
+                "watch_delivery_interrupted", "watch_access_refused",
+            }):
+                await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
+                channel = child_loop._background_owner.conversation_channel
+                if running_tasks:
+                    start_task_deadline()
+                while not flow.has_pending_edge:
+                    await idle_wait(partial(channel.wait, child_loop.agent_instance_id), None)
+                continue
+            if (
+                idle and settled is None and child_store.child_park_enabled
+                and owner is not None and owned_work_descriptions(child_loop, wake_sources_only=True)
+                and not owner.quiescing and not owner.pending_questions()
+            ):
+                await park_until_input(flow)
                 continue
             if idle:
                 content = result.get("content")
@@ -533,13 +593,8 @@ async def consume_run(
                             priority=False,
                         )
                         ordinary_idle_presented = True
-                if running_tasks and (safety_task is None or safety_task.done()):
-                    safety_task = asyncio.create_task(
-                        kill_tasks_after_deadline(
-                            child_loop.tool_registry.background_tasks,
-                            child_loop._background_owner.finish_gate_task_timeout,
-                        )
-                    )
+                if running_tasks:
+                    start_task_deadline()
                 try:
                     action = await idle_lifecycle.wait_for_idle_action(
                         lambda: child_loop._background_owner.conversation_channel.wait(

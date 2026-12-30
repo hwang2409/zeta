@@ -62,7 +62,6 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
-    close_transport_resources,
     is_control_exception,
     request_error,
     sse_lines,
@@ -604,10 +603,7 @@ class AnthropicBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        return await self._lease.aclose_owner(report_failure=report_failure)
 
     async def _complete_once(
         self,
@@ -759,6 +755,7 @@ class AnthropicBackend(CompletionBackend):
                     http_error_type=AnthropicHTTPError,
                     diagnostics_path=self.diagnostics_path,
                     provider="claude",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

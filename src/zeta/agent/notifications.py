@@ -33,6 +33,8 @@ from ..telemetry.facts import (
     OperationOutcome,
     Result,
 )
+from ..watch.reader import list_watches
+from ..watch.runtime import RuntimeWatches
 from .pending_delivery import (
     DeliveryPublications,
     PreparedRequest,
@@ -116,6 +118,7 @@ class AgentNotificationMixin:
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
+    _runtime_watches: RuntimeWatches | None = None
     _notification_hold: _NotificationHold
     _inbox_delivery_in_flight: set[str] | None
 
@@ -220,6 +223,7 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             await flow.initialize()
+            await self._start_runtime_watches(flow)
             return flow
         flow = StepDeliveryFlow(
             self.store,
@@ -235,7 +239,49 @@ class AgentNotificationMixin:
         flow.initialize_resident_edges()
         self.step_delivery = flow
         await flow.admit_terminal("idle_wake")
+        await self._start_runtime_watches(flow)
         return flow
+
+    async def _start_runtime_watches(self, flow: StepDeliveryFlow) -> None:
+        if self._closed or not self.store.child_park_enabled or self._runtime_watches is not None:
+            return
+        instance_id = self.agent_instance_id
+        session_id = run_row_identity(instance_id)[0] if instance_id else self.store.session_id
+        opened = getattr(self, "_role_opened", None) if instance_id is None else None
+        role_watches = opened.watches if opened is not None else None
+        watches = RuntimeWatches(
+            flow, session_id, instance_id, self._wake_consumer,
+            on_change=self._background_owner.watch_changed,
+            effects=role_watches.effects if role_watches is not None else None,
+            incoming=role_watches.incoming() if role_watches is not None else None,
+        )
+        self._runtime_watches = watches
+        await watches.start()
+
+    async def watch_action(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        if arguments.get("action") == "list":
+            if not set(arguments) <= {"action", "child_run_id"}:
+                raise ValueError("invalid watch action")
+            own_run_id = self.agent_instance_id
+            session_id = run_row_identity(own_run_id)[0] if own_run_id else self.store.session_id
+            if "child_run_id" in arguments:
+                target = arguments["child_run_id"]
+                if type(target) is not str:
+                    raise ValueError("invalid child run id")
+            else:
+                target = own_run_id
+            return list(await list_watches(
+                self.store, session_id, target,
+                caller_run_id=own_run_id,
+                owner=getattr(self, "_background_owner", None),
+            ))
+        if "child_run_id" in arguments:
+            raise ValueError("invalid watch action")
+        await self._ensure_step_delivery()
+        watches = self._runtime_watches
+        if watches is None:
+            raise ValueError("watches are unavailable for this session")
+        return await watches.action(arguments)
 
     def notify_background_persisted(self) -> None:
         """Arm an external durable notification and wake only an idle loop."""
@@ -356,7 +402,7 @@ class AgentNotificationMixin:
             background=self.agent_background,
             run_id=run_id,
             parent_run_id=None if run_id is None else run_row_identity(run_id)[1],
-        ) as agent_span, ExitStack() as delivery_scope:
+        ) as agent_span, ExitStack() as delivery_scope, ExitStack() as watch_scope:
             stream = self._run_turn_impl(
                 user_text,
                 origin=origin,
@@ -371,6 +417,7 @@ class AgentNotificationMixin:
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
                 delivery_scope=delivery_scope,
+                watch_scope=watch_scope,
                 before_dispatch=before_dispatch,
             )
             try:
@@ -409,6 +456,7 @@ class AgentNotificationMixin:
                         await stream.aclose()
                     except BaseException:  # noqa: BLE001, S110 - preserve turn cleanup
                         pass
+                    watch_scope.close()
                     if self.child_turn_control is not None:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()

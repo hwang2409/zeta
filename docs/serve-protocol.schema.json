@@ -154,6 +154,7 @@
             "failed",
             "finishing",
             "idle",
+            "parked",
             "running",
             "suspended"
           ]
@@ -8021,6 +8022,22 @@
       },
       "data_code": "unattached_idle_timeout",
       "meaning": "the connection never claimed a session, role, or subscription and was idle past the deadline"
+    },
+    "watch_access_refused": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "watch_access_refused"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "watch_access_refused",
+      "meaning": "watch is unavailable to this caller"
     }
   },
   "events": {
@@ -10782,6 +10799,36 @@
                 "type": "object"
               },
               {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "watch_result"
+                  },
+                  "notification_id": {
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  },
+                  "result_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "tui_presented": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "result_id",
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "harness": {
                     "type": "string"
@@ -11396,6 +11443,62 @@
         "type": "object"
       }
     },
+    "watch_result": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "watch_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "watch_result"
+              },
+              "notification_id": {
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              },
+              "result_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "status": {
+                "const": "accepted"
+              },
+              "tui_presented": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "result_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "watch_result"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "zeta_updated": {
       "access": "read",
       "destination": "global",
@@ -11831,6 +11934,12 @@
     "user_message_event": {
       "implies": [],
       "requires": []
+    },
+    "watch_v1": {
+      "implies": [],
+      "requires": [
+        "child_runs"
+      ]
     },
     "zeta_updated": {
       "implies": [],
@@ -12965,6 +13074,7 @@
               "failed",
               "finishing",
               "idle",
+              "parked",
               "running",
               "suspended"
             ]
@@ -20970,6 +21080,57 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "watch": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "watch_v1",
+      "params": {
+        "properties": {
+          "action": {
+            "enum": [
+              "register",
+              "list",
+              "cancel",
+              "retry"
+            ]
+          },
+          "child_run_id": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          },
+          "watch_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "watches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "watches"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     }
   },
   "protocol_versions": [

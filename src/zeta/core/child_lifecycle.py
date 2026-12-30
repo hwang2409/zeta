@@ -67,6 +67,7 @@ class ChildRunPhase(Enum):
     STARTING = "starting"
     RUNNING = "running"
     IDLE = "idle"
+    PARKED = "parked"
     FINISH_GATE_MODEL = "finish_gate_model"
     FINISH_GATE_WAIT_WORK = "finish_gate_wait_work"
     FINISH_GATE_WAIT_TASK_SAFETY = "finish_gate_wait_task_safety"
@@ -244,6 +245,7 @@ def transition_child_run(
         ChildRunPhase.STARTING,
         ChildRunPhase.CANCELING,
         ChildRunPhase.FINISHING,
+        ChildRunPhase.PARKED,
     }:
         progress = facts.progress
         if (
@@ -383,6 +385,7 @@ def parse_legacy_child_lifecycle(lifecycle: dict[str, object]) -> ChildRunRecord
         for phase in (
             ChildRunPhase.RUNNING,
             ChildRunPhase.IDLE,
+            ChildRunPhase.PARKED,
             ChildRunPhase.FINISHING,
             ChildRunPhase.COMPLETED,
             ChildRunPhase.CANCELED,

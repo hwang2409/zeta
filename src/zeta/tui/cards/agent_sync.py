@@ -170,7 +170,7 @@ def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
         root = path.absolute()
         while root.parent.name == "agents":
             root = root.parent.parent
-        if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "finishing"} and not _has_owner(path):
+        if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "parked", "finishing"} and not _has_owner(path):
             with ConversationStore(root.parent, session_id=root.name, _read_only=True, _must_exist=True) as parent:
                 durable, _ = read_child_lifecycle(parent, path.absolute())
                 if isinstance(durable, LoadedAgentLifecycle) and durable.value.get("state") == "suspended":

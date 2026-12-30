@@ -10,7 +10,10 @@ from ...protocol.types import (
     OwnedCompletionBackend,
     is_owned_completion_backend,
 )
-from ...providers.transport import _schedule_cleanup_failure
+from ...providers.transport import (
+    _report_cleanup_failure,
+    _schedule_cleanup_failure,
+)
 from ..backend_state import (
     PreparedBackendState,
     apply_backend_state,
@@ -54,14 +57,21 @@ class BackendOwnerMixin:
         )
 
     def _backend_close_reporter(self, backend: OwnedCompletionBackend, stage: str):
+        lease = getattr(backend, "_lease", None)
+        local_effects = getattr(lease, "_local_effects", None)
+
         def report(index: int, error: BaseException) -> None:
             _schedule_cleanup_failure(
                 error,
                 stage=f"completion_backend_{stage}",
                 index=index,
                 primary_exception=None,
-                diagnostics_path=getattr(backend, "diagnostics_path", None),
+                diagnostics_path=(
+                    None if local_effects is not None and local_effects.sealed
+                    else getattr(backend, "diagnostics_path", None)
+                ),
                 provider=backend.provider,
+                local_effects=local_effects,
             )
 
         return report
@@ -81,8 +91,14 @@ class BackendOwnerMixin:
         backend.retire()
         report = self._backend_close_reporter(backend, stage)
         outcome = await backend.aclose(report_failure=report)
+        # aclose has sealed the lease; client-close errors are loop-only.
         for failure in outcome.failures:
-            report(failure.index, failure.error)
+            await _report_cleanup_failure(
+                failure.error,
+                stage=f"completion_backend_{stage}",
+                index=failure.index,
+                primary_exception=None,
+            )
         self._backend_owners = [
             owner for owner in self._backend_owners if owner is not backend
         ]

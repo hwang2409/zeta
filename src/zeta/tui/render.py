@@ -694,6 +694,11 @@ def _project_notification(
         suffix = f": {reason[:200]}" if isinstance(reason, str) else ""
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
         return Text(f"project inbox {state}{suffix}", style=style, overflow="ellipsis", no_wrap=True)
+    if kind == "watch_result":
+        result_id = event.data.get("result_id")
+        if type(result_id) is not str or not result_id or event.data.get("status") != "accepted":
+            return _unavailable_notification()
+        return Text(f"watch {result_id[:32]} · accepted", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
     if kind == "task_exited":
         task_id = event.data.get("task_id", "?")
         note = event.data.get("note")

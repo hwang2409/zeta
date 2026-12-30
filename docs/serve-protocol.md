@@ -627,6 +627,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4761,6 +4762,7 @@ Error descriptors are:
 | `session_tree_budget_set_operation_conflict` | `-32005` | `session_tree_budget_set_operation_conflict` | session tree budget operation request differs |
 | `session_tree_budget_set_operation_limit` | `-32005` | `session_tree_budget_set_operation_limit` | session tree budget operation limit reached |
 | `session_tree_budget_storage_error` | `-32603` | `session_tree_budget_storage_error` | session tree budget storage failure |
+| `watch_access_refused` | `-32012` | `watch_access_refused` | watch is unavailable to this caller |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
 | `notification_context_too_large` | `-32602` | `notification_context_too_large` | notification context is too large |
 | `notification_context_work_not_found` | `-32012` | `notification_context_work_not_found` | notification context work was not found |
@@ -4930,6 +4932,7 @@ Event routing is:
 | `child_hold` | none | `read` | session | no | none | none |
 | `child_stall` | none | `read` | session | no | none | none |
 | `task_exit_notification` | none | `read` | session | no | none | none |
+| `watch_result` | `watch_v1` | `read` | session | no | none | none |
 | `project_inbox_notification` | none | `read` | session | no | none | none |
 | `project_inbox_health` | none | `read` | session | no | none | none |
 | `child_question` | none | `read` | session | no | none | none |
@@ -5778,6 +5781,7 @@ The shared slash registry has this order and surface availability:
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
+| `watch` | no | register, list or cancel watches for this view |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
@@ -5902,6 +5906,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_grants` | none | none | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
 | `path_completion` | none | none | adds controller-only `path_complete` using the active session working directory and the TUI path-completion rules |
 | `child_runs` | none | none | adds observer-allowed `child_run_list` and controller-only `child_run_send` for inspecting the active session's child runs and sending one safe-point follow-up to a running child (see "child runs") |
+| `watch_v1` | `child_runs` | none | enables watch actions and terminal result events for active owners |
 | `child_recovery` | `child_runs` | none | exposes suspended status and the child recovery notice |
 | `delivery_session_guard` | none | none | advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, and older servers ignore `session_id` on `send` and `steer` |
 | `run_work` | none | none | adds `run_work_list` and `background_task_cancel`, plus background task and todo update events |

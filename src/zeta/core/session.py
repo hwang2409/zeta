@@ -55,7 +55,8 @@ from .session_publication import (
 )
 from .session_operation import (
     OPERATION_FILE, OperationIdentity, SessionGeneration,
-    SessionGenerationChangedError, SessionOperationCollisionError, prove_directory, read_operation,
+    SessionGenerationChangedError, SessionOperationCollisionError, operation_artifact_token, prove_directory,
+    read_operation,
 )
 from .session_operation.transaction import (
     OpenedOperationSession, PreparedInitialSession, check_epoch, create_or_recover, finalize, pin_directory, prove,
@@ -529,16 +530,16 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return self._read(session_id, directory_fd=directory_fd)
 
     def open(
-        self,
-        session_id: str,
-        *,
-        _read_only: bool = False,
+        self, session_id: str, *, _read_only: bool = False,
+        _execution_lease: SessionExecutionLease | None = None,
         _reference_authority: SessionReferenceAuthority | None = None,
     ) -> OpenedSession:
         validate_session_id(session_id)
         if _reference_authority is not None and not _read_only:
             raise SessionError("an already-gated open must be read-only")
         if _read_only:
+            if _execution_lease is not None:
+                raise SessionError("a read-only open cannot use execution authority")
             if _reference_authority is not None:
                 _reference_authority.validate((session_id,))
             metadata = self.read_metadata(session_id)
@@ -561,19 +562,19 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return OpenedSession(metadata, store)
 
         with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
-            return self._open_with_authority(session_id, attempt.reference(self.home, session_id))
+            return self._open_with_authority(session_id, attempt.reference(self.home, session_id), execution=_execution_lease)
 
-    def _open_with_authority(self, session_id, authority):
+    def _open_with_authority(self, session_id, authority, *, execution=None):
         with pin_directory(self, session_id) as fd:
             if fd is None:
                 raise SessionNotFoundError(f"session {session_id} was not found")
             generation, _ = read_operation(session_id, fd)
-            opened, _ = self._open_published(session_id, fd, authority, generation)
+            opened, _ = self._open_published(session_id, fd, authority, generation, execution=execution)
             return opened
 
     def _open_published(
-        self, session_id: str, fd: int, authority: SessionReferenceAuthority,
-        generation: SessionGeneration,
+        self, session_id: str, fd: int, authority: SessionReferenceAuthority, generation: SessionGeneration,
+        *, execution: SessionExecutionLease | None = None,
     ) -> tuple[OpenedSession, SessionGeneration]:
         artifact = prove(self, session_id, fd, generation)
         if artifact is not None:
@@ -583,8 +584,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if artifact.state == "pending":
                 replace(artifact, state="complete").encode()
         existing_metadata = self._read(session_id, directory_fd=fd)
-        execution_lease = SessionExecutionLease.acquire(
-            fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
+        execution_lease = SessionExecutionLease.acquire_or_retain(
+            fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home, execution=execution,
         )
         opened_metadata: SessionMetadata | None = None
 
@@ -1192,7 +1193,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     with session_root(self.sessions_dir) as root_fd:
                         fd = pin.enter_context(child_directory(root_fd, full_id))
                     identity = os.fstat(fd)
-                    artifact = _delete_artifact_token(full_id, fd)
+                    artifact = operation_artifact_token(full_id, fd)
                 # Keep the inode pin (not a directory flock) across admission.
                 with owned_publication_attempt(self.home, self._storage_lease, full_id) as attempt:
                     return self._delete_generation(full_id, attempt, expected=identity, artifact=artifact)
@@ -1219,7 +1220,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 session_fd,
             ):
                 if expected is not None and (not os.path.samestat(expected, os.fstat(session_fd))
-                        or (artifact is not None and artifact != _delete_artifact_token(full_id, session_fd))):
+                        or (artifact is not None and artifact != operation_artifact_token(full_id, session_fd))):
                     raise SessionGenerationChangedError("session generation changed; retry")
                 try:
                     project_id = self._read(full_id, directory_fd=session_fd).project_id
@@ -1235,6 +1236,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                             "session is currently open or in use"
                         ) from exc
                     prove_directory(self.sessions_dir, full_id, session_fd)
+                    from ..watch.references import has_watch_references
+
+                    if has_watch_references(self._storage_lease, session_fd, full_id):
+                        raise SessionInUseError("session is referenced by an active watch")
                     # fd-based rmtree unlinks nested symlinks without following them.
                     shutil.rmtree(full_id, dir_fd=root_fd)
                     os.fsync(root_fd)
@@ -1443,18 +1448,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             authority=kwargs.pop("authority", None),
             after_shape=kwargs.pop("after_shape", None),
         )
-
-
-def _delete_artifact_token(session_id: str, directory_fd: int) -> tuple:
-    try:
-        generation, _ = read_operation(session_id, directory_fd)
-        return (generation.artifact,)
-    except SessionError:
-        try:
-            info = os.stat(OPERATION_FILE, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return (None,)
-        return (info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
 async def persist_metadata_change[T](

@@ -331,9 +331,10 @@ class NotificationStateMixin:
             self._delivery_fold.active_notifications.values()
             if pending_only
             else (
-                self.entry(ref)
+                self._delivery_fold.watch_results[ref.id] if ref.id in self._delivery_fold.watch_results
+                else self.entry(ref)
                 for ref in self.branch_refs()
-                if ref.type == "notification"
+                if ref.type == "notification" or ref.id in self._delivery_fold.watch_results
             )
         )
         return [

@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 26
+WRITER_EPOCH: Final = 28
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -48,6 +48,8 @@ class StorageFeature(StrEnum):
     TRANSCRIPT_TAIL_EVIDENCE = "transcript_tail_evidence"
     EXTERNAL_CHILD_PROCESS = "external_child_process"
     CHILD_RECOVERY = "child_recovery"
+    WATCH_INPUT = "watch_input"
+    CHILD_PARK = "child_park"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
@@ -85,6 +87,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
+    StorageFeature.CHILD_PARK: 27,
+    StorageFeature.WATCH_INPUT: 28,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -398,6 +402,17 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "sent_message_ledger.from": frozenset({"project", "session"}),
     "sent_message_ledger.recipient_body_ref": frozenset({"file"}),
     "sent_message_ledger.sender_spill_ref": frozenset({"file", "length", "sha256"}),
+    "watch_result": frozenset({"kind", "origin", "result_id", "owner", "scope", "result"}),
+    "watch_result.owner": frozenset({"session_id", "incarnation_id", "run_id"}),
+    "watch_input_row": frozenset({"message", "watch_input", "watch_route"}),
+    "watch_ledger": frozenset({"version", "owner", "watches", "operations"}),
+    "watch_ledger.operation": frozenset({"watches", "fingerprint"}),
+    "watch_ledger.record": frozenset({"state", "spec", "binding", "result", "admission", "destination"}),
+    "watch_cadence": frozenset({"v", "cursor", "next_allowed", "in_flight"}),
+    "watch_references": frozenset({"version", "watches"}),
+    "watch_spec.child": frozenset({"selector", "handle"}),
+    "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
+    "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
 }
 
 
@@ -412,8 +427,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_question_state.state": CHILD_QUESTION_STATES,
     "notification.child_suspended": frozenset({"child_suspended"}),
     "notification.child_recovered": frozenset({"child_recovered"}),
-    "child_lifecycle.state": frozenset({"running", "idle", "finishing", "completed", "canceled", "failed", "suspended"}),
-    "child_lifecycle.resume_mode": frozenset({"idle", "active"}),
+    "child_lifecycle.state": frozenset({"running", "idle", "parked", "finishing", "completed", "canceled", "failed", "suspended"}),
+    "child_lifecycle.resume_mode": frozenset({"idle", "parked", "active"}),
     "child_lifecycle.suspension_reason": frozenset({"normal_exit", "owner_lost", "provider_unavailable"}),
     "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
     "child_resume.account_pins": frozenset({"pending", "selected"}),
@@ -512,146 +527,6 @@ def require_closed_variant(shape: str, value: object) -> object:
     if value not in accepted:
         raise StorageFormatError(f"unsupported stored variant for {shape}: {value!r}")
     return value
-
-
-def _retention_text(value: object, name: str) -> str:
-    if type(value) is not str or not value:
-        raise StorageFormatError(f"invalid retention {name}")
-    return value
-
-
-def _retention_count(value: object, name: str) -> int:
-    if type(value) is not int or value < 0:
-        raise StorageFormatError(f"invalid retention {name}")
-    return value
-
-
-def validate_retention_arm(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_arm")
-    if payload.get("schema_version") != 1 or payload.get("gate_version") != 1:
-        raise StorageFormatError("unsupported retention arm version")
-    for name in ("armed_by_zeta_version", "armed_at", "preview_id"):
-        _retention_text(payload.get(name), name)
-
-
-def validate_retention_preview(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_preview")
-    for name in ("preview_id", "cutoff", "created_at"):
-        _retention_text(payload.get(name), name)
-    days = _retention_count(payload.get("days"), "days")
-    if days == 0:
-        raise StorageFormatError("invalid retention days")
-    roots = payload.get("root_ids")
-    if type(roots) is not list or any(type(item) is not str or not item for item in roots):
-        raise StorageFormatError("invalid retention root ids")
-    if len(set(roots)) != len(roots):
-        raise StorageFormatError("duplicate retention root id")
-    if _retention_count(payload.get("count"), "count") != len(roots):
-        raise StorageFormatError("retention preview count does not match roots")
-    _retention_count(payload.get("bytes"), "bytes")
-
-
-def validate_retention_history(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_history")
-    _retention_text(payload.get("timestamp"), "timestamp")
-    require_closed_variant("retention.mode", payload.get("mode"))
-    days = payload.get("days")
-    if type(days) is not int or not 0 <= days <= 3650:
-        raise StorageFormatError("invalid retention days")
-    for name in ("armed_by_zeta_version", "preview_id", "cutoff"):
-        value = payload.get(name)
-        if value is not None:
-            _retention_text(value, name)
-    roots = payload.get("root_ids")
-    if type(roots) is not list or any(type(item) is not str or not item for item in roots):
-        raise StorageFormatError("invalid retention root ids")
-    if len(set(roots)) != len(roots):
-        raise StorageFormatError("duplicate retention root id")
-    if _retention_count(payload.get("count"), "count") != len(roots):
-        raise StorageFormatError("retention history count does not match roots")
-    for name in ("descendant_count", "bytes"):
-        _retention_count(payload.get(name), name)
-    for name in ("skip_counts", "progress_counts"):
-        value = payload.get(name)
-        if type(value) is not dict or any(
-            type(key) is not str or type(item) is not int or item < 0
-            for key, item in value.items()
-        ):
-            raise StorageFormatError(f"invalid retention {name}")
-    errors = payload.get("errors")
-    if type(errors) is not list or any(type(item) is not str or not item for item in errors):
-        raise StorageFormatError("invalid retention errors")
-    if type(payload.get("disable_pending")) is not bool:
-        raise StorageFormatError("invalid retention disable_pending")
-
-
-def validate_retention_reservation(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_reservation")
-    if payload.get("schema_version") != 1:
-        raise StorageFormatError("unsupported retention reservation version")
-    for name in ("session_id", "transaction_id", "source_path", "trash_path"):
-        _retention_text(payload.get(name), name)
-    _retention_count(payload.get("device"), "device")
-    _retention_count(payload.get("inode"), "inode")
-
-
-def validate_retention_manifest(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_manifest")
-    if payload.get("schema_version") != 1:
-        raise StorageFormatError("unsupported retention manifest version")
-    for name in ("session_id", "transaction_id"):
-        _retention_text(payload.get(name), name)
-    for name in ("device", "inode", "bytes", "generation"):
-        _retention_count(payload.get(name), name)
-    descendants = payload.get("descendants")
-    if type(descendants) is not list or any(
-        type(item) is not str or not item for item in descendants
-    ):
-        raise StorageFormatError("invalid retention descendants")
-    if len(set(descendants)) != len(descendants):
-        raise StorageFormatError("duplicate retention descendant")
-    require_closed_variant("retention.manifest_stage", payload.get("stage"))
-
-
-def validate_retention_state(payload: Mapping[str, object]) -> None:
-    reject_unknown_keys(payload, "retention_state")
-    for name in ("root_id", "cutoff", "walk_started_at", "lease_epoch"):
-        _retention_text(payload.get(name), name)
-    for name in ("device", "inode", "max_activity", "bytes", "entry_count", "start_generation"):
-        _retention_count(payload.get(name), name)
-    frontier = payload.get("frontier")
-    if type(frontier) is not list or any(
-        type(path) is not list
-        or any(type(component) is not str or not component for component in path)
-        for path in frontier
-    ):
-        raise StorageFormatError("invalid retention frontier")
-    completed = payload.get("completed_directories")
-    if type(completed) is not list or any(
-        type(item) is not list
-        or len(item) != 4
-        or type(item[0]) is not str
-        or any(type(value) is not int or value < 0 for value in item[1:])
-        for item in completed
-    ):
-        raise StorageFormatError("invalid retention completed directories")
-    descendants = payload.get("descendant_ids")
-    if type(descendants) is not list or any(
-        type(item) is not str or not item for item in descendants
-    ):
-        raise StorageFormatError("invalid retention descendant ids")
-    cursor = payload.get("reference_cursor")
-    references = payload.get("references")
-    if type(cursor) is not dict or type(references) is not dict:
-        raise StorageFormatError("invalid retention reference progress")
-    require_closed_variant("retention.phase", payload.get("phase"))
-    if "preview" not in payload:
-        raise StorageFormatError("missing retention preview")
-    preview = payload["preview"]
-    if preview is not None:
-        if type(preview) is not dict:
-            raise StorageFormatError("invalid retention preview")
-        validate_retention_preview(preview)
 
 
 def registry_dump() -> dict[str, object]:

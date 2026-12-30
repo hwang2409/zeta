@@ -38,7 +38,7 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...protocol.usage import provider_input_tokens
-from ...providers.rate_limit_hold import local_stamp
+from ...providers.rate_limit_hold import _AccountSelection, local_stamp
 
 if TYPE_CHECKING:
     from ...providers.completion import CompletionRetryBudget
@@ -261,10 +261,10 @@ def account_generation(loop: Any) -> Callable[[], object]:
     """Read the session's backend and account identity; a change ends a rate-limit hold."""
 
     context = getattr(loop, "account_context", None)
-    return lambda: (
+    return _AccountSelection(lambda: (
         loop.backend,
         None if context is None else (context.active_provider, context.switch_sequence),
-    )
+    ))
 
 
 def task_is_cancelling() -> bool:

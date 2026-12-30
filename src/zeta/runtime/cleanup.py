@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
+from .offload import JoinedLifetime
+
 if TYPE_CHECKING:
     from ..core.checkpoints.workspace import WorkspaceSnapshotStore
     from .loop import AgentLoop
@@ -18,6 +20,13 @@ async def close_session(
     before_store_close: Callable[[], None] | None = None,
 ) -> None:
     """Stop writers before releasing either independent storage lease."""
+    if getattr(loop, "_role_opened", None) is not None:
+        if loop._role_close is None:
+            loop._role_close = asyncio.create_task(_close_role(loop, snapshots, before_store_close))
+        lifetime = JoinedLifetime()
+        await lifetime.join("role runtime close", _wait_role_close(loop._role_close))
+        lifetime.finish()
+        return
     try:
         await loop.close()
     finally:
@@ -36,6 +45,37 @@ async def close_session(
                         await asyncio.to_thread(snapshots.close)
                 finally:
                     await asyncio.to_thread(loop.store.close)
+
+
+async def _wait_role_close(task: asyncio.Task[None]) -> None:
+    await task
+
+
+async def _close_role(loop, snapshots, before_store_close) -> None:
+    lifetime = JoinedLifetime()
+    if (activation := loop._role_activation) is not None:
+        if not activation.done():
+            activation.cancel()
+        await asyncio.gather(activation, return_exceptions=True)
+    await lifetime.step("role runtime shutdown", loop.close())
+    for source in loop._child_recovery_sources:
+        await lifetime.step("role source tool registry close", source.tool_registry.close())
+        await lifetime.step("role source producer join", source.source.owner.wait())
+    tasks = loop.tool_registry.background_tasks
+    await lifetime.step("role root producer join", loop._background_owner.wait())
+    tasks.begin_shutdown("runtime cleanup fallback")
+    await lifetime.step("role runtime background tasks", tasks.close())
+    try:
+        if before_store_close is not None:
+            before_store_close()
+    except BaseException as exc:  # noqa: BLE001 - finish releasing all owned resources
+        lifetime.record("role frontend cleanup", exc)
+    if snapshots is not None:
+        await lifetime.step("role snapshots close", asyncio.to_thread(snapshots.close))
+    if (homes := loop._role_opened.owned_homes) is not None:
+        await lifetime.step("role source accounts close", homes.close())
+    await lifetime.step("role stores and claim close", asyncio.to_thread(loop._role_opened.close))
+    lifetime.finish()
 
 
 class DeferredCancellation:

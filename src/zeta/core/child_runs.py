@@ -31,7 +31,7 @@ from .store import ConversationStore
 from .store._child_runs import child_run_segments, parse_child_run_id, run_row_identity
 
 TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
-NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "finishing", "suspended"})
+NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "parked", "finishing", "suspended"})
 _VALID_AGENT_STATES = NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES
 _MISSING = object()
 _STATUS_REASON_FALLBACK = "child status unavailable"
@@ -360,6 +360,8 @@ def project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
+        **({"parked_count": _status_int(lifecycle.get("parked_count", _MISSING), "parked_count", minimum=1)}
+           if state == "parked" else {}),
         **progress_age(lifecycle),
         **_provider_retry_fields(lifecycle),
         **provider_switch_field(lifecycle),
@@ -546,6 +548,7 @@ def project_child_run_row(
         "description": _bounded_text(item["description"], 3_998),
         "agent_type": _bounded_text(item["agent_type"], 3_998),
         "status": _bounded_text(item["state"], 3_998),
+        **({"parked_count": item["parked_count"]} if item["state"] == "parked" else {}),
         "accepts_follow_ups": accepts_follow_ups and item["state"] in NONTERMINAL_AGENT_STATES,
         "turns_used": item["turns_used"],
         "tool_count": item["tool_calls"],

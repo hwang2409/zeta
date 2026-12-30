@@ -21,7 +21,7 @@ from ..codex import CODEX_API_URL
 from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
-    CloseOutcome,  # noqa: F401 - preserve the provider transport import
+    CloseOutcome,
     close_transport_resources,
     is_control_exception,
     merge_exception,
@@ -35,6 +35,7 @@ from ..runtime._async_close import (
 from ..runtime._async_close import (
     retain_background_closes as _retain_background_closes,
 )
+from ..runtime.offload import JoinedLifetime
 from ..telemetry.attempt_output import (
     AttemptOutput,
     bind_transport_output,
@@ -68,6 +69,7 @@ async def _report_cleanup_failure(
     primary_exception: BaseException | None = None,
     diagnostics_path: Path | None = None,
     provider: str = "provider",
+    local_effects: ProviderLocalEffects | None = None,
 ) -> None:
     if diagnostics_path is None:
         _report_loop_cleanup_failure(
@@ -83,8 +85,9 @@ async def _report_cleanup_failure(
         index=index,
         primary_exception=primary_exception,
     )
-    try:
-        await StreamDiagnostics.record_cleanup_failure(
+
+    def start_write() -> Awaitable[None]:
+        return StreamDiagnostics.record_cleanup_failure(
             diagnostics_path,
             provider=provider,
             stage=stage,
@@ -92,6 +95,14 @@ async def _report_cleanup_failure(
             exception_type=str(context["exception_type"]),
             primary_outcome=str(context["primary_outcome"]),
         )
+
+    try:
+        if local_effects is None:
+            await start_write()
+        else:
+            await local_effects.run_coroutine(start_write)
+    except LocalEffectClosedError:
+        return
     except BaseException as diagnostic_error:
         if is_control_exception(diagnostic_error):
             raise merge_exception(primary_exception, diagnostic_error)
@@ -111,8 +122,19 @@ def _schedule_cleanup_failure(
     primary_exception: BaseException | None,
     diagnostics_path: Path | None,
     provider: str,
+    local_effects: ProviderLocalEffects | None = None,
 ) -> None:
     global _dropped_cleanup_reports
+    if diagnostics_path is None:
+        _report_loop_cleanup_failure(
+            error,
+            stage=stage,
+            index=index,
+            primary_exception=primary_exception,
+        )
+        return
+    if local_effects is not None and local_effects.sealed:
+        return
     if len(_BACKGROUND_CLEANUP_REPORT_TASKS) >= _MAX_BACKGROUND_CLEANUP_REPORTS:
         _dropped_cleanup_reports += 1
         _report_loop_cleanup_failure(
@@ -122,8 +144,9 @@ def _schedule_cleanup_failure(
             primary_exception=primary_exception,
         )
         return
-    task = asyncio.create_task(
-        _report_cleanup_failure(
+
+    def start_report() -> Awaitable[None]:
+        return _report_cleanup_failure(
             error,
             stage=stage,
             index=index,
@@ -131,10 +154,16 @@ def _schedule_cleanup_failure(
             diagnostics_path=diagnostics_path,
             provider=provider,
         )
-    )
+
+    if local_effects is not None:
+        task = local_effects.schedule(start_report)
+        if task is None:
+            return
+    else:
+        task = asyncio.create_task(start_report())
+        _retain_background_closes((task,), None)
     _BACKGROUND_CLEANUP_REPORT_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_CLEANUP_REPORT_TASKS.discard)
-    _retain_background_closes((task,), None)
 
 
 # no provider window is longer than a year; a larger Retry-After is a bad header, not a wait
@@ -204,6 +233,91 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         return event, payload
 
 
+class LocalEffectClosedError(RuntimeError):
+    """Refuse to start a new provider-local write after close sealed admission."""
+
+
+class ProviderLocalEffects:
+    """Own started provider-local writes through cancellation and close.
+
+    New writes are refused once close seals admission; any write already
+    started is joined through waiter cancellation and again on close so it
+    cannot outlive the owning backend or role claim.
+    """
+
+    __slots__ = ("_close_task", "_effects", "_name", "_sealed")
+
+    def __init__(self, name: str = "provider local effect") -> None:
+        self._name = name
+        self._effects: set[asyncio.Task[Any]] = set()
+        self._sealed = False
+        self._close_task: asyncio.Task[None] | None = None
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def active_count(self) -> int:
+        return len(self._effects)
+
+    def _track[R](self, task: asyncio.Task[R]) -> asyncio.Task[R]:
+        self._effects.add(task)
+        task.add_done_callback(self._effects.discard)
+        return task
+
+    async def run[**P, R](
+        self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        return await self.run_coroutine(
+            lambda: asyncio.to_thread(call, *args, **kwargs)
+        )
+
+    async def run_coroutine[R](
+        self, start: Callable[[], Awaitable[R]]
+    ) -> R:
+        if self._sealed:
+            raise LocalEffectClosedError(f"{self._name} owner is closed")
+        task = self._track(asyncio.create_task(start()))
+        lifetime = JoinedLifetime()
+        await lifetime.join(self._name, task)
+        lifetime.finish()
+        return task.result()
+
+    def schedule[R](
+        self, start: Callable[[], Awaitable[R]]
+    ) -> asyncio.Task[R] | None:
+        if self._sealed:
+            return None
+        task = self._track(asyncio.create_task(start()))
+        task.add_done_callback(self._consume_scheduled_exception)
+        return task
+
+    @staticmethod
+    def _consume_scheduled_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None or is_control_exception(error):
+            return
+        _report_loop_cleanup_failure(error, stage="provider_local_effect", index=0)
+
+    async def close(self) -> None:
+        self._sealed = True
+        if not self._effects and self._close_task is None:
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._drain(tuple(self._effects)))
+        lifetime = JoinedLifetime()
+        await lifetime.join(f"{self._name} close", self._close_task)
+        lifetime.finish()
+
+    @staticmethod
+    async def _drain(pending: tuple[asyncio.Task[Any], ...]) -> None:
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 class HTTPClientLease:
     """Own one completion client and drain active borrows before closing it."""
 
@@ -212,6 +326,7 @@ class HTTPClientLease:
         "_borrowers",
         "_close",
         "_drained",
+        "_local_effects",
         "_retired",
         "client",
         "connection_setup_count",
@@ -231,6 +346,7 @@ class HTTPClientLease:
         )
         self._drained = asyncio.Event()
         self._drained.set()
+        self._local_effects = ProviderLocalEffects("provider local effect")
         self._retired = False
 
     @property
@@ -272,6 +388,16 @@ class HTTPClientLease:
         self.retire()
         self._close.start(self._close_owned)
 
+    async def run_local_effect[**P, R](
+        self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        """Run one provider-local persistent write owned through cancellation and close."""
+        return await self._local_effects.run(call, *args, **kwargs)
+
+    async def close_local_effects(self) -> None:
+        """Seal local-write admission and join every already-started write."""
+        await self._local_effects.close()
+
     async def aclose(
         self, report_failure: CloseFailureReporter | None = None
     ) -> None:
@@ -284,12 +410,29 @@ class HTTPClientLease:
                 self._background_reporter_registered = True
                 _retain_background_closes((self._close.task,), report_failure)
             raise
+        finally:
+            await self._local_effects.close()
+
+    async def aclose_owner(
+        self, *, report_failure: CloseFailureReporter | None = None
+    ) -> CloseOutcome:
+        """Close the transport lease, then seal and join started local writes."""
+        self.start_close()
+        try:
+            return await close_transport_resources(
+                self.aclose(report_failure), report_failure=report_failure
+            )
+        finally:
+            await self._local_effects.close()
 
     async def close_after_network(self) -> None:
         """Close transport after the caller drains network, not logical publication."""
         self.start_close()
         self._close.abort()
-        await self._close.wait()
+        try:
+            await self._close.wait()
+        finally:
+            await self._local_effects.close()
 
     async def refresh(
         self, refresh_token: Callable[[httpx.AsyncClient], Awaitable[str]]
@@ -387,9 +530,11 @@ async def cleanup_transport[ErrorT: RuntimeError](
     http_error_type: type[ErrorT],
     diagnostics_path: Path | None = None,
     provider: str = "provider",
+    lease: HTTPClientLease | None = None,
 ) -> BaseException | None:
     """Close one request while preserving and diagnosing its primary outcome."""
 
+    local_effects = lease._local_effects if lease is not None else None
     closes: list[Awaitable[object]] = []
     resources: list[str] = []
     if entered and stream_context is not None:
@@ -418,6 +563,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
             primary_exception=primary_exception,
             diagnostics_path=diagnostics_path,
             provider=provider,
+            local_effects=local_effects,
         )
 
     try:
@@ -442,6 +588,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
                 primary_exception=primary_exception,
                 diagnostics_path=diagnostics_path,
                 provider=provider,
+                local_effects=local_effects,
             )
     if task_is_cancelling():
         primary_exception = merge_exception(primary_exception, asyncio.CancelledError())

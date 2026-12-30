@@ -28,6 +28,16 @@ class StoreLifecycleMixin:
             self.directory_fd = -1
             release_now(self._release_lease)
 
+    def release_durable_writer(self) -> None:
+        """Drain and close any cached persistent writer without closing this store."""
+        with self._durable_write_condition:
+            while self._durable_writes_in_flight:
+                self._durable_write_condition.wait()
+            writer = self._durable_writer
+            self._durable_writer = None
+        if writer is not None:
+            writer.close()
+
     def _catch_up_history_index_at_close(self) -> None:
         """Index the rows an on-loop append left out, so the next open stays warm.
 

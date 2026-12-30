@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..core.session_files import SessionFileTooLarge, read_session_file
 from ..oauth import raise_if_out_of_files
+from ._credential_identity import _credential_selection, credential_fingerprint
 from .files import fsync_directory
 from .publication import atomic_publish, publish_mapping
 from .registry import AccountError, AccountId, credential_filename
@@ -79,10 +80,12 @@ class StaticCredentials:
             raise ValueError("static credentials require an openai account")
         self.store = store
         self.account = account
+        self.path = store.credential_path(account)
 
     def read(self, *, lock_timeout: float | None = None) -> str | None:
         from .store import _open_account_directory, credential_wait_timeout_seconds
 
+        selection = _credential_selection.get()
         try:
             with (
                 self.store.credential_guard(self.account, timeout=(
@@ -90,6 +93,8 @@ class StaticCredentials:
                 )) as home_fd,
                 _open_account_directory(home_fd, self.account) as fd,
             ):
+                if selection is not None:
+                    selection.record(credential_fingerprint(self))
                 if str(self.account) not in self.store._read_registry(home_fd)["accounts"]:
                     return None
                 raw = static_bytes(fd, self.account)
@@ -98,7 +103,8 @@ class StaticCredentials:
                     if not rejected:
                         return key
         except FileNotFoundError:
-            pass
+            if selection is not None:
+                selection.record(None)
         except (OSError, ValueError) as exc:
             if isinstance(exc, OSError):
                 raise_if_out_of_files(exc, "API key file")

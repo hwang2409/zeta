@@ -46,6 +46,13 @@ def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class StagedWatchInput:
+    message: Message
+    route: tuple[str, str]
+    source: tuple[str, int]
+
+
+@dataclass(frozen=True, slots=True)
 class StagedNotificationBatch:
     message: Message
     notification_ids: tuple[str, ...]
@@ -118,8 +125,10 @@ class DeliveryFold:
         "recoveries_by_id",
         "report_status_by_child",
         "staged_notification_batches",
+        "staged_watch_inputs",
         "tool_result_receipts",
         "tool_result_seqs",
+        "watch_results",
     )
 
     def __init__(self) -> None:
@@ -134,6 +143,8 @@ class DeliveryFold:
         self.notification_ids: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
+        self.staged_watch_inputs: dict[str, StagedWatchInput] = {}
+        self.watch_results: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
         self.report_status_by_child: dict[str, str] = {}
         self.active_ordinary_updates: dict[str, ConversationEntry] = {}
@@ -193,6 +204,8 @@ class DeliveryFold:
         new.notification_ids = set(self.notification_ids)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
+        new.staged_watch_inputs = dict(self.staged_watch_inputs)
+        new.watch_results = dict(self.watch_results)
         new.completions_by_child = dict(self.completions_by_child)
         new.report_status_by_child = dict(self.report_status_by_child)
         new.active_ordinary_updates = dict(self.active_ordinary_updates)
@@ -237,6 +250,14 @@ class DeliveryFold:
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
             self._inbox_delivery = entry
         elif entry_type == "message":
+            if "watch_input" in entry.data:
+                watch = entry.data["watch_input"]
+                if entry.id in self.watch_results:
+                    raise ConversationIntegrityError("duplicate committed watch input")
+                self._apply_notification(ConversationEntry(
+                    entry.seq, entry.id, entry.parent_id, entry.lane, "notification",
+                    {**watch, "scope": {"audience": "host_owner"}},
+                ))
             self._apply_message(entry)
             for request in entry.data.get("approval_requests", ()):
                 request_id = request.get("request_id") if type(request) is dict else None
@@ -262,6 +283,7 @@ class DeliveryFold:
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
             del self.active_notifications[notification_id]
+            self.staged_watch_inputs.pop(notification_id, None)
             self.staged_notification_batches = self.staged_notification_batches.acknowledged(
                 notification_id
             )
@@ -348,6 +370,9 @@ class DeliveryFold:
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])
+        if "watch_input" in entry.data:
+            provider, model = entry.data["watch_route"]
+            self.staged_watch_inputs[entry.id] = StagedWatchInput(message, (provider, model), (entry.id, entry.seq))
         self.last_message = message
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:
@@ -389,6 +414,8 @@ class DeliveryFold:
         handle = entry.data.get("child_instance_id")
         child_path = entry.data.get("child_session_path")
         kind = entry.data.get("kind")
+        if kind == "watch_result":
+            self.watch_results.setdefault(entry.data["result_id"], entry)
         if kind == "child_question":
             self.question_cards[handle, entry.data["question_id"]] = entry
         elif kind == "child_question_withdrawn":

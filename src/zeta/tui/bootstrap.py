@@ -47,6 +47,7 @@ from ..runtime import compose_runtime
 from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
+from ..runtime.role_resume import RoleResume, close_opened
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -244,6 +245,7 @@ def create_app(
     args: argparse.Namespace, *, account_homes: AccountHomes | None = None,
     guide: Callable[[LaunchInput, NeedsSetup], Ready] | None = None,
     before_writers: Callable[[Path], None] | None = None,
+    role_resume: RoleResume | None = None,
 ) -> TUIApp:
     home = env_home()
     launch = LaunchInput(
@@ -268,7 +270,7 @@ def create_app(
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes
+                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes, role_resume,
             )
             cleanup.pop_all()
             return app
@@ -301,6 +303,7 @@ def _create_app_with_root(
     cleanup: ExitStack,
     account_warnings: Sequence[str] = (),
     account_homes: AccountHomes | None = None,
+    role_resume: RoleResume | None = None,
 ) -> TUIApp:
     # Resolve TUIApp and build_backend lazily to avoid a circular import with
     # ``zeta.tui.app`` (and preserve ``zeta.tui.app.build_backend`` patches).
@@ -334,6 +337,8 @@ def _create_app_with_root(
     resume_id = getattr(args, "resume", None)
     resuming = continue_session or resume_id is not None
     explicit_resume = resume_id is not None
+    if role_resume is not None and (not explicit_resume or ephemeral):
+        raise SessionError("a role requires an exact durable resume target")
     if resuming:
         if resume_id == "":
             if guide is None:
@@ -358,11 +363,16 @@ def _create_app_with_root(
                 raise SessionError("invalid resume session selection") from exc
         if resume_id is not None:
             resume_id = manager.resolve_id(resume_id, min_prefix_length=4)
-            opened = manager.open(resume_id)
+            if role_resume is not None:
+                if role_resume.root_id != resume_id:
+                    raise SessionError("role resume target mismatch")
+                opened = role_resume.open(manager, account_homes)
+            else:
+                opened = manager.open(resume_id)
         else:
             recent = manager.find_most_recent(cwd=invocation_cwd)
             opened = manager.open(recent.session_id)
-        cleanup.enter_context(opened.store)
+        cleanup.callback(close_opened, opened)
         metadata = opened.metadata
         if metadata.provider == "fake":
             raise SessionError(REMOVED_PROVIDER_ERROR)

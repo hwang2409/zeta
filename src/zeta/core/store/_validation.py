@@ -19,7 +19,8 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import ACCEPTED_KEY_SETS, reject_unknown_keys
+from ...watch.ledger import encode_watch_result, encode_watch_scope
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
@@ -341,6 +342,24 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child recovery notice")
 
 
+def validate_watch_result_data(data: Mapping[str, Any]) -> None:
+    """Validate the accepted, owner-scoped result in the existing input log."""
+    if set(data) != ACCEPTED_KEY_SETS["watch_result"]:
+        raise ValueError("invalid watch result input fields")
+    if data["kind"] != "watch_result" or data["origin"] != "notification":
+        raise ValueError("invalid watch result input origin")
+    if type(data["result_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", data["result_id"]) is None:
+        raise ValueError("invalid watch result ID")
+    owner = data["owner"]
+    if (type(owner) is not dict or set(owner) != ACCEPTED_KEY_SETS["watch_result.owner"]
+        or type(owner["session_id"]) is not str or not 0 < len(owner["session_id"]) <= 256
+        or type(owner["incarnation_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", owner["incarnation_id"]) is None
+        or owner["run_id"] is not None and (type(owner["run_id"]) is not str or not 0 < len(owner["run_id"]) <= 256)):
+        raise ValueError("invalid watch result owner")
+    encode_watch_scope(data["scope"])
+    encode_watch_result(data["result"])
+
+
 NOTIFICATION_VALIDATORS = {
     "child_recovered": validate_child_recovered,
     "child_suspended": validate_child_recovered,
@@ -349,6 +368,7 @@ NOTIFICATION_VALIDATORS = {
     CHILD_HOLD_NOTIFICATION_KIND: validate_child_hold_notification_data,
     CHILD_STALL_NOTIFICATION_KIND: validate_child_stall_notification_data,
     TASK_EXITED_NOTIFICATION_KIND: validate_task_exited_notification_data,
+    "watch_result": validate_watch_result_data,
     PROJECT_INBOX_NOTIFICATION_KIND: validate_project_inbox_notification_data,
     CHILD_QUESTION_NOTIFICATION_KIND: validate_child_question_notification_data,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: validate_child_question_notification_data,

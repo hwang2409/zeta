@@ -12,6 +12,7 @@ import pytest
 from tests.test_attention import _session
 from zeta import storage_format
 from zeta.memory.auto import AutoMemoryReconciler
+from zeta.memory.auto_storage import AutoMemoryStorage
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_registry import ProjectRegistry
 from zeta.skills import SkillCatalog
@@ -118,14 +119,13 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
         registry = ProjectRegistry(tmp_path / "projects")
         project = registry.create_project("memory", "scope", tmp_path)
         registry.initialize_memory(project.project_id)
-        lease = open_writer(tmp_path)
         reconciler = AutoMemoryReconciler(
             registry=registry,
             project_id=project.project_id,
             session_id=opened.store.session_id,
             session_dir=opened.store.session_dir,
             invoke=lambda *_args: "unused",
-            storage_lease=lease,
+            storage=AutoMemoryStorage(open_writer(tmp_path)),
         )
         try:
             try:
@@ -196,7 +196,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS.
-    assert storage_format.writer_epoch() == port + 9
+    assert storage_format.writer_epoch() == port + 11
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -226,6 +226,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.EVICTION_VIEW_ZLIB: port + 7,
         feature.OPENAI_ACCOUNTS: port + 8,
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
+        feature.CHILD_PARK: port + 10,
+        feature.WATCH_INPUT: port + 11,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -465,6 +467,8 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
+        storage_format.StorageFeature.CHILD_PARK,
+        storage_format.StorageFeature.WATCH_INPUT,
     } == set(upgrade.features)
 
 

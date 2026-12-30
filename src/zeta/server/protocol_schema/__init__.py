@@ -153,6 +153,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'runs")'
     ),
     FeatureDescriptor.CHILD_RECOVERY: 'exposes suspended status and the child recovery notice',
+    FeatureDescriptor.WATCH_V1: 'enables watch actions and terminal result events for active owners',
     FeatureDescriptor.DELIVERY_SESSION_GUARD: (
         'advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached '
         'session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, '

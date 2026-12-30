@@ -181,3 +181,24 @@ def test_legacy_lifecycle_projects_identically(state: str) -> None:
 
     assert project_legacy_child_lifecycle(record) == lifecycle
     assert replace(record).phase.value == state
+
+
+def test_cancel_of_a_parked_child_leaves_a_readable_canceled_lifecycle(tmp_path) -> None:
+    from zeta.core.agent_state import _validate_status_lifecycle
+    from zeta.core.store import ConversationStore
+
+    store = ConversationStore(tmp_path)
+    try:
+        store.start_agent_lifecycle(
+            model="offline", handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+            depth=1, agent_type="worker", description="parked owner",
+        )
+        store.persist_child_activity(state="parked", turns=None, parked_count=2)
+        assert store.agent_lifecycle()["state"] == "parked"
+        store.mark_agent_canceled("call-1")
+        lifecycle = store.agent_lifecycle()
+        assert lifecycle["state"] == "canceled"
+        assert "parked_count" not in lifecycle, "a canceled child kept its parked work count"
+        assert _validate_status_lifecycle(lifecycle)["state"] == "canceled"
+    finally:
+        store.close()

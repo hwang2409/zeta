@@ -71,6 +71,12 @@ def notification_payloads() -> dict[str, dict[str, object]]:
             "current_step": "running bash",
             "text": "child root:1 has made no progress for 34 min",
         },
+        "watch_result": {
+            "kind": "watch_result", "origin": "notification", "result_id": "b" * 32,
+            "owner": {"session_id": "root", "incarnation_id": "a" * 32, "run_id": None},
+            "scope": {"principal": "host"},
+            "result": {"state": "completed", "handle": "root:1"},
+        },
         "task_exited": {
             "origin": "notification",
             "kind": "task_exited",

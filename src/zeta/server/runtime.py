@@ -80,8 +80,10 @@ from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.live_config import HomeInstructionRefreshOutcome
+from ..runtime.offload import JoinedLifetime
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
+from ..runtime.role_resume import RoleOpenedSession, RoleResume, close_opened
 from ..skills import discover_session_skills
 from ..skills.agent_catalog import discover_session_agents
 from ..storage_format import StorageFormatError
@@ -262,6 +264,7 @@ class ServerRuntime:
         cli_yolo: bool | None = None,
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
+        role_resume: RoleResume | None = None,
     ) -> None:
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
@@ -283,6 +286,7 @@ class ServerRuntime:
             raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
+        self._role_resume = role_resume
         self.manager = SessionManager(self.home, owner_surface="serve")
         self._project_registry_probed = False
         self._state: SessionState | None = None
@@ -362,6 +366,7 @@ class ServerRuntime:
         runtime._max_turns = None
         runtime._test_scripted_provider = False
         runtime.backend_factory = None
+        runtime._role_resume = None
         runtime.manager = SessionManager(runtime.home, owner_surface="serve")
         runtime._project_registry_probed = True
         runtime._init_sinks()
@@ -385,7 +390,7 @@ class ServerRuntime:
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
-            "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
+            "backend_factory", "_role_resume", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -889,9 +894,17 @@ class ServerRuntime:
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
         if session_id is not None:
-            return await self._await_setup(
-                self._open_and_compose(session_id, session_cwd, budget_limits, window_policy, assignment_limit)
-            )
+            setup = self._open_and_compose(session_id, session_cwd, budget_limits, window_policy, assignment_limit)
+            if self._role_resume is not None and self._role_resume.root_id == session_id:
+                # A canceled role setup cannot leave a writer or claim in a reaper.
+                lifetime = JoinedLifetime()
+                composition = await lifetime.join("role setup", setup)
+                if lifetime.error is not None and composition is not None:
+                    await lifetime.join("canceled role setup close", close_session(composition.loop))
+                lifetime.finish()
+                assert composition is not None
+                return composition
+            return await self._await_setup(setup)
         assert launch is not None
         return await self._await_setup(self._compose_new(launch, home_yolo))
 
@@ -917,7 +930,11 @@ class ServerRuntime:
         self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
         window_policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
     ) -> RuntimeComposition:
-        opened = await asyncio.to_thread(self.manager.open, session_id)
+        role_resume = self._role_resume
+        if role_resume is not None and role_resume.root_id == session_id:
+            opened = await asyncio.to_thread(role_resume.open, self.manager, self.account_homes)
+        else:
+            opened = await asyncio.to_thread(self.manager.open, session_id)
         try:
             if budget_limits is not None:
                 # Check before composition repairs interrupted children or schedules recovery.
@@ -941,7 +958,7 @@ class ServerRuntime:
                     if upgrading and await asyncio.to_thread(self._budget_recovery_busy, store):
                         raise BudgetEnableBusy("session tree is not idle")
         except BaseException:
-            await asyncio.to_thread(opened.store.close)
+            await asyncio.to_thread(close_opened, opened)
             raise
         return await self._compose_opened(opened, session_cwd)
 
@@ -968,7 +985,7 @@ class ServerRuntime:
                 project_discovery=discovery,
             )
         except BaseException:
-            await asyncio.to_thread(opened.store.close)
+            await asyncio.to_thread(close_opened, opened)
             raise
 
     async def _await_setup(
@@ -1091,9 +1108,14 @@ class ServerRuntime:
             if self._require_tools:
                 await state.loop.ensure_mcp_servers()
                 state.loop.require_allowed_tools()
-        except BaseException:
+        except BaseException as exc:
             if self._state is state:
                 self._set_state(None)
+            if isinstance(state.opened, RoleOpenedSession):
+                lifetime = JoinedLifetime()
+                lifetime.record("role activation", exc)
+                await lifetime.join("failed role activation close", self._close_state(state))
+                lifetime.finish()
             await self._close_state(state)
             raise
 

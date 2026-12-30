@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -29,13 +30,19 @@ from ...checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
+from ...session_files import open_session_file
 from ...session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 from .._pending_prompts import (
     PendingPromptsClosedError,
     PendingPromptWriterReloadedError,
 )
-from .._step_delivery import TerminalTargetSealedError
+from .._step_delivery import AdmittedWatchInput, TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
+from ._values import (
+    _AsyncWriteLock,
+    _ResidentMutationBaseline,
+    _SubmittedMutationOutcome,
+)
 from ._write_gate import _MutationCancellation
 
 if TYPE_CHECKING:
@@ -92,8 +99,20 @@ class _StoreMutationCommand:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _RefreshCommand(_StoreMutationCommand):
+    confirm_watch_input: bool = False
+
     def apply(self, store: Any) -> None:
-        store.refresh()
+        if not self.confirm_watch_input:
+            store.refresh()
+            return
+        # A failed append fsync can leave a complete row readable. Confirm it
+        # under the writer fence before using it as acceptance or replaying it.
+        with store._append_lock():
+            fd = open_session_file(store.directory_fd, "conversation.jsonl", os.O_RDWR)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -567,9 +586,13 @@ class _ChildActivityCommand(_StoreMutationCommand):
     turns: int | None = None
 
     current_step: str | None = None
+    parked_count: int | None = None
 
     def apply(self, store: Any) -> None:
-        store.persist_child_activity(state=self.state, turns=self.turns, current_step=self.current_step)
+        store.persist_child_activity(
+            state=self.state, turns=self.turns, current_step=self.current_step,
+            parked_count=self.parked_count,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -823,35 +846,6 @@ async def _submit_durable_mutation[DurableT, ResultT](
     if was_cancelled or (task is not None and task.cancelling() > 0):
         raise asyncio.CancelledError
     return result
-
-
-@dataclass(frozen=True, slots=True)
-class _ResidentMutationBaseline:
-    generation: int
-    cursor: tuple[tuple[int, int, int] | None, int, int | None, bytes | None, bytes]
-    patch: Mapping[str, object]
-    child_markers: Mapping[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class _SubmittedMutationOutcome:
-    prelude: CommittedDelta[Any] | None
-    delta: CommittedDelta[Any] | None
-    error: BaseException | None
-    receipts: Any
-    # The durable writer's child-marker changes; the owner merges them per key.
-    child_markers: Mapping[str, Any] | None = None
-
-
-class _AsyncWriteLock(asyncio.Lock):
-    def __init__(self, queued: Callable[[], None]) -> None:
-        super().__init__()
-        self._queued = queued
-
-    async def acquire(self) -> bool:
-        if self.locked():
-            self._queued()
-        return await super().acquire()
 
 
 class AsyncDurableWritesMixin:
@@ -1280,7 +1274,9 @@ class AsyncDurableWritesMixin:
         try:
             delta = await self._commit_async_unlocked(command, resident_generation, effect)
         except ConversationGenerationConflict:
-            if command.accept_external_generation:
+            if command.accept_external_generation or (
+                isinstance(command, _CommitDeliveryInputCommand) and isinstance(command.item, AdmittedWatchInput)
+            ):
                 raise
             if effect is not None:
                 effect.retrying()
@@ -1296,8 +1292,10 @@ class AsyncDurableWritesMixin:
             )
         return delta.result
 
-    async def _refresh_off_loop(self: ConversationStore) -> None:
-        await self._commit_storage_command(_RefreshCommand(accept_external_generation=True))
+    async def _refresh_off_loop(self: ConversationStore, *, confirm_watch_input: bool = False) -> None:
+        await self._commit_storage_command(_RefreshCommand(
+            accept_external_generation=True, confirm_watch_input=confirm_watch_input,
+        ))
 
     async def warm_step_delivery_writer(self: ConversationStore) -> None:
         await self._commit_storage_command(_WarmStepDeliveryCommand())

@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +17,7 @@ from ...locking import execution_lock
 from ...storage_format import RegistryLock, WriterLease, drain_releases
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
-from ..session_files import SessionInUseError, open_session_file
+from ..session_files import SessionError, SessionInUseError, open_session_file
 from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
@@ -69,6 +69,9 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    surface: OwnerSurface
+    child_source: bool = False
+    private: bool = False
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -183,6 +186,22 @@ class SessionExecutionLease:
         self.epoch = epoch
         self._closed = False
         self._runtime_active = False
+        self._close_callbacks: list[Callable[[], None]] = []
+
+    def add_close_callback(self, callback: Callable[[], None]) -> bool:
+        """Run ``callback`` when this capability closes; return False if already closed."""
+        with _REGISTRY_LOCK:
+            if self._closed:
+                return False
+            self._close_callbacks.append(callback)
+            return True
+
+    def remove_close_callback(self, callback: Callable[[], None]) -> None:
+        with _REGISTRY_LOCK:
+            try:
+                self._close_callbacks.remove(callback)
+            except ValueError:
+                pass
 
     @classmethod
     def acquire(
@@ -193,6 +212,8 @@ class SessionExecutionLease:
         owner: OwnerHint,
         recovery: bool = False,
         require_unowned: bool = False,
+        child_source: bool = False,
+        private: bool = False,
         home: Path | None = None,
     ) -> SessionExecutionLease:
         """Acquire immediately or raise a typed refusal without mutating the session."""
@@ -208,7 +229,7 @@ class SessionExecutionLease:
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
-                if local.state not in {"owned", "recovery"} or require_unowned:
+                if local.state not in {"owned", "recovery"} or require_unowned or child_source or private or local.private:
                     raise SessionOwnedError(session_id)
                 local.refs += 1
                 return cls(local, local.epoch)
@@ -259,6 +280,9 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
+                surface=owner.surface,
+                child_source=child_source,
+                private=private or child_source,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
@@ -273,6 +297,7 @@ class SessionExecutionLease:
             owned = _REGISTRY.get(identity)
             if (
                 owned is None
+                or owned.private
                 or owned.pid != os.getpid()
                 or owned.state not in {"owned", "recovery"}
             ):
@@ -308,27 +333,47 @@ class SessionExecutionLease:
         memo[id(self)] = self
         return self
 
+    @classmethod
+    def acquire_or_retain(
+        cls,
+        directory_fd: int,
+        *,
+        session_id: str,
+        owner: OwnerHint,
+        home: Path | None = None,
+        execution: SessionExecutionLease | None = None,
+    ) -> SessionExecutionLease:
+        if execution is None:
+            return cls.acquire(directory_fd, session_id=session_id, owner=owner, home=home)
+        info = os.fstat(directory_fd)
+        execution.assert_owned()
+        if execution._owned.identity != (info.st_dev, info.st_ino):
+            raise SessionError("execution authority does not own this root")
+        return execution.retain()
+
     def retain(self) -> SessionExecutionLease:
         """Return another capability retaining this exact kernel lock and epoch."""
 
-        self.assert_owned(self.epoch)
         with _REGISTRY_LOCK:
+            self._assert_owned_locked(self.epoch)
             self._owned.refs += 1
         return type(self)(self._owned, self.epoch)
 
     def assert_owned(self, epoch: str | None = None) -> None:
         """Fence mutations made by closed, releasing, or replaced capabilities."""
 
-        owned = self._owned
-        expected = self.epoch if epoch is None else epoch
         with _REGISTRY_LOCK:
-            if (
-                self._closed
-                or owned.state not in {"owned", "recovery"}
-                or expected != owned.epoch
-                or _REGISTRY.get(owned.identity) is not owned
-            ):
-                raise StaleSessionOwnerError("session execution capability is stale")
+            self._assert_owned_locked(self.epoch if epoch is None else epoch)
+
+    def _assert_owned_locked(self, epoch: str) -> None:
+        owned = self._owned
+        if (
+            self._closed
+            or owned.state not in {"owned", "recovery"}
+            or epoch != owned.epoch
+            or _REGISTRY.get(owned.identity) is not owned
+        ):
+            raise StaleSessionOwnerError("session execution capability is stale")
 
     @contextmanager
     def serialize_mutation(self) -> Iterator[None]:
@@ -352,6 +397,17 @@ class SessionExecutionLease:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
 
+    @property
+    def surface(self) -> OwnerSurface:
+        return self._owned.surface
+
+    def claim_child_source_runtime(self) -> None:
+        """Bind a privately acquired source lease to one scheduler until close."""
+        with self.serialize_mutation():
+            if not self._owned.child_source or self._owned.active_runtimes:
+                raise SessionOwnedError("child source")
+            self.activate_runtime()
+
     def activate_runtime(self) -> None:
         """Mark this retained capability as one active runtime."""
 
@@ -366,6 +422,8 @@ class SessionExecutionLease:
         """Compose only for the first runtime, then publish this one as active."""
 
         with self.serialize_mutation():
+            if self._owned.child_source:
+                raise SessionOwnedError("child source")
             should_compose = self._owned.active_runtimes == 0
             try:
                 yield should_compose
@@ -379,24 +437,31 @@ class SessionExecutionLease:
             if self._closed:
                 return
             self._closed = True
+            callbacks = tuple(self._close_callbacks)
+            self._close_callbacks.clear()
             owned = self._owned
             if self._runtime_active:
                 owned.active_runtimes -= 1
                 self._runtime_active = False
             owned.refs -= 1
-            if owned.refs:
-                return
-            owned.state = "releasing"
-            fd = owned.fd
-            try:
-                os.ftruncate(fd, 0)
-            except OSError:
-                pass
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            if _REGISTRY.get(owned.identity) is owned:
-                del _REGISTRY[owned.identity]
-            owned.fd = -1
-        os.close(fd)
+            release_fd = -1
+            if not owned.refs:
+                owned.state = "releasing"
+                release_fd = owned.fd
+                try:
+                    os.ftruncate(release_fd, 0)
+                except OSError:
+                    pass
+                fcntl.flock(release_fd, fcntl.LOCK_UN)
+                if _REGISTRY.get(owned.identity) is owned:
+                    del _REGISTRY[owned.identity]
+                owned.fd = -1
+        try:
+            if release_fd >= 0:
+                os.close(release_fd)
+        finally:
+            for callback in callbacks:
+                callback()
 
 
 class StoreRuntimeLeaseMixin:
@@ -411,6 +476,7 @@ class StoreRuntimeLeaseMixin:
         execution_lease: SessionExecutionLease | None,
         owner_surface: OwnerSurface,
         recovery_owner: bool,
+        child_source: bool,
     ) -> SessionExecutionLease:
         if execution_lease is not None:
             return execution_lease.retain()
@@ -419,6 +485,7 @@ class StoreRuntimeLeaseMixin:
             session_id=session_id,
             owner=OwnerHint(owner_surface),
             recovery=recovery_owner,
+            child_source=child_source,
             home=self._storage_lease.home,
         )
 

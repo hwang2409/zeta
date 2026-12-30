@@ -52,6 +52,12 @@ _DURABILITY_CALLBACKS = {
     ("runtime/loop/persistence.py", "_persist", "write_json_file"),
     # Derived-index side file, rebuildable like the index it sits beside.
     ("transcript_search/index.py", "_write_dirty", "write_json_file"),
+    # Role records: under the project role-domain lock and the role's own flock, project-locks gated.
+    ("durable_roles/__init__.py", "_publish", "atomic_publish_file"),
+    # Watch ledger, cadence, and reference index: each under its domain_authority lock, child-park gated.
+    ("watch/ledger.py", "save", "atomic_publish_file"),
+    ("watch/polling.py", "save", "atomic_publish_file"),
+    ("watch/references.py", "_write", "atomic_publish_file"),
 }
 
 # Raw replace/rename sites are classified so a newly named direct writer cannot
@@ -75,7 +81,8 @@ _RAW_PUBLICATION = {
     ("worktrees/__init__.py", "_write_receipt_atomic", "os.replace"),
     ("core/session.py", "_publish_created_session", "os.replace"),
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
-    ("core/session_files.py", "write_session_file", "os.replace"),
+    # write_session_file and stage_session_file publish through the staged file's publish callback.
+    ("core/session_files.py", "publish", "os.replace"),
     ("core/session_files.py", "bump_generation", "os.replace"),
     # disposable derived sidecar: a rebuild installs its staged copy whole
     ("core/store/_history_index.py", "_rebuild", "os.replace"),
@@ -159,7 +166,7 @@ _RAW_DELETION = {
     ("core/session_files.py", "bump_generation", "unlink"),
     ("core/session_files.py", "copy_session_tree", "unlink"),
     ("core/session_files.py", "unlink_session_file", "unlink"),
-    ("core/session_files.py", "write_session_file", "unlink"),
+    ("core/session_files.py", "stage_session_file", "unlink"),
     ("core/session_files.py", "write_session_file_if_absent", "unlink"),
     ("core/session_links.py", "_remove_entry", "unlink"),
     ("core/store/_history_index.py", "_remove_file", "unlink"),

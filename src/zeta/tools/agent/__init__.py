@@ -83,7 +83,7 @@ _TERMINAL_AGENT_STATES = frozenset(
     {"completed", "failed", "canceled", "turn_limit"}
 )
 _DURABLE_TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
-_AGENT_STATES_REQUIRING_OWNER = frozenset({"running", "idle", "finishing"})
+_AGENT_STATES_REQUIRING_OWNER = frozenset({"running", "idle", "parked", "finishing"})
 _NONTERMINAL_AGENT_STATES = _AGENT_STATES_REQUIRING_OWNER | {"suspended"}
 _VALID_AGENT_STATES = _NONTERMINAL_AGENT_STATES | _DURABLE_TERMINAL_AGENT_STATES
 _STATUS_REASON_FALLBACK = "child status unavailable"
@@ -483,6 +483,8 @@ def _project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
+        **({"parked_count": _status_int(lifecycle.get("parked_count", _MISSING), "parked_count", minimum=1)}
+           if state == "parked" else {}),
         **progress_age(lifecycle),
         "depth": depth,
         "agent_type": agent_type,

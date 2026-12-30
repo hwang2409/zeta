@@ -137,6 +137,7 @@ class ConversationStore(
         _lock_deadline: float | None = None,
         _read_only: bool = False,
         _observer_snapshot: bool = False,
+        _strict_snapshot: bool = False,
         _must_exist: bool = False,
         _collect_persisted_appends: bool = False,
         _validated_log_state: _DetachedLogState | None = None,
@@ -144,6 +145,7 @@ class ConversationStore(
         _execution_lease: session_execution.SessionExecutionLease | None = None,
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
+        _child_source: bool = False,
         _mutation_target: bool = False,
         _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
@@ -185,6 +187,10 @@ class ConversationStore(
             self.session_dir = self.root_dir / self.session_id
             if _observer_snapshot and not _read_only:
                 raise ValueError("observer snapshots must be read-only")
+            if _strict_snapshot and (not _read_only or not _must_exist or _observer_snapshot
+                                     or _transcript_observation is not None or _history_index is not None
+                                     or _repair_explicit or _on_validated_delivery is not None):
+                raise ValueError("strict snapshot requires a fresh read-only store")
             self._read_only = _read_only
             self._observer_snapshot = _observer_snapshot
             self._transcript_observation = _transcript_observation
@@ -224,7 +230,7 @@ class ConversationStore(
             self.path = self.session_dir / "conversation.jsonl"
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
-            self._history_index_owner = _history_index is None
+            self._history_index_owner = _history_index is None and not _strict_snapshot
             # One background sidecar rebuild per owner store; close settles it.
             self._history_rebuild: threading.Thread | None = None
             self._history_rebuild_lock = threading.Lock()
@@ -278,7 +284,9 @@ class ConversationStore(
                     self._reset_generation,
                     lambda: self._reset_generation,
                 )
-                if _read_only:
+                if _strict_snapshot:
+                    self._load_full(require_complete=True)
+                elif _read_only:
                     # The observer index exists before the load so a current sidecar serves the warm path.
                     self._initialize_history_index(observer=True)
                     if _on_validated_delivery is not None:
@@ -301,6 +309,7 @@ class ConversationStore(
                         _execution_lease,
                         _owner_surface,
                         _recovery_owner,
+                        _child_source,
                     )
                     lease.callback(self._runtime_lease.close)
                     if self._history_index is None:
@@ -630,6 +639,12 @@ class ConversationStore(
                 ):
                     raise ValueError("notification context v2 requires an advanced storage epoch")
                 NotificationContextRegistry(self).validate_registration_entry(entry)
+            if "watch_input" in entry.data:
+                from ...watch.input import validate_committed_input
+
+                if not feature_enabled(self.observed_storage_epoch, StorageFeature.WATCH_INPUT):
+                    raise ValueError("watch input requires an advanced storage epoch")
+                validate_committed_input(entry, payload)
             if isinstance(payload, Message):
                 from .notification_context import (
                     STAGED_CONTEXT,
@@ -805,6 +820,7 @@ class ConversationStore(
         *,
         deadline: float | None = None,
         copy_data: bool = True,
+        row_id: str | None = None,
     ) -> ConversationEntry:
         self._assert_owner_thread()
         validated_notice = isinstance(data, _ValidatedAgentNotification)
@@ -816,7 +832,7 @@ class ConversationStore(
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
-        entry_id = uuid.uuid4().hex
+        entry_id = uuid.uuid4().hex if row_id is None else row_id
         if entry_id in prior_ids:
             raise ConversationIntegrityError(f"duplicate conversation id: {entry_id}")
         entry = ConversationEntry(

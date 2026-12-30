@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from prompt_toolkit.application.current import get_app
@@ -33,11 +33,13 @@ import zeta
 
 from ..core.session_tree_budget import BudgetWindowSnapshot, ceiling_percent, format_count
 from ..runtime.update_notice import process_update_monitor
+from ..watch.ledger import WATCH_STATUS_HINTS
 from ..core.session import _preview_text
 from ..core.slash import context_window
 from ..models.catalog import OpenAIModelMetadata, provider_for_model
 from . import theme
-from .agent_card import AgentNavigation, child_model_label
+from .agent_card import AgentNavigation
+from .agent_view_state import child_model_label
 from .cards.picker_card import PickerCardControl
 from .composer import status_formatted_text, vim_state_label
 from .render import format_status
@@ -634,7 +636,11 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     return {
         "provider": provider,
         "model": model,
-        "loop_state": "approval" if own_approvals else str(child.get("state") or "running"),
+        "loop_state": (
+            "approval" if own_approvals else
+            str(child["current_step"]) if child.get("state") == "parked" else
+            str(child.get("state") or "running")
+        ),
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
         "budget_label": budget_label,
@@ -698,6 +704,21 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
     return fragments
 
 
+def format_watch_card(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Format the viewed owner's durable per-watch status without leaking results."""
+    blocked = [
+        (row.get("watch_id"), row.get("state"), WATCH_STATUS_HINTS[row["state"]])
+        for row in rows
+        if isinstance(row.get("state"), str) and row["state"] in WATCH_STATUS_HINTS
+    ]
+    if not blocked:
+        return ""
+    watch_id, state, hint = blocked[0]
+    label = f"watch {watch_id[:8]}" if isinstance(watch_id, str) and watch_id else "watch"
+    extra = f" (+{len(blocked) - 1} more)" if len(blocked) > 1 else ""
+    return f"  {label} · {state} · {hint}{extra}"
+
+
 def full_screen_content(
     transcript: AnyContainer,
     composer_rows: Sequence[AnyContainer],
@@ -718,6 +739,7 @@ def full_screen_content(
     finder_window: AnyContainer | None = None,
     finder_active: Callable[[], bool] | None = None,
     queued_messages: Callable[[], Sequence[str]] = tuple,
+    watch_card_rows: Callable[[], Sequence[Mapping[str, Any]]] = tuple,
     decisions_answer_window: AnyContainer | None = None,
     overlay_field_windows: Sequence[AnyContainer] = (),
     picker_card: PickerCardControl | None = None,
@@ -796,7 +818,14 @@ def full_screen_content(
         ),
         Condition(lambda: bool(viewed_queue().messages or viewed_queue().main_waiting)),
     )
-    bottom_rows = [spacer, todo_panel, queued_rows]
+    def viewed_watch_card() -> str:
+        return format_watch_card(watch_card_rows())
+
+    watch_card = ConditionalContainer(
+        Window(FormattedTextControl(viewed_watch_card), height=1, style="class:status-bar"),
+        Condition(lambda: bool(viewed_watch_card())),
+    )
+    bottom_rows = [spacer, todo_panel, queued_rows, watch_card]
     picker_row: AnyContainer | None = None
 
     def rows_left_for_picker_and_composer() -> int:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import time
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from ..protocol.terminal_error import safe_provider_code
+from ..runtime.offload import await_joined_offload
 
 
 STREAM_DIAGNOSTICS_MAX_BYTES = 1024 * 1024
@@ -149,7 +149,7 @@ class StreamDiagnostics:
     ) -> None:
         """Record sanitized close facts without blocking the provider loop."""
 
-        await asyncio.to_thread(
+        await await_joined_offload(
             _write_cleanup_failure,
             path,
             {
