@@ -94,6 +94,12 @@ def _near_current(content: str, old: str) -> _CurrentExcerpt:
         if position >= 0:
             break
     start = max(0, position - 240)
+    if position > start:
+        # Keep the anchor near the top of the ordinary conflict card, even
+        # when the surrounding lines are very short.
+        prefix = content[start:position].rsplit("\n", 6)
+        if len(prefix) > 6:
+            start += len(prefix[0]) + 1
     end = min(len(content), start + 800)
     line = content.count("\n", 0, start) + 1
     return {"start_line": line, "text": content[start:end]}
