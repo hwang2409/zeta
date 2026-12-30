@@ -9,7 +9,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ..core.agent_state import BrokenAgentLifecycle, read_agent_lifecycle_state
+from ..core.agent_state import (
+    BrokenAgentLifecycle,
+    LoadedAgentLifecycle,
+    read_agent_lifecycle_state,
+)
 from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
 
@@ -111,6 +115,11 @@ def acquire_recovery_subtree(
             lifecycle.reason,
         )
         return False
+    if source is not None and isinstance(lifecycle, LoadedAgentLifecycle):
+        relative = child_path.relative_to(source.root_session_dir)
+        handle = ":".join((source.source.root_id, *relative.parts[1::2]))
+        if lifecycle.value.get("handle") != handle:
+            return False
     recovery_stores[child_path] = child_store
     return all(
         (source is None or source.admit(child_store, key, marker))
@@ -161,13 +170,19 @@ async def activate_agent_children(loop: AgentLoop) -> None:
 
 
 async def close_child_recovery_sources(loop: AgentLoop) -> None:
-    async with loop._source_recovery_lock:
-        results = await asyncio.gather(*(
-            source.close(loop) for source in loop._child_recovery_sources
-        ), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+    from .background_lifecycle import _complete_despite_cancellation
+
+    async def join() -> None:
+        async with loop._source_recovery_lock:
+            results = await asyncio.gather(*(
+                source.close(loop) for source in loop._child_recovery_sources
+            ), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+    if await _complete_despite_cancellation(asyncio.create_task(join())):
+        raise asyncio.CancelledError
 
 
 async def _activate_tree(

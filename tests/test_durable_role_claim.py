@@ -243,6 +243,7 @@ def test_exact_retry_fsyncs_project_directory_under_lock_after_fsync_failure(aut
 
     with claim_role(registry, project, ROLE) as claim:
         adopted = _adopt(claim)
+        # test-contract: seam observe the real project-domain lock at directory fsync.
         monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
         monkeypatch.setattr(os, "fsync", tracked_fsync)
         args = {"expected": adopted, "switch_id": REPLACE, "new_root": TARGET, "refs": (), "permit": allow}
