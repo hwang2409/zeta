@@ -501,3 +501,78 @@ def test_attention_counts_reuse_unchanged_queues_with_closed_history(
             assert counts() == ((1, 2, 1, 0) if content == b"{" else (2, 2, 0, 0))
     finally:
         opened.store.close()
+
+
+def test_attention_count_uses_stamped_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta import attention_decisions
+
+    home = tmp_path / "home"
+    opened = SessionManager(home).create(
+        provider="codex", model="fake", cwd=tmp_path, project_id="p1", auto_project=False,
+    )
+    try:
+        _seed_attention(opened.store, "p1")
+        session_dir = opened.store.session_dir
+        real_stamps = attention_decisions._queue_stamps
+        real_iterdir = Path.iterdir
+        deny_listing = False
+        observations = []
+
+        def observe_stamps(directory):
+            nonlocal deny_listing
+            stamps = real_stamps(directory)
+            if directory == session_dir:
+                deny_listing = not observations
+                observations.append(stamps)
+            return stamps
+
+        def iterdir(path):
+            if deny_listing and path == session_dir / "attention":
+                raise PermissionError(path)
+            return real_iterdir(path)
+
+        # test-contract: seam deny a separate listing after the first successful stamp scan
+        monkeypatch.setattr(attention_decisions, "_queue_stamps", observe_stamps)
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+        first = attention_decisions.open_attention_counts(home, opened.store.session_id)
+        recovered = attention_decisions.open_attention_counts(home, opened.store.session_id)
+        assert len(observations) == 2 and len(observations[0]) == 3
+        assert observations[0] == observations[1]
+        assert (first, recovered) == ((1, 2, 0, 0), (1, 2, 0, 0))
+    finally:
+        opened.store.close()
+
+
+def test_attention_count_does_not_cache_disappeared_stamped_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.attention_decisions import open_attention_counts
+    from zeta.attention_records import Missing
+
+    home = tmp_path / "home"
+    opened = SessionManager(home).create(
+        provider="codex", model="fake", cwd=tmp_path, project_id="p1", auto_project=False,
+    )
+    try:
+        sid = opened.store.session_id
+        _seed_attention(opened.store, "p1")
+        store = AttentionStore(opened.store.session_dir, writer_epoch=WRITER_EPOCH)
+        action = next(item for item in store.list() if getattr(item, "requires_action", False))
+        real_state = AttentionStore.record_state
+        fail_once = True
+
+        def record_state(self, attention_id):
+            nonlocal fail_once
+            if fail_once and self.directory == store.directory and attention_id == action.id:
+                fail_once = False
+                return Missing()
+            return real_state(self, attention_id)
+
+        # test-contract: seam one stamped record vanishes at read time without changing its real stamp
+        monkeypatch.setattr(AttentionStore, "record_state", record_state)
+        assert open_attention_counts(home, sid) == (0, 2, 0, 0)
+        assert open_attention_counts(home, sid) == (1, 2, 0, 0)
+    finally:
+        opened.store.close()

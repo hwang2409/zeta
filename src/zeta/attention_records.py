@@ -371,9 +371,7 @@ class AttentionStore:
         )
 
     def record_state(self, attention_id: str) -> RecordState:
-        if len(attention_id) != 32 or any(
-            character not in "0123456789abcdef" for character in attention_id
-        ):
+        if not _is_hex_id(attention_id):
             raise ValueError("invalid attention id")
         path = self.directory / f"{attention_id}.json"
         try:
@@ -488,6 +486,15 @@ class AttentionStore:
             )
         )
 
+    def record_file_state(self, name: str) -> RecordState:
+        """Read a known .json filename, preserving invalid names and missing slots."""
+        attention_id = name.removesuffix(".json")
+        if not _is_hex_id(attention_id):
+            return self._broken(
+                self.directory / name, "invalid_name", record_id=_safe_broken_id(name),
+            )
+        return self.record_state(attention_id)
+
     def records(self) -> Iterator[AttentionRecord | Broken]:
         """Yield every stored record, or a broken one, in directory order."""
         try:
@@ -497,16 +504,7 @@ class AttentionStore:
         for path in paths:
             if path.suffix != ".json":
                 continue
-            if len(path.stem) != 32 or any(
-                character not in "0123456789abcdef" for character in path.stem
-            ):
-                yield self._broken(
-                    path,
-                    "invalid_name",
-                    record_id=_safe_broken_id(path.name),
-                )
-                continue
-            state = self.record_state(path.stem)
+            state = self.record_file_state(path.name)
             if isinstance(state, Loaded):
                 yield state.value
             elif isinstance(state, Broken):
