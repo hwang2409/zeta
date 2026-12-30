@@ -1,0 +1,227 @@
+import {openSocket} from "./rpc.js";
+
+const $ = (id) => document.getElementById(id);
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects"];
+const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
+const pageSize = 20;
+let current;
+
+function node(tag, content, className) {
+  const element = document.createElement(tag);
+  element.textContent = content;
+  if (className) element.className = className;
+  return element;
+}
+
+function sessionRow(row) {
+  const item = node("li", "", "session");
+  const head = node("div", "", "row-head");
+  head.append(node("strong", row.name || "Untitled session"));
+  const holding = row.resident === true ? "Resident here" :
+    row.in_use === true ? "Other process" : row.in_use === false ? "Stored" : "Ownership unknown";
+  const tags = node("div", "", "tags");
+  const owner = row.in_use && row.owner_pid ? `${holding} · PID ${row.owner_pid}` : holding;
+  tags.append(node("span", owner, row.resident ? "tag resident" : "tag"));
+  if (row.in_scope === false) tags.append(node("span", "Outside scope", "tag scope"));
+  if (row.in_scope === null) tags.append(node("span", "Scope unknown", "tag"));
+  head.append(tags);
+  item.append(head);
+  if (row.first_message_preview) item.append(node("p", row.first_message_preview, "preview"));
+  const meta = node("div", "", "meta");
+  meta.append(node("code", row.session_id), node("span", [row.provider, row.model].filter(Boolean).join(" / ")));
+  const updated = new Date(row.updated_at);
+  if (Number.isFinite(updated.valueOf())) {
+    const time = node("time", dateFormat.format(updated));
+    time.dateTime = updated.toISOString();
+    meta.append(time);
+  }
+  item.append(meta);
+  if (row.cwd) item.append(node("code", row.cwd, "path"));
+  return item;
+}
+
+function setConnection(text, state) {
+  $("connection").textContent = text;
+  $("connection").dataset.state = state;
+}
+
+function offline(message = "", focus = false) {
+  const previous = current;
+  current = undefined;
+  previous?.rpc.close();
+  setConnection("Offline", "offline");
+  $("role").textContent = "Not connected";
+  $("connection-error").textContent = message;
+  $("connect-form").hidden = false;
+  $("credentials").disabled = false;
+  $("disconnect").hidden = true;
+  $("refresh").disabled = true;
+  $("projects").hidden = true;
+  $("project-status").textContent = "";
+  $("project").replaceChildren(new Option("All projects", ""));
+  $("pagination").hidden = true;
+  $("rows").replaceChildren();
+  $("rows").hidden = true;
+  $("list-status").textContent = "Connect to load sessions.";
+  if (focus) $("token").focus();
+}
+
+function hidePagination() {
+  if ($("pagination").contains(document.activeElement)) $("refresh").focus();
+  $("pagination").hidden = true;
+}
+
+function catalogControls(state) {
+  $("refresh").setAttribute("aria-disabled", state.loading);
+  $("previous").setAttribute("aria-disabled", state.loading || state.offsets.length < 2);
+  $("next").setAttribute("aria-disabled", state.loading || state.next === null);
+  $("project").disabled = state.loading;
+}
+
+async function loadSessions(state, offsets) {
+  if (state.loading) return;
+  state.loading = true;
+  const offset = offsets.at(-1);
+  const project = $("project").value;
+  catalogControls(state);
+  $("list-status").textContent = "Loading sessions…";
+  $("rows").hidden = true;
+  $("rows").replaceChildren();
+  try {
+    const params = {offset, limit: pageSize};
+    if (project) params.project_id = project;
+    const page = await state.rpc.call("list_sessions", params);
+    if (state !== current) return;
+    if (!Array.isArray(page?.sessions) || !(page.next_offset === null ||
+        (Number.isSafeInteger(page.next_offset) && page.next_offset > offset))) {
+      throw new Error("Invalid catalog page");
+    }
+    state.offsets = offsets;
+    state.next = page.next_offset;
+    $("rows").replaceChildren(...page.sessions.map(sessionRow));
+    $("rows").hidden = !page.sessions.length;
+    $("list-status").textContent = page.sessions.length ?
+      `Showing ${offset + 1}–${offset + page.sessions.length}${state.next !== null ? " · more available" : ""}` :
+      offset ? "No sessions on this page. Go back or refresh." :
+        project ? "No sessions in this project." : "No sessions on this server yet.";
+    if (state.offsets.length < 2 && state.next === null) hidePagination();
+    else $("pagination").hidden = false;
+  } catch {
+    if (state !== current) return;
+    hidePagination();
+    $("list-status").textContent = "Could not load sessions. Refresh to try again.";
+  } finally {
+    if (state === current) {
+      state.loading = false;
+      catalogControls(state);
+    }
+  }
+}
+
+async function loadProjects(state) {
+  const more = $("more-projects");
+  if (state.projectsLoading || state.projectOffset === null) return;
+  state.projectsLoading = true;
+  more.setAttribute("aria-disabled", "true");
+  $("project-status").textContent = "Loading projects…";
+  try {
+    const page = await state.rpc.call("list_projects", {offset: state.projectOffset, limit: 50});
+    if (state !== current) return;
+    state.projectOffset = page.next_offset;
+    for (const project of page.projects) $("project").add(new Option(project.name, project.id));
+    if (page.next_offset === null && document.activeElement === more) $("project").focus();
+    more.hidden = page.next_offset === null;
+    $("project-status").textContent = "";
+  } catch {
+    if (state !== current) return;
+    more.hidden = false;
+    $("project-status").textContent = "Could not load projects. Use More projects to retry.";
+  } finally {
+    state.projectsLoading = false;
+    if (state === current) more.setAttribute("aria-disabled", "false");
+  }
+}
+
+// Reduce the paste to the bearer protocol only; no token in reconnect state.
+function startConnection() {
+  const token = $("token").value.trim();
+  $("token").value = "";
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(token)) {
+    offline("Paste just the serve token, without quotes or other text.", true);
+    return;
+  }
+  const state = {offsets: [0], next: null, projectOffset: 0};
+  try {
+    state.rpc = openSocket(token, () => {
+      if (current === state && state.connected) {
+        offline("Connection lost. Paste a current token to reconnect.", document.activeElement !== document.body);
+      }
+    });
+  } catch {
+    offline("Could not open a connection. Reload the page and try again.", true);
+    return;
+  }
+  current = state;
+  negotiate(state, $("requested-role").value);
+}
+
+async function negotiate(state, role) {
+  setConnection("Connecting…", "pending");
+  $("connection-error").textContent = "";
+  $("disconnect").hidden = false;
+  $("disconnect").focus();
+  $("connect-form").hidden = true;
+  let stage = "upgrade";
+  try {
+    await state.rpc.ready;
+    if (current !== state) return;
+    stage = "hello";
+    setConnection("Negotiating…", "pending");
+    const hello = await state.rpc.call("hello", {protocol_version: "1.0", client_version: "1.2", role, features});
+    if (current !== state) return;
+    const accepted = hello?.capabilities?.features ?? [];
+    const requests = hello?.capabilities?.requests ?? [];
+    if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
+        (role === "controller" && !accepted.includes("multi_controller"))) {
+      offline("This server did not negotiate the required capabilities. Update zeta and reload.", true);
+      return;
+    }
+    state.connected = true;
+    setConnection("Connected", "online");
+    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller · no session attached";
+    $("refresh").disabled = false;
+    await loadSessions(state, [0]);
+    if (state === current && role === "controller" && requests.includes("list_projects")) {
+      $("projects").hidden = false;
+      loadProjects(state);
+    }
+  } catch (error) {
+    if (current !== state) return;
+    const recovery = stage === "upgrade" ? "Could not connect. Check the URL and paste a current token." :
+      error.code === -32602 && role === "controller" ? "This token may be observer-only. Select Observer or paste a controller token." :
+      error.code === -32001 ? "No slot available for this role. Try again when a slot is free." :
+      "Could not negotiate a connection. Check that this server is current and reconnect.";
+    offline(recovery, true);
+  }
+}
+
+$("endpoint").textContent = location.host;
+$("credentials").disabled = false;
+$("connect-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!current) startConnection();
+});
+$("disconnect").addEventListener("click", () => offline("", true));
+$("refresh").addEventListener("click", () => { if (current) loadSessions(current, [0]); });
+$("project").addEventListener("change", () => { if (current) loadSessions(current, [0]); });
+$("more-projects").addEventListener("click", () => { if (current) loadProjects(current); });
+$("previous").addEventListener("click", () => {
+  if (current?.offsets.length > 1) loadSessions(current, current.offsets.slice(0, -1));
+});
+$("next").addEventListener("click", () => {
+  if (current && current.next !== null) loadSessions(current, [...current.offsets, current.next]);
+});
+window.addEventListener("pagehide", () => {
+  $("token").value = "";
+  offline();
+});

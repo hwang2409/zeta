@@ -1,0 +1,66 @@
+// One same-origin socket. Requests are bounded; credentials never enter RPC frames.
+export function openSocket(token, onClose) {
+  const url = new URL("/web/socket", location.origin);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(url, ["zeta.v1", `zeta.bearer.${token}`]);
+  const pending = new Map();
+  const timeout = 10000;
+  let sequence = 0;
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Upgrade timed out"));
+      socket.close();
+    }, timeout);
+    socket.addEventListener("open", () => {
+      clearTimeout(timer);
+      if (socket.protocol === "zeta.v1") resolve();
+      else {
+        reject(new Error("Unexpected WebSocket protocol"));
+        socket.close();
+      }
+    }, {once: true});
+    socket.addEventListener("close", () => {
+      clearTimeout(timer);
+      reject(new Error("Upgrade failed"));
+    }, {once: true});
+  });
+  socket.addEventListener("message", ({data}) => {
+    let response;
+    try {
+      response = JSON.parse(data);
+    } catch {
+      socket.close();
+      return;
+    }
+    const entry = pending.get(response?.id);
+    if (response?.jsonrpc !== "2.0" || !entry) return;
+    pending.delete(response.id);
+    clearTimeout(entry.timer);
+    if (response.error) entry.reject({code: response.error.code});
+    else entry.resolve(response.result);
+  });
+  socket.addEventListener("close", () => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("Connection closed"));
+    }
+    pending.clear();
+    onClose();
+  });
+  return {
+    ready,
+    close: () => socket.close(),
+    call(method, params) {
+      if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Offline"));
+      const id = ++sequence;
+      return new Promise((resolve, reject) => {
+        socket.send(JSON.stringify({jsonrpc: "2.0", id, method, params}));
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("Request timed out"));
+        }, timeout);
+        pending.set(id, {resolve, reject, timer});
+      });
+    },
+  };
+}
