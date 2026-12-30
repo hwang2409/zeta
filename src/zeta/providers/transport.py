@@ -315,10 +315,13 @@ def http_error_detail(body: bytes) -> Mapping[str, Any] | None:
     return detail if isinstance(detail, Mapping) else None
 
 
+HTTP_ERROR_BODY_LIMIT = 8192
+
+
 async def build_response_error[ErrorT: RuntimeError](
     response: httpx.Response,
     build: Callable[[int, bytes, Mapping[str, str]], ErrorT],
-    limit: int = 8192,
+    limit: int = HTTP_ERROR_BODY_LIMIT,
 ) -> ErrorT:
     """Build a provider error from a bounded streaming response body."""
 

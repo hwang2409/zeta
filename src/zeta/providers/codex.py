@@ -59,6 +59,7 @@ from .transport import (
     build_response_error,
     cleanup_transport,
     close_transport_resources,
+    HTTP_ERROR_BODY_LIMIT,
     http_error_detail,
     is_control_exception,
     request_error,
@@ -66,6 +67,7 @@ from .transport import (
     sse_lines,
 )
 from ..protocol.usage import normalize_usage
+from ..protocol.terminal_error import MODEL_NOT_FOUND, catalog_terminal_error
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,
@@ -425,6 +427,15 @@ def _http_error(
     *,
     account: Any = None,
 ) -> CodexBackendError:
+    detail_fields = http_error_detail(body) if status_code in {400, 404} else None
+    if detail_fields is not None and detail_fields.get("code") == MODEL_NOT_FOUND:
+        diagnostic = catalog_terminal_error(detail_fields.get("subreason"))
+        error = CodexHTTPError(diagnostic["message"], status_code=status_code)
+        error.code = MODEL_NOT_FOUND
+        return error
+    if status_code in {400, 404} and detail_fields is None and len(body) >= HTTP_ERROR_BODY_LIMIT:
+        # An unread suffix could change the code; keep classification generic and drop the prefix.
+        return CodexHTTPError(f"Codex HTTP request failed ({status_code})", status_code=status_code)
     error_type = CodexAuthError if status_code in {401, 403} else CodexHTTPError
     excerpt = error_body_excerpt(body)
     detail = f": {excerpt}" if excerpt else ""
@@ -444,14 +455,12 @@ def _http_error(
         limit = classify_subscription_limit("codex", account, error)
         if limit is not None:
             error.subscription_limit = limit
-    if status_code == 400:
-        error_detail = http_error_detail(body)
-        if (
-            error_detail is not None
-            and error_detail.get("code") == "context_length_exceeded"
-        ):
-            error.code = "context_length_exceeded"
-            error.provider_prompt_tokens = _provider_prompt_tokens(error_detail)
+    if (
+        status_code == 400 and detail_fields is not None
+        and detail_fields.get("code") == "context_length_exceeded"
+    ):
+        error.code = "context_length_exceeded"
+        error.provider_prompt_tokens = _provider_prompt_tokens(detail_fields)
     return error
 
 
