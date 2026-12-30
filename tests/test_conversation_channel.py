@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,14 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import MessageOrigin, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+
+
+@pytest.fixture
+def open_store():
+    with ExitStack() as stack:
+        yield lambda directory, session_id: stack.enter_context(
+            ConversationStore(directory, session_id=session_id)
+        )
 
 
 async def _publish_completion(
@@ -37,10 +46,10 @@ async def _publish_completion(
 
 @pytest.mark.asyncio
 async def test_grandchild_completion_is_display_only_for_root_while_parent_lives(
-    tmp_path: Path,
+    tmp_path: Path, open_store,
 ) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
-    parent_store = ConversationStore(root_store.session_dir / "agents", session_id="1")
+    root_store = open_store(tmp_path, "root")
+    parent_store = open_store(root_store.session_dir / "agents", "1")
     owner = BackgroundAgentOwner(root_store)
     parent_id = "root:1"
     grandchild_id = "root:1:1"
@@ -108,10 +117,10 @@ async def test_grandchild_completion_is_display_only_for_root_while_parent_lives
 
 @pytest.mark.asyncio
 async def test_grandchild_failure_wakes_root_when_parent_is_not_live(
-    tmp_path: Path,
+    tmp_path: Path, open_store,
 ) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
-    parent_store = ConversationStore(root_store.session_dir / "agents", session_id="1")
+    root_store = open_store(tmp_path, "root")
+    parent_store = open_store(root_store.session_dir / "agents", "1")
     owner = BackgroundAgentOwner(root_store)
     parent_id = "root:1"
     grandchild_id = "root:1:1"
@@ -147,9 +156,9 @@ async def test_grandchild_failure_wakes_root_when_parent_is_not_live(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "urgent"), [("completed", False), ("canceled", False), ("error", True)])
 async def test_direct_child_completion_wakes_root_only_for_failure(
-    tmp_path: Path, status: str, urgent: bool,
+    tmp_path: Path, open_store, status: str, urgent: bool,
 ) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
+    root_store = open_store(tmp_path, "root")
     owner = BackgroundAgentOwner(root_store)
     child_id = "root:1"
     watcher = asyncio.current_task()
