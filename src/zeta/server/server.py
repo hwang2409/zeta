@@ -18,7 +18,7 @@ from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
-from ..core.session import SessionError
+from ..core.session import SessionError, env_home
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -158,7 +158,7 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser() if home is not None else _home()
+        self.home = Path(home).expanduser() if home is not None else env_home()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -1270,7 +1270,6 @@ class _Client:
                         acquisition = controller.acquisition
                         if multi:
                             self._claim_hello_role(hello)
-                        hello_controller = controller
                         with controller.control.hold_wake_start():
                             await self._setup_controller_hello(params, deadline, controller, setup)
                 elif "mcp_bindings" in params:
@@ -1286,7 +1285,7 @@ class _Client:
                     ) as committed:
                         bind_attention_forms(self, committed, commit=True)
                 elif role == "controller":
-                    bind_attention_forms(self, hello_controller, commit=True)
+                    bind_attention_forms(self, controller, commit=True)
                 self.handshaken = True
         except BaseException:
             try:
@@ -1503,12 +1502,6 @@ class _Client:
         return await self.server._frame_writes.write(
             self.codec, self.writer, payload, self._write_lock
         )
-
-
-def _home() -> Path:
-    from ..core.session import env_home
-
-    return env_home()
 
 
 __all__ = ["ZetaServer"]

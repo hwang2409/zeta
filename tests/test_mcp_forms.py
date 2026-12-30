@@ -915,7 +915,6 @@ async def test_replacement_peer_negotiates_forms_before_controller_commit(
     # test-contract: seam permit HTTP only to the real loopback MCP peer.
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send_loopback)
     config_path = home_config_path(tmp_path)
-    config_path.parent.mkdir(mode=0o700, parents=True)
     config_path.write_text(json.dumps({"servers": {"fixture": {
         "transport": "streamable-http", "url": f"http://127.0.0.1:{http.server_port}/mcp",
     }}}))

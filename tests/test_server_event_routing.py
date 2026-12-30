@@ -120,7 +120,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
             first_record = server.controllers.resident(session_id)
             assert first_record is not None and first_record.runtime.loop is not None
             forms = first_record.runtime.loop.tool_registry.mcp_forms
-            canary = "form-routing-canary-secret"
+            canary = "form-routing-prompt-canary"
             operation = FormOperation(
                 forms, "fixture", "ask", "call-1", lambda: True, AbortSignal(),
                 deadline=asyncio.get_running_loop().time() + 30,
@@ -140,11 +140,11 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                     replies.put,
                     parent=1,
                 )
+                [row] = forms.list()  # A rejected peer form cannot emit an event.
                 published = await first.event(descriptor.value)
                 assert published["session_id"] == session_id
                 assert published["data"] == {"count": 1}
                 assert canary not in str(published)
-                [row] = forms.list()
                 observer_denied = await second.request(
                     4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
                 )
