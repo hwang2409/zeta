@@ -503,6 +503,7 @@ class Writer:
         self._step_lock = threading.Lock()
         self._reclaim_wake = threading.Event()
         self._reclaim_pending_blobs: list[str] = []
+        self._reclaim_fact_limit: int | None = None
         self._owner_req_lock = threading.Lock()
         self._owner_sweep_requested = False
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
@@ -1079,6 +1080,12 @@ class Writer:
                 self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
     def _observe_capacity(self, snap: CapacitySnapshot) -> None:
+        if snap.episode_started_ns is None:
+            self._reclaim_fact_limit = None
+        elif self._reclaim_fact_limit is None or snap.episode_started_ns != self._fact_capacity.episode_started_ns:
+            # Freeze the victim set before writing the first observation. Facts produced by this
+            # episode must not count as size-reclaim progress, even on a timer retry after stalling.
+            self._reclaim_fact_limit = facts.last_operation_sequence(self._connection)
         if self._fact_capacity.capacity_state != snap.capacity_state:
             try:
                 facts.capacity(self._connection, self._home, self._fact_capacity, snap)
@@ -1200,7 +1207,8 @@ class Writer:
             self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), snap_content)
             return
 
-        if deleted_operations := facts.prune(self._connection, None):
+        fact_limit = self._reclaim_fact_limit
+        if fact_limit is not None and (deleted_operations := facts.prune_through(self._connection, fact_limit)):
             self._last_prune_ns = now_ns
             self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_operations)
             self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), self._capacity.snapshot())
