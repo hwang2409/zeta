@@ -84,7 +84,7 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py"), RUNNER.with_name("worktree.py")):
+    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
         shutil.copy2(script, repo / "scripts" / script.name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     core = Path("src/zeta/worktrees/__init__.py")
