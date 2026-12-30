@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
+import sys
 import threading
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -1381,7 +1383,9 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
 @pytest.mark.platform
 async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Path) -> None:
     launch = ToolCall("launch-page", "run_background", {
-        "command": "printf '\\377\\360\\237\\230\\200%.0s' {1..3800}; printf sentinel",
+        "command": f"{shlex.quote(sys.executable)} -c " + shlex.quote(
+            "import sys; sys.stdout.buffer.write(bytes((255, 240, 159, 152, 128))*3800+b'sentinel')"
+        ),
         "max_output": 10000,
     })
     backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
@@ -1390,8 +1394,8 @@ async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Pa
         runtime = server.controllers.attached().runtime
         runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
         await request(reader, writer, 101, "send", {"text": "launch"})
-        start = (await event(reader, "tool_end"))["params"]["tool_result"]
-        assert start["is_error"] is not True, "the provider must be able to start with a page limit"
+        start = (await event(reader, "tool_end"))["tool_result"]
+        assert start.get("is_error") is not True, "the provider must be able to start with a page limit"
         task_id = start["structured_content"]["task_id"]
         await event(reader, "agent_end")
         # Wait for the short process; tool execution and all projection remain real.
@@ -1407,15 +1411,15 @@ async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Pa
                 })]), ScriptedTurn(),
             ])
             await request(reader, writer, 102 + index, "send", {"text": "page"})
-            result = (await event(reader, "tool_end"))["params"]["tool_result"]
+            result = (await event(reader, "tool_end"))["tool_result"]
             data = result["structured_content"]
             page = data["output"]
             assert result.get("structured_content_truncated") is not True
-            assert len(result["output"].encode()) <= 8000 and page in result["output"]
-            assert "[truncated" not in result["output"]
+            assert len(result["content"].encode()) <= 8000 and page in result["content"]
+            assert "[truncated" not in result["content"]
             assert data["cursor"] - cursor == len(page.encode()) - 2 * page.count("�")
             if data["has_more"]:
-                assert f"next_cursor: {data['cursor']}" in result["output"]
+                assert f"next_cursor: {data['cursor']}" in result["content"]
             pages.append(data)
             text += page
             cursor = data["cursor"]

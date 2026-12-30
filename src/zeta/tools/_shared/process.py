@@ -12,6 +12,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal
 
@@ -32,6 +33,7 @@ from ...core.session_files import (
     write_session_file,
 )
 from ...core.thread_call import run_owned_thread_call
+from ...protocol import TOOL_OUTPUT_MAX_BYTES
 from ...storage_format import StorageFeature, WriterLease, feature_enabled
 from .background_log_writer import _OrderedLogWriter
 from .background_output_archive import _BackgroundOutputArchive
@@ -44,15 +46,19 @@ from .background_spawn import (
 )
 from .background_task_owner import _BackgroundTaskOwner
 from .background_task_types import (
+    UNSET_LIMIT,
     BackgroundTaskInfo,
     BackgroundTaskNotice,
     BackgroundTaskNoticeSinkValue,
     BackgroundTaskShutdownNotice,
     TaskExitInput,
     _BackgroundRecord,
+    valid_max_output,
+    validate_max_output,
+    validate_timeout,
 )
 from .log_open import open_log_off_loop
-from .process_output import command_headline, output_tail, utf8_char_chunk, utf8_chunk
+from .process_output import OutputPage, command_headline, fit_output_page, output_tail
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +314,8 @@ class BackgroundTaskRegistry:
         owner: str = "run_background",
         environment: Mapping[str, str] | None = None,
         policy_bounds: tuple[PolicyRevision, ...] = (),
+        timeout: object = UNSET_LIMIT,
+        max_output: object = UNSET_LIMIT,
     ) -> tuple[str, int]:
         """Start a task, taking ownership of supplied cwd and log handles."""
         pending = asyncio.get_running_loop().create_future()
@@ -317,6 +325,8 @@ class BackgroundTaskRegistry:
                 self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
             )):
                 raise ValueError("deferred delivery tool policy requires an advanced storage epoch")
+            seconds = validate_timeout(timeout)
+            page_limit = validate_max_output(max_output)
             self._pending_starts.add(pending)
             return await self._start(
                 command,
@@ -327,6 +337,8 @@ class BackgroundTaskRegistry:
                 owner=owner,
                 environment=environment,
                 policy_bounds=policy_bounds,
+                timeout=seconds,
+                max_output=page_limit,
             )
         except BackgroundSpawnCleanupError as exc:
             self._start_cleanup_error = exc
@@ -348,6 +360,8 @@ class BackgroundTaskRegistry:
         owner: str,
         environment: Mapping[str, str] | None,
         policy_bounds: tuple[PolicyRevision, ...],
+        timeout: float | None,
+        max_output: int | None,
     ) -> tuple[str, int]:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         effective_log_path = (
@@ -407,6 +421,7 @@ class BackgroundTaskRegistry:
                         )
                     )
                 raise ValueError(f"could not execute command: {exc}") from exc
+            started_at = time.monotonic()
             # The monitor owns the log after the process starts.
             cleanup.pop_all()
         record = _BackgroundRecord(
@@ -417,7 +432,10 @@ class BackgroundTaskRegistry:
             stdin=process.stdin,
             stdin_lock=asyncio.Lock(),
             output=bytearray(),
-            started_at=time.monotonic(),
+            started_at=started_at,
+            deadline=started_at + timeout if timeout is not None else None,
+            timeout_seconds=timeout,
+            max_output=max_output,
             log_path=str(effective_log_path),
             remove_log_on_archive=log_path is None,
             notify_on_exit=notify_on_exit,
@@ -427,22 +445,17 @@ class BackgroundTaskRegistry:
         try:
             await self._register_start(record, log_handle)
         except BaseException:
-            await _terminate_process(
-                process,
-                self.term_grace,
-                close_stdin=lambda: self._close_stdin(record),
-            )
             owner_state = self._owners.get(record.task_id)
-            if owner_state is None or owner_state.lifecycle is None:
-                record.running = False
-                record.process = None
+            if owner_state is None:
+                try:
+                    await _terminate_process(
+                        process, self.term_grace, close_stdin=lambda: self._close_stdin(record)
+                    )
+                finally:
+                    log_handle.close()
             else:
-                # test-contract: durability failed starts drain their owner lifecycle
-                monitor_result = await asyncio.gather(
-                    owner_state.lifecycle, return_exceptions=True
-                )
-                if isinstance(monitor_result[0], BaseException):
-                    raise monitor_result[0]
+                owner_state.claim_stop("background start interrupted", "task_kill", False)
+                await self._finish_owned(owner_state.wait())
             raise
         return task_id, process.pid
 
@@ -462,6 +475,10 @@ class BackgroundTaskRegistry:
                 self._records[record.task_id] = record
                 self._owners[record.task_id] = owner
                 owner.start()
+                if self._closing:
+                    self._claim_close(owner)
+                else:
+                    owner.claim_expired_deadline()
                 self._task_start_generation += 1
 
             await self._commit_transition(
@@ -487,47 +504,30 @@ class BackgroundTaskRegistry:
                 raise
         return self._status(record)
 
-    async def output(
-        self,
-        task_id: str,
-        since: int | None = None,
-        *,
-        max_chars: int | None = None,
-    ) -> dict[str, Any]:
+    async def output(self, task_id: str, since: int | None = None) -> dict[str, Any]:
+        return (await self.output_page(task_id, since)).result
+
+    async def output_page(
+        self, task_id: str, since: int | None, *, text_budget: int | None = None,
+    ) -> OutputPage:
         record = self._record(task_id)
         if since is not None and (type(since) is not int or since < 0):
             raise ValueError("since must be a nonnegative integer")
-        if max_chars is not None and (type(max_chars) is not int or max_chars < 0):
-            raise ValueError("max_chars must be a nonnegative integer")
-        requested = 0 if since is None else min(since, record.total_bytes)
-        start = requested
-        if requested < record.base_cursor:
-            available = await self._read_durable(record, start, self.call_limit + 1)
+        total, running, exit_code, note = (
+            record.total_bytes, record.running, record.exit_code, record.note,
+        )
+        start = min(since or 0, total)
+        raw_limit = min(self.call_limit, record.max_output or self.call_limit, TOOL_OUTPUT_MAX_BYTES)
+        size = min(total - start, raw_limit + 3)
+        if start < record.base_cursor:
+            available = await self._read_durable(record, start, size)
         else:
-            output = bytes(record.output or b"")
             offset = start - record.base_cursor
-            available = output[offset:]
-        capped = len(available) > self.call_limit
-        if capped:
-            available = utf8_chunk(available, self.call_limit)
-        if max_chars is not None:
-            available = utf8_char_chunk(available, max_chars)
-        next_cursor = start + len(available)
-        remaining_bytes = max(0, record.total_bytes - next_cursor)
-        result: dict[str, Any] = {
-            "task_id": task_id,
-            "output": available.decode(errors="replace"),
-            "cursor": next_cursor,
-            "running": record.running,
-            "exit_code": record.exit_code,
-            "has_more": remaining_bytes > 0,
-            "total_bytes": record.total_bytes,
-            "remaining_bytes": remaining_bytes,
-            "output_location": f"task-output://{task_id}",
-        }
-        if record.note is not None:
-            result["note"] = record.note
-        return result
+            available = bytes((record.output or b"")[offset : offset + size])
+        return fit_output_page(
+            available, task_id=task_id, start=start, total=total, running=running,
+            exit_code=exit_code, note=note, raw_limit=raw_limit, text_budget=text_budget,
+        )
 
     async def input(
         self,
@@ -632,6 +632,8 @@ class BackgroundTaskRegistry:
             done = asyncio.get_running_loop().create_future()
             self._close_done = done
             try:
+                for owner in self._owners.values():
+                    self._claim_close(owner)
                 result = await self._shutdown()
             except asyncio.CancelledError:
                 if not done.done():
@@ -697,6 +699,13 @@ class BackgroundTaskRegistry:
         if cancelled:
             raise asyncio.CancelledError
 
+    def _claim_close(self, owner: _BackgroundTaskOwner) -> None:
+        owner.claim_close(
+            self._shutdown_cause or "background task registry closed",
+            self._shutdown_phase,
+            BACKGROUND_OUTPUT_DRAIN_TIMEOUT,
+        )
+
     async def _shutdown(self) -> tuple[str, ...]:
         cancelled = False
 
@@ -710,53 +719,39 @@ class BackgroundTaskRegistry:
 
         if self._pending_starts:
             await finish(asyncio.gather(*self._pending_starts))
-        owners = [
-            owner
-            for owner in self._owners.values()
-            if owner.record.running and owner.process is not None
-        ]
-        killed = tuple(owner.record.task_id for owner in owners)
-        notified_records = [owner.record for owner in owners if owner.record.notify_on_exit]
-        cause = self._shutdown_cause or "background task registry closed"
-        if owners:
-            await finish(
-                asyncio.gather(
-                    *(owner.finish_for_close(cause) for owner in owners)
-                )
-            )
-            processes = [owner.process for owner in owners if owner.process is not None]
-            await finish(self._terminate_owned(processes))
-            # Every leader is reaped now, so the drain deadline starts at exit, not at the signal.
-            await finish(
-                asyncio.gather(
-                    *(owner.drain_output(BACKGROUND_OUTPUT_DRAIN_TIMEOUT) for owner in owners)
-                )
-            )
-            await finish(
-                asyncio.gather(*(owner.wait_until_durable() for owner in owners))
-            )
-            self._notice(
-                BackgroundTaskShutdownNotice(
-                    "background tasks killed on session exit: " + ", ".join(killed),
-                    tasks=tuple(
-                        (owner.record.task_id, owner.record.owner) for owner in owners
-                    ),
-                )
-            )
-            for record in notified_records:
-                record.notify_on_exit = True
-                await finish(self._notify_terminal_exit(record))
-        # A task that exited before close, or a recovered exit, can still be
-        # delivering; its receipt persist must finish before storage is released.
-        while exiting := [
-            task
-            for task in (
-                *(owner.lifecycle for owner in self._owners.values()),
-                *self._exit_delivery_tasks.values(),
-            )
-            if task is not None and not task.done()
-        ]:
-            await finish(asyncio.wait(exiting))
+        owners = tuple(self._owners.values())
+
+        async def join_all(awaitables: Sequence[Awaitable[object]]) -> None:
+            # All owners/deliveries must settle even when another one failed.
+            results = await asyncio.gather(*awaitables, return_exceptions=True)
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    continue  # a cancelled lifecycle can still have committed terminal state
+                if isinstance(result, BaseException):
+                    raise result
+
+        active = [owner for owner in owners if owner.lifecycle is not None]
+        await finish(join_all([owner.wait_until_durable() for owner in active]))
+        killed_owners = [owner for owner in owners if owner.close_won and owner.was_killed]
+        killed = tuple(owner.record.task_id for owner in killed_owners)
+        if killed:
+            self._notice(BackgroundTaskShutdownNotice(
+                "background tasks killed on session exit: " + ", ".join(killed),
+                tasks=tuple((owner.record.task_id, owner.record.owner) for owner in killed_owners),
+            ))
+        deliveries = [asyncio.shield(task) for task in self._exit_delivery_tasks.values()]
+        already_delivering = set(self._exit_delivery_tasks)
+        recovery = tuple(self._pending_recovery.values())
+        recovering = {item.task_id for item in recovery}
+        deliveries.extend(self._deliver_exit(item) for item in recovery
+                          if item.task_id not in already_delivering)
+        deliveries.extend(
+            self._notify_terminal_exit(record)
+            for record in self._records.values()
+            if not record.running and record.notify_on_exit and record.receipt_pending
+            and record.task_id not in already_delivering | recovering
+        )
+        await finish(join_all([*(owner.wait_for_close() for owner in active), *deliveries]))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
         self._closing = False
@@ -977,21 +972,17 @@ class BackgroundTaskRegistry:
         self, sink: Callable[[TaskExitInput], Awaitable[object]], item: TaskExitInput
     ) -> None:
         task_id = item.task_id
-        try:
-            await sink(item)
-        except ValueError as exc:
-            if str(exc) != "session store is closed":
-                raise
-            return
+        await sink(item)
         record = self._records.get(task_id)
         if record is not None and record.receipt_pending:
             async with self._transition_lock:
-                record.receipt_pending = False
-                try:
-                    await self._commit_notice(None)
-                except BaseException:
-                    record.receipt_pending = True
-                    raise
+                candidate = replace(record, receipt_pending=False)
+                rows = self._persistence_rows(tuple(
+                    candidate if item is record else item for item in self._records.values()
+                ))
+                await self._commit_transition(
+                    rows, lambda: setattr(record, "receipt_pending", False), None
+                )
         self._pending_recovery.pop(task_id, None)
 
     async def _commit_notice(
@@ -1015,6 +1006,11 @@ class BackgroundTaskRegistry:
             archived_length = self._archived_lengths.get(task_id, 0)
             note = row.get("note")
             phase = row.get("terminal_phase")
+            recovered_note = "exit not observed (zeta restarted)"
+            if was_running:
+                note = (f"{note}; {recovered_note}" if phase == "task_timeout" and note
+                        else recovered_note)
+            max_output = row.get("max_output")
             legacy_pending = row.get("receipt_pending") is True
             keyed = "notify_on_exit" in row
             notify_on_exit = row.get("notify_on_exit", True) is not False
@@ -1031,7 +1027,7 @@ class BackgroundTaskRegistry:
                 running=False,
                 exit_code=(
                     row.get("exit_code")
-                    if type(row.get("exit_code")) is int
+                    if not was_running and type(row.get("exit_code")) is int
                     else None
                 ),
                 note=(
@@ -1046,9 +1042,10 @@ class BackgroundTaskRegistry:
                 tui_presented=tui_presented,
                 policy_bounds=bounds,
                 owner=owner_name if type(owner_name) is str else "run_background",
+                max_output=max_output if valid_max_output(max_output) else None,
                 terminal_phase=(
                     phase
-                    if phase in {"natural_exit", "task_kill", "session_shutdown"}
+                    if phase in {"natural_exit", "task_kill", "session_shutdown", "task_timeout"}
                     else None
                 ),
             )
@@ -1064,11 +1061,7 @@ class BackgroundTaskRegistry:
                     task_id=task_id,
                     command=command_headline(command),
                     exit_code=None if was_running else record.exit_code,
-                    note=(
-                        "exit not observed (zeta restarted)"
-                        if was_running
-                        else record.note
-                    ),
+                    note=record.note,
                     owner=record.owner,
                     phase=record.terminal_phase or "natural_exit",
                     tui_presented=record.tui_presented,
@@ -1117,6 +1110,8 @@ class BackgroundTaskRegistry:
                 "tui_presented": record.tui_presented,
                 "owner": record.owner,
             }
+            if record.max_output is not None:
+                row["max_output"] = record.max_output
             if record.task_id == include_notify_task_id:
                 row["notify_on_exit"] = record.notify_on_exit
             if record.policy_bounds:

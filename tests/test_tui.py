@@ -36,8 +36,6 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-
-from tests.support.owned import hang_guard
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import create_app_session, set_app
@@ -20359,7 +20357,7 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
     from zeta.core.approval import ApprovalDecision
 
     launch = ToolCall("tui-launch", "run_background", {
-        "command": "trap 'exit 0' TERM; printf abcdef; while :; do read -r line; done",
+        "command": "trap 'exit 0' TERM; printf abcdef; read -r line",
         "timeout": 3, "max_output": 4,
     })
     backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
@@ -20392,7 +20390,9 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
                         "task_id": task_id, "since": cursor,
                     })]), ScriptedTurn()])
                     pipe.send_text(f"page {index}\r")
-                    await wait_until(lambda: tool_result(call_id) is not None and len(backend.calls) >= 4 + index * 2)
+                    await wait_until(lambda call_id=call_id, index=index: (
+                        tool_result(call_id) is not None and len(backend.calls) >= 4 + index * 2
+                    ))
                     page = tool_result(call_id)
                     assert page.structured_content["output"] == expected
                     assert any(msg.tool_result == page for msg in backend.calls[-1][0])

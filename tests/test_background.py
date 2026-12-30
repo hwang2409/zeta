@@ -653,7 +653,7 @@ async def _cancel_close_at(
         "cancel-evidence-submit",
         "cancel-notice",
         "cancel-close-snapshot",
-        "cancel-close-finish-owners",
+        "cancel-close-persist-intent",
         "cancel-close-terminate",
         "cancel-close-wait-until-durable",
         "cancel-close-aggregate-notice",
@@ -709,13 +709,15 @@ async def test_background_task_owner_state_table(
                     pending.add_done_callback(
                         registry.background_tasks._pending_starts.discard
                     )
-                elif row == "cancel-close-finish-owners":
-                    original = owner.finish_for_close
-                    async def finish(cause):
+                elif row == "cancel-close-persist-intent":
+                    # test-contract: seam cancel the close caller during owned intent persistence.
+
+                    original = owner._persist_intent
+                    async def finish(claim):
                         entered.set()
-                        await await_or_fail(release.wait(), what="finish release")
-                        return await original(cause)
-                    monkeypatch.setattr(owner, "finish_for_close", finish)
+                        await await_or_fail(release.wait(), what="intent release")
+                        return await original(claim)
+                    monkeypatch.setattr(owner, "_persist_intent", finish)
                 elif row == "cancel-close-terminate":
                     original = registry.background_tasks._terminate_owned
                     async def terminate(*args, **kwargs):
@@ -3855,13 +3857,15 @@ async def test_loop_close_still_closes_hooks_and_mcp_when_close_children_fails(
             await await_or_fail(loop.close(), what="close loop after the registration settles")
 
 
-def _term_worker(tag: str) -> str:
+def _term_worker(tag: str, *, signal_exit: bool = False) -> str:
+    exit_code = (" signal.signal(signal.SIGTERM,signal.SIG_DFL)\n os.kill(os.getpid(),signal.SIGTERM)\n"
+                 if signal_exit else " sys.exit(0)\n")
     return _direct_python_worker(
-        "import pathlib,signal,sys\n"
+        "import os,pathlib,signal,sys\n"
         "def stop(*_):\n"
         f" pathlib.Path('{tag}.term').write_text('1')\n"
         " print('drained',flush=True)\n"
-        " sys.exit(0)\n"
+        + exit_code +
         "signal.signal(signal.SIGTERM,stop)\n"
         f"pathlib.Path('{tag}.ready').write_text('1')\n"
         "while True: signal.pause()\n"
@@ -3890,7 +3894,7 @@ async def test_background_max_output_pages_utf8_through_archive_resume(tmp_path:
             assert (first["output"], first["cursor"]) == ("�", 1)
         finally:
             await tools.close()
-        resumed = BackgroundTaskRegistry(session_dir=store.session_dir, directory_fd=store.directory_fd)
+        resumed = process_module.background_tasks_for_session(store, command_niceness=10)
         try:
             cursor = 0
             for text, end in (("�", 1), ("😀", 5), ("A", 6), ("", 6)):
@@ -3974,7 +3978,7 @@ async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monk
     rows_seen = []
     pending = closing = None
     try:
-        a, _ = await tasks.start(_term_worker("a"), tmp_path)
+        a, _ = await tasks.start(_term_worker("a", signal_exit=True), tmp_path)
         await read_pid_file(tmp_path / "a.ready")
 
         def persist(rows):
@@ -3993,7 +3997,7 @@ async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monk
         monkeypatch.setattr(tasks, "_persist", persist)
         # test-contract: durability hold the pending start after publication.
         monkeypatch.setattr(tasks, "_register_start", register)
-        pending = asyncio.create_task(tasks.start(_term_worker("b"), tmp_path))
+        pending = asyncio.create_task(tasks.start(_term_worker("b", signal_exit=True), tmp_path))
         assert await asyncio.to_thread(entered.wait, hang_guard())
         await read_pid_file(tmp_path / "b.ready")
         closing = asyncio.create_task(tasks.close())
@@ -4013,7 +4017,7 @@ async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monk
         assert await asyncio.wait_for(closing, hang_guard()) == (a, b)
         assert [(item.task_id, item.exit_code, item.output_tail.strip())
                 for item in sorted(receipts, key=lambda item: item.task_id)] == sorted(
-                    [(a, 0, "drained"), (b, 0, "drained")]
+                    [(a, -signal.SIGTERM, "drained"), (b, -signal.SIGTERM, "drained")]
                 )
         for item in receipts:
             assert rows_seen.index((item.task_id, item.phase, True)) < rows_seen.index(
@@ -4042,8 +4046,8 @@ async def test_close_drains_terminal_receipt_pending_during_shutdown(tmp_path, m
             await asyncio.wait_for(release_delivery.wait(), hang_guard())
             await flow.produce(_task_notification(item))
 
-        tasks = BackgroundTaskRegistry(session_dir=store.session_dir, directory_fd=store.directory_fd,
-                                       notification_sink=sink)
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        tasks.set_notification_sink(sink)
         original = tasks._persist
         closing = None
 
@@ -4059,11 +4063,9 @@ async def test_close_drains_terminal_receipt_pending_during_shutdown(tmp_path, m
             task_id, _ = await tasks.start("exit 7", tmp_path)
             assert await asyncio.to_thread(entered.wait, hang_guard())
 
-            async def close():
-                release_terminal.set()
-                return await tasks.close()
-
-            closing = asyncio.create_task(close())
+            closing = asyncio.create_task(tasks.close())
+            await asyncio.sleep(0)  # close claims synchronously before its first await
+            release_terminal.set()
             try:
                 await asyncio.wait_for(delivery.wait(), hang_guard())
             except TimeoutError:
@@ -4074,7 +4076,7 @@ async def test_close_drains_terminal_receipt_pending_during_shutdown(tmp_path, m
             assert await asyncio.wait_for(closing, hang_guard()) == ()
             # test-contract: durability inspect committed state at the persistence barrier.
             assert not tasks._records[task_id].receipt_pending
-            assert len(store.agent_notifications()) == 1
+            assert len(store.agent_notifications(pending_only=False)) == 1
         finally:
             release_terminal.set()
             release_delivery.set()
@@ -4103,7 +4105,7 @@ async def test_background_timeout_claim_races_exit_kill_and_close(tmp_path, winn
         if winner == "kill":
             await tasks.kill(task_id, cause="explicit winner")
         elif winner == "close":
-            assert await tasks.close() == (task_id,)
+            assert await tasks.close() == ()  # handled TERM; no signal exit
         elif winner == "deadline":
             try:
                 await read_pid_file(tmp_path / "race.term", timeout=3)
@@ -4163,8 +4165,6 @@ async def test_background_timeout_reaps_owned_group_once(tmp_path, monkeypatch):
 async def test_background_timeout_receipt_recovers_once(tmp_path, running):
     with ConversationStore(tmp_path / "recovery", cwd=tmp_path) as store:
         flow = pending_delivery_module.StepDeliveryFlow(store)
-        seed = BackgroundTaskRegistry(session_dir=store.session_dir, directory_fd=store.directory_fd)
-        await seed.close()
         (store.session_dir / "background_tasks.json").write_text(json.dumps([{
             "task_id": "task-timeout", "command": "true", "pid": 1, "running": running,
             "started_at": 1, "ended_at": None if running else 2,
@@ -4173,18 +4173,16 @@ async def test_background_timeout_receipt_recovers_once(tmp_path, running):
             "notify_on_exit": True,
         }]))
         for _ in range(2):
-            tasks = BackgroundTaskRegistry(
-                session_dir=store.session_dir, directory_fd=store.directory_fd,
-                notification_sink=lambda item: flow.produce(_task_notification(item)),
-            )
+            tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+            tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
             try:
                 # test-contract: durability inspect committed state at the persistence barrier.
                 assert tasks._records["task-timeout"].terminal_phase == "task_timeout"
                 await tasks.close()
             finally:
                 await tasks.close()
-            assert len(store.agent_notifications()) == 1
-            receipt = store.agent_notifications()[0].data
+            assert len(store.agent_notifications(pending_only=False)) == 1
+            receipt = store.agent_notifications(pending_only=False)[0].data
             assert receipt["background_phase"] == "task_timeout"
             assert receipt["exit_code"] == (None if running else 0)
             assert ("exit not observed" in receipt["note"]) == running

@@ -707,8 +707,11 @@ def _project_notification(
         headline = event.data.get("headline", "")
         if type(task_id) is not str or type(headline) is not str:
             return Text("background task notification unavailable", style=theme.ERROR)
-        style = theme.RECEIPT if code == 0 else theme.ERROR
-        message = f"⏺ task {task_id} exited ({code}) · {headline}"
+        timed_out = event.data.get("background_phase") == "task_timeout"
+        style = theme.RECEIPT if code == 0 and not timed_out else theme.ERROR
+        status = "timed out" if timed_out else "exited"
+        outcome = f"{status} ({code})" if code is not None or not timed_out else status
+        message = f"⏺ task {task_id} {outcome} · {headline}"
         if type(note) is str and note:
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
