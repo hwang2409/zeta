@@ -1,11 +1,14 @@
-"""Fallback from the self-hosted macOS runner to GitHub-hosted runners (ZETA-583).
+"""Fallback from the self-hosted macOS runner to GitHub-hosted runners (ZETA-583, ZETA-639).
 
 GitHub keeps a job for an offline or busy self-hosted runner queued for up to 24 hours; it has no
 fallback of its own. ci-macos-fallback.yml runs this every few minutes. It finds runs of the two
 macOS workflows whose job for the self-hosted runner has waited longer than WAIT_SECONDS, cancels
 each such run, and reruns its failed jobs unless a newer commit of its branch or a PR close
 superseded it (such a run is only cancelled: on main its rerun would replace the newer pending run
-in the workflow's per-ref concurrency group). The macOS workflows send attempt 2 and later to
+in the workflow's per-ref concurrency group). Because the single self-hosted runner runs both shards
+sequentially, a queued sibling never cancels a run while another self-hosted shard of the same run
+is in_progress, and once a self-hosted sibling completes, remaining wait is measured from
+max(job.created_at, sibling.completed_at). The macOS workflows send attempt 2 and later to
 macos-latest, so the rerun runs hosted. Jobs that already passed keep their result. A manual
 dispatch (the self-hosted proof run, which waits for the one runner on purpose) never falls back.
 It also reruns a run it cancelled but could not rerun (a GitHub error or a timeout between the
@@ -51,16 +54,37 @@ def api(path: str, method: str = "GET") -> dict:
     return gh_api(path, method)
 
 
-def age(stamp: str, now: datetime.datetime) -> float:
-    return (now - datetime.datetime.fromisoformat(stamp)).total_seconds()
+def parse_time(stamp: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(stamp)
 
 
 def waiting_jobs(run_id: int, now: datetime.datetime) -> list[dict]:
-    """Jobs of the run's latest attempt that ask for the self-hosted runner and have waited too long."""
+    """Jobs of the run's latest attempt that ask for the self-hosted runner and have waited too long.
+
+    On a single sequential self-hosted runner, a queued sibling waits behind its own running shard:
+    never cancel a run while a self-hosted shard of the same run is in_progress, and once a
+    self-hosted sibling has completed, measure remaining wait from max(job.created_at, sibling.completed_at).
+    """
     jobs = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
-    return [job for job in jobs
-            if LABEL in job.get("labels", []) and job.get("status") in ("queued", "waiting", "pending")
-            and age(job["created_at"], now) > WAIT_SECONDS]
+    self_hosted = [job for job in jobs if LABEL in (job.get("labels") or [])]
+    if any(job.get("status") == "in_progress" for job in self_hosted):
+        return []
+    completed_at = [
+        parse_time(job["completed_at"])
+        for job in self_hosted
+        if job.get("status") == "completed" and job.get("completed_at")
+    ]
+    latest_sibling_done = max(completed_at, default=None)
+    timed_out = []
+    for job in self_hosted:
+        if job.get("status") not in ("queued", "waiting", "pending"):
+            continue
+        wait_since = parse_time(job["created_at"])
+        if latest_sibling_done is not None and latest_sibling_done > wait_since:
+            wait_since = latest_sibling_done
+        if (now - wait_since).total_seconds() > WAIT_SECONDS:
+            timed_out.append(job)
+    return timed_out
 
 
 def fell_back(job: dict) -> bool:

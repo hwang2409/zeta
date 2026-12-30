@@ -15,7 +15,7 @@ Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --unt
 
 ## self-hosted macOS runner
 
-Shard 1 of each macOS run can run on a self-hosted runner (ZETA-583): one runner, `neenmachine-mini`,
+Both shards of each macOS run can run sequentially on a self-hosted runner (ZETA-583, ZETA-639): one runner, `neenmachine-mini`,
 labels `self-hosted, macOS, ARM64, zeta-mini`, on the always-on Mac mini, one job at a time, as the
 standard macOS user `ghrunner`. The admin runs one root command once, with the registration token
 on stdin:
@@ -41,15 +41,17 @@ The proof run never falls back to hosted: `fallback.py` skips manual dispatches,
 for shard 1 on the one runner. The proof run has a separate concurrency group so a push to main
 cannot replace a pending proof. Keep scheduling disabled until both shards pass on the mini in
 attempt 1. To repeat a proof, dispatch a new run: every rerun (attempt 2 or later) uses hosted
-runners. Outside a proof, shard 2 always runs hosted.
+runners. Outside a proof, when `MACOS_RUNNER=self-hosted`, both shards of a member PR or push to
+main also target the self-hosted runner in attempt 1 and execute sequentially on the one runner.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
 | --- | --- | --- |
-| `ci-macos-label.yml`, PR from a branch of this repository, shard 1, attempt 1 | self-hosted | `macos-latest` |
+| `ci-macos-label.yml`, PR from a branch of this repository, both shards, attempt 1 | self-hosted | `macos-latest` |
 | `ci-macos-label.yml`, PR from a fork | `macos-latest` | `macos-latest` |
-| `ci-macos-main.yml`, push to main, shard 1, attempt 1 | self-hosted | `macos-latest` |
+| `ci-macos-main.yml`, push to main, both shards, attempt 1 | self-hosted | `macos-latest` |
 | `ci-macos-main.yml`, manual dispatch on main with `self_hosted` true (proof run), both shards, attempt 1 | self-hosted | self-hosted |
 | `ci-macos-main.yml`, other manual dispatch | `macos-latest` | `macos-latest` |
+| any rerun (attempt 2 or later) | `macos-latest` | `macos-latest` |
 
 ```
 launchd (system) -- dev.zeta.ghrunner --> /Users/ghrunner/runner/run.sh   (user ghrunner, nice 10, low-priority IO)
@@ -67,10 +69,16 @@ by permissions, and neither is a folder whose mode lets other users read it; `in
 which homes and volumes `ghrunner` can list. The job-completed hook removes the job cache (`$HOME/.cache`) when it is over 3 GiB.
 
 GitHub has no fallback from an offline or busy self-hosted runner: a job waits up to 24 hours.
-When the Mac dies after a run picked the runner, `ci-macos-fallback.yml` (every 5 minutes, running
-`scripts/ci_runner/fallback.py`) cancels the run once its self-hosted job has waited over 15 minutes
-and reruns its failed jobs, which then run hosted; a run that is no longer the newest of its
-workflow for its branch is only cancelled.
+Because both shards share the single sequential runner (one job at a time), the second shard queues
+while the first runs. `ci-macos-fallback.yml` (every 5 minutes, running `scripts/ci_runner/fallback.py`)
+never cancels a run while any self-hosted shard of that same run is `in_progress`, and time spent
+waiting behind a sibling of the same run does not count toward the 15-minute threshold: once a
+self-hosted sibling has completed, a queued self-hosted shard's remaining wait is measured from
+`max(job.created_at, sibling.completed_at)`. When the Mac dies or stays unavailable and a queued
+self-hosted job waits over 15 minutes with no self-hosted sibling `in_progress`, `fallback.py` cancels
+the run and reruns its failed jobs, which then run on `macos-latest` in attempt 2 (preserving any
+shard that already passed); a run superseded by a newer commit on its branch or a closed PR is only
+cancelled.
 The merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
