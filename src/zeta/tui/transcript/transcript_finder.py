@@ -378,8 +378,6 @@ class TranscriptFinderMixin:
             self._follow_tail = False
             return True
         self._materialize_for_interaction()
-        if self._locations_revision != self._revision:
-            self.create_content(self._content_width, self._viewport_height)
         locations = self._locations(self._content_width)
         for line, (located, _offset) in enumerate(locations):
             if located is unit:

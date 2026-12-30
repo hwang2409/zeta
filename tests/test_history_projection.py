@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 from tests.support.notification_fixtures import seed_completion
-from zeta.core.store import ConversationStore
+from zeta.core.store import ConversationEntry, ConversationStore
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -46,6 +47,13 @@ class _RefStore:
 
 class _HistoryStore(_RefStore):
     repair_generation = None
+    closed = False
+
+    def active_branch_head_id(self):
+        return self.entries[-1].id
+
+    def active_branch_head_sequence(self):
+        return self.entries[-1].seq
 
     def __init__(self, entries: list[object]) -> None:
         self.entries = entries
@@ -594,3 +602,255 @@ async def test_session_history_projection_constructed_once_off_event_loop() -> N
 
     assert len(snapshot_threads) == 1
     assert snapshot_threads[0] is not threading.main_thread()
+
+
+_CALLER = history.LegacyJoinCaller("1.2", "controller", "session", frozenset())
+
+
+def _legacy_join(store, **options):
+    return history.replay_history(_runtime(store), **{
+        "include_delivery_id": False, "fidelity": True, "content_read": False,
+        "served_turn_end": True, "legacy_caller": _CALLER, **options,
+    })
+
+
+def _large_history_store(entries, *, parent_linked=False):
+    class Store(_HistoryStore):
+        def branch_refs(self):
+            branch = self.entries
+            if parent_linked:
+                by_id = {entry.id: entry for entry in self.entries}
+                leaf = self.entries[-1]
+                ancestry = [leaf]
+                while leaf.parent_id is not None:
+                    leaf = by_id[leaf.parent_id]
+                    ancestry.append(leaf)
+                branch = reversed(ancestry)
+            return [
+                SimpleNamespace(length=self._log_offset if index == 0 else 0, entry=entry)
+                for index, entry in enumerate(branch)
+            ]
+
+        def entry(self, ref):
+            return ref.entry
+
+    store = Store(entries)
+    store._log_offset = 64 * 1024 * 1024
+    return store
+
+
+@pytest.fixture
+def small_history_frame(monkeypatch):
+    # Keep a real backward cursor and frame sizing without megabytes of fixture rows.
+    monkeypatch.setattr(history_projection, "MAX_FRAME_BYTES", 32_000)
+
+
+def test_large_legacy_join_preserves_reference_page(small_history_frame):
+    entries = [_entry(i, "older " * 8_000) for i in range(24)]
+    entries.extend([
+        ConversationEntry(
+            25, "card", None, "main", "notification",
+            {"kind": "agent_completion", "text": "done", "payload": "payload"},
+        ),
+        ConversationEntry(26, "ack", "card", "main", "notification_ack", {"notification_id": "card"}),
+        ConversationEntry(27, "compact", "ack", "main", "compaction", {"summary": "older context"}),
+        SimpleNamespace(
+            seq=28, id="tool", type="message", data={"message": {
+                "role": "tool_result", "content": [],
+                "tool_result": {"tool_call_id": "call", "content": "result", "is_error": False},
+            }},
+        ),
+    ])
+    reference_store = _HistoryStore(entries.copy())
+    reference = _legacy_join(reference_store)
+    store = _large_history_store(entries)
+    result = _legacy_join(store)
+    page, seq, row_id = result
+    assert page["next_before"] is not None
+    assert [row["id"] for row in page["messages"]][-2:] == ["card", "tool"]
+    assert (seq, row_id) == (28, "tool")
+    assert FrameCodec().response(1, reference[0]) == FrameCodec().response(1, page)
+    assert result[1:] == reference[1:]
+    assert _legacy_join(store, supplied_validator=page["history_validator"]) == result
+
+    new_entry = _entry(29, "new head")
+    store.entries.append(new_entry)
+    store._log_offset += 1
+    assert _legacy_join(store)[0]["messages"][-1]["id"] == new_entry.id
+    reference_store.entries.append(new_entry)
+    reference_store._log_offset += 1
+    validator = page["history_validator"]
+    assert _legacy_join(store, supplied_validator=validator) == _legacy_join(
+        reference_store, supplied_validator=validator,
+    )
+    assert _legacy_join(store)[0]["messages"][-1]["id"] == new_entry.id
+
+
+def test_large_legacy_join_sizes_only_tail_then_reuses_page(monkeypatch, small_history_frame):
+    entries = [_entry(i, "text " * 8_000) for i in range(100)]
+    store = _large_history_store(entries)
+    calls = 0
+    encode = history_projection._history_group_body_size
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return encode(*args)
+
+    # test-contract: complexity count real group sizing encodes through the join path
+    monkeypatch.setattr(history_projection, "_history_group_body_size", count)
+    result = _legacy_join(store)
+    # One sized group per row, plus the open group and the first non-fitting group.
+    assert 0 < calls <= len(result[0]["messages"]) + 2
+    calls = 0
+    assert _legacy_join(store) == result
+    assert calls == 0
+
+
+def test_seeded_legacy_join_tail_matches_full_projection(small_history_frame):
+    rng = random.Random(2627)
+    for case in range(64):
+        entries = []
+
+        def add(kind, data, *, fork_parent=None, entries=entries):
+            seq = len(entries) + 1
+            row_id = f"row-{seq}"
+            previous = entries[-1] if entries else None
+            parent = fork_parent or (previous.id if previous else None)
+            branch = "side" if fork_parent else (previous.lane if previous else "main")
+            entries.append(ConversationEntry(seq, row_id, parent, branch, kind, data))
+            return row_id
+
+        group_count = rng.randint(8, 36)
+        fork_at = rng.randrange(2, group_count - 1) if case % 2 == 0 else None
+        if fork_at is not None:
+            add("compaction", {"summary": "shared context"})
+            forkpoint = add("message", {"message": {"role": "user", "content": [
+                {"type": "text", "text": "fork here"},
+            ]}})
+            add("compaction", {"summary": "abandoned context"})
+        for group in range(group_count):
+            if group == fork_at:
+                add(
+                    "fork", {"from_entry_id": forkpoint, "from_seq": 2, "source_type": "message"},
+                    fork_parent=forkpoint,
+                )
+                add("compaction", {"summary": "side context"})
+            match rng.randrange(5):
+                case 0:
+                    call_id = f"call-{len(entries)}"
+                    add("message", {"message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "tool_call": {"id": call_id, "name": "read", "arguments": {}}},
+                    ]}})
+                    add("message", {"message": {"role": "tool_result", "content": [], "tool_result": {
+                        "tool_call_id": call_id, "content": "result" * rng.randrange(100), "is_error": False,
+                    }}})
+                case 1:
+                    card = add("notification", {
+                        "kind": "agent_completion", "text": "done", "payload": "payload",
+                    })
+                    if rng.getrandbits(1):
+                        add("notification_ack", {"notification_id": card})
+                case 2:
+                    add("compaction", {"summary": "older context"})
+                case _:
+                    size = rng.choice((rng.randrange(1024), rng.randrange(29_000, 33_000)))
+                    text = rng.choice(("a", "é", "\n")) * size
+                    add("message", {"message": {"role": rng.choice(("user", "assistant")), "content": [
+                        {"type": "text", "text": text[i:i + 7900]} for i in range(0, size, 7900)
+                    ]}})
+
+        # Same large store class and generation on both sides. No known claim
+        # forces the old prefix-retaining fitter even on a large branch.
+        store = _large_history_store(entries, parent_linked=True)
+        reference = _large_history_store(entries, parent_linked=True)
+        flags = {name: bool(rng.getrandbits(1)) for name in (
+            "include_delivery_id", "fidelity", "content_read", "served_turn_end",
+            "approval_origin", "delivery_policy", "window_budget", "notification_context",
+        )}
+        expected = _legacy_join(reference, legacy_caller=None, **flags)
+        cold = _legacy_join(store, **flags)
+        warm = _legacy_join(store, **flags)
+        assert cold == warm == expected, f"seed=2627 case={case}"
+        assert warm is cold, f"seed=2627 case={case} did not hit the page slot"
+        assert FrameCodec().response(1, cold[0]) == FrameCodec().response(1, expected[0])
+
+
+def test_large_legacy_join_replaces_main_page_after_real_fork(monkeypatch, small_history_frame, tmp_path):
+    # test-contract: seam qualify real refs without writing a 32 MiB transcript
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 0)
+    # test-contract: seam use the same large-branch threshold in the projection
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 0)
+    with ConversationStore(tmp_path) as store:
+        def message(role, text):
+            row = Message(role=role, content=[TextContent(text=text)])
+            if role is MessageRole.USER:
+                row = with_message_origin(row, MessageOrigin.USER)
+            return store.append_message(row)
+
+        initial = message(MessageRole.USER, "start")
+        store.append_compaction_marker("shared context", initial.seq, initial.seq)
+        forkpoint = message(MessageRole.USER, "fork here")
+        main = message(MessageRole.ASSISTANT, "abandoned reply")
+        main_page = _legacy_join(store)
+        assert main_page[1:] == (main.seq, main.id)
+        assert _legacy_join(store) is main_page
+
+        fork = store.append_message_fork(forkpoint.id)
+        assert fork.parent_id == forkpoint.id
+        store.append_compaction_marker("side context", forkpoint.seq, forkpoint.seq)
+        for _ in range(6):
+            side = message(MessageRole.ASSISTANT, "s" * 7900)
+
+        side_page = _legacy_join(store)
+        expected = _legacy_join(store, legacy_caller=None)
+        assert side_page == expected
+        assert side_page[1:] == (side.seq, side.id)
+        assert side_page[0]["next_before"] is not None
+        assert _legacy_join(store, supplied_validator=side_page[0]["history_validator"]) is side_page
+        assert FrameCodec().response(1, side_page[0]) == FrameCodec().response(1, expected[0])
+
+
+@pytest.mark.parametrize("change", (
+    "generation", "repair", "head", "version", "role", "scope", "feature", "child", "unknown", "closed",
+))
+def test_legacy_join_key_mismatch_fits_full_prefix(monkeypatch, small_history_frame, change):
+    store = _large_history_store([_entry(i, "wide " * 8_000) for i in range(24)])
+    warm = _legacy_join(store)
+    calls = []
+    fit = history._backward_page_history
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["retain_prefix"])
+        return fit(*args, **kwargs)
+
+    # test-contract: seam observe whether the join falls back to the full fitter
+    monkeypatch.setattr(history, "_backward_page_history", record)
+    options = {}
+    match change:
+        case "generation":
+            store._log_offset += 1
+        case "repair":
+            store.repair_generation = "repaired"
+        case "head":
+            store.entries.append(_entry(25, "new branch head"))
+        case "version":
+            options["legacy_caller"] = _CALLER._replace(protocol_version="1.1")
+        case "role":
+            options["legacy_caller"] = _CALLER._replace(role="observer")
+        case "scope":
+            options["legacy_caller"] = _CALLER._replace(session_id="other")
+        case "feature":
+            options["content_read"] = True
+        case "child":
+            options["child_runs"] = True
+        case "unknown":
+            options["legacy_caller"] = None
+        case "closed":
+            store.closed = True
+    result = _legacy_join(store, **options)
+    assert calls == [True]
+    assert result is not warm
+    assert result == _legacy_join(store, **{**options, "legacy_caller": None})
+    if change in {"child", "unknown"}:
+        assert _legacy_join(store) is warm
