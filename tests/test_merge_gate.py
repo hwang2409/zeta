@@ -519,6 +519,13 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     }
     assert "macos_covered_by" not in receipt
     assert [(m["pr"], m["head"]) for m in receipt["members"]] == [(12, heads[12]), (13, heads[13])]
+    assert len({m["admission_key"] for m in receipt["members"]}) == 2
+    for member in receipt["members"]:
+        result = json.loads(admission_path(gate, member["admission_key"]).read_text())
+        assert (result["pr"], result["reviewed_head"], result["state"], result["merge_sha"]) == (
+            member["pr"], member["head"], "green", merge_sha(TRAIN),
+        )
+    assert not list(gate.state.glob("outcome-*.json"))
     body = next(c["argv"] for c in gate.calls() if c["key"] == "POST pulls")
     assert all(f"#{pr} | l{pr} | `{heads[pr]}`" in " ".join(body) for pr in (12, 13))
 
@@ -811,13 +818,19 @@ def test_a_long_queue_wait_does_not_count_against_the_lock_hold_bound(gate: Harn
     assert [argv[5] for argv in gate.merges()] == [h11, new]
 
 
-def put_train_success(gate: Harness, member_head: str) -> None:
-    # Publish the receipt first, then the outcome that wakes the train member.
-    put_receipt(gate, merge_sha(TRAIN), "verifying", TRAIN)
-    tmp = gate.state / "outcome-12.tmp"
-    tmp.write_text(json.dumps({"code": 0, "head": member_head, "train_pr": TRAIN, "train_head": "e" * 40,
-                               "message": f"#12 merged in gate train #{TRAIN}"}))
-    tmp.replace(gate.state / "outcome-12.json")
+def put_train_success(gate: Harness, member_head: str, *, legacy: bool = False) -> None:
+    sha = merge_sha(TRAIN)
+    put_receipt(gate, sha, "verifying", TRAIN)
+    member = {"pr": 12, "head": member_head}
+    if not legacy:
+        member["admission_key"] = json.loads((gate.state / "queue.json").read_text())[0]["admission_key"]
+    target = gate.state / "receipts" / f"{sha}.json"
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**gate.receipt(sha), "merge_sha": sha, "schema_version": 1, "members": [member]}))
+    tmp.replace(target)
+    if legacy:
+        (gate.state / "outcome-12.json").write_text(json.dumps({"code": 0, "head": member_head, "train_pr": TRAIN,
+                                                              "train_head": "e" * 40}))
 
 
 def test_a_train_member_near_queue_expiry_can_verify_for_almost_50_minutes(gate: Harness) -> None:
@@ -839,9 +852,11 @@ def test_a_train_member_near_queue_expiry_can_verify_for_almost_50_minutes(gate:
 
 def test_a_rerun_on_a_successful_train_outcome_stops_verifying_at_50_minutes(gate: Harness) -> None:
     head = gate.repo.pull(12, {"b.txt": "b"})
-    gate.set("GET pulls/12", pr_reply(head))
+    reply = pr_reply(head)
+    reply["body"]["state"] = "closed"
+    gate.set("GET pulls/12", reply)
     main = merge_sha(TRAIN)
-    put_train_success(gate, head)
+    put_train_success(gate, head, legacy=True)
     # Main would be green at 3000 s, outside the verification bound but inside the 180 min queue bound.
     gate.set(f"GET commits/{main}/check-runs", PENDING, PENDING, PENDING, GREEN)
     code, output = gate.run("run", "12", "--head", head, fake_clock=True, github_poll_seconds=1000)
@@ -1583,6 +1598,7 @@ def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     assert gate.receipt(f"12-{h12}") is None
     times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
     assert gate.receipt(main) | times == {
+        "admission_key": gate.receipt(main)["admission_key"],
         "schema_version": 1, "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
     worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
     assert worker != a.proc.pid
@@ -1657,7 +1673,13 @@ def test_failed_merge_call_leaves_a_merging_receipt_that_verify_settles(gate: Ha
     gate.set("merge *", {"exit": 1, "stderr": "HTTP 502: Bad Gateway"})
     code, output = gate.run("run", "12", "--lane", "a")
     assert code == 1 and "502" in output and "merge may have landed" in output, output
-    assert gate.receipt(f"12-{h12}")["state"] == "merging"
+    intent = gate.receipt(f"12-{h12}")
+    assert intent["state"] == "merging"
+    outcome_path = admission_path(gate, intent["admission_key"])
+    assert json.loads(outcome_path.read_text())["state"] == "active"
+    if landed:  # cut after promoting the canonical SHA, before removing the original intent
+        target = gate.state / "receipts" / f"{merge_sha(12)}.json"
+        target.write_text(json.dumps({**intent, "state": "verifying", "merge_sha": merge_sha(12)}))
     code, output = gate.run("verify")
     assert code == 0, output
     assert gate.receipt(f"12-{h12}") is None
@@ -1665,6 +1687,13 @@ def test_failed_merge_call_leaves_a_merging_receipt_that_verify_settles(gate: Ha
         assert gate.receipt(merge_sha(12))["state"] == "green"
     else:
         assert "#12 did not merge" in output and gate.receipt(merge_sha(12)) is None
+    outcome = json.loads(outcome_path.read_text())
+    assert outcome["reviewed_head"] == h12
+    assert outcome["state"] == ("green" if landed else "abandoned")
+    before = outcome_path.read_bytes()
+    assert gate.run("verify")[0] == 0
+    assert outcome_path.read_bytes() == before
+    assert len(gate.merges()) == 1
 
 
 @pytest.mark.parametrize("broken", [("ruff", "failure"), (MAC, "cancelled"), (PY312, "failure")])
@@ -2454,3 +2483,149 @@ def test_parked_red_main_fix_loses_priority_when_main_turns_green(gate: Harness)
     receipt = gate.receipt(merge_sha(30))
     assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
     assert receipt["solo"] == "resuming after fresh macOS", receipt
+
+
+def admission_path(gate: Harness, key: str) -> Path:
+    return gate.state / "receipts" / "admissions" / f"{key}.json"
+
+
+@pytest.mark.parametrize("actual", ["merge", "missing", "other"])
+def test_repeat_admission_retains_old_bytes_and_reports_actual_macos_sha(gate: Harness, actual: str) -> None:
+    pr = 12
+    head = gate.repo.pull(pr, {"b.txt": "b"})
+    sha = merge_sha(pr)
+    gate.set("GET pulls/12", pr_reply(head))
+    gate.set(f"GET commits/{head}/check-runs", runs_reply(("ruff", "completed", "failure")), GREEN)
+    main_runs = json.loads(json.dumps(GREEN))
+    for check in main_runs["body"]["check_runs"]:
+        if actual != "missing":
+            check["head_sha"] = sha if actual == "merge" else "f" * 40
+    gate.set(f"GET commits/{sha}/check-runs", main_runs)
+    code, output = gate.run("run", str(pr), "--head", head)
+    assert code == 1 and "required check failed: ruff" in output
+    [old_path] = list(admission_path(gate, "*").parent.glob("*.json"))
+    old = old_path.read_bytes()
+    first = json.loads(old)
+    assert first["state"] == "abandoned" and first["merge_sha"] is None
+    assert first["required_check_conclusions"]["ruff"] == "failure"
+    code, output = gate.run("run", str(pr), "--head", head)
+    assert code == 0, output
+    canonical = gate.receipt(sha)
+    assert canonical["admission_key"] != first["admission_key"]
+    assert old_path.read_bytes() == old
+    second = json.loads(admission_path(gate, canonical["admission_key"]).read_text())
+    assert second["schema_version"] == 1
+    assert (second["state"], second["reviewed_head"], second["merge_sha"]) == ("green", head, sha)
+    assert second["required_check_conclusions"] == {name: "success" for name in [*REQUIRED, MAC, PY312]}
+    assert second["macos_covered_by"] == (sha if actual == "merge" else None)
+    assert second["macos_exact_sha"] is (actual == "merge")
+    assert "macos_covered_by" not in canonical
+
+
+@pytest.mark.parametrize("maintenance", ["status", "verify"])
+def test_torn_train_projection_is_repaired_before_canonical_prune(gate: Harness, maintenance: str) -> None:
+    sha = merge_sha(TRAIN)
+    keys = ["a" * 32, "b" * 32]
+    members = [{"pr": pr, "head": str(pr % 10) * 40, "admission_key": key}
+               for pr, key in zip((12, 13), keys, strict=True)]
+    folder = admission_path(gate, keys[0]).parent
+    folder.mkdir(parents=True)
+    for member in members:
+        admission_path(gate, member["admission_key"]).write_text(json.dumps({
+            "schema_version": 1, "state": "active", "pr": member["pr"], "reviewed_head": member["head"],
+            "admission_key": member["admission_key"],
+        }))
+    keep = 14 * 86400
+    put_receipt(gate, sha, "red", TRAIN, age=keep + 60)
+    target = gate.state / "receipts" / f"{sha}.json"
+    receipt = {**gate.receipt(sha), "schema_version": 1, "merge_sha": sha, "members": members,
+               "admission_terminal": {"state": "red", "required_check_conclusions": {"ruff": "failure", MAC: "pending"},
+                                      "macos_covered_by": None}}
+    target.write_text(json.dumps(receipt))
+    first = admission_path(gate, keys[0])
+    existing = {**json.loads(first.read_text()), "terminal_at": time.time() - keep + 60, "state": "red",
+                "merge_sha": sha, "required_check_conclusions": {"ruff": "failure", MAC: "pending"},
+                "macos_covered_by": None, "macos_exact_sha": False}
+    first.write_text(json.dumps(existing))
+    before = first.read_bytes()
+    os.utime(first, (0, 0))  # mtime is not the retention clock
+    with target.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert gate.run(maintenance)[0] == 0
+        assert target.exists()
+        assert json.loads(admission_path(gate, keys[1]).read_text())["state"] == "active"
+    assert gate.run(maintenance)[0] == 0
+    assert not target.exists()
+    assert first.read_bytes() == before
+    second = admission_path(gate, keys[1])
+    facts = json.loads(second.read_text())
+    assert facts["state"] == "red" and facts["merge_sha"] == sha
+    assert facts["required_check_conclusions"] == {"ruff": "failure", MAC: "pending"}
+    assert facts["macos_covered_by"] is None and facts["macos_exact_sha"] is False
+    assert facts["terminal_at"] > receipt["updated_at"] + keep
+    second.write_text(json.dumps({**facts, "terminal_at": time.time() - keep - 60}))
+    target.write_text(json.dumps({**receipt, "updated_at": time.time()}))
+    assert gate.run("status")[0] == 0
+    assert not second.exists() and target.exists()
+    assert gate.run("status")[0] == 0
+    assert not second.exists() and first.read_bytes() == before
+
+
+@pytest.mark.parametrize("location", ["wrong-name", "wrong-sha", "symlink"])
+def test_unexpected_receipt_path_cannot_settle_or_claim_an_admission(gate: Harness, location: str) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    sha, key = merge_sha(TRAIN), "a" * 32
+    path = admission_path(gate, key)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema_version": 1, "admission_key": key, "pr": 12,
+                                "reviewed_head": head, "state": "active"}))
+    receipt_dir = path.parent.parent
+    source = receipt_dir / (f"{'f' * 40}.json" if location == "wrong-sha" else "unexpected.json")
+    source.write_text(json.dumps({
+        "schema_version": 1, "pr": TRAIN, "head": "e" * 40, "state": "green", "merge_sha": sha,
+        "members": [{"pr": 12, "head": head, "admission_key": key}], "updated_at": time.time(),
+        "admission_terminal": {"state": "green", "required_check_conclusions": {}, "macos_covered_by": sha},
+    }))
+    if location == "symlink":
+        (receipt_dir / f"{sha}.json").symlink_to(source)
+    (gate.state / "outcome-12.json").write_text(json.dumps({"code": 0, "head": head, "train_pr": TRAIN,
+                                                          "train_head": "e" * 40}))
+    code, output = gate.run("run", "12", "--head", head)
+    assert code == 0, output
+    assert [argv[2] for argv in gate.merges()] == ["12"]
+    assert json.loads(path.read_text())["state"] == "abandoned"
+    assert gate.receipt(merge_sha(12))["admission_key"] != key
+
+
+def test_first_red_facts_keep_the_later_macos_sha_after_exact_green_rerun(gate: Harness) -> None:
+    sha = land(gate, 12)
+    later = land(gate, 13)
+    reviewed = git(gate.repo.origin, "rev-parse", f"{sha}^2")
+    key = "a" * 32
+    path = admission_path(gate, key)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema_version": 1, "pr": 12, "admission_key": key,
+                                "reviewed_head": reviewed, "state": "active"}))
+    put_receipt(gate, sha, "verifying", 12)
+    (path.parent.parent / f"{sha}.json").write_text(json.dumps({
+        **gate.receipt(sha), "schema_version": 1, "admission_key": key, "head": reviewed, "merge_sha": sha,
+    }))
+    red = runs_reply(*[(n, "completed", "success" if n != "ruff" else "failure") for n in [*REQUIRED, PY312]])
+    covering = ci("success")
+    covering["body"]["check_runs"][-1]["head_sha"] = later
+    gate.set(f"GET commits/{sha}/check-runs", red)
+    gate.set(f"GET commits/{later}/check-runs", covering)
+    code, output = gate.run("verify", sha)
+    assert code == 6, output
+    first = path.read_bytes()
+    facts = json.loads(first)
+    assert facts["state"] == "red" and facts["required_check_conclusions"]["ruff"] == "failure"
+    assert facts["macos_covered_by"] == later and facts["macos_exact_sha"] is False
+    green = ci("success")
+    for check in green["body"]["check_runs"]:
+        check.update(head_sha=sha, id=check["id"] + 100)
+    gate.set(f"GET commits/{sha}/check-runs", green)
+    code, output = gate.run("verify", sha)
+    assert code == 0 and gate.receipt(sha)["state"] == "green", output
+    assert path.read_bytes() == first
