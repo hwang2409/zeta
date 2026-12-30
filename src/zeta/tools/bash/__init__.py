@@ -372,7 +372,8 @@ async def _bash(
         f'printf "%s\\t%s\\n" "{nonce}" "$PWD" >&3; '
         'exit "$status"'
     )
-    command = shlex.join(
+    # Replace the launcher shell so wait reports bash's signal, not sh's synthetic 128+n exit.
+    command = "exec " + shlex.join(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
     process: ToolProcess | None = None
@@ -473,17 +474,19 @@ async def _bash(
                     return _error_result("tool execution canceled")
                 break
 
+        code, signal = _process_exit_facts(process.returncode)
+        duration = time.monotonic_ns() - effect_started
+        outcome: ProcessFailed | ProcessSuccess
+        if timed_out:
+            outcome = ProcessFailed("failed", "timeout", code, signal, True, duration)
+        elif any(reader.cancelled() or reader.exception() is not None for reader in (stdout_reader, stderr_reader)):
+            outcome = ProcessFailed("failed", "output_pipe", code, signal, False, duration)
+        elif code == 0:
+            outcome = ProcessSuccess("success", 0, duration)
+        else:
+            outcome = ProcessFailed("failed", "exit", code, signal, False, duration)
         if effect is not None:
-            duration = time.monotonic_ns() - effect_started
-            code, signal = _process_exit_facts(process.returncode)
-            if timed_out:
-                effect.finish(ProcessFailed("failed", "timeout", code, signal, True, duration))
-            elif any(reader.cancelled() or reader.exception() is not None for reader in (stdout_reader, stderr_reader)):
-                effect.finish(ProcessFailed("failed", "output_pipe", code, signal, False, duration))
-            elif code == 0:
-                effect.finish(ProcessSuccess("success", 0, duration))
-            else:
-                effect.finish(ProcessFailed("failed", "exit", code, signal, False, duration))
+            effect.finish(outcome)
             effect_finished = True
         reported_cwd = _read_cwd_channel(read_fd, nonce)
         stdout = stdout_capture.data.decode(errors="replace")
@@ -574,9 +577,22 @@ async def _bash(
         }
         if timed_out:
             structured_content.update({"timed_out": True, "timeout_seconds": float(timeout)})
+        if isinstance(outcome, ProcessFailed):
+            # This text is safe to report outside a guest even when its payload spilled.
+            if outcome.failure == "timeout":
+                kind, message = "timeout", f"{marker}\nhint: {_TIMEOUT_HINT}"
+            elif outcome.failure == "output_pipe":
+                kind, message = "output_pipe", "could not capture command output"
+            elif outcome.signal is not None:
+                kind, message = "signal", f"process terminated by signal {outcome.signal}"
+            elif outcome.exit_code is not None and outcome.exit_code > 0:
+                kind, message = "exit_nonzero", f"process exited with status {outcome.exit_code}"
+            else:
+                kind, message = "error", "process did not report an exit status"
+            structured_content["error"] = {"kind": kind, "message": message}
         return {
             "content": [content],
-            "isError": timed_out or exit_code != 0,
+            "isError": isinstance(outcome, ProcessFailed),
             "structuredContent": structured_content,
         }
     except asyncio.CancelledError:

@@ -1327,7 +1327,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         )
         normalized = await _normalize_result_async(result, output_limit, spill=lambda texts: (
             self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
-        return _apply_error_governance(normalized, tool_call.name)
+        return _apply_error_governance(normalized, tool_call.name, copy_message=not code_frame)
 
     @staticmethod
     def _delivery_execution_denied() -> StructuredToolResult:

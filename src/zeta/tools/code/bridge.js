@@ -61,7 +61,7 @@
     if (reply.ok) item.resolve(reply.value);
     else if (typeof reply.rejected === 'string') item.reject(assign(item.failure, {message: reply.rejected}));
     else {
-      setTool(item.failure, {name: reply.error.name, content: reply.error.content});
+      setTool(item.failure, reply.error.callId);
       item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
     }
   }
@@ -117,15 +117,14 @@
   function report(error) {
     const text = (value, cap = 1024) => typeof value === 'string' ? value.slice(0, cap) : '';
     const thrown = error !== null && (typeof error === 'object' || typeof error === 'function');
-    const toolError = thrown && hasTool(error) ? getTool(error) : null;
+    const tool = thrown && hasTool(error) ? getTool(error) : 0;
     // A thrown primitive is shown as its text; symbols have no implicit text.
     let name = '', message = thrown ? '' : text(typeof error === 'symbol' ? 'symbol' : `${error}`), stack = '';
-    if (toolError) [name, message] = [text(toolError.name), text(toolError.content, 1025)];
     try {
-      if (toolError) stack = text(error.stack);
+      if (tool) stack = text(error.stack);
       else if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
     } catch (_) { /* getters may throw; report what was read */ }
-    send({op: 'error', name, message, stack, tool: toolError !== null});
+    send({op: 'error', name, message, stack, tool});
   }
   // Captured `then`: the script cannot replace the handler that reports its failure.
   return main => { apply(then, main(), [undefined, report]); };

@@ -210,9 +210,9 @@ async def test_guest_last_output_wins_and_failed_second_output_preserves_first()
 ], ids=["short", "exact-1kib", "long-ascii", "long-utf8"])
 async def test_guest_nested_tool_error_message_visible_and_bounded(error_text, exact):
     async def dispatch(name, args, index, approval_wait, wall_left):
-        return {"ok": False, "error": {
+        return {"ok": False, "diagnostic": error_text, "error": {
             "name": "ToolError", "tool": name, "callId": index,
-            "content": error_text, "structuredContent": None, "canceled": False,
+            "content": "private-retry-payload", "structuredContent": None, "canceled": False,
         }}
 
     with pytest.raises(GuestError) as exc_info:
@@ -232,9 +232,9 @@ async def test_guest_nested_tool_error_message_visible_and_bounded(error_text, e
 async def test_guest_mutated_tool_error_still_reports_original_tool_message():
     async def dispatch(name, args, index, approval_wait, wall_left):
         if args.get("fail"):
-            return {"ok": False, "error": {
+            return {"ok": False, "diagnostic": "genuine-tool-failure", "error": {
                 "name": "ToolError", "tool": name, "callId": index,
-                "content": "genuine-tool-failure", "structuredContent": None, "canceled": False,
+                "content": "private-edit-retry-payload", "structuredContent": None, "canceled": False,
             }}
         return {"ok": True, "value": "secret-read-payload-canary"}
 
@@ -246,5 +246,6 @@ async def test_guest_mutated_tool_error_still_reports_original_tool_message():
             ''', ["read"], dispatch), what="mutated tool error rethrow")
     text = str(exc_info.value)
     assert "genuine-tool-failure" in text
+    assert "private-edit-retry-payload" not in text
     assert "secret-read-payload-canary" not in text
     assert text.startswith("uncaught ToolError ")

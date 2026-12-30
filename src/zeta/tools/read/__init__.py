@@ -19,6 +19,7 @@ from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
     _BoundedText,
+    _error_result,
     _success_result,
     _yield_for_abort,
 )
@@ -261,8 +262,12 @@ async def _read(
                 digest,
                 abort_signal,
             )
+    except UnicodeError as exc:
+        return _error_result(str(exc), diagnostic="could not decode file as UTF-8")
+    except ValueError as exc:
+        return _error_result(str(exc))
     except OSError as exc:
-        raise ValueError(f"could not read file: {exc}") from exc
+        return _error_result(f"could not read file: {exc}")
 
 
 def register(registry: ToolRegistry) -> None:

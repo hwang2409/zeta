@@ -15,7 +15,14 @@ from ...protocol.types import (
 )
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
 from .._results import _ERROR_KINDS, text_block
-from ._guest import FRAME, GuestError, _json_bytes, run_guest
+from ._guest import (
+    FRAME,
+    NESTED_TOOL_ERROR_LIMIT,
+    GuestError,
+    _bound_utf8,
+    _json_bytes,
+    run_guest,
+)
 
 if TYPE_CHECKING:
     from ..registry import ToolRegistry
@@ -106,8 +113,6 @@ def _finalize_result(
     started: list[str],
 ) -> StructuredToolResult:
     calls = sorted(summaries, key=lambda summary: summary["index"])
-    if not error:
-        calls = [{key: value for key, value in row.items() if key != "error"} for row in calls]
     projection = {
         "version": 1, "state": "error" if error else "completed",
         "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
@@ -119,7 +124,7 @@ def _finalize_result(
     failed = next(filter(lambda row: row.get("error") is not None, calls), {})
     diagnostic = failed.get("error", {})
     exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
-    if failed:
+    if error and failed:
         content += f"\nNested call {failed['index']}: {failed['name']} ({diagnostic['kind']}{exit_suffix})."
     if error and started:
         # The children keep running after a failed script; the model must know their handles.
@@ -139,7 +144,7 @@ def _is_bash_exit_nonzero(name: str, result: ToolResult) -> bool:
     if not isinstance(error, dict) or error.get("kind") != "exit_nonzero":
         return False
     exit_code = structured.get("exit_code")
-    return type(exit_code) is int and exit_code != 0
+    return type(exit_code) is int and exit_code > 0
 
 
 async def _code(arguments, abort_signal, *, execution_context: ToolExecutionContext):
@@ -183,7 +188,11 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
                 "tool": name, "callId": index, "content": result.content,
                 "structuredContent": result.structured_content, "canceled": result.is_canceled,
             }
-            return _fit_frame({"ok": False, "error": holder}, holder)
+            # Catch gets the whole retry payload. Uncaught reporting gets only text
+            # deliberately supplied as a diagnostic by the tool or its gate.
+            message = error.get("message") if isinstance(error, dict) else None
+            diagnostic = _bound_utf8(message, NESTED_TOOL_ERROR_LIMIT) if isinstance(message, str) else ""
+            return _fit_frame({"ok": False, "error": holder, "diagnostic": diagnostic}, holder)
         holder = {
             "content": result.content, "structuredContent": result.structured_content,
             "isCanceled": result.is_canceled,

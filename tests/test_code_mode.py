@@ -224,6 +224,37 @@ async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_rejec
     assert bash_canceled.tool_result.is_canceled
 
 
+@pytest.mark.platform
+@pytest.mark.parametrize("failure", ["signal", "output_pipe"])
+async def test_bash_process_failure_rejects_even_with_exit_status(tmp_path, monkeypatch, failure):
+    from zeta.tools import bash
+
+    if failure == "output_pipe":
+        read_pipe = bash._read_pipe
+
+        async def broken_reader(pipe, capture, name, *args):
+            await read_pipe(pipe, capture, name, *args)
+            if name == "stdout":
+                raise OSError("reader fixture failure")
+
+        # test-contract: seam inject an output reader fault behind the real bash process.
+        monkeypatch.setattr(bash, "_read_pipe", broken_reader)
+    command = "kill -TERM $$" if failure == "signal" else "exit 23"
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, _ = await run_script(tmp_path, f'''
+        try {{ await tools.bash({{command: {json.dumps(command)}}}); output("resolved"); }}
+        catch (e) {{ output(e.name); }}
+    ''', policy=policy, on_event=approve)
+    assert json.loads(result.content) == "ToolError", "abnormal bash must reject, not resolve"
+    call, = result.structured_content["code_mode"]["calls"]
+    assert call["error"]["kind"] == failure
+
+
 async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_path):
     result, events, calls = await run_script(tmp_path, "await tools.read({path: 'missing-code-input'});")
     assert result.is_error, result.content
@@ -1748,13 +1779,22 @@ async def test_code_js_undefined_and_last_output_through_tui_and_serve(tmp_path)
         await close_serve(server, writer)
 
 
-async def test_code_js_bounded_nested_error_through_tui_and_serve(tmp_path):
+@pytest.mark.platform
+@pytest.mark.parametrize("caught", [False, True], ids=["uncaught", "caught"])
+async def test_code_bash_timeout_through_connected_serve_and_tui_replay(tmp_path, caught):
     from tests.support.serve_close import close_serve
-    from tests.test_server import _connect, _request
+    from tests.test_server import _connect, _frames_until_event, _named_events, _request
     from zeta.server import ZetaServer
 
-    (tmp_path / "settings.toml").write_text("[code_mode]\nenabled = true\n")
-    script = r'''await tools.bash({command: "head -c 1500 /dev/zero | tr '\\0' E; sleep 5", timeout: 0.2});'''
+    (tmp_path / "settings.toml").write_text("yolo = true\n[code_mode]\nenabled = true\n")
+    command = "printf stdout-timeout-canary; printf stderr-timeout-canary >&2; head -c 100000 /dev/zero | tr '\\0' E; sleep 5"
+    script = f"await tools.bash({{command: {json.dumps(command)}, timeout: 1}});"
+    if caught:
+        script = (
+            f"try {{ {script} output(false); }} catch (e) {{ "
+            "output(e.content.includes('stdout-timeout-canary') && "
+            "e.structuredContent.stderr.includes('stderr-timeout-canary')); }"
+        )
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
         ScriptedTurn(content=[TextContent("finished")]),
@@ -1769,63 +1809,50 @@ async def test_code_js_bounded_nested_error_through_tui_and_serve(tmp_path):
             "session_history_fidelity", "session_history_backward", "session_cwd",
         ]})
         session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
-        loop = server.controllers.attached().runtime.loop
-        store = loop.store
-        policy = loop.tool_registry.approval_policy
-        events = []
-
-        async def run():
-            async for event in loop.run_turn("trigger bounded nested error", origin=MessageOrigin.USER):
-                events.append(event)
-                if event.type is StreamEventType.TOOL_APPROVAL_START:
-                    assert policy.resolve(event.tool_call.id, "allow")
-
-        await await_or_fail(run(), what="bounded nested error turn settles")
+        store = server.controllers.attached().runtime.loop.store
+        frames = await _request(reader, writer, 3, "send", {"text": "run bash timeout in code"})
+        assert frames[-1]["result"]["accepted"]
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
+        ends = {end["tool_result"]["tool_call_id"]: end["tool_result"] for end in _named_events(frames, "tool_end")}
+        inner = ends["outer:code:1"]
+        assert "stdout-timeout-canary" in inner["content"]
+        assert "stderr-timeout-canary" in inner["content"]
+        spill_path = inner["content_blocks"][0]["spill_path"]
         outer = store.tool_result("outer")
-        assert outer is not None and outer.is_error
-        body_part, footer = outer.content.rsplit("\n", 1)
-        prefix = "uncaught ToolError (line 1:13): "
-        assert body_part.startswith(prefix), body_part
-        body = body_part.removeprefix(prefix)
-        assert len(body.encode("utf-8")) <= 1024
-        assert body.endswith("… [truncated]")
-        assert "[timed out after 0.2s; process group killed]" in body and "E" * 200 in body
-        assert footer.startswith("Nested call 1: bash (timeout")
-
-        outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
-                      and event.tool_call.id == "outer")
-        served_end = tool_end(outer_end, fidelity=True)["tool_result"]
-        assert served_end["content"] == outer.content
-        served_err = served_end["structured_content"]["code_mode"]["calls"][0]["error"]
-        assert served_err["class"] == "ToolError"
-        assert served_err["kind"] == "timeout"
-        assert served_err["timed_out"] is True
-
-        page = (await _request(reader, writer, 3, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
-        results = {row["tool_result"]["tool_call_id"]: row for row in page["messages"] if row.get("tool_result")}
-        assert results["outer"]["tool_result"]["content"] == outer.content
-        assert results["outer"]["tool_result"]["is_error"] is True
-
-        live_console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
-        live_widget = TranscriptWidget()
-        live_presenter = TranscriptPresenter(live_widget, live_console, lambda: True, live_console.print)
-        for event in events:
-            live_presenter.handle_tool_event(event, aborted=False)
-        replay_widget = _replay_store_to_widget(store, width=120)
-        for widget in (live_widget, replay_widget):
-            assert not widget.toggle_fold_in_view(), "failed code cell must stay open"
-            rendered = _plain_render(widget)
-            assert "uncaught ToolError (line 1:13):" in rendered
-            assert "[timed out after 0.2s" in rendered
+        assert outer is not None and outer.is_error is not caught
+        page = (await _request(reader, writer, 4, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in page["messages"] if row.get("tool_result")}
+        assert "outer:code:1" not in results, "yolo run should replay from the outer projection only"
+        for receipt in (outer.to_dict(), ends["outer"], results["outer"]):
+            assert receipt["content"] == outer.content
+            for private in ("stdout-timeout-canary", "stderr-timeout-canary", spill_path):
+                assert private not in json.dumps(receipt), "outer receipt copied private bash output"
+            diagnostic = receipt["structured_content"]["code_mode"]["calls"][0].get("error", {})
+            assert diagnostic.get("timed_out") is True, "caught timeout lost its process facts"
+            assert diagnostic["kind"] == "timeout"
+            assert diagnostic["exit_code"] == inner["structured_content"]["exit_code"]
+        rendered = _plain_render(_replay_store_to_widget(store, width=120))
+        assert "timed out" in rendered
+        if caught:
+            assert outer.content == "true", "catch retains the original content and structured payload"
+        else:
+            assert outer.content.startswith("uncaught ToolError (line 1:13): [timed out after 1s")
             assert "Nested call 1: bash (timeout" in rendered
     finally:
         await close_serve(server, writer)
 
 
 @pytest.mark.parametrize("approved_audit", [True, False], ids=["approved-audit", "projection-replay"])
-async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, approved_audit):
+async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, monkeypatch, approved_audit):
     from tests.support.serve_close import close_serve
-    from tests.test_server import _connect, _request
+    from tests.test_server import (
+        _connect,
+        _event,
+        _frames_until_event,
+        _named_events,
+        _request,
+    )
     from zeta.server import ZetaServer
 
     approval_toml = "" if approved_audit else "yolo = true\n"
@@ -1853,18 +1880,26 @@ async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, 
             "session_history_fidelity", "session_history_backward", "session_cwd",
         ]})
         session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
-        loop = server.controllers.attached().runtime.loop
-        store = loop.store
-        policy = loop.tool_registry.approval_policy
+        controller = server.controllers.attached()
+        store = controller.runtime.loop.store
+        control = controller.control
         events = []
+        forward = control._event
 
-        async def run():
-            async for event in loop.run_turn("run nonzero bash in code", origin=MessageOrigin.USER):
-                events.append(event)
-                if event.type is StreamEventType.TOOL_APPROVAL_START:
-                    assert policy.resolve(event.tool_call.id, "allow")
+        async def observe(event, **kwargs):
+            events.append(event)
+            await forward(event, **kwargs)
 
-        await await_or_fail(run(), what="nonzero bash in code turn settles")
+        # test-contract: seam observe the same live events without bypassing serve forwarding.
+        monkeypatch.setattr(control, "_event", observe)
+        frames = await _request(reader, writer, 3, "send", {"text": "run nonzero bash in code"})
+        assert frames[-1]["result"]["accepted"]
+        if approved_audit:
+            requests = _named_events(frames, "approval_request")
+            approval = requests[0] if requests else await _event(reader, "approval_request")
+            frames += await _request(reader, writer, 4, "approve", {"request_id": approval["request_id"]})
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
         outer = store.tool_result("outer")
         assert outer is not None and not outer.is_error, outer.content if outer else None
         assert json.loads(outer.content) == {
@@ -1875,20 +1910,17 @@ async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, 
         assert "error" not in call_summary
 
         # Live serve mapping: inner bash carries exit_code 23; outer code succeeds cleanly.
-        inner_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
-                      and event.tool_call.id == "outer:code:1")
-        outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
-                      and event.tool_call.id == "outer")
-        served_inner = tool_end(inner_end, fidelity=True)
+        ends = {end["tool_result"]["tool_call_id"]: end for end in _named_events(frames, "tool_end")}
+        served_inner = ends["outer:code:1"]
         assert served_inner["data"] == {"code_parent_id": "outer", "code_call_index": 1}
         assert served_inner["tool_result"]["structured_content"]["exit_code"] == 23
-        served_outer = tool_end(outer_end, fidelity=True)["tool_result"]
+        served_outer = ends["outer"]["tool_result"]
         assert served_outer["is_error"] is False
         assert served_outer["content"] == outer.content
         assert served_outer["structured_content"]["code_mode"]["calls"][0]["exit_code"] == 23
 
         # Serve session_history RPC matches.
-        page = (await _request(reader, writer, 3, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        page = (await _request(reader, writer, 5, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
         results = {row["tool_result"]["tool_call_id"]: row for row in page["messages"] if row.get("tool_result")}
         assert results["outer"]["tool_result"]["is_error"] is False
         assert results["outer"]["tool_result"]["structured_content"]["code_mode"]["calls"][0]["exit_code"] == 23

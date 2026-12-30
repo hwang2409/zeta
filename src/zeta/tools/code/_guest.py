@@ -164,11 +164,8 @@ def _strings(value: object) -> list[str]:
 def _holds_tool_text(message: str, replies: list[bytes]) -> bool:
     """True when the message repeats nested result text: a script may copy it there."""
     texts = []
-    for data in replies:
-        while data:
-            length = int.from_bytes(data[:4], "little")
-            texts.extend(_strings(json.loads(data[4:4 + length])))
-            data = data[4 + length:]
+    for reply in replies:
+        texts.extend(_strings(json.loads(reply[4:])))
     text = "\0".join(texts)
     # 24 chars: shorter runs match ordinary words in read source files and hide plain engine messages.
     parts = [message[i:i + 24] for i in range(max(1, len(message) - 23))] if len(message) >= 3 else []
@@ -189,7 +186,13 @@ def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
     name = report["name"] if report["name"] in ERROR_NAMES else "Error" if report["name"] else "value"
     where = _script_position(report["stack"], header)
     if report["tool"]:
-        bounded = _bound_utf8(report["message"], NESTED_TOOL_ERROR_LIMIT).rstrip("\n")
+        index = report["tool"]
+        reply = json.loads(replies[index - 1][4:]) if 1 <= index <= len(replies) else {}
+        error = reply.get("error")
+        diagnostic = reply.get("diagnostic")
+        if isinstance(error, dict) and error.get("name") in ERROR_NAMES:
+            name = error["name"]
+        bounded = _bound_utf8(diagnostic, NESTED_TOOL_ERROR_LIMIT).rstrip("\n") if isinstance(diagnostic, str) else ""
         return f"uncaught {name}{where}: {bounded}" if bounded else f"uncaught {name}{where}"
     message = report["message"][:256]
     if name == "InternalError" and message == "out of memory":
@@ -249,7 +252,7 @@ class _Bridge:
             self._output(message["text"], message["end"])
             return
         if op == "error":
-            if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not bool
+            if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not int
                     or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
                 raise GuestError("invalid error report")
             raise GuestError(_uncaught(message, self.header, self.replies))
@@ -299,7 +302,7 @@ class _Bridge:
                 rejections.append(None)
         results = self.request(calls) if calls else []
         # Rejections are host text, so only tool replies count as tool output.
-        self.replies.append(b"".join(results))
+        self.replies.extend(results)
         dispatched = iter(results)
         self.incoming = memoryview(b"".join(
             next(dispatched) if rejection is None else _framed({"ok": False, "rejected": rejection})
