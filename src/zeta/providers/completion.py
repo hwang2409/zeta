@@ -818,22 +818,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 raise RuntimeError("provider retry budget exhausted")
             assert self._attempt is not None
             try:
-                signal = await self._read_signal(self._attempt)
-                now = self._clock.now()
-                # A ready progress signal may win an idle tie. Wire activity
-                # proves the transport is alive, not that the model advanced.
-                if (
-                    signal.activity is TransportActivity.TRANSPORT_ONLY
-                    and now >= self._model_deadline
-                ):
-                    ready = (
-                        self._attempt.read_ready_after_wire()
-                        if isinstance(self._attempt, IteratorProviderAttempt)
-                        else None
-                    )
-                    if ready is None:
-                        raise ProviderStallError("model progress", self._model_idle)
-                    signal = ready
+                signal = await self._read_progress(self._attempt)
             except StopAsyncIteration:
                 if self._attempt_salvaged:
                     await self._terminate()
@@ -861,6 +846,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     continue
                 await self._terminate(error)
                 raise
+            now = self._clock.now()
             self._transport_deadline = now + self._transport_idle
             if self._model_deadline == float("inf"):
                 self._model_deadline = now + self._model_idle
@@ -895,6 +881,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 await self._terminate(event.error)
             self._observe(event)
             if terminal_event:
+                if (
+                    (usage := self._usage) is not None
+                    and usage.latest is None
+                    and usage.success_usage_error is None
+                ):
+                    usage.success_usage_error = {}
                 await self._terminate()
             return event
 
@@ -939,6 +931,26 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._transport_deadline = None
         return True
 
+    async def _read_progress(self, attempt: ProviderAttempt) -> AttemptSignal:
+        signal = await self._read_signal(attempt)
+        if (
+            signal.activity is not TransportActivity.TRANSPORT_ONLY
+            or self._clock.now() < self._model_deadline
+        ):
+            return signal
+        # Wire cannot renew model progress. The old read raced an already-due
+        # timer: give the producer those loop turns, but do not rearm a wait
+        # or let a stream of wire markers extend the grace.
+        if isinstance(attempt, IteratorProviderAttempt):
+            for turn in range(7):
+                ready = attempt.read_ready_after_wire()
+                if ready is not None:
+                    return ready
+                if turn < 6:
+                    # test-contract: seam an already-runnable producer can finish the record
+                    await asyncio.sleep(0)
+        raise ProviderStallError("model progress", self._model_idle)
+
     async def _read_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         if self._transport_deadline is None:
             # The producer starts on first read, not when the attempt is admitted.
@@ -951,25 +963,36 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._model_deadline,
             float("inf") if task_deadline is None else task_deadline,
         )
-        task_bound = task_deadline is not None and task_deadline == deadline
-        loop = asyncio.get_running_loop()
-        timeout = asyncio.timeout_at(None)
-        deferred: asyncio.Handle | None = None
-
-        def expire() -> None:
-            nonlocal deferred
-            # The old idle wait let a ready read beat the timer in the same
-            # loop turn. Let its queue wake run before requesting cancellation.
-            deferred = loop.call_soon(timeout.reschedule, loop.time())
-
-        provider_timeout = None
         with use_logical_call(self._logical_call):
+            if task_deadline is not None and task_deadline == deadline:
+                # This terminal bound has different tie rules from an idle
+                # bound. Keep the proven race when it controls the read.
+                return await self._await_step(
+                    attempt.__anext__(),
+                    deadline=deadline,
+                    deadline_error=TaskDeadlineExceeded("finish-gate task safety bound expired"),
+                )
+            loop = asyncio.get_running_loop()
+            timeout = asyncio.timeout_at(None)
+            deferred: asyncio.Handle | None = None
+
+            def arm_cancel() -> None:
+                nonlocal deferred
+                deferred = loop.call_soon(timeout.reschedule, loop.time())
+
+            def expire() -> None:
+                nonlocal deferred
+                # A timer wake, its completion callback, and arbitration
+                # were separate turns in the old race. A ready read can win.
+                deferred = loop.call_soon(arm_cancel)
+
+            provider_timeout = None
             try:
                 async with timeout:
                     disarm = self._clock.call_at(deadline, expire)
                     try:
-                        # test-contract: seam the owner deadline bounds the queue read
-                        signal = await anext(attempt)
+                        # test-contract: seam the idle deadline bounds the queue read
+                        return await anext(attempt)
                     except TimeoutError as error:
                         provider_timeout = error
                         raise
@@ -979,22 +1002,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                             deferred.cancel()
             except TimeoutError as error:
                 if error is provider_timeout or not timeout.expired():
-                    if task_bound and self._clock.now() >= deadline:
-                        raise TaskDeadlineExceeded("finish-gate task safety bound expired") from None
                     raise
-            except Exception:
-                if task_bound and self._clock.now() >= deadline:
-                    raise TaskDeadlineExceeded("finish-gate task safety bound expired") from None
-                raise
-            else:
-                if not task_bound or self._clock.now() < deadline:
-                    return signal
 
-        # Unlike an idle timer, the turn deadline beats a ready read. A
-        # caller's cancellation propagates past both (asyncio.timeout owns
-        # only its own cancel request).
-        if task_bound:
-            raise TaskDeadlineExceeded("finish-gate task safety bound expired")
+        # The base wait drained its losing reader before finishing the attempt.
+        # Give already-scheduled producer and caller callbacks the same chance
+        # to run before selecting the cleanup outcome.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         if self._model_deadline < self._transport_deadline:
             raise ProviderStallError("model progress", self._model_idle)
         raise ProviderStallError("transport", self._transport_idle)

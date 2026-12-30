@@ -1241,7 +1241,7 @@ async def test_outside_cancel_after_inner_timeout_requests_cancel() -> None:
         yield StreamEvent(StreamEventType.MESSAGE_END)
 
     backend = _AttemptBackend([IteratorProviderAttempt(source())], clock)
-    completion = backend.complete([], [], control=_deadline_control(30.0))
+    completion = backend.complete([], [], control=_control())
     owner = asyncio.create_task(anext(completion))
 
     def cancel_outside() -> None:
@@ -1250,9 +1250,9 @@ async def test_outside_cancel_after_inner_timeout_requests_cancel() -> None:
 
     try:
         await _within(started.wait())
-        clock.advance(30.0)
-        # Let the clock callback schedule the deferred timeout, then let the
-        # deferred callback arm the actual cancellation for the next loop turn.
+        clock.advance(90.0)
+        # Let the clock callback and both arbitration callbacks run.
+        await asyncio.sleep(0)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         # Run after the inner timeout requests cancel but before the owner wakes.
