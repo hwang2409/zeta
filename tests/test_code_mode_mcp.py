@@ -1,5 +1,6 @@
 """Exercise code and approvals against the real MCP stdio actor."""
 
+import asyncio
 import json
 import sys
 from io import StringIO
@@ -148,7 +149,9 @@ async def test_code_mcp_live_serve_approval_and_warning_free_replay(tmp_path, de
 @pytest.mark.platform
 async def test_nested_mcp_warning_reaches_native_tui_approval_card(tmp_path):
     config, wire = _server(tmp_path, {'readOnlyHint': True})
-    opened = SessionManager(tmp_path).create(provider='codex', model='offline', cwd=tmp_path, auto_project=False)
+    opened = await asyncio.to_thread(
+        SessionManager(tmp_path).create, provider='codex', model='offline', cwd=tmp_path, auto_project=False,
+    )
     policy = ApprovalPolicy()
     skills = SkillCatalog.empty()
     registry = ToolRegistry(tmp_path, session_store=opened.store, approval_policy=policy,
@@ -194,7 +197,9 @@ async def test_deferred_mcp_activates_only_for_the_next_provider_step(tmp_path, 
         ScriptedTurn(tool_calls=[ToolCall('next-step', 'code', {'script': SCRIPT})]),
         ScriptedTurn(content=[TextContent('finished')]),
     ])
-    opened = SessionManager(tmp_path).create(provider='codex', model='offline', cwd=tmp_path, auto_project=False)
+    opened = await asyncio.to_thread(
+        SessionManager(tmp_path).create, provider='codex', model='offline', cwd=tmp_path, auto_project=False,
+    )
     skills = SkillCatalog.empty()
     registry = ToolRegistry(tmp_path, session_store=opened.store, code_mode_enabled=True, skill_catalog=skills)
     loop = AgentLoop(backend, opened.store, registry=registry, skill_catalog=skills, skip_mcp_mount=True)
