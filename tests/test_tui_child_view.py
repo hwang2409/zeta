@@ -2923,7 +2923,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 from zeta.core.store._async_writes import _ChildSuspensionCommand
                 from zeta.protocol.types import MessageOrigin
                 from zeta.server.handlers.registry import watch as serve_watch
-                from zeta.watch.service import WatchService
+                from zeta.watch.service import WatchAccess, WatchService
 
                 run_id = app._agent_navigation.child_instance_id()
                 child = loop._background_owner.loop_for_run(run_id)
@@ -2932,8 +2932,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 dispatch = runtime.flow.watch_dispatch
                 assert dispatch is not None
                 dispatch.authorize = lambda _: True
-                permitting_service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: True))
-                runtime.service = permitting_service
+                monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
                 child.set_token_budget(1)
                 watch_id, evidence = await asyncio.to_thread(_fixture_result, child.store, dispatch.owner)
                 calls_before = backend.child_calls["owner work"]
@@ -2978,15 +2977,15 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 await _wait_for_screen(app, "watch_no_capacity", "viewed child watch card after returning")
 
                 # Missing access hides status and never leaks result.
-                runtime.service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: False))
-                await runtime.project_watches()
-                await _wait_until(
-                    lambda: "watch_no_capacity" not in _drawn_terminal_text(app),
-                    what="unauthorized watch hidden from viewed child",
-                )
-                assert "job 40" not in await _terminal_text(app)
-                runtime.service = permitting_service
-                await runtime.project_watches()
+                with monkeypatch.context() as patch:
+                    patch.setattr(WatchAccess, "permits", lambda *_: False)
+                    app._schedule_watch_projection_refresh()
+                    await _wait_until(
+                        lambda: "watch_no_capacity" not in _drawn_terminal_text(app),
+                        what="unauthorized watch hidden from viewed child",
+                    )
+                    assert "job 40" not in await _terminal_text(app)
+                app._schedule_watch_projection_refresh()
                 await _wait_for_screen(app, "watch_no_capacity", "restored access watch card")
 
                 # UI-loop read uses cached durable projection with zero blocking ledger I/O.

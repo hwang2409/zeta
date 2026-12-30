@@ -45,6 +45,8 @@ from ...protocol.types import (
     bounded_child_harness,
 )
 from ...watch.ledger import WATCH_STATUS_HINTS
+from ...watch.polling import RateLimited
+from ...watch.reader import list_watches
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -1256,7 +1258,7 @@ class AgentRunCommandMixin:
         )
 
     async def slash_watch(self, args: str) -> str:
-        """Use the current view's runtime owner, not the root by default."""
+        """Read the exact viewed owner; only a live owner can mutate its watches."""
         action, _, value = args.strip().partition(" ")
         if not action or action == "list" and not value:
             request: dict[str, Any] = {"action": "list"}
@@ -1269,16 +1271,20 @@ class AgentRunCommandMixin:
                 return "watch registration requires a JSON selector object"
         else:
             return "use /watch list, /watch register <selector JSON> or /watch cancel|retry <watch-id>"
-        if self._agent_navigation.child_view_active:
-            run = self._agent_navigation.child_instance_id()
-            loop = self.loop._background_owner.loop_for_run(run) if run is not None else None
-        else:
-            loop = self.loop
-        if loop is None:
-            return "watch owner is not active"
+        nav = self._agent_navigation
+        run = nav.published_child_handle if nav.child_view_active else None
+        if nav.child_view_active and run is None:
+            return "watch owner is unavailable"
         try:
-            rows = await loop.watch_action(request)
-        except OSError:
+            if request == {"action": "list"}:
+                store = self.loop.store
+                rows = await list_watches(store, store.session_id, run)
+            else:
+                loop = self.loop._background_owner.loop_for_run(run) if run is not None else self.loop
+                if loop is None:
+                    return "watch owner is not active"
+                rows = await loop.watch_action(request)
+        except (OSError, RateLimited):
             return "watch state is unavailable"
         except ValueError as exc:
             return str(exc)

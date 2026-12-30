@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.store._child_runs import child_run_segments
 from ..storage_format import WriterLease
 from .authority import WatchAccessRefused, github_authority
 from .github import (
@@ -55,6 +56,19 @@ class WatchAccess:
                 return True
         except (RateLimited, ValueError):
             return False
+
+
+    @classmethod
+    def for_owner(cls, session_id: str, run_id: str | None) -> WatchAccess:
+        def can_read_child(handle: str) -> bool:
+            try:
+                parts = child_run_segments(session_id, handle)
+                parent = child_run_segments(session_id, run_id)
+                return len(parts) > len(parent) and parts[:len(parent)] == parent
+            except ValueError:
+                return False
+
+        return cls("host", False, can_read_child)
 
 
 @dataclass(frozen=True, slots=True)

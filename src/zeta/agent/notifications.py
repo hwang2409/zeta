@@ -33,6 +33,7 @@ from ..telemetry.facts import (
     OperationOutcome,
     Result,
 )
+from ..watch.reader import list_watches
 from ..watch.runtime import RuntimeWatches
 from .pending_delivery import (
     DeliveryPublications,
@@ -248,12 +249,16 @@ class AgentNotificationMixin:
         session_id = run_row_identity(instance_id)[0] if instance_id else self.store.session_id
         watches = RuntimeWatches(
             flow, session_id, instance_id, self._wake_consumer,
-            on_projection=self._background_owner.watch_projection_changed,
+            on_change=self._background_owner.watch_changed,
         )
         self._runtime_watches = watches
         await watches.start()
 
     async def watch_action(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        if arguments == {"action": "list"}:
+            run_id = self.agent_instance_id
+            session_id = run_row_identity(run_id)[0] if run_id else self.store.session_id
+            return list(await list_watches(self.store, session_id, run_id))
         await self._ensure_step_delivery()
         watches = self._runtime_watches
         if watches is None:

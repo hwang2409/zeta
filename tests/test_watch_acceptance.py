@@ -192,7 +192,7 @@ def _fixture_result(store, owner):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refuse_first", [True, False])
-async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_first):
+async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, monkeypatch, refuse_first):
     import json
     from types import SimpleNamespace
 
@@ -225,7 +225,7 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_
             assert dispatch.ready is None and not loop.schedule_notification_turn()
             runtime_watches = loop._runtime_watches
             assert runtime_watches is not None
-            runtime_watches.service = WatchService(store._storage_lease, owner, SimpleNamespace(permits=lambda _: True))
+            monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
             projection = await serve_watch(None, None, {"action": "list"},
                                            SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
             assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
@@ -541,7 +541,7 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
             loop, dispatch = await _fake_watch_loop(store, owner, backend)
             try:
                 assert loop._runtime_watches is not None
-                loop._runtime_watches.service = WatchService(lease, owner, SimpleNamespace(permits=lambda _: True))
+                monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
                 projection = await serve_watch(None, None, {"action": "list"},
                                                SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
                 by_id = {item["watch_id"]: item for item in projection["watches"]}

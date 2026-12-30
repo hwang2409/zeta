@@ -740,21 +740,28 @@ async def child_run_send(client, request_id, params, controller):
 
 
 async def watch(client, request_id, params, controller):
+    from ...core.store._child_runs import parse_child_run_id
     from ...watch.authority import WatchAccessRefused
     from ...watch.polling import RateLimited
+    from ...watch.reader import list_watches
 
     runtime = controller.runtime
     _require_attached_session(runtime, params)
     target = params.get("child_run_id")
     loop = runtime.loop
-    if target is not None:
-        if type(target) is not str or not target.startswith(f"{runtime.session_id}:"):
-            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
-        loop = loop._background_owner.loop_for_run(target)
-        if loop is None:
-            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
+    if loop is None:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
+    store = loop.store
     arguments = {key: value for key, value in params.items() if key not in {"session_id", "child_run_id"}}
     try:
+        if target is not None:
+            parse_child_run_id(store.session_id, target)
+        if arguments == {"action": "list"}:
+            return {"watches": list(await list_watches(store, store.session_id, target))}
+        if target is not None:
+            loop = loop._background_owner.loop_for_run(target)
+            if loop is None:
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
         return {"watches": await loop.watch_action(arguments)}
     except WatchAccessRefused as exc:
         raise ProtocolError(ErrorDescriptor.WATCH_ACCESS_REFUSED, ErrorDescriptor.WATCH_ACCESS_REFUSED.meaning) from exc

@@ -53,6 +53,7 @@ class PreparedNavigation:
     entries: tuple[AgentEntry, ...]
     terminal_error_message: str | None = None
     model: str | None = None
+    child_handle: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +65,7 @@ class NavigationSnapshot:
     selected_index: int
     focused: Any
     terminal_error_message: str | None
+    child_handle: str | None
 
 
 def capture_inactive_view(

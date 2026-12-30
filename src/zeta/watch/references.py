@@ -116,12 +116,32 @@ class WatchOwner:
 
     @contextmanager
     def _open(self, lease: WriterLease) -> Iterator[tuple[Ledger, int]]:
+        with self._directories(lease) as (fd, root_fd):
+            yield Ledger(lease, fd, _owner_key(self.root, self.run)), root_fd
+
+    @contextmanager
+    def _directories(self, lease: WriterLease) -> Iterator[tuple[int, int]]:
         session_id = self.root.source_session_id
         with session_directory(lease.home / "sessions", session_id, lifetime=True) as (_, root_fd):
             if current_owner(lease.home, session_id) != self.root:
                 raise ValueError("watch owner is unavailable")
             with _open_run(root_fd, session_id, self.run) as fd:
-                yield Ledger(lease, fd, _owner_key(self.root, self.run)), root_fd
+                yield fd, root_fd
+
+    def accepted_watch_ids(self, lease: WriterLease) -> frozenset[str]:
+        """Read accepted results from the exact owner's validated durable transcript."""
+        from ..core.store import ConversationStore
+
+        session_id = self.root.source_session_id
+        path = lease.home / "sessions" / session_id
+        for segment in child_run_segments(session_id, self.run):
+            path = path / "agents" / str(segment)
+        with self._directories(lease) as (fd, _), ConversationStore(
+            path.parent, session_id=path.name, _storage_lease=lease,
+            _read_only=True, _observer_snapshot=True, _must_exist=True,
+            _expected_directory=os.fstat(fd),
+        ) as store:
+            return frozenset(store.delivery_fold.watch_results)
 
     def register(
         self, lease: WriterLease, operation_id: str, specs: tuple[Mapping[str, Any], ...],

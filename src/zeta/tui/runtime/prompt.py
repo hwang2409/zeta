@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import time
 import weakref
-from pathlib import Path
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -15,9 +14,9 @@ from rich.text import Text
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
 from ...subscription_proxy.status import read_process_status
-from ...watch.runtime import project_inactive_watches
+from ...watch.polling import RateLimited
+from ...watch.reader import list_watches
 from .. import theme
-from ..agent_view_state import _durable_agent_metadata
 from ..cards.picker_card import PickerCardControl
 from ..composer import FullScreenPromptSession
 from ..fork_session import RuntimeResult
@@ -38,65 +37,34 @@ class PromptRuntimeMixin:
         now = time.monotonic_ns()
         return snapshot.display(now) if snapshot is not None and snapshot.deadline_ns > now else None
 
-    def _viewed_watch_owner(self) -> tuple[Path, str | None, Any | None]:
-        nav = self._agent_navigation
-        if nav.child_view_active:
-            cached = nav._metadata_cache.get(nav.current_path)
-            handle = cached[1].get("handle") if cached is not None else None
-            run_id = handle if type(handle) is str and handle else None
-            target = self.loop._background_owner.loop_for_run(run_id) if run_id is not None else None
-            return nav.current_path, run_id, target
-        return nav.root_path, None, self.loop
-
     def _viewed_watch_rows(self) -> tuple[dict[str, Any], ...]:
-        """Pure in-memory read of the exact viewed owner's durable watch projection."""
-        path, run_id, target = self._viewed_watch_owner()
-        key = (path, run_id, id(target) if target is not None else None)
-        if getattr(self, "_last_viewed_watch_key", None) != key:
-            self._last_viewed_watch_key = key
+        """Render only the last status published for this view owner."""
+        revision = self._agent_navigation.view_owner_revision
+        if getattr(self, "_watch_view_requested", None) != revision:
+            self._watch_view_requested = revision
             self._schedule_watch_projection_refresh()
-        if target is not None:
-            watches = getattr(target, "_runtime_watches", None)
-            return watches.projection if watches is not None and watches.service is not None else ()
-        cache = getattr(self, "_inactive_watch_projection", None)
-        return cache.get((path, run_id), ()) if cache is not None and run_id is not None else ()
+        published_revision, rows = getattr(self, "_watch_view_projection", (None, ()))
+        return rows if published_revision == revision else ()
 
     async def _refresh_viewed_watch_projection(self) -> bool:
-        path, run_id, target = self._viewed_watch_owner()
-        if self._agent_navigation.child_view_active and run_id is None:
-            metadata = await asyncio.to_thread(_durable_agent_metadata, path)
-            handle = metadata.get("handle")
-            run_id = handle if type(handle) is str and handle else None
-            target = self.loop._background_owner.loop_for_run(run_id) if run_id is not None else None
-        if target is not None:
-            watches = getattr(target, "_runtime_watches", None)
-            if watches is None or watches.service is None:
-                return False
-            before = watches.projection
+        nav = self._agent_navigation
+        revision = nav.view_owner_revision
+        sequence = self._watch_read_sequence = getattr(self, "_watch_read_sequence", 0) + 1
+        rows = ()
+        if not nav.child_view_active or nav.published_child_handle is not None:
+            store = self.loop.store
             try:
-                after = await watches.project_watches()
-            except (OSError, ValueError):
-                return watches.projection != before
-            return after != before
-        cache = getattr(self, "_inactive_watch_projection", None)
-        if cache is None:
-            cache = self._inactive_watch_projection = {}
-        if run_id is None or not self.loop.store.child_park_enabled:
-            changed = bool(cache)
-            cache.clear()
-            return changed
-        rows = await asyncio.to_thread(
-            project_inactive_watches,
-            self.loop.store._storage_lease,
-            self.loop.store.session_id,
-            run_id,
-        )
-        key = (path, run_id)
-        if cache.get(key) == rows and (len(cache) == (1 if rows else 0)):
+                rows = await list_watches(store, store.session_id, nav.published_child_handle)
+            except (OSError, ValueError, RateLimited):
+                pass
+        # A slower read (including one failed or revoked) cannot replace a more
+        # recent request, and a view change invalidates every old-owner read.
+        if sequence != self._watch_read_sequence or revision != nav.view_owner_revision:
             return False
-        cache.clear()
-        if rows:
-            cache[key] = rows
+        published = (revision, rows)
+        if published == getattr(self, "_watch_view_projection", None):
+            return False
+        self._watch_view_projection = published
         return True
 
     def _schedule_watch_projection_refresh(self) -> None:
@@ -262,8 +230,8 @@ class PromptRuntimeMixin:
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
         proxy_status = asyncio.create_task(self._watch_proxy_status())
-        unregister_watch = self.loop._background_owner.register_watch_projection_listener(
-            self._invalidate_background_prompt
+        unregister_watch = self.loop._background_owner.register_watch_change_listener(
+            self._schedule_watch_projection_refresh
         )
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),

@@ -7,13 +7,12 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from ..core.store._child_runs import child_run_segments
 from ..session_incarnation import current_owner
-from ..storage_format import WriterLease
 from .authority import WatchAccessRefused
 from .collector import WatchCollector
 from .dispatch import RECONCILE_SECONDS, WatchDispatch
-from .ledger import Record, new_operation_id
+from .ledger import new_operation_id
+from .reader import watch_status
 from .references import WatchOwner
 from .service import WatchAccess, WatchService
 
@@ -33,16 +32,15 @@ class RuntimeWatches:
     def __init__(
         self, flow: StepDeliveryFlow, session_id: str, run_id: str | None,
         refresh: Callable[[], None],
-        on_projection: Callable[[], None] | None = None,
+        on_change: Callable[[], None],
     ) -> None:
         self.flow = flow
         self.session_id = session_id
         self.run_id = run_id
         self._refresh = refresh
-        self._on_projection = on_projection
+        self._on_change = on_change
         self.service: WatchService | None = None
         self.pending_count = 0
-        self.projection: tuple[dict[str, Any], ...] = ()
         self._stop = asyncio.Event()
         self._tasks: tuple[asyncio.Task[None], ...] = ()
 
@@ -52,9 +50,9 @@ class RuntimeWatches:
         if root is None or self._stop.is_set():
             return
         owner = WatchOwner(root, self.run_id)
-        access = WatchAccess("host", False, self._can_read_child)
+        access = WatchAccess.for_owner(self.session_id, self.run_id)
         self.service = WatchService(lease, owner, access)
-        dispatch = WatchDispatch(owner, lease, self.flow, access.permits, on_change=self._refresh_projection)
+        dispatch = WatchDispatch(owner, lease, self.flow, access.permits, on_change=self._notify_change)
         await self._reconcile(dispatch)
         if self._stop.is_set():
             return
@@ -62,33 +60,8 @@ class RuntimeWatches:
         if self.run_id is None:
             self._tasks += (asyncio.create_task(self._collect(WatchCollector(lease))),)
 
-    def _set_projection(self, rows: tuple[dict[str, Any], ...]) -> None:
-        if rows != self.projection:
-            self.projection = rows
-            if self._on_projection is not None:
-                self._on_projection()
-
-    async def project_watches(self) -> tuple[dict[str, Any], ...]:
-        """Durable per-watch status projection shared by serve API and TUI."""
-        service = self.service
-        if service is None or self._stop.is_set():
-            self._set_projection(())
-            return ()
-        try:
-            rows = await asyncio.to_thread(service.list)
-        except (OSError, ValueError):
-            self._set_projection(())
-            raise
-        accepted = self.flow.store.delivery_fold.watch_results
-        projected = tuple(_public_row(row, accepted=row.watch_id in accepted) for row in rows)
-        self._set_projection(projected)
-        return projected
-
-    async def _refresh_projection(self) -> None:
-        try:
-            await self.project_watches()
-        except (OSError, ValueError):
-            _LOG.warning("watch status projection could not be refreshed", exc_info=True)
+    async def _notify_change(self) -> None:
+        self._on_change()
 
     async def action(self, arguments: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Execute an owner-scoped action without exposing credential bindings."""
@@ -106,17 +79,14 @@ class RuntimeWatches:
             # between registration and this child's last streamed token.
             current = await asyncio.to_thread(service.list)
             self._set_pending(sum(row.state == "pending" for row in current))
-            accepted = self.flow.store.delivery_fold.watch_results
-            self._set_projection(tuple(_public_row(row, accepted=row.watch_id in accepted) for row in current))
+            self._on_change()
             # Registration only acknowledges; it never presents old results.
-            return [_public_row(row, include_result=False) for row in rows]
-        if action == "list" and set(arguments) == {"action"}:
-            return list(await self.project_watches())
+            return [watch_status(row) for row in rows]
         if action == "retry" and set(arguments) == {"action", "watch_id"}:
             dispatch = self.flow.watch_dispatch
             if dispatch is not None and type(arguments["watch_id"]) is str:
                 row = await dispatch.retry(arguments["watch_id"])
-                return [_public_row(row, include_result=False)]
+                return [watch_status(row)]
         if action == "cancel" and set(arguments) == {"action", "watch_id"}:
             watch_id = arguments["watch_id"]
             if type(watch_id) is str:
@@ -124,14 +94,10 @@ class RuntimeWatches:
                 if row is not None:
                     current = await asyncio.to_thread(service.list)
                     self._set_pending(sum(item.state == "pending" for item in current))
-                    accepted = self.flow.store.delivery_fold.watch_results
-                    self._set_projection(tuple(_public_row(item, accepted=item.watch_id in accepted) for item in current))
-                    return [_public_row(row, include_result=False)]
+                    self._on_change()
+                    return [watch_status(row)]
                 raise WatchAccessRefused("watch is unavailable")
         raise ValueError("invalid watch action")
-
-    def _can_read_child(self, handle: str) -> bool:
-        return _can_read_child_run(self.session_id, self.run_id, handle)
 
     async def _reconcile(self, dispatch: WatchDispatch) -> None:
         try:
@@ -173,43 +139,3 @@ class RuntimeWatches:
     async def close(self) -> None:
         self._stop.set()
         await asyncio.gather(*self._tasks)
-
-
-def _can_read_child_run(session_id: str, run_id: str | None, handle: str) -> bool:
-    try:
-        parts = child_run_segments(session_id, handle)
-        parent = child_run_segments(session_id, run_id)
-        return len(parts) > len(parent) and parts[:len(parent)] == parent
-    except ValueError:
-        return False
-
-
-def project_inactive_watches(
-    lease: WriterLease, session_id: str, run_id: str | None,
-) -> tuple[dict[str, Any], ...]:
-    """Project durable watch status off-loop for an inactive/suspended owner."""
-    try:
-        root = current_owner(lease.home, session_id)
-        if root is None:
-            return ()
-        owner = WatchOwner(root, run_id)
-        access = WatchAccess("host", False, lambda handle: _can_read_child_run(session_id, run_id, handle))
-        rows = WatchService(lease, owner, access).list()
-    except (OSError, ValueError):
-        return ()
-    return tuple(
-        _public_row(row, include_result=False)
-        for row in rows
-        if row.admission is not None or row.state != "settled"
-    )
-
-
-def _public_row(row: Record, *, include_result: bool = True, accepted: bool = False) -> dict[str, Any]:
-    value = {"watch_id": row.watch_id, "state": row.state, "spec": row.spec}
-    if row.spec["selector"] != "child" and row.state == "settled":
-        value["state"] = row.admission or ("accepted" if accepted else "awaiting_admission")
-        if accepted:
-            value["result_id"] = row.watch_id
-    elif include_result and row.result is not None:
-        value.update(result_id=row.result_id, result=row.result)
-    return value

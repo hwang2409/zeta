@@ -843,6 +843,8 @@ class AgentNavigation:
         self.store = store
         self.root_path = store.session_dir
         self.current_path = self.root_path
+        self.published_child_handle: str | None = None
+        self.view_owner_revision = 0
         self._path_stack: list[Path] = [self.root_path]
         self._breadcrumb_labels = ["main"]
         self._terminal_error_message: str | None = None
@@ -1378,6 +1380,7 @@ class AgentNavigation:
             self.selected_index,
             focused,
             self._terminal_error_message,
+            self.published_child_handle,
         )
 
     def _rollback_view_transition(self, generation: int) -> None:
@@ -1388,7 +1391,7 @@ class AgentNavigation:
         self._navigation_snapshot = None
         if snapshot is None:
             return
-        self.current_path = snapshot.current_path
+        self._publish_view_owner(snapshot.current_path, snapshot.child_handle)
         self._path_stack = list(snapshot.path_stack)
         self._breadcrumb_labels = list(snapshot.breadcrumb_labels)
         self._terminal_error_message = snapshot.terminal_error_message
@@ -1434,7 +1437,17 @@ class AgentNavigation:
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
         terminal_error = read_terminal_error(metadata.get("terminal_error"))
         model = child_model_label(metadata) if metadata else None
-        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
+        handle = metadata.get("handle")
+        return _PreparedNavigation(
+            tuple(entries), terminal_error["message"] if terminal_error else None, model,
+            handle if type(handle) is str and handle else None,
+        )
+
+    def _publish_view_owner(self, path: Path, handle: str | None) -> None:
+        if (path, handle) != (self.current_path, self.published_child_handle):
+            self.current_path = path
+            self.published_child_handle = handle
+            self.view_owner_revision += 1
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1464,7 +1477,7 @@ class AgentNavigation:
             if path == previous and previous_index < len(self.entries)
             else previous
         )
-        self.current_path = path
+        self._publish_view_owner(path, prepared.child_handle)
         self.entries = list(prepared.entries)
         self._terminal_error_message = prepared.terminal_error_message
         if path == self.root_path or path == previous:
