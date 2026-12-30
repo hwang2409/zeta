@@ -53,11 +53,18 @@ def offline_model():
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
             messages = request["messages"]
-            last = messages[-1]
-            prompt = last.get("content") if last.get("role") == "user" else None
+            newest_inputs = []
+            for item in reversed(messages):
+                if item["role"] in {"assistant", "tool"}:
+                    break
+                if item["role"] == "user":
+                    newest_inputs.append(item.get("content", ""))
+            prompt = next((marker for marker in (
+                "Start child fixture", "First child fixture", "Nested child fixture",
+            ) if any(marker in text for text in newest_inputs)), None)
             tools = {entry["function"]["name"] for entry in request.get("tools", [])}
             try:
-                if "agent" in tools and prompt in {"Start child fixture", "First child fixture"}:
+                if prompt in {"Start child fixture", "First child fixture"}:
                     task = "First child fixture" if prompt == "Start child fixture" else "Nested child fixture"
                     self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
                         "prompt": task, "description": task, "background": prompt == "Start child fixture",
