@@ -770,11 +770,12 @@ class ChildWriteScope:
             return
         live = False
         with contextlib.suppress(OSError):
-            for socket_dir in os.scandir(self.tmux_dir):
+            # Listed first: unlinking while a scandir is open can skip entries (darwin).
+            for socket_dir in list(os.scandir(self.tmux_dir)):
                 if not socket_dir.is_dir(follow_symlinks=False):
                     continue
-                for entry in os.scandir(socket_dir.path):
-                    if entry.is_socket():
+                for entry in list(os.scandir(socket_dir.path)):
+                    if stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):
                         if _socket_is_live(entry.path):
                             live = True
                         else:
