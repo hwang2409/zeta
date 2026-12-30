@@ -14,6 +14,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ..accounts._credential_identity import (
+    _credential_selection,
+    _CredentialSelection,
+    _observe_selection,
+)
 from ..context_eviction import estimated_text_tokens
 from ..core.checkpoints import (
     CONVERSATION_ENTRY_TYPES,
@@ -427,10 +432,6 @@ class AutoMemoryReconciler:
         """Wait until all work currently caused by activity has settled."""
         if not self.config.enabled or self._closing or self.state.broken is not None:
             return
-        if (
-            self._worker_task is None or self._worker_task.done()
-        ) and await self._login_gate_closed():
-            return
         self._begin_work_cycle()
         self._ensure_worker()
         self._wake.set()
@@ -607,16 +608,7 @@ class AutoMemoryReconciler:
         if self._login_pause is not None and self._retry_clock() < self._login_retry_at:
             trigger_generation = self._login_trigger_generation
             if await self._login_gate_closed():
-                if self._login_trigger_generation != trigger_generation:
-                    return False
-                self._seen_activity_generation = self._activity_generation
-                self._pending.clear()
-                self._resume_catch_up = False
-                self._early_pending_end = None
-                self._early_deadline = None
-                self._early_window_started_at = None
-                self._drained.set()
-                return True
+                return self._login_trigger_generation == trigger_generation
         self._queue_ready_retries()
         if (
             self._early_pending_end is not None
@@ -697,9 +689,11 @@ class AutoMemoryReconciler:
                 return True
             self._busy = True
             provider_calls = self._provider_calls
+            trigger_generation = self._login_trigger_generation
+            selection = _CredentialSelection()
             try:
                 try:
-                    with report_provider_holds(self._provider_held):
+                    with report_provider_holds(self._provider_held), _observe_selection(selection):
                         await self._reconcile_range(item)
                 finally:
                     self._in_flight = None
@@ -711,7 +705,8 @@ class AutoMemoryReconciler:
                     self._skip_only = False
                 self._last_progress = self._retry_clock()
             except ProviderLoginRequiredError:
-                await self._pause_for_login()
+                self._pending.insert(0, item)
+                self._pause_for_login(selection.fingerprint)
                 if not self._login_pause_announced:
                     self._login_pause_announced = True
                     await self._storage.run(
@@ -729,7 +724,9 @@ class AutoMemoryReconciler:
                             "`zeta accounts login`; until then it retries at most once per "
                             f"{self.config.retry_backoff_seconds:g} s."
                         )
-                return True
+                # Activity arriving during the attempt or the pause write must
+                # run the login gate before this worker goes to sleep.
+                return self._closing or self._login_trigger_generation == trigger_generation
             except _ConcurrentMemoryUpdate:
                 self._conflict_retries += 1
                 if not self._closing:
@@ -984,33 +981,30 @@ class AutoMemoryReconciler:
             if failures:
                 self._publish_failure_notice()
 
-    def _call_provider(
+    async def _call_provider(
         self, prompt: str, budget: CompletionRetryBudget
-    ) -> InvokeResult | Awaitable[InvokeResult]:
+    ) -> InvokeResult:
         """Count every provider call; a login pause clears only after a counted success."""
         self._provider_calls += 1
+        # This covers login failures before the backend can select credentials
+        # (for example, during bootstrap). The provider's selection supersedes it.
+        if (selection := _credential_selection.get()) is not None:
+            selection.record(await self._storage.run(self._credential_generation))
         try:
             inspect.signature(self.invoke).bind(prompt, budget)
         except TypeError:
-            return self.invoke(prompt)  # type: ignore[call-arg]
-        return self.invoke(prompt, budget)
+            result = self.invoke(prompt)  # type: ignore[call-arg]
+        else:
+            result = self.invoke(prompt, budget)
+        return await result if inspect.isawaitable(result) else result
 
-    async def _pause_for_login(self) -> None:
+    def _pause_for_login(self, fingerprint: object) -> None:
         provider = self.config.provider
         self._login_pause = (
             f"model {self.config.model} uses provider {provider}, but {provider} is not logged in"
         )
         self._login_retry_at = self._retry_clock() + self.config.retry_backoff_seconds
-        self._login_credential = (
-            None
-            if self._closing
-            else await self._storage.run(self._credential_generation)
-        )
-        self._pending.clear()
-        self._resume_catch_up = False
-        self._early_pending_end = None
-        self._early_deadline = None
-        self._early_window_started_at = None
+        self._login_credential = fingerprint
 
     async def _login_gate_closed(self) -> bool:
         """While paused for login, open for one attempt per backoff, or at once after a re-login."""

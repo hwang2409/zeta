@@ -17,7 +17,7 @@ from tests.support.fake_backend import (
     ScriptedTurn,
     _public_input_prompt,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _account_context, _codex_token
 from zeta.agent.child_context import _compose_child_project_context
@@ -263,9 +263,11 @@ async def _collect(events):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relogin_at", ["entry", "poll"])
 async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and_wakes_on_relogin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relogin_at: str,
 ) -> None:
     import threading
 
@@ -274,8 +276,8 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
     from zeta.accounts import AccountId, AccountStore
     from zeta.accounts.static import StaticCredentials
     from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.providers.completion import credential_fingerprint
     from zeta.providers.openai_compat import OpenAICompatBackend
-    from zeta.providers.rate_limit_hold import credential_fingerprint
     from zeta.tui.render import render_event
 
     home = tmp_path / "isolated"
@@ -293,7 +295,7 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
     release_check = threading.Event()
     block_next_check = False
 
-    def observed_fingerprint(token_store: object) -> tuple[int, int] | None:
+    def observed_fingerprint(token_store: object) -> tuple[int, ...] | None:
         nonlocal block_next_check
         fingerprint_threads.append(threading.get_ident())
         if block_next_check and threading.get_ident() != loop_thread:
@@ -307,9 +309,11 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
     requests: list[str] = []
     waits: list[float] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request.headers["authorization"])
         if len(requests) == 1:
+            if relogin_at == "entry":
+                await asyncio.to_thread(creds.save, relogin_key)
             return httpx.Response(
                 429,
                 headers={"retry-after": "600"},
@@ -346,16 +350,17 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
         nonlocal block_next_check
         waits.append(delay)
         if len(waits) == 1:
-            await asyncio.to_thread(creds.save, relogin_key)
+            if relogin_at == "poll":
+                await asyncio.to_thread(creds.save, relogin_key)
             block_next_check = True
 
     backend._completion_wait = relogin_during_hold
     turn = asyncio.create_task(_collect(loop.run_turn("hello", origin=MessageOrigin.USER)))
-    entered_task = asyncio.create_task(check_entered.wait())
+    entered_task = asyncio.create_task(await_or_fail(check_entered.wait(), what="hold check starts"))
     try:
         await asyncio.wait(
             {turn, entered_task},
-            timeout=10,
+            timeout=hang_guard(10),
             return_when=asyncio.FIRST_COMPLETED,
         )
         assert check_entered.is_set(), (
@@ -371,16 +376,16 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
             entered_task.cancel()
         if not turn.done():
             turn.cancel()
-        await asyncio.gather(entered_task, turn, return_exceptions=True)
+        await await_or_fail(asyncio.gather(entered_task, turn, return_exceptions=True), what="settle hold tasks")
         await loop.close()
         await client.aclose()
         store.close()
 
-    assert len(fingerprint_threads) >= 2
     assert loop_thread not in fingerprint_threads, (
         "rate-limit hold credential_fingerprint ran synchronously on the event loop thread"
     )
-    assert waits == [5], "static credential relogin must wake the hold at the next 5 s check"
+    assert waits == [5], "first hold check must compare against the credential that got the 429"
+    assert len(fingerprint_threads) == 1, "hold entry must not take its own credential sample"
     assert requests == [f"Bearer {first_key}", f"Bearer {relogin_key}"]
     retries = [event for event in events if event.type is StreamEventType.RETRY]
     assert [event.data.get("kind") for event in retries] == ["provider_rate_limit_hold"]

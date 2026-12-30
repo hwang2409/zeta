@@ -14,7 +14,7 @@ import pytest
 import zeta.memory.auto as auto_memory
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _codex_token
 from tests.test_auto_memory import SESSION, _no_op_proposal, _proposal, _runner
@@ -402,8 +402,9 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relogin_at", ["entry-sample", "entry-write", "paused"])
 async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_relogin(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relogin_at: str,
 ) -> None:
     import functools
     import threading
@@ -411,7 +412,7 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
     from tests.support.storage_homes import initialize_storage_home
     from zeta.accounts import AccountId, AccountStore
     from zeta.accounts.static import StaticCredentials
-    from zeta.providers.rate_limit_hold import credential_fingerprint
+    from zeta.providers.completion import credential_fingerprint
 
     accounts_home = tmp_path / "accounts"
     initialize_storage_home(accounts_home)
@@ -420,11 +421,17 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
     await asyncio.to_thread(creds.save, "initial-secret-key-canary")
     await asyncio.to_thread(creds.reject, "initial-secret-key-canary")
 
+    # The first request already selected the rejected credential when the
+    # scheduler's generation read is blocked in the entry-sample case.
+    rejected = await await_or_fail(asyncio.to_thread(creds.read), what="select rejected key")
     now = [1_000.0]
     calls: list[str | None] = []
 
     async def invoke(prompt: str, budget=None) -> str:
-        key = await asyncio.to_thread(creds.read)
+        if relogin_at == "entry-sample" and not calls:
+            key = rejected
+        else:
+            key = await await_or_fail(asyncio.to_thread(creds.read), what="select current key")
         calls.append(key)
         if key is None:
             raise ProviderLoginRequiredError("openai account unavailable")
@@ -445,20 +452,55 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
     check_threads: list[int] = []
     check_entered = asyncio.Event()
     release_check = threading.Event()
-    block_next_check = False
+    block_next_check = relogin_at == "entry-sample"
+    relogin_key = "relogin-replacement-secret-key-canary"
     event_loop = asyncio.get_running_loop()
     real_fingerprint = functools.partial(credential_fingerprint, creds)
 
-    def observed_fingerprint() -> tuple[int, int] | None:
+    def observed_fingerprint() -> tuple[int, ...] | None:
         nonlocal block_next_check
         check_threads.append(threading.get_ident())
+        sampled = real_fingerprint()
         if block_next_check and threading.get_ident() != loop_thread:
             block_next_check = False
             event_loop.call_soon_threadsafe(check_entered.set)
             assert release_check.wait(10), "credential fingerprint barrier timed out"
-        return real_fingerprint()
+        return sampled
 
     runner._credential_generation = observed_fingerprint
+    # Stagger relogin and transcript activity after the initial sample, but
+    # before pause entry returns. Include eviction-only work beyond catch-up.
+    publish_pause = runner.state.record_pause
+
+    def gated_pause(**kwargs):
+        event_loop.call_soon_threadsafe(check_entered.set)
+        assert release_check.wait(hang_guard(10)), "pause publication barrier timed out"
+        publish_pause(**kwargs)
+
+    if relogin_at != "paused":
+        if relogin_at == "entry-write":
+            monkeypatch.setattr(runner.state, "record_pause", gated_pause)
+        drain = None
+        try:
+            runner.catch_up()
+            drain = asyncio.create_task(runner.drain())
+            await await_or_fail(check_entered.wait(), what="pause entry after initial sample")
+            await asyncio.to_thread(creds.save, relogin_key)
+            await asyncio.to_thread(_append_rows, runner.session_dir, 5, 6)
+            runner.activity(6)
+            runner.before_eviction(5, 6)
+            release_check.set()
+            await await_or_fail(drain, what="relogin during pause entry drains")
+            assert calls == [None, relogin_key], "activity during pause entry must trigger exactly one next attempt"
+            assert runner.last_reconciled_seq == 6, "pause entry must preserve queued transcript ranges"
+            assert loop_thread not in check_threads
+        finally:
+            release_check.set()
+            await runner.close()
+            if drain is not None:
+                await await_or_fail(drain, what="settle entry drain")
+        return
+
     try:
         runner.activity(4)
         await await_or_fail(runner.drain(), what="first paused attempt")
@@ -485,7 +527,6 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
         )
 
         # Actual static-key relogin wakes the gate inside backoff without polling or key exposure.
-        relogin_key = "relogin-replacement-secret-key-canary"
         await asyncio.to_thread(creds.save, relogin_key)
         runner.activity(4)
         await await_or_fail(runner.drain(), what="relogin drain")

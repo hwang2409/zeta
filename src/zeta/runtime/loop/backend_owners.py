@@ -66,7 +66,10 @@ class BackendOwnerMixin:
                 stage=f"completion_backend_{stage}",
                 index=index,
                 primary_exception=None,
-                diagnostics_path=getattr(backend, "diagnostics_path", None),
+                diagnostics_path=(
+                    None if local_effects is not None and local_effects.sealed
+                    else getattr(backend, "diagnostics_path", None)
+                ),
                 provider=backend.provider,
                 local_effects=local_effects,
             )
@@ -88,14 +91,13 @@ class BackendOwnerMixin:
         backend.retire()
         report = self._backend_close_reporter(backend, stage)
         outcome = await backend.aclose(report_failure=report)
+        # aclose has sealed the lease; client-close errors are loop-only.
         for failure in outcome.failures:
             await _report_cleanup_failure(
                 failure.error,
                 stage=f"completion_backend_{stage}",
                 index=failure.index,
                 primary_exception=None,
-                diagnostics_path=getattr(backend, "diagnostics_path", None),
-                provider=backend.provider,
             )
         self._backend_owners = [
             owner for owner in self._backend_owners if owner is not backend

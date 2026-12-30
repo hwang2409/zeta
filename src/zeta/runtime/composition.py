@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext
+from ..accounts._credential_identity import credential_fingerprint
 from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..agent.source_recovery import SourceRecovery
@@ -35,7 +36,6 @@ from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
 from ..protocol.types import CompletionBackend, StreamEvent
 from ..providers.completion import CompletionRetryBudget
-from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer, writer_epoch

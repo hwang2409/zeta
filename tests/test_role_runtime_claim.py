@@ -763,6 +763,18 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
     stream_started = asyncio.Event()
     close_entered = asyncio.Event()
     real_client = httpx.AsyncClient
+    client_closed = asyncio.Event()
+    loop_reports = []
+    event_loop = asyncio.get_running_loop()
+    previous_handler = event_loop.get_exception_handler()
+
+    class _CloseFailingClient(real_client):
+        async def aclose(self):
+            await super().aclose()
+            if not client_closed.is_set():
+                client_closed.set()
+                raise RuntimeError("client-close-secret-canary")
+
 
     class _CancelledCloseStream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -788,7 +800,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
     monkeypatch.setattr(
         httpx,
         "AsyncClient",
-        lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(mock_http)}),
+        lambda **kw: _CloseFailingClient(**{**kw, "transport": httpx.MockTransport(mock_http)}),
     )
     monkeypatch.setattr("zeta.tui.app.build_backend", real_tui_build_backend)
 
@@ -819,7 +831,6 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
             stores.enter_context((await asyncio.to_thread(manager.open, root)).store)
 
     diagnostics_path = home / "logs" / "stream-diagnostics.jsonl"
-    event_loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release_writer = threading.Event()
     writer_exited = threading.Event()
@@ -860,6 +871,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
         assert not close_task.done()
         await exclude()
 
+    event_loop.set_exception_handler(lambda _loop, context: loop_reports.append(context))
     try:
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
@@ -923,7 +935,13 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
 
         assert await asyncio.to_thread(read) == committed
         raw_diag = diagnostics_path.read_text(encoding="utf-8")
-        assert json.loads(raw_diag)["type"] == "provider_cleanup_failed"
+        assert client_closed.is_set()
+        rows = [json.loads(line) for line in raw_diag.splitlines()]
+        assert len(rows) == 1, "sealed lease must not persist a client-close diagnostic"
+        assert rows[0]["type"] == "provider_cleanup_failed"
+        assert len(loop_reports) == 1
+        assert loop_reports[0]["exception_type"] == "builtins.RuntimeError"
+        assert "client-close-secret-canary" not in repr(loop_reports)
         assert "transport-close-secret-canary" not in raw_diag
         # Cold reopen on the same frontend must succeed cleanly after release.
         async with AsyncExitStack() as frontend:
@@ -952,6 +970,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
                 await exclude()
         assert await asyncio.to_thread(read) == committed
     finally:
+        event_loop.set_exception_handler(previous_handler)
         release_writer.set()
         if not armed:
             assert await asyncio.to_thread(writer_exited.wait, hang_guard(10)), "writer did not exit during cleanup"
