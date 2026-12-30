@@ -71,9 +71,20 @@ def stage_attention_forms(client, control):
                 staged.detach(client)
 
 
+def _is_current_binding(client, controller) -> bool:
+    if hasattr(controller, "is_current_binding"):
+        return controller.is_current_binding(client)
+    session_id = controller.runtime.session_id
+    return (
+        not client.server.controllers.is_closing(controller.control)
+        and session_id is not None
+        and client.server.controllers.event_owner(controller.control.event_source(session_id)) is client
+    )
+
+
 def bind_attention_forms(client, controller) -> None:
     if (not _can_answer(client) or controller.runtime.loop is None
-            or not controller.is_current_binding(client)):
+            or not _is_current_binding(client, controller)):
         return
     forms = controller.runtime.loop.tool_registry.mcp_forms
     if forms is not client._attention_forms:

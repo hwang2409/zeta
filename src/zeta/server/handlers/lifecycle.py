@@ -53,7 +53,7 @@ from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
 from .. import model_selection, resident_budget_wire
-from ..attention_forms import stage_attention_forms
+from ..attention_forms import bind_attention_forms, stage_attention_forms
 from ..host_commands import SessionHostCommands
 from ..parking import keeps_resident
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
@@ -519,8 +519,13 @@ async def _new_session(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed)
                 await leaving.leave(self)
+            else:
+                bind_attention_forms(self, controller)
             return snapshot
     except BaseException:
         if acquisition is not None:
@@ -731,7 +736,10 @@ async def _resume_resident(
                 )
                 if acquisition.previous is not acquisition.target:
                     await target_use.control.publish_session_grant_reset()
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed)
             await leaving.leave(self)
             return attached
     except BaseException:
@@ -836,8 +844,13 @@ async def _resume_reopen(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed)
                 await leaving.leave(self)
+            else:
+                bind_attention_forms(self, controller)
             return snapshot
     except BaseException:
         if acquisition is not None:
@@ -992,6 +1005,7 @@ async def _attach_live_turn(
             if parked is not None:
                 # the attached session changed, as on any resume
                 await control.publish_session_grant_reset()
+            bind_attention_forms(self, controller)
             if not control.state_change_busy():
                 # the turn ended during the rebind, or a parked pair only held background
                 # work: this is a plain resume of an idle session

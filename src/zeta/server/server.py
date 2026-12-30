@@ -1274,7 +1274,10 @@ class _Client:
             if admission is not None:
                 self.server.controllers.commit_hello(admission)
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed)
             self.handshaken = True
         except BaseException:
             try:
@@ -1370,9 +1373,7 @@ class _Client:
         if reconnect_bindings is not None:
             await controller.control.reattach_mcp_bindings(*reconnect_bindings)
         self.connections.activate_controller(self)
-        if "attention_form_v1" in self.features:
-            with self.server.controllers.owned(self) as use:
-                bind_attention_forms(self, use)
+        bind_attention_forms(self, controller)
         if not reconnect:
             if self.server.controllers.controller_mode == "multi":
                 await controller.control.controller_ready()

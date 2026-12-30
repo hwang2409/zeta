@@ -12,6 +12,7 @@ import pytest
 from tests.support.login import isolated_logins
 from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
+from zeta.mcp.forms import SessionForms
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop.idle_compaction import IdleCompaction
 from zeta.server.handlers.projects import ProjectRequests
@@ -70,6 +71,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
+        attention_form_v1:attention_form
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
@@ -202,6 +204,10 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "attention_form": (
+        "zeta.mcp.forms.SessionForms.detail",
+        {"session_id": "test-session", "id": "0" * 32, "operation": "detail"},
+    ),
     "notification_context_register": (
         "zeta.core.store.notification_context.NotificationContextRegistry.register",
         {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
@@ -325,24 +331,29 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
+        role="controller",
+        peer_closed=lambda: False,
         features=frozenset(),
         connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            controllers=SimpleNamespace(require_current=lambda *_args: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
     )
     controller = SimpleNamespace(
+        is_current_binding=lambda _client: True,
         runtime=SimpleNamespace(
             opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
             state=SimpleNamespace(home_instruction_revision=None),
             loop=SimpleNamespace(
-                _mcp_project_dir_value=tmp_path, tool_registry=None,
+                _mcp_project_dir_value=tmp_path,
+                tool_registry=SimpleNamespace(mcp_forms=SessionForms()),
                 idle_compaction=IdleCompaction.__new__(IdleCompaction),
             ),
         ),

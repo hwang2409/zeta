@@ -946,11 +946,7 @@ async def dispatch(
         with use as controller:
             return await invoke(controller)
     with client.server.controllers.owned(client) as controller:
-        result = await invoke(controller)
-    if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
-        with client.server.controllers.owned(client) as current:
-            bind_attention_forms(client, current)
-    return result
+        return await invoke(controller)
 
 
 def _require_negotiated(client: object, descriptor: MethodDescriptor | ResourceDescriptor) -> None:
