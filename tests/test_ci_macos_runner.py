@@ -122,16 +122,42 @@ def test_non_self_hosted_completed_job_does_not_reset_self_hosted_wait(
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
-def test_red_sibling_prevents_fallback(monkeypatch: pytest.MonkeyPatch, conclusion: str) -> None:
+def test_red_sibling_falls_back_via_single_job_rerun(monkeypatch: pytest.MonkeyPatch, conclusion: str) -> None:
     fallback = _load_fallback()
+    run = _run(105, "feat-red", "aaa105")
     jobs = [
         _job(1, "pytest (macos-latest, shard 1/2)", "completed", conclusion=conclusion, completed_min=5),
         _job(2, "pytest (macos-latest, shard 2/2)", "queued"),
     ]
-    monkeypatch.setattr(fallback, "api", lambda path, method="GET": {"jobs": jobs})
+    posts: list[str] = []
 
-    # Even well past 15 minutes after the failed/timed-out sibling completed, never cancel or retry.
-    assert fallback.waiting_jobs(105, T0 + datetime.timedelta(minutes=30)) == []
+    def fake_api(path: str, method: str = "GET") -> dict:
+        if method == "POST":
+            posts.append(path)
+            return {}
+        if "/jobs?filter=latest" in path:
+            return {"jobs": jobs}
+        if path == "actions/runs/105":
+            return {"status": "completed"}
+        if "branch=feat-red" in path:
+            return {"workflow_runs": [{"created_at": _iso(), "head_sha": "aaa105"}]}
+        if path == "pulls/105":
+            return {"state": "open"}
+        raise AssertionError(f"unexpected api call: {method} {path}")
+
+    monkeypatch.setattr(fallback, "api", fake_api)
+    monkeypatch.setattr(fallback.time, "sleep", lambda _s: None)
+
+    assert fallback.waiting_jobs(105, T0 + datetime.timedelta(minutes=20)) == []
+    timed_out = fallback.waiting_jobs(105, T0 + datetime.timedelta(minutes=30))
+    assert [job["id"] for job in timed_out] == [2]
+
+    fallback.fall_back(run, timed_out)
+    assert posts == [
+        "actions/runs/105/cancel",
+        "actions/jobs/2/rerun",
+    ]
+    assert "actions/runs/105/rerun-failed-jobs" not in posts
 
 
 def test_main_preserves_attempts_dispatch_and_superseded_behavior(
@@ -199,6 +225,8 @@ def test_main_preserves_attempts_dispatch_and_superseded_behavior(
         "actions/runs/203/cancel",
         "actions/runs/203/rerun-failed-jobs",
         "actions/runs/204/cancel",
+        "actions/runs/206/cancel",
+        "actions/jobs/10/rerun",
     ]
 
 
@@ -223,30 +251,48 @@ def test_stranded_runs_repairs_when_second_shard_fell_back_after_first_succeeded
 
     monkeypatch.setattr(fallback, "api", fake_api)
 
-    assert [r["id"] for r in fallback.stranded_runs(T0 + datetime.timedelta(hours=1))] == [301]
+    assert [r["id"] for r, _jobs in fallback.stranded_runs(T0 + datetime.timedelta(hours=1))] == [301]
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
-def test_stranded_runs_does_not_rerun_cancelled_run_with_red_shard(
+def test_stranded_runs_repairs_cancelled_run_with_red_shard_via_job_rerun(
     monkeypatch: pytest.MonkeyPatch,
     conclusion: str,
 ) -> None:
     fallback = _load_fallback()
+    now = T0 + datetime.timedelta(hours=1)
+
+    class _FixedDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> datetime.datetime:
+            return now
+
     run = _run(302, "main", "ggg777", status="completed", conclusion="cancelled", event="push", pull_requests=[])
     jobs = [
         _job(1, "pytest (macos-latest, shard 1/2)", "completed", conclusion=conclusion, runner_name="neenmachine-mini", steps=[{"name": "pytest"}]),
         _job(2, "pytest (macos-latest, shard 2/2)", "completed", conclusion="cancelled", runner_name=None, steps=[]),
     ]
+    posts: list[str] = []
+    job_fetches = 0
 
     def fake_api(path: str, method: str = "GET") -> dict:
+        nonlocal job_fetches
+        if method == "POST":
+            posts.append(path)
+            return {}
         if "ci-macos-main.yml/runs?created=" in path or "branch=main" in path:
             return {"workflow_runs": [run]}
-        if "ci-macos-label.yml/runs?created=" in path:
+        if "ci-macos-label.yml/runs?created=" in path or "status=queued" in path or "status=in_progress" in path:
             return {"workflow_runs": []}
         if path.startswith("actions/runs/302/jobs"):
+            job_fetches += 1
             return {"jobs": jobs}
         raise AssertionError(f"unexpected api call: {method} {path}")
 
+    monkeypatch.setattr(fallback.datetime, "datetime", _FixedDateTime)
     monkeypatch.setattr(fallback, "api", fake_api)
 
-    assert fallback.stranded_runs(T0 + datetime.timedelta(hours=1)) == []
+    assert fallback.main() == 0
+    assert posts == ["actions/jobs/2/rerun"]
+    assert "actions/runs/302/rerun-failed-jobs" not in posts
+    assert job_fetches == 1

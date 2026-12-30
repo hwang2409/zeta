@@ -74,15 +74,14 @@ while the first runs. `ci-macos-fallback.yml` (every 5 minutes, running `scripts
 never cancels a run while any self-hosted shard of that same run is `in_progress`, and time spent
 waiting behind a sibling of the same run does not count toward the 15-minute threshold: once a
 self-hosted sibling has completed, a queued self-hosted shard's remaining wait is measured from
-`max(job.created_at, sibling.completed_at)`. It also never cancels or retries a run that already has
-a `failure` or `timed_out` job (neither on active fallback nor stranded repair), so a real test
-failure is never rerun into a false green or hidden by whole-run cancellation; if the runner stays
-unavailable for 24 hours, GitHub cancels only the unacquired queued job and the aggregate check
-still runs and fails red. When the Mac dies or stays unavailable and a queued self-hosted job waits
-over 15 minutes with no self-hosted sibling `in_progress` and no failed/timed-out job, `fallback.py`
-cancels the run and reruns its failed jobs, which then run on `macos-latest` in attempt 2
-(preserving any shard that already passed); a run superseded by a newer commit on its branch or a
-closed PR is only cancelled.
+`max(job.created_at, sibling.completed_at)`. When the Mac dies or stays unavailable and a queued
+self-hosted job waits over 15 minutes with no self-hosted sibling `in_progress`, `fallback.py`
+cancels the run and falls back to `macos-latest` in attempt 2 (a run superseded by a newer commit
+on its branch or a closed PR is only cancelled): if no job has failed or timed out, it calls
+`rerun-failed-jobs` (preserving any shard that already passed); if a sibling already has a
+`failure` or `timed_out` conclusion, it reruns only the cancelled queued shard job
+(`actions/jobs/{id}/rerun`, never `rerun-failed-jobs`), so the red shard keeps its result and the
+aggregate check reruns red. Stranded cancelled runs are repaired the same way.
 The merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
