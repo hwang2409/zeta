@@ -4408,10 +4408,13 @@ def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
             (), 1, 2, 0, 8000,
         )
         root = store.append_message(text(MessageRole.USER, "root"))
-        branch_point = store.append_compaction_marker("branch point", root.seq, root.seq)
+        shared_marker = store.append_compaction_marker("shared summary", root.seq, root.seq)
+        forkpoint = store.append_message(with_message_origin(
+            text(MessageRole.USER, "fork point"), MessageOrigin.USER,
+        ))
         inactive = store.append_message(text(MessageRole.ASSISTANT, "inactive"))
-        store.append_compaction_marker("inactive cover", branch_point.seq, branch_point.seq)
-        store.append_message_fork(branch_point.id)
+        store.append_compaction_marker("inactive cover", shared_marker.seq, shared_marker.seq)
+        store.append_message_fork(forkpoint.id)
         long = store.append_message(text(MessageRole.USER, "page café 🙂\n" * 3000))
         uncovered = store.append_compaction_marker("uncovered", long.seq, long.seq)
         covered = store.append_compaction_marker("covered", root.seq, root.seq)
@@ -4427,7 +4430,7 @@ def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
             ("covered, replaced marker", covered.seq, covered.seq, 0, 8000),
             ("superseded cover", uncovered.seq, uncovered.seq, 0, 8000),
             ("uncovered marker", latest.seq, latest.seq, 0, 8000),
-            ("inactive cover", branch_point.seq, branch_point.seq, 0, 8000),
+            ("inactive cover", shared_marker.seq, shared_marker.seq, 0, 8000),
             ("branch gap", inactive.seq, inactive.seq, 0, 8000),
             ("cross fork", root.seq, long.seq, 0, 8000),
             ("out of range", tail.seq + 1, tail.seq + 10, 0, 8000),
