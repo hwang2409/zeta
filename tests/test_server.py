@@ -14182,7 +14182,9 @@ async def test_orphaned_notice_field_in_live_event_and_history(
                     await publish_child_notice(channel, kind, orphan_child, str(worker_store.session_dir))
             finally:
                 owner.unregister(orphan_child)
-        entries = store.agent_notifications()
+        # A recovering hold and a root success are board-only: settled, never pending, but every row
+        # is still stored once and shown on both surfaces.
+        entries = store.agent_notifications(pending_only=False)
         assert [entry.data["kind"] for entry in entries] == list(ORPHAN_NOTICE_KINDS)
 
         if surface == "live":
