@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from rich._wrap import divide_line
@@ -10,6 +11,8 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 
 from ..hyperlinks import linkify
+
+_SIMPLE_WRAP = re.compile(r"[a-zA-Z0-9 ]*")
 
 
 class StreamingText:
@@ -21,6 +24,7 @@ class StreamingText:
         self.style = style
         self.palette_role = palette_role
         self.revision = 0
+        self.has_simple_wrap = True
         self._chunks: list[str] = []
         self._plain_chunks: list[str] = []
         self._text = Text("", style=style)
@@ -33,6 +37,8 @@ class StreamingText:
 
     def append(self, value: str) -> None:
         raw_value = value
+        if self.has_simple_wrap and _SIMPLE_WRAP.fullmatch(value) is None:
+            self.has_simple_wrap = False
         self._plain_chunks.append(raw_value)
         expanded: list[str] = []
         for character in value:

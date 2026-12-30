@@ -788,19 +788,20 @@ class TranscriptVirtualMixin:
         )
         return [line for line, _ in rows], [location for _, location in rows]
 
-    def _tail_lines(
-        self, width: int, height: int, *, streaming_tail: bool
-    ) -> PaintProjection:
-        """Render only enough newest units to fill a follow-tail viewport."""
+    def _tail_lines(self, width: int, height: int) -> PaintProjection | None:
+        """Return a complete follow-tail window, or leave the frame to full paint."""
 
         lines: list[list[tuple[str, str]]] = []
         rows: list[tuple[Any | None, int]] = []
         trimming_trailing_blanks = True
         for unit in reversed(self._units):
+            base = 0
             if unit is None:
                 unit_lines = [[]]
-            elif streaming_tail and isinstance(unit.value, StreamingText):
-                _base_offset, unit_lines = self._streaming_tail_lines(unit.value, width, height)
+            elif isinstance(unit.value, StreamingText) and unit.value.has_simple_wrap:
+                # ASCII words and spaces have no links, tabs, newline trims, or
+                # wide-cell context that can change when the prefix is cut.
+                base, unit_lines = self._streaming_tail_lines(unit.value, width, height)
             else:
                 unit_lines = self._unit_parsed_lines(unit, width)
             end = len(unit_lines)
@@ -808,16 +809,20 @@ class TranscriptVirtualMixin:
                 while end and not unit_lines[end - 1]:
                     end -= 1
                 trimming_trailing_blanks = not end
-            start = max(0, end - (height - len(lines)))
+            remaining = height - len(lines)
+            if base and end < remaining:
+                return None  # The viewport needs rows above the formatted suffix.
+            start = max(0, end - remaining)
             lines[:0] = unit_lines[start:end]
-            rows[:0] = [(unit, local) for local in range(start, end)]
-            if len(lines) >= height:
-                break
-        else:
-            while lines and not "".join(fragment[1] for fragment in lines[0]):
-                lines.pop(0)
-                rows.pop(0)
-        return lines or [[]], rows
+            rows[:0] = [(unit, base + local) for local in range(start, end)]
+            if len(lines) == height:
+                # If we stopped on a blank, the full projection might trim it
+                # as leading whitespace. Don't infer that from the suffix alone.
+                return (lines, rows) if any(text for _, text in lines[0]) else None
+        while lines and not any(text for _, text in lines[0]):
+            lines.pop(0)
+            rows.pop(0)
+        return (lines, rows) if lines else ([[]], [(None, 0)])
 
     @staticmethod
     def _plain_lines(rendered: str) -> list[str]:

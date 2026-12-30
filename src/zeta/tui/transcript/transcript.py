@@ -1350,18 +1350,20 @@ class TranscriptWidget(
         # Active cards can change on every background flush. Do not format
         # off-screen cards or resolve source offsets until the user scrolls.
         # Search and line-limited views still need the full projection.
-        lazy_tail = (
+        tail_projection = None
+        if (
             self._follow_tail
             and self._max_lines is None
             and not self._search_active
             and self._anchor is None
             and (streaming_tail or self.has_active_agent)
-        )
-        lines, paint_rows = (
-            self._tail_lines(width, height, streaming_tail=streaming_tail)
-            if lazy_tail
-            else self._parsed_projection(width)
-        )
+        ):
+            tail_projection = self._tail_lines(width, height)
+        lazy_tail = tail_projection is not None
+        if tail_projection is None:
+            lines, paint_rows = self._parsed_projection(width)
+        else:
+            lines, paint_rows = tail_projection
         # Location data is only needed after an interaction leaves follow-tail.
         # Building it for the first frame would eagerly render all history.
         need_locations = (
