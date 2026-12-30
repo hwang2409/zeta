@@ -15,8 +15,12 @@ from ..core.store._child_runs import child_run_segments
 from ..core.store._history_index import HistoryIndex, HistoryIndexError
 
 _NAME = 'fleet-board-v1.sqlite3'
+PROJECTION_VERSION = 2
 _BATCH = 2048
 _RELEVANT = ('child_run_started', 'notification', 'notification_ack')
+_IDLE_ISSUES = frozenset({'decision', 'blocker', 'scheduler_stall', 'repository_stall'})
+_HOLD_AUTO_RECOVERY = {'recovering_hold': True, 'unrecovering_hold': False}
+_COMPLETION_CATEGORIES = frozenset({'completed', 'canceled', 'blocked', 'failed', 'lost'})
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +96,10 @@ def _prepare(db: sqlite3.Connection) -> None:
     db.execute('CREATE INDEX IF NOT EXISTS question_latest ON question(child_id,seq DESC)')
 
 
+def projection_version(db: sqlite3.Connection) -> int:
+    return int(db.execute('PRAGMA user_version').fetchone()[0])
+
+
 def checkpoint(db: sqlite3.Connection) -> tuple[SourceWatermark, int] | None:
     row = db.execute('SELECT watermark,through FROM source WHERE singleton=1').fetchone()
     return (SourceWatermark(*json.loads(row[0])), row[1]) if row is not None else None
@@ -132,24 +140,31 @@ def _fold(db: sqlite3.Connection, root: str, seq: int, row_id: str, kind: str, d
                 _latest(db, child, 'issue', None)
         case 'agent_completion':
             status = {'error': 'failed', 'completed': 'completed', 'canceled': 'canceled'}.get(data.get('status'))
+            raw_category = data.get('child_category')
+            category = raw_category if type(raw_category) is str and raw_category in _COMPLETION_CATEGORIES else None
             reported = data.get('report_status')
             if reported not in ('done', 'blocked', 'failed'):
                 reported = None
-            if status is not None:
-                _latest(db, child, 'lifecycle', (*source, status, reported))
+            state = (status or 'completed') if category == 'blocked' else (category or status)
+            if state is not None:
+                _latest(db, child, 'lifecycle', (*source, state, reported))
                 db.execute('UPDATE child SET terminal=1 WHERE child_id=?', (child,))
                 _latest(db, child, 'hold', None)
-                _latest(db, child, 'issue', (*source, 'blocked') if reported == 'blocked' else None)
+                blocked = category == 'blocked' or (category is None and reported == 'blocked')
+                _latest(db, child, 'issue', (*source, 'blocked') if blocked else None)
                 db.execute('DELETE FROM question WHERE child_id=?', (child,))
         case 'child_hold':
             reason = data.get('reason')
             switch = data.get('provider_switch')
+            raw_category = data.get('child_category')
+            auto = _HOLD_AUTO_RECOVERY.get(raw_category) if type(raw_category) is str else None
             if isinstance(switch, dict) and switch.get('state') in ('moved', 'switched'):
                 _latest(db, child, 'hold', None)
-            elif reason in ('rate_limit', 'subscription_limit'):
+            elif reason in ('rate_limit', 'subscription_limit') or auto is not None:
+                hold_kind = reason if reason in ('rate_limit', 'subscription_limit') else 'provider_hold'
                 until = data.get('until')
                 until = until if isinstance(until, str) and len(until) <= 64 and until.isprintable() else None
-                _latest(db, child, 'hold', (*source, reason, until))
+                _latest(db, child, 'hold', (*source, hold_kind, until, auto))
         case 'child_stall':
             _latest(db, child, 'issue', (*source, 'stall'))
         case 'child_question' | 'child_question_withdrawn':
@@ -163,9 +178,14 @@ def _fold(db: sqlite3.Connection, root: str, seq: int, row_id: str, kind: str, d
             else:
                 db.execute('DELETE FROM question WHERE child_id=? AND question_id=?', (child, question))
         case 'child_idle':
-            # Legacy idle also means note, delivery failure or stall. Catalog only;
-            # never infer a lifecycle, blocker, or admission decision from the text.
-            pass
+            # Only fold closed typed categories; legacy idle is catalog-only and
+            # never inferred from message text or disposition flags.
+            raw_category = data.get('child_category')
+            if type(raw_category) is str:
+                if raw_category == 'idle':
+                    _latest(db, child, 'lifecycle', (*source, 'idle', None))
+                elif raw_category in _IDLE_ISSUES:
+                    _latest(db, child, 'issue', (*source, raw_category))
 
 
 def _apply(path: Path, fd: int, history: sqlite3.Connection, target: SourceWatermark) -> bool:
@@ -175,7 +195,7 @@ def _apply(path: Path, fd: int, history: sqlite3.Connection, target: SourceWater
         through = 0
         if previous is not None:
             old, through = previous
-            prefix = (old.device, old.inode, old.repair_generation) == (
+            prefix = projection_version(db) == PROJECTION_VERSION and (old.device, old.inode, old.repair_generation) == (
                 target.device, target.inode, target.repair_generation,
             )
             if old != target:
@@ -196,6 +216,7 @@ def _apply(path: Path, fd: int, history: sqlite3.Connection, target: SourceWater
             # Roll the transaction back; don't replace a newer projection with stale work.
             raise SourceNotCurrent
         watermark = astuple(target)
+        db.execute(f'PRAGMA user_version = {PROJECTION_VERSION}')
         db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?)', (json.dumps(watermark), end))
         return end == target.sequence
 

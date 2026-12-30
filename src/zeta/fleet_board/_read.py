@@ -15,16 +15,19 @@ from ..core.session_execution import execution_owner_state
 from ..core.store._history_index import HistoryIndexError
 from ._ci import CiSnapshot, child_components, snapshots
 from ._projection import (
+    PROJECTION_VERSION,
     SourceNotCurrent,
     SourceWatermark,
     checkpoint,
     committed_history,
     database,
+    projection_version,
 )
 
 BOARD_PAGE_LIMIT = 32
 _QUESTION_LIMIT = 8
 _SNAPSHOT_LIMIT = 512 * 1024
+_TERMINAL_BOARD_STATES = TERMINAL_AGENT_STATES | frozenset({'lost'})
 
 
 class BoardStatus(StrEnum):
@@ -66,7 +69,7 @@ class Question:
 
 @dataclass(frozen=True, slots=True)
 class Issue:
-    kind: Literal['blocked', 'stall']
+    kind: Literal['blocked', 'blocker', 'decision', 'stall', 'scheduler_stall', 'repository_stall']
     source: RowSource
 
 
@@ -105,6 +108,15 @@ def _decode(value: str | None) -> tuple[RowSource, str, str | None] | None:
     return RowSource(seq, row), kind, detail
 
 
+def _decode_hold(value: str | None) -> Hold | None:
+    if value is None:
+        return None
+    raw = json.loads(value)
+    seq, row, kind, until = raw[:4]
+    auto = raw[4] if len(raw) > 4 else None
+    return Hold(kind, None, until, RowSource(seq, row), auto)
+
+
 def _latest_question_states(path: Path, fd: int) -> dict[str, str]:
     """Latest bounded window of typed child question transitions, never messages."""
     try:
@@ -135,8 +147,7 @@ def _child(
 ) -> ChildBoardEntry:
     lifecycle_fact = _decode(lifecycle_data)
     life = Lifecycle(lifecycle_fact[1], lifecycle_fact[0], lifecycle_fact[2], None) if lifecycle_fact else None
-    hold_fact = _decode(hold_data)
-    hold = Hold(hold_fact[1], None, hold_fact[2], hold_fact[0]) if hold_fact else None
+    hold = _decode_hold(hold_data)
     issue = None
     if issue_data is not None:
         seq, row, kind = json.loads(issue_data)
@@ -153,7 +164,7 @@ def _child(
                 raise ValueError('child lifecycle identity or state changed')
             state = live['state']
             owned = execution_owner_state(fd) if state in NONTERMINAL_AGENT_STATES else None
-            if life is None or life.state not in TERMINAL_AGENT_STATES:
+            if life is None or life.state not in _TERMINAL_BOARD_STATES:
                 life = Lifecycle(state, None, life.report_status if life else None, owned in ('owned', 'external'))
             account = live.get('account_status')
             held = account.get('held') if isinstance(account, dict) and type(account.get('held')) is bool else None
@@ -163,15 +174,15 @@ def _child(
                 if not isinstance(next_retry, str) or not next_retry.isprintable() or len(next_retry) > 64:
                     next_retry = None
                 hold = Hold('provider_retry', True, next_retry, None, retrying)
-            elif life.state in TERMINAL_AGENT_STATES or held is False:
+            elif life.state in _TERMINAL_BOARD_STATES or held is False:
                 hold = None
             elif held is True:
-                hold = Hold(hold.kind, True, hold.until, hold.source) if hold else Hold('provider_hold', True, None, None)
-            if questions and life.state not in TERMINAL_AGENT_STATES:
+                hold = Hold(hold.kind, True, hold.until, hold.source, hold.automatic_recovery) if hold else Hold('provider_hold', True, None, None)
+            if questions and life.state not in _TERMINAL_BOARD_STATES:
                 states = _latest_question_states(path.joinpath(*components), fd)
                 questions = [Question(q.question_id, q.source, True if states.get(q.question_id) == 'pending' else q.pending)
                              for q in questions if states.get(q.question_id) not in ('answered', 'withdrawn')]
-            if life.state in TERMINAL_AGENT_STATES:
+            if life.state in _TERMINAL_BOARD_STATES:
                 questions = []
                 truncated_questions = False
             try:
@@ -206,9 +217,10 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
             mark = checkpoint(db)
             if mark is not None:
                 watermark, through = mark
-                if (through != watermark.sequence or not watermark.current(fd)
+                version_ok = projection_version(db) == PROJECTION_VERSION
+                if (not version_ok or through != watermark.sequence or not watermark.current(fd)
                         or cursor is not None and cursor.watermark != watermark):
-                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through if version_ok else 0)
                 rows = db.execute('SELECT child_id,lifecycle,hold,issue FROM child WHERE child_id>? '
                                   'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
                 children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
