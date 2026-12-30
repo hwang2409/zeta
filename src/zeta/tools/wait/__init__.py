@@ -7,7 +7,7 @@ from typing import Any, TypedDict
 from ...core.checkpoints import ConversationEntry
 from ...protocol.types import StructuredToolResult
 from .._results import _success_result, text_block
-from ..registry import ToolExecutionContext, ToolRegistry
+from ..registry import ToolRegistry
 
 MAX_TARGETS = 20
 MAX_TIMEOUT_SECONDS = 300
@@ -78,11 +78,7 @@ def _wait_result(events: list[dict[str, Any]], after: int, outcome: str | None) 
 async def _wait(
     registry: ToolRegistry,
     arguments: WaitArguments,
-    *,
-    execution_context: ToolExecutionContext | None = None,
 ) -> StructuredToolResult:
-    if execution_context is None or not execution_context.code_frame:
-        raise ValueError("wait runs only inside code")
     flow_of = registry.delivery_flow
     if flow_of is None:
         raise ValueError("wait needs an owning AgentLoop")
