@@ -11,21 +11,17 @@ from typing import Any
 
 import httpx
 
-from ...accounts import AccountCredentials, AccountId, AccountStore
+from ...accounts import AccountId
 from ...accounts.home import AccountHome
-from ...accounts.store import credential_wait_timeout_seconds, refresh_client_borrow
 from ...codex import (
-    CODEX_API_URL,
     DEFAULT_CODEX_MODEL,
     CodexBackendError,
     CodexHTTPError,
     CodexStreamError,
 )
 from ...core.abort import AbortSignal
-from ...core.session import account_home
-from ...telemetry.facts import Kind, OperationOutcome, ProviderTerminal, Result
-from ...telemetry.final_body import observe_final_body
-from ...telemetry.operation import OperationHandle
+from .. import _codex_side_call
+from .._codex_side_call import CodexAccounts, CodexSideCallError
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -184,96 +180,61 @@ async def search(
     account_runtime: AccountHome | None = None,
     web_clients: SessionWebClients | None = None,
 ) -> CodexSearchResult:
-    if account_runtime is None:
-        account_runtime = AccountHome(AccountStore(account_home(home)))
-    store = await asyncio.to_thread(account_runtime.credentials, "codex", account)
+    payload = {
+        "model": CODEX_SEARCH_MODEL,
+        "store": False,
+        "stream": True,
+        "instructions": "Answer the user's question briefly. Use web search exactly once.",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": query}],
+            }
+        ],
+        "tools": [{"type": "web_search"}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "reasoning": {"summary": "auto"},
+        "include": CODEX_SEARCH_INCLUDE,
+    }
+    body = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+    async def read(response: httpx.Response) -> CodexSearchResult:
+        accumulator = _SearchAccumulator.empty()
+        async for event in _events(response, abort_signal):
+            accumulator.consume(event)
+        return accumulator.result()
+
     owns_web_clients = web_clients is None
     if web_clients is None:
         web_clients = SessionWebClients()
     try:
-        return await _search_with_account(query, abort_signal, store, web_clients)
+        # A deadline or caller cancellation stops this search; the account home owns
+        # any OAuth refresh, on its own client borrow, until the rotated token is saved.
+        return await _codex_side_call.post(
+            CodexAccounts.of(account=account, home=home, account_runtime=account_runtime),
+            web_clients,
+            body,
+            read=read,
+            timeout=CODEX_SEARCH_TIMEOUT,
+            deadline=CODEX_SEARCH_DEADLINE,
+            serializer_version="codex-websearch-v1",
+            adapter="codex-websearch",
+            model=CODEX_SEARCH_MODEL,
+        )
+    except CodexSideCallError as exc:
+        if exc.reason == "timeout":
+            raise CodexBackendError("Codex search timed out") from exc
+        if exc.reason == "transport":
+            raise CodexBackendError("Codex search request failed") from exc
+        if exc.reason == "limited":
+            raise CodexBackendError(str(exc)) from exc
+        raise CodexHTTPError(
+            f"Codex search failed with HTTP {exc.status}", status_code=exc.status
+        ) from exc
     finally:
         if owns_web_clients:
             await web_clients.close()
-
-
-async def _search_with_account(
-    query: str,
-    abort_signal: AbortSignal,
-    store: AccountCredentials,
-    web_clients: SessionWebClients,
-) -> CodexSearchResult:
-    timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
-    attempt: OperationHandle | None = None
-    attempt_result, terminal = Result.FAILED, ProviderTerminal.FAILED
-
-    def bind_attempt(operation: OperationHandle) -> None:
-        nonlocal attempt
-        attempt = operation
-
-    try:
-        async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
-            # A deadline or caller cancellation stops this search; the account home owns
-            # any OAuth refresh, on its own client borrow, until the rotated token is saved.
-            async with web_clients.codex(timeout) as client:
-                with refresh_client_borrow(client, web_clients.codex(timeout)):
-                    token = await store.access_token(
-                        client, lock_timeout=credential_wait_timeout_seconds()
-                    )
-            headers = {**store.auth_headers(token), "content-type": "application/json"}
-            payload = {
-                "model": CODEX_SEARCH_MODEL,
-                "store": False,
-                "stream": True,
-                "instructions": "Answer the user's question briefly. Use web search exactly once.",
-                "input": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": query}],
-                    }
-                ],
-                "tools": [{"type": "web_search"}],
-                "tool_choice": "auto",
-                "parallel_tool_calls": False,
-                "reasoning": {"summary": "auto"},
-                "include": CODEX_SEARCH_INCLUDE,
-            }
-            body = json.dumps(
-                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-            observe_final_body(
-                body,
-                endpoint_class="websearch",
-                serializer_version="codex-websearch-v1",
-                adapter="codex-websearch", provider="codex", model=CODEX_SEARCH_MODEL,
-                on_body_only_attempt=bind_attempt,
-                logical_owner_class="model_tool",
-            )
-            async with web_clients.codex(timeout) as client, client.stream(
-                "POST", CODEX_API_URL, headers=headers, content=body
-            ) as response:
-                if response.status_code >= 400:
-                    terminal = ProviderTerminal.UPSTREAM_STATUS
-                    raise CodexHTTPError(
-                        f"Codex search failed with HTTP {response.status_code}",
-                        status_code=response.status_code,
-                    )
-                accumulator = _SearchAccumulator.empty()
-                async for event in _events(response, abort_signal):
-                    accumulator.consume(event)
-                result = accumulator.result()
-            attempt_result, terminal = Result.SUCCESS, ProviderTerminal.SUCCESS
-            return result
-    except asyncio.CancelledError:
-        attempt_result, terminal = Result.CANCELLED, ProviderTerminal.CANCELLED
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        terminal = ProviderTerminal.TIMEOUT
-        raise CodexBackendError("Codex search timed out") from exc
-    except httpx.HTTPError as exc:
-        terminal = ProviderTerminal.TRANSPORT_ERROR
-        raise CodexBackendError("Codex search request failed") from exc
-    finally:
-        if attempt is not None:
-            attempt.finish(OperationOutcome(Kind.ATTEMPT, attempt_result, terminal_code=terminal))

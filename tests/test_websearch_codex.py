@@ -5,18 +5,23 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
+from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.store import AccountCredentials
 from zeta.codex import CodexLoginRequiredError
 from zeta.core.abort import AbortSignal
+from zeta.oauth import OAuthTokens
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
-from zeta.tools import ToolRegistry, websearch
+from zeta.tools import ToolRegistry, _codex_side_call, websearch
 from zeta.tools.websearch import codex
 from zeta.tools.websearch.codex import CodexSearchResult
 
@@ -85,11 +90,11 @@ def _manual_timeout(monkeypatch: pytest.MonkeyPatch) -> _ManualTimeoutClock:
     clock = _ManualTimeoutClock()
     real_timeout = asyncio.timeout
     monkeypatch.setattr(
-        codex,
+        _codex_side_call,
         "asyncio",
         SimpleNamespace(**(vars(asyncio) | {"timeout": clock.timeout})),
     )
-    assert codex.asyncio is not asyncio
+    assert _codex_side_call.asyncio is not asyncio
     assert asyncio.timeout is real_timeout
     monkeypatch.setattr(codex, "CODEX_SEARCH_DEADLINE", 10.0)
     return clock
@@ -114,9 +119,9 @@ def install_codex_transport(
         kwargs["transport"] = httpx.MockTransport(handler)
         return _REAL_ASYNC_CLIENT(*args, **kwargs)
 
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", access_token)
+    monkeypatch.setattr(AccountCredentials, "access_token", access_token)
     monkeypatch.setattr(
-        codex.AccountCredentials, "auth_headers", lambda _store, _token: {}
+        AccountCredentials, "auth_headers", lambda _store, _token: {}
     )
     monkeypatch.setattr(codex.httpx, "AsyncClient", client_factory)
 
@@ -532,7 +537,7 @@ async def test_codex_deadline_covers_credential_acquisition(monkeypatch, registr
         await await_or_fail(release_acquisition.wait(), what="acquisition release")
         return "test-token"
 
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", blocked_access_token)
+    monkeypatch.setattr(AccountCredentials, "access_token", blocked_access_token)
     calls = install_ddg_result(monkeypatch)
     search = asyncio.create_task(execute(registry))
 
@@ -563,7 +568,7 @@ async def test_codex_user_abort_during_credential_acquisition_no_fallback(
         await await_or_fail(asyncio.Event().wait(), what="acquisition release")
         return "test-token"
 
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", slow_access_token)
+    monkeypatch.setattr(AccountCredentials, "access_token", slow_access_token)
     calls = install_ddg_result(monkeypatch)
     task = asyncio.create_task(
         websearch._websearch(registry, {"query": "zeta"}, AbortSignal())
@@ -663,3 +668,60 @@ def test_websearch_does_not_import_providers():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "[]"
+
+
+@pytest.mark.asyncio
+async def test_codex_limit_falls_back_to_next_codex_account(monkeypatch, registry, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    first, second = AccountId("codex", "first"), AccountId("codex", "second")
+
+    def register() -> None:
+        for account in (first, second):
+            named_account_credentials(home, "codex", account.name).save(
+                OAuthTokens("unused", "unused", 9_999_999_999)
+            )
+        AccountStore(home).set_default(first)
+
+    await asyncio.to_thread(register)
+    reset = int((datetime.now(UTC) + timedelta(hours=3)).timestamp())
+    limit = json.dumps({"error": {
+        "type": "usage_limit_reached", "resets_at": reset, "limit_window_minutes": 300,
+    }}).encode()
+    served: list[AccountId] = []
+
+    async def access_token(_store, _client, **_kwargs):
+        return "test-token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = AccountId(*request.headers["x-test-account"].split(":", 1))
+        served.append(account)
+        if account == first:
+            return httpx.Response(429, content=limit)
+        return httpx.Response(200, content=sse(
+            {"type": "response.output_text.delta", "delta": "answer"},
+            {"type": "response.completed"},
+        ))
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return _REAL_ASYNC_CLIENT(*args, **kwargs)
+
+    monkeypatch.setattr(AccountCredentials, "access_token", access_token)
+    monkeypatch.setattr(
+        AccountCredentials, "auth_headers",
+        lambda store, _token: {"x-test-account": str(store.account)},
+    )
+    monkeypatch.setattr(codex.httpx, "AsyncClient", client_factory)
+    calls = install_ddg_result(monkeypatch)
+
+    result = await execute(registry)
+
+    assert result["structuredContent"]["backend"] == "codex", result
+    assert served == [first, second]
+    # the held account is skipped without a request until its reset
+    result = await execute(registry)
+    assert result["structuredContent"]["backend"] == "codex", result
+    assert served == [first, second, second]
+    assert calls == []
