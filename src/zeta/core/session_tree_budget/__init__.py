@@ -713,7 +713,8 @@ def _is_resident(ledger: _BudgetLedger | None) -> bool:
     return isinstance(ledger, _WindowLedger) and ledger.version == 3
 
 
-def _observed_tokens(usage: Mapping[str, Any]) -> int:
+def observed_tokens(usage: Mapping[str, Any]) -> int:
+    """Validate a normalized usage observation and total its charged counts."""
     # The provider boundary supplies already-normalized usage. Normalizing again
     # can subtract cached input twice. Input/output are required; cache and
     # reasoning details are optional, and reasoning is already in output.
@@ -1209,7 +1210,7 @@ class SessionTreeBudget:
         tokens, error = 0, None
         if usage is not None:
             try:
-                tokens = _observed_tokens(usage)
+                tokens = observed_tokens(usage)
             except BudgetUsageError as exc:
                 error = exc
 
