@@ -558,9 +558,13 @@ def test_direct_runner_run_git_many_reaps_children_on_launch_error(
         assert spawned[0].stdout.closed
     finally:
         for proc in spawned:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=hang_guard())
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
 
 
 @pytest.mark.platform

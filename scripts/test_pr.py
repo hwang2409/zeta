@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -181,13 +182,37 @@ def test_plan(owner, explicit, *, head=None):
     }
 
 
+_REAP_TIMEOUT_SECONDS = 5.0
+
+
 def _reap_procs(procs):
+    deadline = None
     for proc in procs:
         if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        if proc.stdout is not None:
-            proc.stdout.close()
+            if deadline is None:
+                deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else _REAP_TIMEOUT_SECONDS
+                )
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
 
 class DirectRunner:
