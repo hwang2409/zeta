@@ -103,6 +103,7 @@ class ApprovalRequest:
     capability_resolved: bool = True
     harness: str | None = None
     subject: str | None = None
+    warning: str | None = None  # Live-only, never included in audit_display().
 
     @property
     def key(self) -> str | tuple[str, str]:
@@ -251,6 +252,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._approval_slots = asyncio.Semaphore(PENDING_APPROVAL_LIMIT)
         self._pending: dict[ApprovalKey, tuple[ToolCall, asyncio.Future[Authorization]]] = {}
         self._authorizing: dict[ApprovalKey, ToolCall] = {}
+        self._live_warnings: dict[str, tuple[ToolCall, str]] = {}
         self._execution: dict[str, ApprovedExecution] = {}
         self._denial_reasons: dict[ApprovalKey, str] = {}
         self.capture_recorder = None
@@ -316,9 +318,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 resolved = True
             except (KeyError, TypeError, ValueError):
                 resolved = False
-        return self._bound_request(
+        request = self._bound_request(
             request_id, tool_call, label=label, action=action, capability_resolved=resolved,
         )
+        live = self._live_warnings.get(request_id)
+        return replace(request, warning=live[1]) if live is not None and live[0] == tool_call else request
 
     def bind_label_resolver(
         self, resolver: Callable[[ToolCall], Awaitable[str | None]]
@@ -1171,13 +1175,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
         force_ask: bool = False, check: ApprovalCheck | None = None,
+        warning: str | None = None,
     ) -> ApprovalDecision | None:
         cwd = capability.path_cwd
         return await self.authorize_request(
             self._require_store(), tool_call, capability, abort_signal,
             key=tool_call.id, rule_cwd=cwd, target_cwd=lambda: cwd,
             persist_request=persist_request, execution_token=execution_token,
-            on_pending=on_pending, on_resolved=on_resolved, force_ask=force_ask, check=check,
+            on_pending=on_pending, on_resolved=on_resolved, force_ask=force_ask, check=check, warning=warning,
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id),
         )
 
@@ -1190,6 +1195,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         label: str | None = None, abort_child: Callable[[], None] | None = None,
         force_ask: bool = False, check: ApprovalCheck | None = None,
+        warning: str | None = None,
     ) -> ApprovalDecision | None:
         def current_decision(value: str) -> ApprovalDecision | None:
             if value == "abort" and abort_child is not None and not abort_signal.is_set():
@@ -1252,7 +1258,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if slot:
                 await self._approval_slots.acquire()
             try:
-                request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                request = replace(
+                    self._bound_request(key, tool_call, action=capability.action, label=label), warning=warning,
+                )
                 decision = await self._settle_ask(
                     store, request, abort_signal, key=key, new_request=state is None,
                     persist_request=persist_request, on_pending=on_pending,
@@ -1345,6 +1353,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return ApprovalDecision.DENY
         request_id = request.request_id
         delegated = isinstance(key, tuple)
+        if not delegated and request.warning is not None:
+            self._live_warnings[request_id] = (request.tool_call, request.warning)
 
         async def current() -> tuple[bool, ApprovalDecision | None]:
             ephemeral = self._ephemeral.get(request_id) if not delegated else None
@@ -1395,6 +1405,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if persist_request and not store.closed:
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
             raise
+        finally:
+            if not delegated:
+                self._live_warnings.pop(request_id, None)
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:

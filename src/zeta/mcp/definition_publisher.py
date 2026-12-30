@@ -124,6 +124,7 @@ class MCPDefinitionPublisher:
                 parameters=tool.input_schema,
                 approval_subject=self.config.approval_subjects.get(tool.name),
                 validate_arguments=False,
+                annotations=tool.annotations,
             )
         except (TypeError, ValueError) as exc:
             logger.warning("skipping MCP tool %s: invalid input schema: %s", name, exc)

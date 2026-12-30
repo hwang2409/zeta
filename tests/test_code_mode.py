@@ -1111,7 +1111,8 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
         if mode == "parent-grant":
             policy.remember_allow(ApprovalRequest("prior", ToolCall("prior", "write", {"path": "other"})))
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         call = ToolCall(ordinary_id or "outer:code:1", "write", {"path": "first", "content": "written"})
 
         async def run_call():
@@ -1192,7 +1193,8 @@ async def test_nested_overlap(tmp_path, monkeypatch, case):
 
         registry.set_pre_execute_hook(hook)
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         first = ToolCall("outer:code:1", "write", {"path": "first", "content": "written"})
         second = ToolCall("outer:code:2", "write", {"path": "second", "content": "written"})
 
@@ -1277,7 +1279,8 @@ async def test_nested_publication_failure(tmp_path, failure):
                 raise RuntimeError("later failure must not replace the first")
 
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         task = asyncio.create_task(execute(call, NestedToolParent(outer.id, 1)))
         try:
             await await_or_fail(asked.wait(), what="approval was published before the injected error")
