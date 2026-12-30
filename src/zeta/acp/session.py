@@ -424,7 +424,7 @@ class ACPSession:
         cancelled = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
         if self._request_approval is None or not self._live_prompt(session_id):
             return cancelled
-        self._mixed_output |= bool(self.text)
+        self._mixed_output |= self._output.has_text
         signal = AbortSignal()
         operation = {
             "title": _title(tool_call.title),
