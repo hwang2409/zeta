@@ -1989,6 +1989,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2003,6 +2004,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1",
@@ -2011,16 +2013,22 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25 is not None
     assert upgrade_25.features == (
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
-        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
-    # catalog_login_id changes no serve method or field.
+    # catalog_login_id and model_listing change no serve method or field.
     upgrade_27 = storage_upgrade(27)
-    assert upgrade_27 is not None and upgrade_27.features == (StorageFeature.CATALOG_LOGIN_ID,)
+    assert upgrade_27 is not None and upgrade_27.features == (
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+    )
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == []
-    assert storage_upgrade(28) is None
+    upgrade_28 = storage_upgrade(28)
+    assert upgrade_28 is not None and upgrade_28.features == (StorageFeature.MODEL_LISTING,)
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
+    assert storage_upgrade(29) is None

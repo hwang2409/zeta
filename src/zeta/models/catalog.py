@@ -11,6 +11,7 @@ import math
 import re
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ..protocol.terminal_error import CATALOG_REASON, MODEL_NOT_FOUND, catalog_terminal_error
@@ -211,7 +212,8 @@ class CatalogRoute:
 
     ``login_id`` is the account's opaque ``catalog_login_id``: random, stable across
     token refreshes, replaced by every new login. A route is a snapshot taken off the
-    event loop; capture it again before each decision instead of keeping it.
+    event loop: captured once when the backend is built and again after its owner
+    saves a login.
     """
 
     home: HomeIdentity
@@ -289,6 +291,40 @@ def publish_listing(listing: ModelListing) -> None:
     global _LISTINGS
     with _LISTINGS_LOCK:
         _LISTINGS = {**_LISTINGS, (listing.provider, listing.route): listing}
+
+
+def publish_newer_listing(listing: ModelListing) -> bool:
+    """Publish unless the same provider and route already has a listing checked at or after it."""
+
+    global _LISTINGS
+    with _LISTINGS_LOCK:
+        current = _LISTINGS.get((listing.provider, listing.route))
+        if (
+            current is not None
+            and current.checked_at is not None
+            and (listing.checked_at is None or current.checked_at >= listing.checked_at)
+        ):
+            return False
+        _LISTINGS = {**_LISTINGS, (listing.provider, listing.route): listing}
+        return True
+
+
+def retain_current_logins(home: HomeIdentity, current: Mapping[str, str]) -> None:
+    """Drop the home's routed listings whose login is not ``current[account]``.
+
+    ``current`` maps each registered account to its catalog_login_id. A login
+    replaced or removed by another process is dropped here; an account missing
+    from ``current`` has no current login, so all its listings go.
+    """
+
+    global _LISTINGS
+    with _LISTINGS_LOCK:
+        _LISTINGS = {
+            key: listing for key, listing in _LISTINGS.items()
+            if listing.route is None
+            or (listing.route.home.device, listing.route.home.inode) != (home.device, home.inode)
+            or current.get(listing.route.account) == listing.route.login_id
+        }
 
 
 def forget_account_listings(home: HomeIdentity, account: str) -> None:
