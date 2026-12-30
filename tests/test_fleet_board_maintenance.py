@@ -158,8 +158,9 @@ async def _board_until(root: Path, ready: threading.Event, done) -> BoardPage:
     for _ in range(20):
         if page.status is BoardStatus.CURRENT and done(page):
             return page
-        # Each wait is bounded; the projection signals only when it reaches every tip.
-        await asyncio.to_thread(ready.wait, hang_guard(0.5))
+        # The projection signals only when it reaches every tip; no signal means no more progress.
+        if not await asyncio.to_thread(ready.wait, hang_guard()):
+            break
         ready.clear()
         page = await asyncio.to_thread(read_board, root)
     return page
