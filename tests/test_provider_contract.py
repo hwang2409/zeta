@@ -121,6 +121,18 @@ def _setup(provider: ProviderContract, tmp_path: Path, handler: Any):
     return store, client, backend
 
 
+def _mock_refresh(provider, store, monkeypatch, refresh_token):
+    if provider.name == "anthropic":
+        async def refresh_after_401(client, rejected_access, *, existing):
+            assert rejected_access == provider.stale_token
+            assert not existing
+            return await refresh_token(client)
+
+        monkeypatch.setattr(store, "refresh_after_401", refresh_after_401)
+    else:
+        monkeypatch.setattr(store, "refresh_token", refresh_token)
+
+
 async def _collect(backend: Any):
     return [event async for event in backend.complete([], [], control=completion_control())]
 
@@ -143,7 +155,7 @@ async def test_401_refreshes_token_and_retries_once(provider, tmp_path, monkeypa
         refreshes.append(refresh_client)
         return provider.fresh_token
 
-    monkeypatch.setattr(store, "refresh_token", refresh_token)
+    _mock_refresh(provider, store, monkeypatch, refresh_token)
     events = await _collect(backend)
     assert refreshes == [client]
     assert len(requests) == 2
@@ -168,7 +180,7 @@ async def test_second_401_fails_loudly_without_a_retry_loop(provider, tmp_path, 
         refreshes.append(refresh_client)
         return provider.fresh_token
 
-    monkeypatch.setattr(store, "refresh_token", refresh_token)
+    _mock_refresh(provider, store, monkeypatch, refresh_token)
     with pytest.raises(provider.auth_error_type, match=provider.auth_error_match):
         await _collect(backend)
     assert len(requests) == 2
@@ -190,7 +202,7 @@ async def test_401_refresh_failure_propagates_without_retry(provider, tmp_path, 
     async def refresh_token(_client):
         raise RuntimeError("refresh failed")
 
-    monkeypatch.setattr(store, "refresh_token", refresh_token)
+    _mock_refresh(provider, store, monkeypatch, refresh_token)
     with pytest.raises(RuntimeError, match="refresh failed"):
         await _collect(backend)
     assert len(requests) == 1
@@ -216,7 +228,7 @@ async def test_server_error_retries_without_refresh(provider, tmp_path, monkeypa
         pass
 
     monkeypatch.setattr(transport_module.asyncio, "sleep", no_sleep)
-    monkeypatch.setattr(store, "refresh_token", refresh_token)
+    _mock_refresh(provider, store, monkeypatch, refresh_token)
     with pytest.raises(provider.http_error_type, match="500"):
         await _collect(backend)
     assert len(requests) == 5
@@ -243,7 +255,7 @@ async def test_malformed_http_error_body_stays_a_provider_error(provider, tmp_pa
 
     store, client, backend = _setup(provider, tmp_path, handler)
     async with client:
-        monkeypatch.setattr(store, "refresh_token", refresh_token)
+        _mock_refresh(provider, store, monkeypatch, refresh_token)
         with pytest.raises(provider.http_error_type, match="400") as raised:
             await _collect(backend)
 
