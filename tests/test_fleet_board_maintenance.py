@@ -404,3 +404,331 @@ async def test_board_recovers_finished_lead_after_runtime_unlock(
         if lead is not None:
             await asyncio.to_thread(lead.close)
         await asyncio.to_thread(store.close)
+
+
+async def test_closed_lead_recovers_when_append_lock_releases_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, advance_now, worker_idle, current = (threading.Event() for _ in range(4))
+    busy = threading.Event()
+    recover = _projection.recover_closed_history
+    advance, run = _maintenance.advance_board, _maintenance.BoardMaintenance._run
+
+    # test-contract: seam park the worker until runtime unlock has completed and
+    # only the append lock remains held, then wait for worker exhaustion.
+    def gated_advance(path, identity):
+        entered.set()
+        assert advance_now.wait(hang_guard())
+        outcome = advance(path, identity)
+        if outcome is True:
+            current.set()
+        return outcome
+
+    def observe_run(board):
+        try:
+            run(board)
+        finally:
+            worker_idle.set()
+
+    def observe_recovery(path, fd):
+        outcome = recover(path, fd)
+        if outcome is None:
+            busy.set()
+        return outcome
+
+    monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    lead = None
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        history = lead_path / 'history-index.sqlite3'
+        history.unlink()
+        journal = lead_path / 'conversation.jsonl'
+        lease = lead_path / 'runtime.lease'
+        await asyncio.to_thread(store.append_many, (('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+
+        # Hold only .lock across runtime unlock, as a remote_sync snapshot can.
+        with (lead_path / '.lock').open('r+b') as append_lock:
+            fcntl.flock(append_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await asyncio.to_thread(lead.close)
+            lead = None
+            with lease.open('r+b') as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+            originals = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (journal, lease)}
+            worker_idle.clear()
+            advance_now.set()
+            assert await asyncio.to_thread(worker_idle.wait, hang_guard())
+            page = await asyncio.to_thread(read_board, root)
+            assert busy.is_set() and page.status is BoardStatus.PARTIAL and not history.exists()
+
+        converged = await asyncio.to_thread(current.wait, hang_guard())
+        page = await asyncio.to_thread(read_board, root)
+        assert converged and page.status is BoardStatus.CURRENT, (
+            f'closed lead stayed {page.status.value} after append lock released last'
+        )
+        assert {entry.child_instance_id for entry in page.children} == {lead_id, child}
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in originals} == originals
+    finally:
+        advance_now.set()
+        if lead is not None:
+            await asyncio.to_thread(lead.close)
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize('failure', ['missing-lock', 'missing-lease', 'corrupt-journal'])
+async def test_permanent_unavailable_closed_lead_does_not_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    entered, advance_now, worker_idle = (threading.Event() for _ in range(3))
+    recover_outcomes: list[bool | None] = []
+    advance_outcomes: list[object] = []
+    timers: list[float] = []
+    recover = _projection.recover_closed_history
+    advance, run = _maintenance.advance_board, _maintenance.BoardMaintenance._run
+    timer_cls = _maintenance.threading.Timer
+
+    # test-contract: seam park the worker until the closed lead is permanently broken.
+    def gated_advance(path, identity):
+        entered.set()
+        assert advance_now.wait(hang_guard())
+        outcome = advance(path, identity)
+        advance_outcomes.append(outcome)
+        return outcome
+
+    def observe_run(board):
+        try:
+            run(board)
+        finally:
+            worker_idle.set()
+
+    def observe_recovery(path, fd):
+        outcome = recover(path, fd)
+        recover_outcomes.append(outcome)
+        return outcome
+
+    def observe_timer(interval, function, *args, **kwargs):
+        timers.append(interval)
+        return timer_cls(interval, function, *args, **kwargs)
+
+    monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
+    monkeypatch.setattr(_maintenance.threading, 'Timer', observe_timer)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        try:
+            await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        finally:
+            await asyncio.to_thread(lead.close)
+        (lead_path / 'history-index.sqlite3').unlink()
+        if failure == 'missing-lock':
+            (lead_path / '.lock').unlink()
+        elif failure == 'missing-lease':
+            (lead_path / 'runtime.lease').unlink()
+        else:
+            (lead_path / 'conversation.jsonl').write_bytes(b'not json\n')
+        await asyncio.to_thread(store.append_many, (('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+
+        worker_idle.clear()
+        advance_now.set()
+        assert await asyncio.to_thread(worker_idle.wait, hang_guard())
+        board = _maintenance._BOARDS[root]
+        assert recover_outcomes == [False]
+        assert advance_outcomes[-1] is None
+        assert not timers and board._retry_timer is None
+        page = await asyncio.to_thread(read_board, root)
+        assert page.status is BoardStatus.PARTIAL
+    finally:
+        advance_now.set()
+        await asyncio.to_thread(store.close)
+
+
+async def test_closed_lead_retry_uses_bounded_coalesced_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, advance_now, capped, current = (threading.Event() for _ in range(4))
+    intervals: list[float] = []
+    pending_timers: set[threading.Timer] = set()
+    max_pending = 0
+    timer_lock = threading.Lock()
+    advance = _maintenance.advance_board
+    timer_cls = _maintenance.threading.Timer
+
+    # test-contract: latency shrink retry backoff to verify bounded cadence quickly.
+    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 0.01)
+    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 0.025)
+
+    def gated_advance(path, identity):
+        entered.set()
+        assert advance_now.wait(hang_guard())
+        outcome = advance(path, identity)
+        if outcome is True:
+            current.set()
+        return outcome
+
+    def observe_timer(interval, function, *args, **kwargs):
+        nonlocal max_pending
+        timer: threading.Timer
+
+        def wrapped(*cb_args, **cb_kwargs):
+            with timer_lock:
+                pending_timers.discard(timer)
+            return function(*cb_args, **cb_kwargs)
+
+        timer = timer_cls(interval, wrapped, *args, **kwargs)
+        with timer_lock:
+            pending_timers.add(timer)
+            max_pending = max(max_pending, len(pending_timers))
+            intervals.append(interval)
+            if len(intervals) >= 3:
+                capped.set()
+        return timer
+
+    monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
+    monkeypatch.setattr(_maintenance.threading, 'Timer', observe_timer)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        try:
+            await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        finally:
+            await asyncio.to_thread(lead.close)
+        (lead_path / 'history-index.sqlite3').unlink()
+        await asyncio.to_thread(store.append_many, (('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+
+        with (lead_path / '.lock').open('r+b') as append_lock:
+            fcntl.flock(append_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            advance_now.set()
+            assert await asyncio.to_thread(capped.wait, hang_guard())
+            assert intervals[:3] == [0.01, 0.02, 0.025]
+            assert max_pending == 1
+
+        assert await asyncio.to_thread(current.wait, hang_guard())
+        page = await asyncio.to_thread(read_board, root)
+        assert page.status is BoardStatus.CURRENT
+        assert {entry.child_instance_id for entry in page.children} == {lead_id, child}
+    finally:
+        advance_now.set()
+        await asyncio.to_thread(store.close)
+
+
+async def test_board_close_cancels_pending_closed_lead_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, advance_now, worker_idle = (threading.Event() for _ in range(3))
+    advance_calls = 0
+    advance, run = _maintenance.advance_board, _maintenance.BoardMaintenance._run
+
+    # test-contract: latency keep the scheduled retry pending until board close cancels it.
+    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 60.0)
+    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 60.0)
+
+    def gated_advance(path, identity):
+        nonlocal advance_calls
+        entered.set()
+        assert advance_now.wait(hang_guard())
+        advance_calls += 1
+        return advance(path, identity)
+
+    def observe_run(board):
+        try:
+            run(board)
+        finally:
+            worker_idle.set()
+
+    monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    closed = False
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        try:
+            await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        finally:
+            await asyncio.to_thread(lead.close)
+        history = lead_path / 'history-index.sqlite3'
+        history.unlink()
+        await asyncio.to_thread(store.append_many, (('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+
+        board = _maintenance._BOARDS[root]
+        with (lead_path / '.lock').open('r+b') as append_lock:
+            fcntl.flock(append_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            worker_idle.clear()
+            advance_now.set()
+            assert await asyncio.to_thread(worker_idle.wait, hang_guard())
+            timer = board._retry_timer
+            assert timer is not None and timer.is_alive()
+            calls_before_close = advance_calls
+            await asyncio.to_thread(store.close)
+            closed = True
+            assert board._retry_timer is None
+            await asyncio.to_thread(timer.join, hang_guard())
+            assert not timer.is_alive()
+
+        assert advance_calls == calls_before_close
+        assert not history.exists()
+    finally:
+        advance_now.set()
+        if not closed:
+            await asyncio.to_thread(store.close)

@@ -68,32 +68,41 @@ def rebuild_history_index(store: ConversationStore) -> None:
 def recover_closed_history(path: Path, directory_fd: int) -> bool | None:
     """Rebuild a known finished store's index, without opening a runtime.
 
-    None means no rebuild was attempted: a runtime or append writer may be
-    active. Hold both existing lock files through validation and publication;
-    a momentary observation that a writer is absent is not sufficient.
+    None means temporary lock contention: a runtime or append/snapshot holder
+    is active. False means the source is unavailable or corrupt. Hold both
+    existing lock files through validation and publication; a momentary
+    observation that a writer is absent is not sufficient.
     """
     from ._store import ConversationStore
 
     session_files.require_off_loop_lock("closed history recovery")
     directory = os.fstat(directory_fd)
     with ExitStack() as locks:
-        try:
-            for name in (RUNTIME_LEASE_NAME, ".lock"):
-                fd = session_files.open_session_file(directory_fd, name, os.O_RDWR)
-                locks.callback(os.close, fd)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, FileNotFoundError):
-            return None
-        with ConversationStore(
-            path.parent, session_id=path.name, _read_only=True, _must_exist=True,
-            _expected_directory=directory,
-        ) as observer:
-            index = HistoryIndex(path, observer.directory_fd)
+        for name in (RUNTIME_LEASE_NAME, ".lock"):
             try:
-                _sync_validated_history(observer, index)
-                return index.available
-            finally:
-                index.close()
+                fd = session_files.open_session_file(directory_fd, name, os.O_RDWR)
+            except (OSError, ValueError):
+                return False
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            except OSError:
+                return False
+        try:
+            with ConversationStore(
+                path.parent, session_id=path.name, _read_only=True, _must_exist=True,
+                _expected_directory=directory,
+            ) as observer:
+                index = HistoryIndex(path, observer.directory_fd)
+                try:
+                    _sync_validated_history(observer, index)
+                    return index.available
+                finally:
+                    index.close()
+        except (HistoryIndexError, OSError, ValueError, KeyError, TypeError):
+            return False
 
 
 def _sync_validated_history(store: ConversationStore, index: HistoryIndex) -> None:

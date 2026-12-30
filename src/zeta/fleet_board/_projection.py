@@ -22,6 +22,7 @@ from ._ci import child_components
 _NAME = 'fleet-board-v1.sqlite3'
 PROJECTION_VERSION = 5
 ROOT_TRANSCRIPT = ''
+RETRY: Literal['retry'] = 'retry'
 SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
 _RELEVANT = ('child_run_started', 'notification', 'notification_ack')
@@ -383,8 +384,8 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
         return None
 
 
-def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None:
-    """One batch per transcript: True at every tip, False after progress, None on an unavailable source."""
+def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None | Literal['retry']:
+    """One batch per transcript: True at every tip, False after progress, RETRY on lock contention, None otherwise."""
     try:
         with session_files.session_directory(root_path.parent, root_path.name, lifetime=True) as (_, fd):
             stat_ = os.fstat(fd)
@@ -393,20 +394,24 @@ def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> b
             outcome = _apply(root_path, fd)
             if not isinstance(outcome, list):
                 return outcome
-            # No board write transaction during validation. Try at most one
-            # transcript rebuild per pass; busy sources cost only lock probes.
+            # No board write transaction during validation. Rebuild at most one
+            # closed transcript per pass; busy or unavailable sources do not block siblings.
+            contended = False
             for transcript in outcome:
-                with transcript_directory(fd, root_path.name, transcript) as child_fd:
-                    path = root_path.joinpath(*child_components(root_path.name, transcript))
-                    recovered = recover_closed_history(path, child_fd)
-                    if recovered:
-                        # Only continue the worker if we can actually consume
-                        # the index. Failed or raced recovery must not spin.
-                        with committed_history(path, child_fd):
-                            return False
-                if recovered is False:
-                    return None
-            return None
+                try:
+                    with transcript_directory(fd, root_path.name, transcript) as child_fd:
+                        path = root_path.joinpath(*child_components(root_path.name, transcript))
+                        recovered = recover_closed_history(path, child_fd)
+                        if recovered is True:
+                            # Only continue the worker if we can actually consume
+                            # the index. Failed or raced recovery must not spin.
+                            with committed_history(path, child_fd):
+                                return False
+                        if recovered is None:
+                            contended = True
+                except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
+                    continue
+            return RETRY if contended else None
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
         return None
 
