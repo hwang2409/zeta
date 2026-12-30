@@ -40,8 +40,7 @@ _ORIGIN_LABELS = {
 }
 
 
-def _schema_actions(schema: Mapping[str, object]) -> tuple[str, ...]:
-    parameters = schema.get("parameters")
+def _schema_actions(parameters: object) -> tuple[str, ...]:
     properties = parameters.get("properties") if isinstance(parameters, Mapping) else None
     action = properties.get("action") if isinstance(properties, Mapping) else None
     enum = action.get("enum") if isinstance(action, Mapping) else None
@@ -117,7 +116,10 @@ def _search_catalog(
             continue
         raw_description = schema.get("description")
         description = raw_description if isinstance(raw_description, str) else ""
-        actions = _schema_actions(schema)
+        actions = _schema_actions(schema.get("parameters"))
+        if set(_schema_actions(definition.parameters)).difference(actions):
+            # Free-form descriptions can enumerate actions that policy removed.
+            description = "Actions: " + ", ".join(actions) if actions else ""
         by_name[name] = _CatalogMatch(
             name=name,
             origin=origin,

@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -17,6 +17,7 @@ from ..protocol.types import (
     StructuredToolResult,
     ToolCall,
     ToolResult,
+    ToolSchema,
 )
 from ..telemetry import SpanHandle, Telemetry
 from ..telemetry.capture_client import SeriesJoin
@@ -105,6 +106,8 @@ class _ToolRegistry(Protocol):
     def is_mcp_tool(self, name: str) -> bool: ...
 
     def is_code_mode_call(self, name: str) -> bool: ...
+
+    def catalog_request(self, schemas: Sequence[ToolSchema]) -> AbstractContextManager[None]: ...
 
 
 def _runs_in_parallel(registry: _ToolRegistry, name: str) -> bool:
@@ -231,7 +234,9 @@ async def _prepare_tool_result(call: ToolCall, result: ToolResult) -> ToolResult
 
 
 async def _traced_execute(
-    loop: _AgentLoop, tool_call: ToolCall, **options: Any
+    loop: _AgentLoop, tool_call: ToolCall, *,
+    catalog_schemas: Sequence[ToolSchema] | None = None,
+    **options: Any,
 ) -> StructuredToolResult:
     """Run one call under its ``execute_tool`` span.
 
@@ -266,7 +271,12 @@ async def _traced_execute(
                 operation.link(LinkFact('activity', activity.id))
             activity.observe("arguments", tool_call.arguments)
             try:
-                result = await registry.execute(tool_call, _span=span, **options)
+                # Bind in the executing task, never across a dispatch event yield.
+                catalog_scope = (
+                    nullcontext() if catalog_schemas is None else registry.catalog_request(catalog_schemas)
+                )
+                with catalog_scope:
+                    result = await registry.execute(tool_call, _span=span, **options)
                 outcome = (Result.CANCELLED if result.get('isCanceled') else
                            Result.FAILED if result.get('isError') else Result.SUCCESS)
             except BaseException as exc:
@@ -307,6 +317,7 @@ async def dispatch_tool_calls(
     *,
     abort_signal: AbortSignal | None = None,
     host_environment: Mapping[str, str] | None = None,
+    catalog_schemas: Sequence[ToolSchema] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Execute one tool batch and yield its lifecycle and result events.
 
@@ -361,6 +372,7 @@ async def dispatch_tool_calls(
 
     def execution_options(call: ToolCall) -> dict[str, Any]:
         return {
+            "catalog_schemas": catalog_schemas,
             "abort_signal": abort_signal,
             "_scope_signal": abort_signal,
             "_host_environment": host_environment,

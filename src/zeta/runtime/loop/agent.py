@@ -1427,15 +1427,15 @@ class AgentLoop(
                 batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
+                catalog_schemas=admitted_request.tool_schemas,
             )
             try:
                 if task_is_cancelling():
                     # Deferred by the append: abort the durable approvals below.
                     raise asyncio.CancelledError
-                with self.tool_registry.catalog_request(admitted_request.tool_schemas):
-                    async for event in dispatch:
-                        recovery_state.record_event(event)
-                        yield event
+                async for event in dispatch:
+                    recovery_state.record_event(event)
+                    yield event
             except (asyncio.CancelledError, GeneratorExit):
                 # The assistant message is already durable, so the batch records every
                 # call whether cancellation precedes or follows dispatch.

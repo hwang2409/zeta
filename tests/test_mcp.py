@@ -2247,6 +2247,20 @@ async def test_tool_search_includes_native_and_inactive_mcp(
         )
         assert "list" in inbox_match["actions"]
         assert "send" not in inbox_match["actions"]
+        denied_action_search = await registry.execute(
+            ToolCall("s-inbox-send", "mcp_discover", {"query": "inbox send"})
+        )
+        assert {
+            "structured description": "send" in inbox_match["description"],
+            "rendered inbox line": any(
+                "send" in line for line in inbox_search["content"][0]["text"].splitlines()
+                if line.startswith("inbox:")
+            ),
+            "matched denied action": any(
+                item["name"] == "inbox"
+                for item in denied_action_search["structuredContent"]["matches"]
+            ),
+        } == dict.fromkeys(("structured description", "rendered inbox line", "matched denied action"), False)
 
         # Code-only tools are labeled code-only when code is available and hidden when code is denied.
         wait_search = await registry.execute(
