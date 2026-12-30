@@ -681,8 +681,7 @@ async def test_openai_compat_401_local_rejection_lifecycle(
     from tests.support.completion import ManualDeadlineClock
     from zeta.accounts.registry import AccountError
     from zeta.models.catalog import OpenAIModelMetadata
-    from zeta.providers import completion as completion_module
-    from zeta.providers import must_complete_close
+    from zeta.providers import must_complete_close, stream_attempt
     from zeta.providers.openai_compat import OpenAICompatBackend
     from zeta.providers.openai_errors import OpenAICompatError
 
@@ -762,7 +761,7 @@ async def test_openai_compat_401_local_rejection_lifecycle(
                 await asyncio.sleep(0)
                 assert not attempt_close.done()
                 # Attempt close still respects its own 20 s bound without extending grace.
-                clock.advance(clock.now() + completion_module.ATTEMPT_CLOSE_BOUND)
+                clock.advance(clock.now() + stream_attempt.ATTEMPT_CLOSE_BOUND)
                 with pytest.raises(RuntimeError, match="did not finish within 20 s"):
                     await asyncio.wait_for(attempt_close, hang_guard(10))
                 assert not exited.is_set()
