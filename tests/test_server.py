@@ -9594,7 +9594,7 @@ async def test_serve_request_attention_kind_is_in_tool_end_result(
                     ToolCall(
                         "attention-call",
                         "request_attention",
-                        {"title": "answer", "why": "context", "kind": "answer"},
+                        {"ask": "answer", "why": "context", "kind": "answer"},
                     )
                 ]
             ),
@@ -9604,7 +9604,7 @@ async def test_serve_request_attention_kind_is_in_tool_end_result(
                     ToolCall(
                         "default-attention-call",
                         "request_attention",
-                        {"title": "decision", "why": "choose"},
+                        {"ask": "decision", "why": "choose"},
                     )
                 ]
             ),

@@ -152,6 +152,7 @@ def _parse(method, params, collection, detail):
 
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
+    attention_card=False,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
@@ -241,6 +242,7 @@ def read_session_page(
                         return attention_records.state_attention_page(
                             root / sid, epoch, start, limit, fits=fits,
                             shape=lambda items, cursor, session=session: detail_shape(session, items, cursor),
+                            card=attention_card,
                         )
                     if collection == "agents":
                         rows.extend(_agent_rows(fd, root / sid, sid))

@@ -1034,7 +1034,7 @@ async def test_decisions_overflow_indicator_uses_real_float_render(
                 "second option with enough detail to wrap",
                 "third option with enough detail to wrap",
             ],
-            recommendation="Use the first option because it is safest.",
+            recommendation="first option with enough detail to wrap",
         )
         await app._open_decisions_panel()
         app._decisions_panel.set_items([item])
@@ -1065,11 +1065,14 @@ async def test_decisions_overflow_indicator_uses_real_float_render(
         first_screen, _ = await render()
         first = _screen_text(first_screen, width, height)
         assert "↓ more · pgdn" in first
+        # the ask, options, and default show before the long context
+        assert "third option" in first and "Default:" in first
+        assert first.index("Default:") < first.index("Why:")
         for _ in range(20):
             press(Keys.PageDown)
         bottom_screen, _ = await render()
         bottom = _screen_text(bottom_screen, width, height)
-        assert "Recommendation:" in bottom
+        assert "tail-marker" in bottom
         assert "↓ more · pgdn" not in bottom
         assert "↑ more · pgup" in bottom
 
@@ -1164,7 +1167,7 @@ def test_decisions_wraps_wide_unbroken_tokens_by_cells() -> None:
     )
 
 
-def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
+def test_decisions_detail_keeps_full_text_and_default() -> None:
     panel = DecisionsPanel(OverlayTextField("DECISIONS_ANSWER"))
     panel.set_items(
         [
@@ -1180,8 +1183,8 @@ def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
     text = _plain(panel.render_lines())
     assert "A very long decision title that must remain readable" in text
     assert "truncated" in text
-    assert "Recommendation:" in text
-    assert "Prefer the first option" in text
+    assert "Default: Prefer the first option" in text
+    assert text.index("Options") < text.index("Default:") < text.index("Why:")
 
 
 @pytest.mark.platform

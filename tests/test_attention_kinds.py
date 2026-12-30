@@ -123,13 +123,13 @@ def test_request_attention_kind_rules_use_registered_handler(tmp_path: Path) -> 
     )
     handler = registry.definitions_by_name["request_attention"].handler
     result = asyncio.run(
-        handler({"title": "answer", "why": "context", "kind": "answer"})
+        handler({"ask": "answer", "why": "context", "kind": "answer"})
     )
     assert result["structuredContent"]["kind"] == "answer"
     with pytest.raises(ValueError, match="cannot have options"):
         asyncio.run(
             handler(
-                {"title": "bad", "why": "context", "kind": "deferred", "options": ["x"]}
+                {"ask": "bad", "why": "context", "kind": "deferred", "options": ["x"]}
             )
         )
     asyncio.run(registry.close())
@@ -186,3 +186,50 @@ def test_information_items_reject_choice_affordances(tmp_path: Path) -> None:
             recommendation="x",
         )
     opened.store.close()
+
+
+@pytest.mark.parametrize(("fields", "message"), [
+    ({"title": "first line\nsecond line"}, "ask must be one nonempty line"),
+    ({"title": "x" * 161}, "ask must be one nonempty line"),
+    ({"title": "   "}, "ask must be one nonempty line"),
+    ({"why": "y" * 601}, "why must be nonempty and at most 600"),
+    ({"options": ["ship", "wait"], "recommendation": "later"}, "default must equal one of the options"),
+    ({"recommendation": "two\nlines"}, "default must be one nonempty line"),
+])
+def test_new_requests_are_bounded(tmp_path: Path, fields: dict, message: str) -> None:
+    opened = _session(tmp_path)
+    store = AttentionStore(opened.store.session_dir, writer_epoch=5)
+    values = {"session_id": opened.store.session_id, "project_id": None, "entry_id": None,
+              "entry_seq": None, "title": "Ship it?", "why": "context", **fields}
+    try:
+        with pytest.raises(ValueError, match=message):
+            store.request(**values)
+        assert not store.list(), "a refused request must not write a record"
+        record = store.request(**{**values, "title": " Ship it? ", "why": "y" * 600,
+                                  "options": [" ship ", "wait"], "recommendation": "ship "})
+        assert (record.title, record.options, record.recommendation) == ("Ship it?", ("ship", "wait"), "ship")
+    finally:
+        opened.store.close()
+
+
+def test_records_from_older_writers_keep_unbounded_fields(tmp_path: Path) -> None:
+    opened = _session(tmp_path)
+    store = AttentionStore(opened.store.session_dir, writer_epoch=5)
+    record = _record(store, session_id=opened.store.session_id)
+    path = store.directory / f"{record.id}.json"
+    value = json.loads(path.read_text())
+    value.update(title="old topic\nwith two lines", why="w" * 5_000, options=["a"], recommendation="free text")
+    raw = json.dumps(value).encode()
+    path.write_bytes(raw)
+    try:
+        loaded = store.get(record.id)
+        assert (loaded.title, len(loaded.why), loaded.recommendation) == (
+            "old topic\nwith two lines", 5_000, "free text",
+        )
+        row = loaded.state_row(card=True)
+        assert (row["title"], row["options"], row["default"], len(row["why"])) == (
+            "old topic\nwith two lines", ["a"], "free text", 5_000,
+        )
+        assert path.read_bytes() == raw, "reading never rewrites an older record"
+    finally:
+        opened.store.close()

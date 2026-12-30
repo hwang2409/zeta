@@ -310,6 +310,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.ATTENTION_CARD_V1: (
+        '`state_attention` and `state_session` `collection: "attention"` rows read by a controller add '
+        '`options`, `default`, and `why`, so a client can show a decision card: the one-line `title` ask, '
+        'options, and default before the context'
+    ),
 }
 
 

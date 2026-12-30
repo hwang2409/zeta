@@ -155,7 +155,7 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
         try:
             result = asyncio.run(
                 registry_tools.definitions_by_name["request_attention"].handler(
-                    {"title": "answer", "why": "context", "kind": "answer"}
+                    {"ask": "answer", "why": "context", "kind": "answer"}
                 )
             )
         except (StorageFormatError, ValueError):

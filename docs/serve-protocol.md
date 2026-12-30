@@ -2117,6 +2117,17 @@ Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, up
 Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
 ```
 
+An Attention row's `title` is the item's one-line ask (at most 160
+characters for items written since `attention_card_v1`; older items keep their
+topic title). When a controller connection negotiated `attention_card_v1`,
+every Attention row from `state_attention` and from `state_session` with
+`collection: "attention"` also has `options` (a list of strings, empty for
+non-decision kinds), `default` (the choice the agent takes if the user does not
+answer, or `null`; when `options` is not empty it equals one of them for new
+items), and `why` (the context, at most 600 characters for new items). A
+client shows `title`, `options`, and `default` before `why`. Observer rows and
+rows without the feature are unchanged.
+
 An Attention row has two optional fields. `resolved_by`
 `{message_id, from_project, from_session}` names the inbox message that closed
 the item: a user inbox message whose `in_reply_to` names it, or the message an
@@ -5946,6 +5957,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default`, and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

@@ -93,6 +93,16 @@ def _now() -> str:
 
 
 MAX_UNVERIFIED_REPLIES = 5
+# New requests only; stored records keep whatever bounds their writer had.
+MAX_ASK_CHARS = 160
+MAX_WHY_CHARS = 600
+
+
+def _one_line(value: object, name: str) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text or len(text) > MAX_ASK_CHARS or not text.isprintable():
+        raise ValueError(f"{name} must be one nonempty line of at most {MAX_ASK_CHARS} characters")
+    return text
 
 
 def _is_hex_id(value: object) -> bool:
@@ -231,7 +241,8 @@ class AttentionRecord:
             raise ValueError("invalid attention record")
         return record
 
-    def state_row(self) -> dict[str, Any]:
+    def state_row(self, *, card: bool = False) -> dict[str, Any]:
+        """``card`` adds what a decision card shows: options and default before why."""
         from .state_snapshot import timestamp_ns
 
         row: dict[str, Any] = {
@@ -245,6 +256,8 @@ class AttentionRecord:
             row["resolved_by"] = self.resolved_by.to_dict()
         if self.unverified_replies:
             row["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
+        if card:
+            row.update(options=list(self.options), default=self.recommendation, why=self.why)
         return row
 
     def to_dict(self) -> dict[str, Any]:
@@ -300,6 +313,7 @@ class AttentionStore:
         lane: str = "orchestrator",
         kind: AttentionKind = "decision",
     ) -> AttentionRecord:
+        """Store one request; ``title`` holds the one-line ask, ``recommendation`` the default."""
         require_closed_variant("attention.kind", kind)
         if kind != "decision" and not feature_enabled(
             self.writer_epoch, StorageFeature.ATTENTION_KINDS
@@ -312,30 +326,21 @@ class AttentionStore:
             )
         if kind != "decision" and (options or recommendation is not None):
             raise ValueError(
-                "non-decision attention kinds cannot have options or recommendation"
+                "non-decision attention kinds cannot have options or a default"
             )
-        if (
-            not isinstance(title, str)
-            or not title.strip()
-            or len(title) > 160
-            or not isinstance(why, str)
-            or not why.strip()
-            or len(why) > 32_000
-            or len(options) > 20
-            or any(
-                not isinstance(item, str) or not item.strip() or len(item) > 2_000
-                for item in options
-            )
-            or (
-                recommendation is not None
-                and (
-                    not isinstance(recommendation, str)
-                    or not recommendation.strip()
-                    or len(recommendation) > 8_000
-                )
-            )
+        ask = _one_line(title, "ask")
+        why = why.strip() if isinstance(why, str) else ""
+        if not why or len(why) > MAX_WHY_CHARS:
+            raise ValueError(f"why must be nonempty and at most {MAX_WHY_CHARS} characters")
+        if len(options) > 20 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 2_000
+            for item in options
         ):
-            raise ValueError("attention request fields are invalid or too large")
+            raise ValueError("options must be 1 to 20 nonempty texts of at most 2000 characters")
+        options = tuple(item.strip() for item in options)
+        default = None if recommendation is None else _one_line(recommendation, "default")
+        if default is not None and options and default not in options:
+            raise ValueError("default must equal one of the options")
         record = AttentionRecord(
             id=uuid.uuid4().hex,
             created_at=_now(),
@@ -344,10 +349,10 @@ class AttentionStore:
             entry_id=entry_id,
             entry_seq=entry_seq,
             lane=lane,
-            title=title.strip(),
-            why=why.strip(),
-            options=tuple(item.strip() for item in options),
-            recommendation=recommendation.strip() if recommendation else None,
+            title=ask,
+            why=why,
+            options=options,
+            recommendation=default,
             status="open",
             kind=kind,
         )
@@ -565,7 +570,7 @@ def state_attention_slots(session_dir: Path) -> Iterator[str]:
             continue
 
 
-def state_attention_rows(session_dir: Path, observed_epoch: int) -> list[dict[str, Any]]:
+def state_attention_rows(session_dir: Path, observed_epoch: int, *, card: bool = False) -> list[dict[str, Any]]:
     store = AttentionStore(session_dir, writer_epoch=observed_epoch)
     rows = []
     for path in _state_attention_files(session_dir):
@@ -575,16 +580,16 @@ def state_attention_rows(session_dir: Path, observed_epoch: int) -> list[dict[st
             continue
         if isinstance(state, Broken) or state.value.session_id != session_dir.name:
             raise ValueError("invalid attention record")
-        rows.append(state.value.state_row())
+        rows.append(state.value.state_row(card=card))
     return rows
 
 
-def state_attention_page(session_dir, observed_epoch, start, limit, *, fits, shape):
+def state_attention_page(session_dir, observed_epoch, start, limit, *, fits, shape, card=False):
     """Page one session's attention using its updated time and id."""
     from .read_page import Key, descending_page
 
     return descending_page(
-        state_attention_rows(session_dir, observed_epoch),
+        state_attention_rows(session_dir, observed_epoch, card=card),
         (Key("updated_ns", int, True), Key("attention_id", str, True)),
         start, limit, fits=fits, shape=shape, total=1000,
     )
@@ -615,10 +620,10 @@ def state_attention_home_generation(sessions_dir: Path, *, include_owner: bool =
 
 
 def state_attention_home_rows(
-    sessions_dir: Path, epoch: int, project_id: str | None, status: str | None,
+    sessions_dir: Path, epoch: int, project_id: str | None, status: str | None, *, card: bool = False,
 ):
     return [
-        row for path in _attention_sessions(sessions_dir) for row in state_attention_rows(path, epoch)
+        row for path in _attention_sessions(sessions_dir) for row in state_attention_rows(path, epoch, card=card)
         if (project_id is None or row["project_id"] == project_id)
         and (status is None or row["status"] == status)
     ]

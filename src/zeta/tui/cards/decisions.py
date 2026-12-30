@@ -291,20 +291,18 @@ class DecisionsPanel:
                 theme.ACCENT,
             )
         )
-        lines.append(overlay.blank())
-        lines.extend(_labelled_text("Why", item.record.why, width, theme.DIM))
-        if item.record.kind == "decision":
+        # the ask, the choices, and the default come before the context
+        if item.record.kind == "decision" and item.record.options:
             lines.append(overlay.blank())
             lines.append([overlay.value("Options", theme.ACCENT)])
             for index, option in enumerate(item.record.options, start=1):
                 lines.extend(_option_lines(index, option, width))
         if item.record.kind == "decision" and item.record.recommendation:
-            lines.append(overlay.blank())
             lines.extend(
-                _labelled_text(
-                    "Recommendation", item.record.recommendation, width, theme.SUCCESS
-                )
+                _labelled_text("Default", item.record.recommendation, width, theme.SUCCESS)
             )
+        lines.append(overlay.blank())
+        lines.extend(_labelled_text("Why", item.record.why, width, theme.DIM))
         lines.append(overlay.rule())
         return lines
 
