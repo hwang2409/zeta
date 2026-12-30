@@ -17,6 +17,7 @@ from ..storage_format import offline_maintenance
 from .checkpoints import ConversationEntry, load_session_json
 from .session_execution import RUNTIME_LEASE_NAME
 from .session_files import open_session_file
+from .store._log import SCHEMA
 from .store.eviction_view import _deflate, _inflate
 
 # Only product-owned session shapes, never arbitrary files or credential stores.
@@ -234,12 +235,20 @@ def _records(stream: BinaryIO, name: str) -> Iterator[tuple[bytes, bytes]]:
         updated = _redact(value)
         yield before, before if updated == value else _encode(updated)
         return
+    first = True
     while before := stream.readline(_MAX_RECORD + 1):
         if len(before) > _MAX_RECORD or not before.endswith(b"\n"):
             raise ValueError("oversized or incomplete transcript row")
         value = load_session_json(before)
         if not isinstance(value, dict):
             raise TypeError("unrecognized transcript row")
+        if first:
+            first = False
+            header = value.get("data")
+            if value.get("type") != "header" or not isinstance(header, dict) or header.get("schema") != SCHEMA:
+                raise ValueError("unsupported transcript header")
+            yield before, before
+            continue
         entry = ConversationEntry.from_dict(value)
         updated = {**value, "data": _redact(value["data"])}
         if entry.type == "compaction" and "view_zlib" in entry.data:

@@ -8,6 +8,7 @@ import os
 import secrets
 import subprocess
 import sys
+from dataclasses import dataclass
 from io import StringIO
 
 import pytest
@@ -46,10 +47,16 @@ from zeta.tui.app import TUIApp
 pytest_plugins = ("tests.support.socket_fixtures",)
 
 
+@dataclass(repr=False)
+class Callback:
+    text: str
+    code: str
+
+
 @pytest.fixture
 def callback():
     code = secrets.token_hex(16)
-    return f"pasted http://localhost:1455/auth/callback?code={code}&state={code} after", code
+    return Callback(f"pasted http://localhost:1455/auth/callback?code={code}&state={code} after", code)
 
 
 def _safe(value: str | bytes, code: str, surface: str):
@@ -61,7 +68,7 @@ def _safe(value: str | bytes, code: str, surface: str):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["tui", "serve"])
 async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, surface):
-    text, code = callback
+    text, code = callback.text, callback.code
     if surface == "tui":
         store = ConversationStore(tmp_path / "sessions")
         app = TUIApp(
@@ -124,7 +131,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
 
 @pytest.mark.platform
 def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback):
-    text, code = callback
+    text, code = callback.text, callback.code
     manager = SessionManager(tmp_path)
     opened = manager.create(provider="codex", model="offline", auto_project=False)
     directory = opened.store.session_dir
@@ -160,7 +167,7 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback
 
 def _row_identity(path):
     return [
-        (row["id"], row["parent_id"], row["seq"], row["type"])
+        (row.get("id"), row.get("parent_id"), row.get("seq"), row["type"])
         for row in map(json.loads, path.read_bytes().splitlines())
     ]
 
