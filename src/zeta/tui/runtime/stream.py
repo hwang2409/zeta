@@ -19,8 +19,8 @@ from ...protocol.types import (
 from .. import render, theme
 from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
-from ..terminal_signal import TerminalSignaler
 from ..transcript import stream_key
+from .terminal_signal import TerminalSignaler
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +126,10 @@ class StreamEventMixin:
         session = self._active_session or self._session
         if session is None:
             return
-        if self._terminal_signaler is None:
-            self._terminal_signaler = TerminalSignaler.for_output(session.app.output)
-        self._terminal_signaler.signal(kind)
+        signaler = getattr(self, "_terminal_signaler", None)
+        if signaler is None:
+            signaler = self._terminal_signaler = TerminalSignaler.for_output(session.app.output)
+        signaler.signal(kind)
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries.

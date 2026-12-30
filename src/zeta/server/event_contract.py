@@ -54,6 +54,17 @@ def budget_window_history_row(entry: ConversationEntry) -> dict[str, object]:
             "data": dict(entry.data)}
 
 
+async def publish_owned_event(
+    event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
+) -> bool:
+    """Publish the frames this module owns: the live-only operator notification and budget frames."""
+    if event.type is StreamEventType.OPERATOR_NOTIFICATION:
+        # no replay row: a join or history read never repeats it
+        await notify(EventDescriptor.OPERATOR_NOTIFICATION, session_id, data={"kind": event.data["kind"]})
+        return True
+    return await publish_budget_event(event, session_id, root, notify)
+
+
 async def publish_budget_event(
     event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
 ) -> bool:

@@ -1204,14 +1204,10 @@ class ServeControl:
             return
         if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
             return  # Delivery admission owns publication with the committed row sequence.
-        if await event_contract.publish_budget_event(event, session_id, state.session_id if state else None, self._notify):
+        if await event_contract.publish_owned_event(event, session_id, state.session_id if state else None, self._notify):
             return
         if kind is StreamEventType.CONFIG_CHANGED:
             await self._publish_config_changed(event, session_id)
-            return
-        if kind is StreamEventType.OPERATOR_NOTIFICATION:
-            # no replay row: a join or history read never repeats it
-            await self._notify(EventDescriptor.OPERATOR_NOTIFICATION, session_id, data={"kind": event.data["kind"]})
             return
         if foreground:
             state.usage_tracker.record(kind, state.model)

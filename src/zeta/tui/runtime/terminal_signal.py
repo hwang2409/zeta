@@ -17,7 +17,7 @@ import os
 import queue
 import threading
 
-from ..core.operator_notify import (
+from ...core.operator_notify import (
     OPERATOR_NOTIFY_TEXT,
     OperatorNotifyKind,
     terminal_signal,

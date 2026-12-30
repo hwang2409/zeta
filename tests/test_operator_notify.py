@@ -139,7 +139,7 @@ async def test_root_turn_rings_the_real_terminal_and_runs_the_hook_once(tmp_path
 async def test_a_stuck_or_broken_terminal_never_holds_or_fails_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str,
 ) -> None:
-    from zeta.tui import terminal_signal
+    from zeta.tui.runtime import terminal_signal
 
     release = threading.Event()
     entered = threading.Event()
@@ -226,7 +226,7 @@ async def test_a_raised_root_failure_signals_error_once_and_cancellation_none(
 
 @pytest.mark.asyncio
 async def test_terminal_signal_needs_a_tty_and_a_known_kind(tmp_path: Path) -> None:
-    from zeta.tui import terminal_signal
+    from zeta.tui.runtime import terminal_signal
 
     with ConversationStore(tmp_path) as store:
         loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
