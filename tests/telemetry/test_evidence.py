@@ -162,9 +162,11 @@ def test_provider_attempt_request_and_output_states(tmp_path):
         assert page["items"] == [] and page["next_cursor"] is None and page["reclaim_may_affect"] is False
         assert all(item["series_id"] == "call_stored-a1-000000000001" for item in page["primary"])
 
-        # Websearch opens no output series: no output relation, by design.
+        # Body-only Codex side calls open no output series: no output relation, by design.
         websearch = _attempt(env, "call_search-a1-000000000002", endpoint="websearch", output=False)
         assert set(_states(_read(env, websearch))) == {"request"}
+        image = _attempt(env, "call_image-a1-000000000005", endpoint="image_generation", output=False)
+        assert set(_states(_read(env, image))) == {"request"}
 
         # Output refused at the active limit: a receipt-only row, not an absent one.
         with _hold_output_slots(env, "active"):
