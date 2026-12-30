@@ -107,7 +107,7 @@ with open(scenario_path + ".lock", "a") as lock:
     if "branch" in reply:  # like github, a PR's head is the tip of its branch
         tip = subprocess.run(["git", "--git-dir", os.environ["GH_FAKE_ORIGIN"], "rev-parse", "refs/heads/" + reply["branch"]],
                              capture_output=True, text=True, check=True).stdout.strip()
-        reply = {**reply, "body": {**reply["body"], "head": {"sha": tip}}}
+        reply = {**reply, "body": {**reply["body"], "head": {**reply["body"].get("head", {}), "sha": tip}}}
     number = key.removeprefix("GET pulls/")
     if number.isdigit() and "merged " + number in counts and isinstance(reply.get("body"), dict):
         reply = {**reply, "body": {**reply["body"], "merged": True, "merge_commit_sha": counts["merged " + number]}}
@@ -375,8 +375,8 @@ class Harness:
                 pytest.fail(f"{args} never finished; last exit {code}:\n{output}")
 
 
-@pytest.fixture
-def gate(tmp_path: Path):
+def harnessed(tmp_path: Path):
+    """The gate fixture's body: a Harness, and every check on its runs and gh calls at teardown."""
     harness = Harness(tmp_path)
     try:
         yield harness
@@ -395,6 +395,11 @@ def gate(tmp_path: Path):
         assert not any("--admin" in call["argv"] for call in harness.calls())
         # every gh call reached a scripted fake reply
         assert not [c for c in harness.calls() if c["key"] in ("UNSCRIPTED", "FAKE ERROR")], harness.calls()
+
+
+@pytest.fixture
+def gate(tmp_path: Path):
+    yield from harnessed(tmp_path)
 
 
 def hold_pending(gate: Harness, pr: int, head: str) -> Path:
