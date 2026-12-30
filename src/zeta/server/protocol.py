@@ -509,6 +509,8 @@ class _EventRoute:
     excluded_features: tuple[str, ...] = ()
     # an optional field dropped unless the connection negotiated every named feature
     field_features: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # dropped for a peer without queue or replay headroom; never overflows or evicts a stream
+    noncritical: bool = False
 
 
 class EventDescriptor(StrEnum):
@@ -579,7 +581,7 @@ class EventDescriptor(StrEnum):
     )
     ERROR = "error"
     # live only: a root turn ended or an approval waits; data is one closed kind
-    OPERATOR_NOTIFICATION = "operator_notification", _EventRoute(("operator_notification_v1",))
+    OPERATOR_NOTIFICATION = "operator_notification", _EventRoute(("operator_notification_v1",), noncritical=True)
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"
@@ -614,6 +616,7 @@ class EventDescriptor(StrEnum):
         member.access = route.access
         member.destination = route.destination
         member.legacy_observers = route.legacy_observers
+        member.noncritical = route.noncritical
         member.field_features = MappingProxyType(
             {name: frozenset(names) for name, names in route.field_features.items()}
         )

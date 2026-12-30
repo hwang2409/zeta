@@ -225,6 +225,32 @@ async def test_a_raised_root_failure_signals_error_once_and_cancellation_none(
 
 
 @pytest.mark.asyncio
+async def test_a_wake_deferred_for_context_capacity_is_not_a_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.runtime.loop import agent as agent_module
+
+    def deferred(flow: object, prepared: object, **_kwargs: object) -> str:
+        flow.release_active(stopped=True)  # type: ignore[attr-defined]
+        return "deferred"
+
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("never sent")])])
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, token_budget=1_000_000, skill_catalog=SkillCatalog.empty())
+        signals: list[StreamEvent] = []
+        loop.set_background_event_sink(signals.append)
+        # test-contract: seam no digest fits the context, so the step defers before dispatch
+        monkeypatch.setattr(agent_module, "delivery_disposition", deferred)
+        try:
+            events = await _turn(loop)
+            assert events[-1].type is StreamEventType.AGENT_END
+            assert backend.calls == [], "the deferred step reached the provider"
+            assert [event for event in signals if event.type is StreamEventType.OPERATOR_NOTIFICATION] == []
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
 async def test_terminal_signal_needs_a_tty_and_a_known_kind(tmp_path: Path) -> None:
     from zeta.tui.runtime import terminal_signal
 

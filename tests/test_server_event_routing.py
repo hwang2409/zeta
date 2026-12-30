@@ -16,6 +16,7 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
+from zeta.server import session_replay as replay_ledger
 from zeta.server.protocol import EventDescriptor
 from zeta.storage_format import advance
 
@@ -234,6 +235,49 @@ async def test_operator_notification_is_live_only_and_keeps_old_subscribers_join
         for client in (*clients, late):
             if client is not None:
                 await client.close()
+        await server.close()
+
+
+# delivery table for the one noncritical owner: (pressure, a capable peer gets the notice)
+@pytest.mark.parametrize(("pressure", "delivered"), [("none", True), ("queue", False), ("ledger", False)])
+@pytest.mark.asyncio
+async def test_operator_notification_under_pressure_drops_and_never_evicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pressure: str, delivered: bool,
+) -> None:
+    """Without queue or replay-ledger headroom the notice drops: no overflow, no stream ends."""
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    await server.start()
+    feature = "operator_notification_v1"
+    owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    try:
+        for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
+            assert "result" in await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
+        session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        for client in (capable, old):
+            assert "result" in await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+        source = server.controllers.attached().control.event_source(session_id)
+        with monkeypatch.context() as patch:
+            if pressure == "queue":
+                # test-contract: seam every peer queue reports no room for one more frame
+                patch.setattr(server.connections, "_fits", lambda *_args, **_kwargs: False)
+            elif pressure == "ledger":
+                # test-contract: seam the shared replay ledger is full
+                patch.setattr(replay_ledger, "REPLAY_MAX_RECORDS", 0)
+            server.publish_session_event(source, EventDescriptor.OPERATOR_NOTIFICATION, data={"kind": "completion"})
+        server.publish_session_event(source, EventDescriptor.ACCOUNT_STATE_UNKNOWN, data={})
+        for client in clients:
+            await client.request(99, "status", {})
+            names = [frame.get("params", {}).get("event") for frame in client.wire_received]
+            expected = int(delivered and client is not old)
+            assert names.count("operator_notification") == expected, (pressure, names)
+            assert "account_state_unknown" in names, f"{pressure}: a later frame was lost"
+            assert "replay_stream_ended" not in names, f"{pressure}: a join was evicted"
+            assert not any("error" in frame and frame.get("id") is None for frame in client.wire_received), (
+                f"{pressure}: the peer was sent an overflow"
+            )
+    finally:
+        for client in clients:
+            await client.close()
         await server.close()
 
 

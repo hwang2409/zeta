@@ -140,6 +140,28 @@ class ReplayOutput:
         self.replay.defer(scope, frame)
         return frame
 
+    def _output_fits(self, state: Any, size: int) -> bool:
+        """Room in the peer's queue for one more frame with no overflow."""
+        output = state.output
+        return (
+            output is not None and not output.overflowed and output.phase != "closed"
+            and self._fits(output, size)
+        )
+
+    def _noncritical_fits(self, state: Any, key: ChargeKey, size: int, scope: ReplayScopeId) -> bool:
+        """The one admission test for a noncritical frame on a replay stream.
+
+        It goes out now or never: not held behind a join or a deferred row, and only
+        with room in both the peer's queue and the replay ledger, so dropping it can
+        neither overflow the peer nor evict any stream.
+        """
+        return (
+            not self.replay.is_pending(state.connection)
+            and self.replay.first_deferred(scope) is None
+            and self._output_fits(state, size)
+            and self.replay.has_headroom(key, size)
+        )
+
     def _reserve_replay(self, key: ChargeKey, size: int) -> bool:
         """Charge key, evicting the chosen victims; False once key itself was evicted."""
         while (victim := self.replay.reserve(key, size)) is not None:
@@ -503,6 +525,8 @@ class ReplayOutput:
         frame = connection.codec.notification(event, session_id, **position, **fields)
         if frame is None:
             return False
+        if event.noncritical and not self._noncritical_fits(state, prepared.stream_id, len(frame), scope):
+            return True  # dropped before it takes a seq or a ledger charge
         if not released and self.replay.first_deferred(scope) is not None:
             if self._reserve_replay(prepared.stream_id, len(frame)):
                 self.replay.defer(scope, DeferredOutput(

@@ -17,10 +17,18 @@ OPERATOR_NOTIFY_TEXT: dict[OperatorNotifyKind, str] = {
 }
 
 
-def turn_end_kind(outcome: str) -> OperatorNotifyKind:
-    """The one signal for a root turn that ended: an error turn never also reports completion."""
+def turn_end_kind(outcome: str, *, settled: bool) -> OperatorNotifyKind | None:
+    """The one signal for a root turn's AGENT_END, or None when the turn did not end its work.
 
-    return "completion" if outcome == "finished" else "error"
+    ``outcome`` is the turn's failure state; ``settled`` says its latest model step
+    reached TURN_END. An error turn never also reports completion, and a
+    turn stopped before its step (a wake deferred for context capacity, a refused dispatch)
+    is not a completion: it resumes later and signals then.
+    """
+
+    if outcome != "finished":
+        return "error"
+    return "completion" if settled else None
 
 
 def terminal_signal(kind: OperatorNotifyKind) -> str:

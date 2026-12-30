@@ -584,6 +584,8 @@ class ConnectionRegistry(ReplayOutput):
                 # the frame holds a stream seq: a canceled publisher must not withdraw it
                 return Admission("admitted", owner, self._await_frame(output, replayed, keep_admitted=True))
             return outcome
+        if event.noncritical and not self._output_fits(state, len(frame)):
+            return Admission("capacity_rejected")  # dropped, never an overflow
         return self._publish_local(
             state, output, frame, wait_for_write=wait_for_write,
             keep_admitted=keep_admitted, receipt=receipt,

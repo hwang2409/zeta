@@ -332,6 +332,7 @@ class AgentNotificationMixin:
         outcome = "finished"
         failure: object | None = None
         operator_notified = False
+        step_ended = False  # the latest model step reached TURN_END
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -410,9 +411,13 @@ class AgentNotificationMixin:
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
                             # one signal per root turn; the operator's own interrupt needs none
-                            if not operator_notified and self.agent_depth == 0 and not self._abort_admitted:
+                            kind = turn_end_kind(outcome, settled=step_ended)
+                            if (kind is not None and not operator_notified and self.agent_depth == 0
+                                    and not self._abort_admitted):
                                 operator_notified = True
-                                self._notify_operator(turn_end_kind(outcome))
+                                self._notify_operator(kind)
+                        if event.type in (StreamEventType.TURN_START, StreamEventType.TURN_END):
+                            step_ended = event.type is StreamEventType.TURN_END
                         yield event
                 finally:
                     try:
