@@ -226,6 +226,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.EVICTION_VIEW_ZLIB: port + 7,
         feature.OPENAI_ACCOUNTS: port + 8,
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
+        feature.CHILD_PARK: port + 10,
+        feature.WATCH_INPUT: port + 11,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}

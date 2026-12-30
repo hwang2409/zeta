@@ -1,0 +1,92 @@
+"""Prepare and commit a reserved watch singleton on the real dispatch path."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from ...agent.pending_delivery import PreparedRequest
+from ...core.context import BudgetExceeded
+from ...protocol.types import ErrorInfo
+from ._completion import account_generation
+
+if TYPE_CHECKING:
+    from ...agent.pending_delivery import StepDeliveryFlow
+    from .agent import AgentLoop
+
+
+def request_route(loop: AgentLoop) -> tuple[str, str]:
+    return getattr(loop.backend, "provider", ""), getattr(loop.backend, "model", "")
+
+
+def request_stamp(loop: AgentLoop) -> tuple:
+    return (id(loop.backend), request_route(loop), account_generation(loop),
+            loop.context_assembler.estimator_token_budget)
+
+
+async def refuse(flow: StepDeliveryFlow, prepared: PreparedRequest) -> ErrorInfo:
+    claim = prepared.watch
+    dispatch = flow.watch_dispatch
+    assert claim is not None and dispatch is not None
+    if claim.route is not None or claim.row.watch_id in flow.store.delivery_fold.watch_results:
+        await dispatch.settle(claim, "watch_delivery_blocked")
+        return ErrorInfo("watch_delivery_blocked", "watch input retained; restore the provider route and retry the watch")
+    await dispatch.settle(claim, "watch_no_capacity")
+    return ErrorInfo("watch_no_capacity", "watch result does not fit; change capacity and retry the watch")
+
+
+class WatchDispatchRefused(Exception):
+    def __init__(self, error: ErrorInfo) -> None:
+        super().__init__(error.message)
+        self.error = error
+
+
+async def finalize(
+    loop: AgentLoop, flow: StepDeliveryFlow, prepared: PreparedRequest,
+) -> PreparedRequest | ErrorInfo:
+    """Use the final registry schemas and never rewrite them after this gate."""
+    claim = prepared.watch
+    dispatch = flow.watch_dispatch
+    assert claim is not None and dispatch is not None
+    assembler = loop.context_assembler
+    route = request_route(loop)
+    stamp = request_stamp(loop)
+    # An account/route change invalidates the assembled account-safe prefix.
+    if not prepared.messages or prepared.watch_stamp != stamp or (claim.route is not None and claim.route != route):
+        return await refuse(flow, prepared)
+    schemas = deepcopy(loop._active_tool_schemas())
+    try:
+        admission = await assembler.admit_request(prepared.messages, schemas)
+    except BudgetExceeded:
+        return await refuse(flow, prepared)
+    if stamp != request_stamp(loop) or schemas != loop._active_tool_schemas():
+        return await refuse(flow, prepared)
+    return replace(prepared, admitted_request=admission)
+
+
+async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared: PreparedRequest) -> None:
+    claim = prepared.watch
+    dispatch = flow.watch_dispatch
+    admission = prepared.admitted_request
+    assert claim is not None and dispatch is not None and admission is not None
+    stamp = prepared.watch_stamp
+    schemas = list(admission.tool_schemas)
+    if stamp != request_stamp(loop) or schemas != loop._active_tool_schemas():
+        raise WatchDispatchRefused(await refuse(flow, prepared))
+    if loop._abort_admitted:
+        raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch dispatch was interrupted"))
+    try:
+        if claim.route is None and claim.row.watch_id not in flow.store.delivery_fold.watch_results:
+            await dispatch.commit(claim, request_route(loop))
+        elif not await dispatch.authorize_claim(claim):
+            raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch grant or candidate changed"))
+    except (LookupError, ValueError) as exc:
+        raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch owner, grant, or candidate changed")) from exc
+    # The off-loop fenced write may have raced a route/limit/authority change.
+    # Keep the commit, but do not send it under a different request plan.
+    if stamp != request_stamp(loop) or schemas != loop._active_tool_schemas():
+        raise WatchDispatchRefused(await refuse(flow, prepared))
+    if loop._abort_admitted:
+        raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch dispatch was interrupted"))
+    flow.activate_watch(prepared)

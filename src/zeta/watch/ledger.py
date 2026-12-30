@@ -28,6 +28,7 @@ _UUID = re.compile(r"[a-f0-9]{32}")
 _OP_ID = re.compile(r"([1-9][0-9]{0,12})\.([a-f0-9]{32})")
 
 WatchState = Literal["pending", "settled", "canceled"]
+AdmissionStatus = Literal["watch_no_capacity", "watch_delivery_blocked"]
 
 
 def _encode(value: object) -> bytes:
@@ -61,6 +62,8 @@ class Record:
     binding: dict[str, Any]
     result: dict[str, Any] | None = None
 
+    admission: AdmissionStatus | None = None
+
     @property
     def result_id(self) -> str | None:
         return self.watch_id if self.state == "settled" else None
@@ -69,7 +72,7 @@ class Record:
     def load(cls, watch_id: str, row: Any) -> Record:
         if not _UUID.fullmatch(watch_id) or type(row) is not dict:
             raise ValueError("invalid watch record")
-        if set(row) != {"state", "spec", "binding", "result"}:
+        if set(row) not in ({"state", "spec", "binding", "result"}, {"state", "spec", "binding", "result", "admission"}):
             raise ValueError("invalid watch record fields")
         state, spec, binding, result = row["state"], row["spec"], row["binding"], row["result"]
         if (state not in {"pending", "settled", "canceled"} or type(spec) is not dict or not spec
@@ -79,7 +82,11 @@ class Record:
                 type(result) is not dict or not result or len(_encode(result)) > _MAX_RESULT_BYTES
             )):
             raise ValueError("invalid watch record values")
-        return cls(watch_id, state, spec, binding, result)
+        admission = row.get("admission")
+        if admission is not None and (admission not in ("watch_no_capacity", "watch_delivery_blocked")
+                                      or result is None or spec.get("selector") == "child"):
+            raise ValueError("invalid watch admission status")
+        return cls(watch_id, state, spec, binding, result, admission)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +249,19 @@ class Ledger:
                 return Record.load(watch_id, rows.watches[watch_id])
             return row
 
+    def set_admission(self, record: Record, status: AdmissionStatus | None) -> Record | None:
+        """Set or explicitly reopen admission without changing frozen evidence."""
+        with self._mutation() as rows:
+            if rows.records.get(record.watch_id) != record or record.result is None:
+                return None
+            saved = rows.watches[record.watch_id]
+            if status is None:
+                saved.pop("admission", None)
+            else:
+                saved["admission"] = status
+            rows.save(self._fd)
+            return Record.load(record.watch_id, saved)
+
     def compact(self, record: Record, dispatch_settled: Callable[[str], bool]) -> bool:
         """Drop only a result already materialized in the destination history."""
         with self._mutation() as rows:
@@ -250,6 +270,7 @@ class Ledger:
                 return False
             if not dispatch_settled(record.watch_id):
                 return False
+            rows.watches[record.watch_id].pop("admission", None)
             rows.watches[record.watch_id]["result"] = None
             rows.save(self._fd)
             return True

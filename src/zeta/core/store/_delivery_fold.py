@@ -240,6 +240,14 @@ class DeliveryFold:
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
             self._inbox_delivery = entry
         elif entry_type == "message":
+            if "watch_input" in entry.data:
+                watch = entry.data["watch_input"]
+                if entry.id in self.watch_results:
+                    raise ConversationIntegrityError("duplicate committed watch input")
+                self._apply_notification(ConversationEntry(
+                    entry.seq, entry.id, entry.parent_id, entry.lane, "notification",
+                    {**watch, "scope": {"audience": "host_owner"}},
+                ))
             self._apply_message(entry)
             for request in entry.data.get("approval_requests", ()):
                 request_id = request.get("request_id") if type(request) is dict else None

@@ -630,6 +630,12 @@ class ConversationStore(
                 ):
                     raise ValueError("notification context v2 requires an advanced storage epoch")
                 NotificationContextRegistry(self).validate_registration_entry(entry)
+            if "watch_input" in entry.data:
+                from ...watch.input import validate_committed_input
+
+                if not feature_enabled(self.observed_storage_epoch, StorageFeature.WATCH_INPUT):
+                    raise ValueError("watch input requires an advanced storage epoch")
+                validate_committed_input(entry, payload)
             if isinstance(payload, Message):
                 from .notification_context import (
                     STAGED_CONTEXT,
@@ -805,6 +811,7 @@ class ConversationStore(
         *,
         deadline: float | None = None,
         copy_data: bool = True,
+        row_id: str | None = None,
     ) -> ConversationEntry:
         self._assert_owner_thread()
         validated_notice = isinstance(data, _ValidatedAgentNotification)
@@ -816,7 +823,7 @@ class ConversationStore(
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
-        entry_id = uuid.uuid4().hex
+        entry_id = uuid.uuid4().hex if row_id is None else row_id
         if entry_id in prior_ids:
             raise ConversationIntegrityError(f"duplicate conversation id: {entry_id}")
         entry = ConversationEntry(

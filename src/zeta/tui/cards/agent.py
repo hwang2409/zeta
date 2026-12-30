@@ -1259,15 +1259,15 @@ class AgentRunCommandMixin:
         action, _, value = args.strip().partition(" ")
         if not action or action == "list" and not value:
             request: dict[str, Any] = {"action": "list"}
-        elif action == "cancel" and value:
-            request = {"action": "cancel", "watch_id": value.strip()}
+        elif action in {"cancel", "retry"} and value:
+            request = {"action": action, "watch_id": value.strip()}
         elif action == "register" and value:
             try:
                 request = {"action": "register", "spec": json.loads(value)}
             except json.JSONDecodeError:
                 return "watch registration requires a JSON selector object"
         else:
-            return "use /watch list, /watch register <selector JSON> or /watch cancel <watch-id>"
+            return "use /watch list, /watch register <selector JSON> or /watch cancel|retry <watch-id>"
         run = self._agent_navigation.child_instance_id()
         loop = self.loop if run is None else self.loop._background_owner.loop_for_run(run)
         if loop is None:
@@ -1280,10 +1280,15 @@ class AgentRunCommandMixin:
             return str(exc)
         if not rows:
             return "no watches"
-        return "\n".join(
-            f"{row['watch_id']}  {row['state']}  " + json.dumps(row["spec"], ensure_ascii=True)
-            for row in rows
-        )
+        lines = []
+        for row in rows:
+            state = row["state"]
+            hint = {
+                "watch_no_capacity": " · change capacity, then /watch retry",
+                "watch_delivery_blocked": " · input retained; restore route, then /watch retry",
+            }.get(state, "")
+            lines.append(f"{row['watch_id']}  {state}  " + json.dumps(row["spec"], ensure_ascii=True) + hint)
+        return "\n".join(lines)
 
     async def slash_send(self, args: str) -> str:
         parts = args.strip().split(maxsplit=1)

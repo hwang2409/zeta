@@ -15,9 +15,12 @@ from ...core.context import BudgetExceeded
 from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
+from ...watch.input import MAX_INPUT_TOKENS
 from ._completion import ensure_context_reduced
+from .watch_input import request_route, request_stamp
 
 if TYPE_CHECKING:
+    from ...watch.dispatch import WatchClaim
     from .agent import AgentLoop
 
 PRE_DISPATCH_TIMEOUT_SECONDS = 15 * 60
@@ -98,6 +101,12 @@ async def prepare_delivery(
     if (owner := getattr(loop, "_child_run_owner", None)) is not None:
         await owner.repair_before_replay()
     loop._set_pre_dispatch_step("claiming delivery")
+    if flow.watch_dispatch is not None and options.cause != "retry":
+        watch = await watchdog.wait("watch claim", "claiming delivery", flow.watch_dispatch.claim)
+        if watch is not None:
+            async for result in _prepare_watch(loop, flow, watchdog, scope, foreground, options, watch):
+                yield result
+            return
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
@@ -162,3 +171,53 @@ async def prepare_delivery(
             yield prepared
             return
         claim = fallback
+
+
+async def _prepare_watch(
+    loop: AgentLoop, flow: StepDeliveryFlow, watchdog: PreDispatchWatchdog, scope: ExitStack,
+    foreground: DeliveryPolicyBinding | None, options: DeliveryPreparation, watch: WatchClaim,
+) -> AsyncIterator[StreamEvent | PreparedRequest]:
+    assembler = loop.context_assembler
+    stamp = request_stamp(loop)
+    refused = PreparedRequest((), watch=watch, watch_stamp=stamp)
+    if (watch.message is None or assembler.estimator_token_budget <= 0
+        or watch.route is not None and watch.route != request_route(loop)):
+        yield refused
+        return
+    if loop.tool_registry.delivery_policy is not foreground:
+        scope.close()
+        scope.enter_context(loop.tool_registry.delivery_turn(foreground))
+    loop._viewed_delivery_binding = foreground
+    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
+    schemas = loop._active_tool_schemas()
+    suffix = (watch.message,)
+    singleton_tokens = await asyncio.to_thread(assembler.estimate_messages, suffix)
+    reserve = await flow.reserved_tool_tokens(schemas) + singleton_tokens
+    if singleton_tokens > MAX_INPUT_TOKENS or reserve >= assembler.estimator_token_budget:
+        yield refused
+        return
+    args = {"backend": loop.backend, "reserved_estimator_tokens": reserve, "system_append": options.host_instruction}
+    try:
+        should_compact = await watchdog.wait(
+            "context preparation", "preparing context", partial(assembler.prepare_context,
+                reserved_estimator_tokens=reserve, system_append=options.host_instruction),
+        )
+        if should_compact:
+            yield StreamEvent(StreamEventType.COMPACTION_START, data={"turn": options.turn})
+        try:
+            messages = await watchdog.wait("context assembly", "assembling context", partial(assembler.assemble, **args))
+        except BudgetExceeded:
+            messages = await watchdog.wait("eviction", "compacting context",
+                                           partial(assembler.assemble, force=True, emergency=True, **args))
+    except BudgetExceeded:
+        yield refused
+        return
+    finally:
+        assembler.discard_prepared_context()
+    context = assembler.last_context
+    if context is not None and context.compacted:
+        yield StreamEvent(StreamEventType.COMPACTION_END, data={"turn": options.turn, "token_count": context.token_count})
+    if loop._plan_mode:
+        messages = plan_mode_messages(messages)
+    yield PreparedRequest(tuple(loop._account_safe_context(messages)) + suffix,
+                          (watch.row.watch_id,), watch=watch, watch_stamp=stamp)

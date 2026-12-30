@@ -78,7 +78,12 @@ class RuntimeWatches:
             return [_public_row(row, include_result=False) for row in rows]
         if action == "list" and set(arguments) == {"action"}:
             rows = await asyncio.to_thread(service.list)
-            return [_public_row(row) for row in rows]
+            return [_public_row(row, accepted=row.watch_id in self.flow.store.delivery_fold.watch_results) for row in rows]
+        if action == "retry" and set(arguments) == {"action", "watch_id"}:
+            dispatch = self.flow.watch_dispatch
+            if dispatch is not None and type(arguments["watch_id"]) is str:
+                row = await dispatch.retry(arguments["watch_id"])
+                return [_public_row(row, include_result=False)]
         if action == "cancel" and set(arguments) == {"action", "watch_id"}:
             watch_id = arguments["watch_id"]
             if type(watch_id) is str:
@@ -140,8 +145,12 @@ class RuntimeWatches:
         await asyncio.gather(*self._tasks)
 
 
-def _public_row(row: Record, *, include_result: bool = True) -> dict[str, Any]:
+def _public_row(row: Record, *, include_result: bool = True, accepted: bool = False) -> dict[str, Any]:
     value = {"watch_id": row.watch_id, "state": row.state, "spec": row.spec}
-    if include_result and row.result is not None:
+    if row.spec["selector"] != "child" and row.state == "settled":
+        value["state"] = row.admission or ("accepted" if accepted else "awaiting_admission")
+        if accepted:
+            value["result_id"] = row.watch_id
+    elif include_result and row.result is not None:
         value.update(result_id=row.result_id, result=row.result)
     return value

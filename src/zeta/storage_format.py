@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 27
+WRITER_EPOCH: Final = 28
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -48,6 +48,7 @@ class StorageFeature(StrEnum):
     TRANSCRIPT_TAIL_EVIDENCE = "transcript_tail_evidence"
     EXTERNAL_CHILD_PROCESS = "external_child_process"
     CHILD_RECOVERY = "child_recovery"
+    WATCH_INPUT = "watch_input"
     CHILD_PARK = "child_park"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
@@ -87,6 +88,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
     StorageFeature.CHILD_PARK: 27,
+    StorageFeature.WATCH_INPUT: 28,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,

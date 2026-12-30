@@ -357,7 +357,7 @@ def validate_watch_result_data(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid watch result owner")
     for key, limit in (("scope", 2048), ("result", 16 * 1024)):
         value = data[key]
-        if type(value) is not dict or not value or len(json.dumps(value, allow_nan=False).encode()) > limit:
+        if type(value) is not dict or not value or len(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()) > limit:
             raise ValueError("invalid watch result payload bound")
 
 

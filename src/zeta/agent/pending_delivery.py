@@ -48,6 +48,7 @@ from ..core.store._step_delivery import (
     StagedDelivery,
     TerminalIntent,
     TerminalSettlement,
+    is_reserved_watch_notice,
     validate_delivery_input,
 )
 from ..core.store.notification_context import association_event
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from ..core.context import ContextAssembler
     from ..core.context_parts.admission import AdmittedSessionRequest
     from ..core.store._client_delivery import ClientSteeringClaim
+    from ..watch.dispatch import WatchClaim, WatchDispatch
     from .background_owner import BackgroundAgentOwner
 
 # Off-loop wait for the child store lock; one child fsync took 1.1 s on a loaded host.
@@ -104,6 +106,8 @@ class PreparedRequest:
     deferred_low_capacity: bool = False
     low_capacity_notice: str | None = None
     admitted_request: AdmittedSessionRequest | None = None
+    watch: WatchClaim | None = None
+    watch_stamp: tuple | None = None
 
     @property
     def has_active_delivery(self) -> bool:
@@ -154,6 +158,7 @@ class StepDeliveryFlow:
         deferred_policies: DeferredPolicies | None = None,
     ) -> None:
         self.store = store
+        self.watch_dispatch: WatchDispatch | None = None
         self._loop = asyncio.get_running_loop()
         self._wake_sink = wake_sink
         self._context_assembler = context_assembler
@@ -288,6 +293,20 @@ class StepDeliveryFlow:
         if source not in {"prompt", "notification"}:
             raise ValueError("unknown delivery source")
         self._on_owner_loop(self._arm_edge, source)
+
+    def wake_watch_admission(self) -> None:
+        # A candidate owns a separate edge even when ordinary capacity is zero.
+        if self._wake_sink is not None:
+            self._wake_sink("notification")
+
+    def activate_watch(self, prepared: PreparedRequest) -> None:
+        claim = prepared.watch
+        assert claim is not None
+        notice = self.store.delivery_fold.active_notifications[claim.row.watch_id]
+        self._claim = DeliveryClaim(StagedDelivery(
+            claim.message, (notice.id,), None, None, False, False, DeliveryPublications((notice,)),
+            (notice.id, notice.seq),
+        ), None)
 
     def undelivered_notifications(
         self, match: NotificationMatch
@@ -728,7 +747,9 @@ class StepDeliveryFlow:
             return
         if staged.prompt_id is not None:
             self._edges.add("prompt")
-        if staged.notification_ids:
+        if staged.notification_ids and not all(
+            is_reserved_watch_notice(entry) for entry in staged.publications.notifications
+        ):
             self._edges.add("notification")
         if self._prompt_priority is not None:
             self._edges.add("prompt")
@@ -828,7 +849,7 @@ class StepDeliveryFlow:
         if self.store.pending_prompt_queue._pending_unlocked():
             self._edges.add("prompt")
         if any(
-            entry.data.get("display_only") is not True
+            entry.data.get("display_only") is not True and not is_reserved_watch_notice(entry)
             for entry in self.store.delivery_fold.active_notifications.values()
         ):
             self._edges.add("notification")
@@ -840,7 +861,7 @@ class StepDeliveryFlow:
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
         if any(
-            entry.data.get("display_only") is not True
+            entry.data.get("display_only") is not True and not is_reserved_watch_notice(entry)
             for entry in self.store.delivery_fold.active_notifications.values()
         ):
             self._arm_edge("notification")
@@ -856,6 +877,8 @@ class StepDeliveryFlow:
 
     @property
     def has_pending_edge(self) -> bool:
+        if self.watch_dispatch is not None and self.watch_dispatch.ready is not None:
+            return True
         edge = "prompt" in self._edges or (
             "notification" in self._edges and not self._low_capacity_notifications
         )
@@ -865,6 +888,8 @@ class StepDeliveryFlow:
     def wake_turn_cause(self) -> list[dict[str, Any]]:
         """Snapshot the coalesced wake at admission, before turn setup can yield."""
         cause: list[dict[str, Any]] = []
+        if self.watch_dispatch is not None and self.watch_dispatch.ready is not None:
+            cause.append({"kind": "watch_admission", "watch_id": self.watch_dispatch.ready})
         if self.has_prompt_edge and self.store.delivery_fold.active_prompts:
             cause.append({
                 "kind": "pending_prompt",
@@ -872,6 +897,8 @@ class StepDeliveryFlow:
             })
         if "notification" in self._edges and not self._low_capacity_notifications:
             for entry in self.store.agent_notifications():
+                if is_reserved_watch_notice(entry):
+                    continue
                 kind = entry.data.get("kind", "agent_completion")
                 item = {"kind": kind, "notification_id": entry.id}
                 if kind == "project_inbox":

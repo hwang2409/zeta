@@ -21099,7 +21099,8 @@
             "enum": [
               "register",
               "list",
-              "cancel"
+              "cancel",
+              "retry"
             ]
           },
           "child_run_id": {

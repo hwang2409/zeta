@@ -69,6 +69,10 @@ type NotificationSelector = Callable[
     tuple[list[ConversationEntry], Message | None, bool],
 ]
 
+def is_reserved_watch_notice(entry: ConversationEntry) -> bool:
+    return entry.data.get("kind") == "watch_result" and entry.data["result"].get("selector") != "child"
+
+
 _LOGGER = logging.getLogger(__name__)
 _MUTATION_ONLY_KINDS = {
     "child_question_close",
@@ -195,9 +199,37 @@ def _run_after_commit(item: NotificationInput, *, default: bool) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class AdmittedWatchInput:
+    data: dict[str, Any]
+    message: Message
+    route: tuple[str, str]
+    authorize: Callable[[], bool]
+
+
+def _commit_watch_input(store: ConversationStore, item: AdmittedWatchInput) -> ProducerResult:
+    data = item.data
+    with store._append_lock():
+        _require_watch_owner(store, data)
+        if store.pending_prompt_queue._queue_closed_unlocked():
+            raise TerminalTargetSealedError("watch owner is terminal")
+        if not item.authorize():
+            raise ValueError("watch grant or candidate changed")
+        if data["result_id"] in store._delivery_fold.watch_results:
+            raise ValueError("watch input is already committed")
+        entry = store._append_row_unlocked(
+            "message", {"message": item.message.to_dict(), "watch_input": data, "watch_route": list(item.route)},
+            row_id=data["result_id"],
+        )
+        notice = store._delivery_fold.active_notifications[entry.id]
+        return ProducerResult((store._snapshot_entry(notice),), True, 1)
+
+
 def _commit_delivery_input(
-    store: ConversationStore, item: DeliveryInput
+    store: ConversationStore, item: DeliveryInput | AdmittedWatchInput
 ) -> ProducerResult:
+    if isinstance(item, AdmittedWatchInput):
+        return _commit_watch_input(store, item)
     if isinstance(item, PromptInput):
         entry = store.pending_prompt_queue.append(
             item.text,
@@ -221,6 +253,8 @@ def _commit_delivery_input(
     data["kind"] = durable_kind
     data.setdefault("origin", MessageOrigin.NOTIFICATION.value)
     validate_notification_data(data)
+    if kind == "watch_result" and data["result"].get("selector") != "child":
+        raise ValueError("external watch results require admitted request input")
     result_entries: tuple[ConversationEntry, ...]
     default_changed: bool
     added = 0
@@ -499,6 +533,7 @@ def _stage_delivery_request(
         priority = [
             entry for entry in store._delivery_fold.active_notifications.values()
             if entry.data.get("display_only") is not True
+            and not is_reserved_watch_notice(entry)
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
             store, pending_prompts
@@ -731,7 +766,7 @@ class StepDeliveryStoreMixin:
     def _warm_step_delivery_writer(self) -> None:
         return None
 
-    def _commit_delivery_input(self, item: DeliveryInput) -> ProducerResult:
+    def _commit_delivery_input(self, item: DeliveryInput | AdmittedWatchInput) -> ProducerResult:
         return _commit_delivery_input(self, item)
 
     def _stage_delivery_request(

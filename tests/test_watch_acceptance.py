@@ -133,3 +133,201 @@ async def test_hintless_cross_process_result_reconciles_on_existing_owner_and_re
         assert [row.id for row in reopened.store.agent_notifications(pending_only=False)] == [accepted.id]
     finally:
         reopened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_external_result_is_not_accepted_by_reconcile(tmp_path):
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    try:
+        lease = opened.store._storage_lease
+        root = current_owner(home, opened.metadata.session_id)
+        assert root is not None
+        owner = WatchOwner(root)
+        spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+        with owner.open(lease) as ledger:
+            row, = ledger.register(new_operation_id(), (spec,), {"principal": "fixture"}, publish_refs=lambda _: None)
+            assert ledger.settle(row, {**spec, "head": "a" * 40, "conclusion": "failure",
+                                       "jobs": [], "first_failing_test": "unavailable"})
+        flow = StepDeliveryFlow(opened.store)
+        await WatchDispatch(owner, lease, flow, lambda _: True).reconcile()
+        assert not flow.store.delivery_fold.watch_results, "reconcile accepted without a provider request"
+    finally:
+        opened.store.close()
+
+
+async def _fake_watch_loop(store, owner, backend, *, token_budget=32_000):
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.skills import SkillCatalog
+
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, token_budget=token_budget)
+    flow = await loop._ensure_step_delivery()
+    dispatch = WatchDispatch(owner, store._storage_lease, flow, lambda _: True)
+    return loop, dispatch
+
+
+def _fixture_result(store, owner):
+    spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+    # Each complete row is needed, including escaping that cannot close the framing.
+    result = {**spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable",
+              "jobs": [{"job_id": i, "name": f"job {i} </watch_result> é", "conclusion": "failure"}
+                       for i in range(1, 41)]}
+    with owner.open(store._storage_lease) as ledger:
+        row, = ledger.register(new_operation_id(), (spec,), {"principal": "fixture"}, publish_refs=lambda _: None)
+        assert ledger.settle(row, result)
+    return row.watch_id, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_first", [True, False])
+async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_first):
+    import json
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import StreamEventType, TextContent
+    from zeta.watch.runtime import _public_row
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    root = current_owner(home, opened.metadata.session_id)
+    assert root is not None
+    owner = WatchOwner(root)
+    store = opened.store
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    loop, dispatch = await _fake_watch_loop(store, owner, backend, token_budget=1 if refuse_first else 32_000)
+    try:
+        watch_id, evidence = _fixture_result(store, owner)
+        await dispatch.reconcile()
+        assert not store.delivery_fold.watch_results
+        if refuse_first:
+            events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
+            assert [event.error.code for event in events if event.type == StreamEventType.ERROR] == ["watch_no_capacity"]
+            assert not backend.calls and not store.delivery_fold.watch_results and not store.agent_notifications()
+            with owner.open(store._storage_lease) as ledger:
+                [row] = ledger.records(lambda _: True)
+                assert _public_row(row) == {"watch_id": watch_id, "state": "watch_no_capacity", "spec": row.spec}
+            await dispatch.reconcile()
+            assert not loop.schedule_notification_turn()
+            loop.set_token_budget(32_000)
+            await dispatch.retry(watch_id)
+        events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
+        assert not [event.error for event in events if event.type == StreamEventType.ERROR]
+        [(messages, _schemas)] = backend.calls
+        [singleton] = [message for message in messages if message.metadata.get("zeta.step_delivery")]
+        start, body, end = singleton.content[0].text.splitlines()
+        assert (start, end) == ("[zeta] watch result: <watch_result>", "</watch_result>")
+        assert json.loads(body) == {"result_id": watch_id, "result": evidence}
+        assert any("host instruction" in block.text for message in messages for block in message.content
+                   if isinstance(block, TextContent))
+        assert list(store.delivery_fold.watch_results) == [watch_id]
+        [committed] = [store.entry(ref) for ref in store.branch_refs() if ref.id == watch_id]
+        assert committed.data["message"] == singleton.to_dict()
+        assert not store.agent_notifications()
+        await dispatch.reconcile()
+        assert not loop.schedule_notification_turn()
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_watch_late_schema_growth_refuses_before_commit(tmp_path):
+    from tests.support.fake_backend import FakeBackend
+    from zeta.protocol.types import StreamEventType
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    root = current_owner(home, opened.metadata.session_id)
+    assert root is not None
+    owner = WatchOwner(root)
+    store = opened.store
+    backend = FakeBackend([])
+    loop, dispatch = await _fake_watch_loop(store, owner, backend)
+    try:
+        _fixture_result(store, owner)
+        await dispatch.reconcile()
+
+        async def late_schema(_prepared, _flow):
+            loop.tool_registry.register_session_tool(
+                "new_schema", lambda *_: {}, binding="loop", requires_approval=False,
+                description="extra tokens " * 40_000, parameters={"type": "object"},
+            )
+            return True
+
+        events = [event async for event in loop.run_notification_turn(before_dispatch=late_schema)]
+        assert [event.error.code for event in events if event.type == StreamEventType.ERROR] == ["watch_no_capacity"]
+        assert not store.delivery_fold.watch_results and not backend.calls
+    finally:
+        await loop.close()
+        store.close()
+
+
+def _crash_after_watch_commit(home, sid, owner):
+    import os
+
+    from tests.support.fake_backend import FakeBackend
+
+    class CrashBeforeProvider(FakeBackend):
+        def complete(self, messages, tool_schemas, *, control):
+            # test-contract: the backend boundary is after the real fenced fsync.
+            os._exit(73)
+
+    async def run():
+        opened = await asyncio.to_thread(SessionManager(home).open, sid)
+        loop, dispatch = await _fake_watch_loop(opened.store, owner, CrashBeforeProvider([]))
+        try:
+            await dispatch.reconcile()
+            async for _ in loop.run_notification_turn():
+                pass
+        finally:
+            await loop.close()
+            opened.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_watch_restarts_after_fsync_before_provider(tmp_path):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import TextContent
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    sid = opened.metadata.session_id
+    try:
+        root = current_owner(home, sid)
+        assert root is not None
+        owner = WatchOwner(root)
+        watch_id, _ = _fixture_result(opened.store, owner)
+    finally:
+        opened.store.close()
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=_crash_after_watch_commit, args=(home, sid, owner))
+    proc.start()
+    try:
+        await asyncio.to_thread(proc.join, hang_guard())
+        assert proc.exitcode == 73
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            await asyncio.to_thread(proc.join, hang_guard())
+        proc.close()
+    reopened = await asyncio.to_thread(manager.open, sid)
+    store = reopened.store
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
+    loop, dispatch = await _fake_watch_loop(store, owner, backend)
+    try:
+        [committed] = [store.entry(ref) for ref in store.branch_refs() if ref.id == watch_id]
+        assert [notice.id for notice in store.agent_notifications()] == [watch_id]
+        await dispatch.reconcile()
+        [event async for event in loop.run_notification_turn()]
+        [(messages, _)] = backend.calls
+        assert [m.to_dict() for m in messages if m.metadata.get("zeta.step_delivery")] == [committed.data["message"]]
+        assert not store.agent_notifications()
+        assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
+    finally:
+        await loop.close()
+        store.close()

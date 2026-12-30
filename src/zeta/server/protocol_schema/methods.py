@@ -740,7 +740,7 @@ _SESSION = {
         _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
     ),
     "watch": (
-        _object({"action": {"enum": ["register", "list", "cancel"]}}, {
+        _object({"action": {"enum": ["register", "list", "cancel", "retry"]}}, {
             "session_id": STRING, "child_run_id": STRING, "spec": OBJECT,
             "operation_id": STRING, "watch_id": STRING,
         }),

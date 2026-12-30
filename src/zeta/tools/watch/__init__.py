@@ -35,7 +35,7 @@ def register(
         parameters={
             "type": "object",
             "properties": {
-                "action": {"enum": ["register", "list", "cancel"]},
+                "action": {"enum": ["register", "list", "cancel", "retry"]},
                 "spec": {"type": "object", "properties": {
                     "selector": {"enum": ["child", "pr_checks", "gh_run"]},
                     "handle": {"type": "string", "maxLength": 256},

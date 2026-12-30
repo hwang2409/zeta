@@ -697,7 +697,7 @@ def _project_notification(
     if kind == "watch_result":
         result_id = event.data.get("result_id")
         result = event.data.get("result")
-        state = result.get("state") if isinstance(result, dict) else None
+        state = (result.get("conclusion") if result.get("selector") == "gh_run" else result.get("state")) if isinstance(result, dict) else None
         if type(result_id) is not str or type(state) is not str:
             return _unavailable_notification()
         safe_state = "".join(c if c.isascii() and (c.isalnum() or c == "_") else " " for c in state[:40])

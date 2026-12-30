@@ -157,6 +157,9 @@ from .resource_notice import ResourceNotice
 from .session_startup import SessionStartupMixin
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
+from .watch_input import WatchDispatchRefused, commit_for_dispatch
+from .watch_input import finalize as finalize_watch
+from .watch_input import refuse as refuse_watch
 
 TaskResult = TypeVar("TaskResult")
 
@@ -876,6 +879,7 @@ class AgentLoop(
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
         delivery_announced = False
+        prepared_delivery = None
         while (
             self.max_turns is None
             or turn_number < self.max_turns
@@ -886,6 +890,8 @@ class AgentLoop(
         ):
             new_request = redispatch is None
             retrying_context = redispatch == "context"
+            if redispatch != "provider":
+                prepared_delivery = None
             if new_request:
                 if self._abort_admitted:
                     return
@@ -988,6 +994,7 @@ class AgentLoop(
                             yield StreamEvent(StreamEventType.ERROR, error=disposition)
                             yield StreamEvent(StreamEventType.AGENT_END)
                             return
+                    assert prepared_delivery is not None
                     if (
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
@@ -995,8 +1002,6 @@ class AgentLoop(
                         provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=not root_wake)
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
-                    admitted_request = prepared_delivery.admitted_request
-                    assert admitted_request is not None
                     await watchdog.close()
                     if self._abort_admitted:
                         return
@@ -1007,6 +1012,13 @@ class AgentLoop(
                             return
                         if self._abort_admitted:
                             return
+                    if prepared_delivery.watch is not None:
+                        final_watch = await finalize_watch(self, step_delivery, prepared_delivery)
+                        if isinstance(final_watch, ErrorInfo):
+                            raise WatchDispatchRefused(final_watch)
+                        prepared_delivery = final_watch
+                    admitted_request = prepared_delivery.admitted_request
+                    assert admitted_request is not None
                     # one span per logical call: provider retries inside the run are events on it
                     inference.start(self.telemetry.inference_span(
                         getattr(self.backend, "model", ""),
@@ -1014,7 +1026,7 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
-                    if self.tool_registry.delivery_policy is not None:
+                    if prepared_delivery.watch is None and self.tool_registry.delivery_policy is not None:
                         # Admission already reserved the earlier, no-narrower
                         # schema. A steer may have committed during that await.
                         from .nested_tools import describe_code
@@ -1035,6 +1047,8 @@ class AgentLoop(
                         admitted_request,
                         purpose=("notification" if notification_turn else
                                  "background" if self.agent_background else "foreground"),
+                        commit_input=(None if prepared_delivery.watch is None else
+                                      partial(commit_for_dispatch, self, step_delivery, prepared_delivery)),
                         control=CompletionControl(
                             abort=turn_abort_signal,
                             reset=(
@@ -1133,6 +1147,11 @@ class AgentLoop(
                     self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
                         provider_retry_budget, rate_limit_account))
                     raise
+                except WatchDispatchRefused as exc:
+                    step_delivery.release_active(stopped=True)
+                    yield StreamEvent(StreamEventType.ERROR, error=exc.error)
+                    yield StreamEvent(StreamEventType.AGENT_END)
+                    return
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     # before the close: a stop while it closes must not lose the old account's record
@@ -1141,6 +1160,12 @@ class AgentLoop(
                     )) is not None:
                         self._persist_partial_for_control([], None, held)
                     await completion.aclose()  # type: ignore[union-attr]
+                    if prepared_delivery is not None and prepared_delivery.watch is not None:
+                        error = await refuse_watch(step_delivery, prepared_delivery)
+                        step_delivery.release_active(stopped=True)
+                        yield StreamEvent(StreamEventType.ERROR, error=error)
+                        yield StreamEvent(StreamEventType.AGENT_END)
+                        return
                     if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
                         redispatch = "account"
                     if profiled_child:
@@ -1174,6 +1199,12 @@ class AgentLoop(
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error
                 inference.error = None if provider_error is None else provider_error_source or provider_error
+            if provider_error is not None and prepared_delivery is not None and prepared_delivery.watch is not None:
+                error = await refuse_watch(step_delivery, prepared_delivery)
+                step_delivery.release_active(stopped=True)
+                yield StreamEvent(StreamEventType.ERROR, error=error)
+                yield StreamEvent(StreamEventType.AGENT_END)
+                return
             if provider_error is not None and can_retry_context(
                 provider_error, retrying_context, partial_blocks, assistant_message
             ):
