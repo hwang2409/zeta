@@ -1405,9 +1405,12 @@ sys.stdin.buffer.read(1)
             hello = (await request(reader, writer, 10, "hello", {"protocol_version": "1.1"}))[-1]["result"]
             assert hello["protocol_version"] == "1.1"
         observer_reader, observer_writer = await asyncio.open_unix_connection(str(server.socket_path))
-        observer_hello = (await request(observer_reader, observer_writer, 1, "hello", {
-            "protocol_version": "1.2", "features": ["session_history_fidelity", "session_replay_seq"],
-        }))[-1]["result"]
+        observer_admission = (await request(observer_reader, observer_writer, 1, "hello", {
+            "protocol_version": "1.2", "role": "observer",
+            "features": ["serve_observers", "session_history_fidelity", "session_replay_seq"],
+        }))[-1]
+        assert "result" in observer_admission, observer_admission
+        observer_hello = observer_admission["result"]
         assert "session_history_fidelity" in observer_hello["capabilities"]["features"]
         joined = (await request(observer_reader, observer_writer, 2, "session_history_and_subscribe", {
             "session_id": session_id,
