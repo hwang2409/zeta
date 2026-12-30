@@ -7,10 +7,9 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-from playwright.sync_api import expect, sync_playwright
 
 
 def discovery(path: Path, server: subprocess.Popen) -> dict:
@@ -24,7 +23,7 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("serve did not publish discovery")
 
 
-def seed(zeta_home: Path, user_home: Path) -> None:
+def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
 
     manager = SessionManager(zeta_home, user_home=user_home)
@@ -36,7 +35,15 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         opened.store.close()
 
 
+def seed(zeta_home: Path, user_home: Path) -> None:
+    # Sync Playwright owns a running asyncio loop on this thread; run storage setup off-loop.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_seed_sessions, zeta_home, user_home).result()
+
+
 def check_browser(base: str, tokens: dict, home: Path, artifacts: Path) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1100, "height": 760}, color_scheme="light")
         page_errors = []
