@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.completion import ManualDeadlineClock
 from tests.support.owned import await_or_fail
-from tests.test_completion_owner import _AttemptBackend, _ManualClock, _SequenceAttempt
+from tests.test_completion_owner import _AttemptBackend, _SequenceAttempt
 from zeta.agent import runner
 from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -21,7 +22,7 @@ from zeta.skills import SkillCatalog
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["event-data", "transient", "committed", "terminal"])
 async def test_provider_exhaustion_preserves_only_replay_safe_background_work(tmp_path, monkeypatch, failure):
-    clock = _ManualClock()
+    clock = ManualDeadlineClock()
 
     async def advance(delay):
         clock.advance(clock.now() + delay)
@@ -111,7 +112,7 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
     )
     from zeta.tui.render import render_event
 
-    clock = _ManualClock()
+    clock = ManualDeadlineClock()
     epoch = datetime(2026, 11, 27, tzinfo=UTC)
     backend = _RecoveryBackend(clock)
     monkeypatch.setattr(runner, "resolve_child_backend", lambda *_a, **_kw: (backend, None))
@@ -316,7 +317,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
     from zeta.protocol.types import ToolResult
     from zeta.providers.recovery_schedule import RecoverySchedule
 
-    backend = _RecoveryBackend(_ManualClock())
+    backend = _RecoveryBackend(ManualDeadlineClock())
     entered, release = asyncio.Event(), asyncio.Event()
     subscribed, replayed, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
     invoked, finish_reached = asyncio.Event(), asyncio.Event()
@@ -344,7 +345,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
         loop = AgentLoop(backend, parent, skill_catalog=SkillCatalog.empty())
         tree = loop._background_owner
         recovery = tree.provider_recovery
-        recovery.clock = _ManualClock()
+        recovery.clock = ManualDeadlineClock()
         now = datetime(2026, 11, 27, tzinfo=UTC)
         recovery.wall = lambda: now
         schedule = RecoverySchedule("2026-11-27T00:00:15+00:00", 1)
@@ -537,7 +538,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
 async def test_provider_probe_fans_out_per_account_then_stops_at_original_deadline(tmp_path):
     from datetime import UTC, datetime, timedelta
 
-    clock = _ManualClock()
+    clock = ManualDeadlineClock()
     wall = datetime(2026, 11, 27, tzinfo=UTC)
     actions = asyncio.Queue()
     probe_ticks = []
