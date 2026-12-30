@@ -542,7 +542,7 @@ class CapacityTimer:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
-        self._thread = None
+        # Keep the reference so callers can distinguish a timed-out join from a stop.
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
