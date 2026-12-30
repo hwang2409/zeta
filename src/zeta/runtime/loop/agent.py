@@ -278,6 +278,7 @@ class AgentLoop(
         self._activated = False
         self._children_recovered = False
         self._child_recovery_sources = ()
+        self._recovery_source: Any = None
         self._source_recovery_lock = asyncio.Lock()
         self._closed = False
         self._turn_active = False
@@ -597,13 +598,15 @@ class AgentLoop(
     ) -> tuple[str, ...]:
         """Close owned resources and return task ids killed during close."""
         self._closed = True
-        if self._runtime_watches is not None:
-            await self._runtime_watches.close()
         killed: tuple[str, ...] = ()
-        await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
             try:
+                try:
+                    if self._runtime_watches is not None:
+                        await self._runtime_watches.close()
+                finally:
+                    await self.idle_compaction.close()
                 await self._close_project_context_recovery()
                 if self.memory_reconciler is not None:
                     await self.memory_reconciler.close()

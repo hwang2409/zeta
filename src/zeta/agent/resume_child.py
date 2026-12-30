@@ -29,6 +29,7 @@ from ..core.store._async_writes import (
     _RepairChildInterruptionCommand,
     _SelectChildAccountsCommand,
 )
+from ..durable_roles.records import RoleError
 from ..protocol.types import ToolCall
 from ..runtime.approval_recovery import delegated_approval_ends, recover_store_approvals
 from ..runtime.offload import await_joined_offload
@@ -174,6 +175,8 @@ async def _resume_child(
         await reconcile_after_restart(store, saved)
 
         def load_backend() -> tuple[Any, Any, dict[str, str] | None]:
+            if source is not None:
+                source.assert_authorized()
             context = getattr(parent, "account_context", None)
             provider = saved["provider"]
             model_args = (saved["model"],) if provider == "openai" else ()
@@ -191,6 +194,8 @@ async def _resume_child(
             backend, context, selected = await await_joined_offload(load_backend)
             if selected is not None:
                 await parent.store._commit_storage_command(_SelectChildAccountsCommand(run_id=run_id, pins=selected))
+        except RoleError:
+            raise
         except ChildControlError:
             await owner.block_recovery("credentials are busy; reopen the parent session to retry recovery")
             return
@@ -213,6 +218,8 @@ async def _resume_child(
                     description=description, child_account_context=context, run_owner=owner,
                     child_turn_control=control, recovered_explicit_finish=saved["explicit_finish"],
                 )
+        except RoleError:
+            raise
         except ChildRecoveryPolicyError as exc:
             await owner.block_recovery(str(exc))
             return
@@ -380,7 +387,10 @@ async def _resume_external_child(
             await fail("external_session_nonrecoverable")
             return
         try:
-            external = await _ExternalChild.select(parent, saved["harness"], background=True, selected_model=identity.model)
+            external = await _ExternalChild.select(
+                parent, saved["harness"], background=True, selected_model=identity.model,
+                **({"source": source} if source is not None else {}),
+            )
             ready = asyncio.get_running_loop().create_future()
             external = replace(external, session_id=saved["session_id"], prompt_seq=saved["prompt_seq"], ready=ready)
             preset = AgentPreset(marker["agent_type"], frozenset(), "", "", harness=saved["harness"])
@@ -393,6 +403,8 @@ async def _resume_external_child(
                 follow_up_loop=True, description=description, child_account_context=None, run_owner=owner,
                 child_turn_control=control, recovered_explicit_finish=explicit_finish,
             )
+        except RoleError:
+            raise
         except (ChildControlError, OSError, ValueError, RuntimeError):
             await tree.conversation_channel.unregister_delivery_flow(run_id)
             tree.conversation_channel.register_delivery_flow(run_id, flow)

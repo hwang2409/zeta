@@ -170,3 +170,10 @@ class SourceRecovery(ChildResultPayloadMixin):
         budget = self.source.tree_budget
         if budget is not None and (await budget.durable_state()).state == "active":
             raise ExternalHarnessBudgetRefusal()
+
+
+def recovery_source_of(loop: object) -> SourceRecovery | None:
+    if isinstance(loop, SourceRecovery):
+        return loop
+    source = getattr(loop, "_recovery_source", None)
+    return source if isinstance(source, SourceRecovery) else None
