@@ -18,6 +18,7 @@ from zeta.skills import SkillCatalog
 async def _publish_completion(
     owner: BackgroundAgentOwner,
     child_instance_id: str,
+    status: str = "completed",
 ) -> None:
     bind_notice_owner(owner, owner.notification_store, child_instance_id)
     await owner.conversation_channel.publish_completion(
@@ -25,7 +26,7 @@ async def _publish_completion(
         marker_key="child-call",
         child_session_path=f"/sessions/{child_instance_id}",
         description="nested work",
-        status="completed",
+        status=status,
         text="nested work complete",
         stats=None,
         killed_task_ids=None,
@@ -78,6 +79,8 @@ async def test_grandchild_completion_is_display_only_for_root_while_parent_lives
     root_entries = root_store.agent_notifications(pending_only=False)
     assert len(root_entries) == 1
     assert root_entries[0].data["display_only"] is True
+    assert root_entries[0].data["child_disposition"] == "board_only"
+    assert "child_disposition" not in parent_store.agent_notifications()[0].data
     assert root_store.agent_notifications() == []
     assert (await root_flow.prepare_request("idle_start", [])).messages == ()
     assert root_wakes == []
@@ -104,7 +107,7 @@ async def test_grandchild_completion_is_display_only_for_root_while_parent_lives
 
 
 @pytest.mark.asyncio
-async def test_grandchild_completion_reaches_root_when_parent_is_not_live(
+async def test_grandchild_failure_wakes_root_when_parent_is_not_live(
     tmp_path: Path,
 ) -> None:
     root_store = ConversationStore(tmp_path, session_id="root")
@@ -130,7 +133,7 @@ async def test_grandchild_completion_reaches_root_when_parent_is_not_live(
     root_wakes: list[None] = []
     owner.set_wake_callback(lambda: root_wakes.append(None))
 
-    await _publish_completion(owner, grandchild_id)
+    await _publish_completion(owner, grandchild_id, "error")
 
     root_message = (await root_flow.prepare_request("idle_start", [])).messages[-1]
     assert root_message is not None
@@ -142,7 +145,10 @@ async def test_grandchild_completion_reaches_root_when_parent_is_not_live(
 
 
 @pytest.mark.asyncio
-async def test_direct_child_completion_remains_pending_for_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("status", "urgent"), [("completed", False), ("canceled", False), ("error", True)])
+async def test_direct_child_completion_wakes_root_only_for_failure(
+    tmp_path: Path, status: str, urgent: bool,
+) -> None:
     root_store = ConversationStore(tmp_path, session_id="root")
     owner = BackgroundAgentOwner(root_store)
     child_id = "root:1"
@@ -159,9 +165,10 @@ async def test_direct_child_completion_remains_pending_for_root(tmp_path: Path) 
     root_wakes: list[None] = []
     owner.set_wake_callback(lambda: root_wakes.append(None))
 
-    await _publish_completion(owner, child_id)
+    await _publish_completion(owner, child_id, status)
 
-    notifications = root_store.agent_notifications()
-    assert len(notifications) == 1
-    assert "display_only" not in notifications[0].data
-    assert root_wakes == [None]
+    receipt, = root_store.agent_notifications(pending_only=False)
+    assert "display_only" not in receipt.data
+    assert receipt.data.get("child_disposition") == (None if urgent else "board_only")
+    assert root_store.agent_notifications() == ([receipt] if urgent else [])
+    assert root_wakes == ([None] if urgent else [])

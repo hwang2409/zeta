@@ -11788,18 +11788,18 @@ async def test_terminal_reroute_moves_running_grandchild_idle_to_effective_paren
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "urgent"), [("completed", False), ("error", True)])
 async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
-    tmp_path: Path,
+    tmp_path: Path, status: str, urgent: bool,
 ) -> None:
     """A grandchild completion that lands after its parent settled reaches root.
 
     In window C the grandchild's completion commits into the dead child's store
     (its direct parent) with a display-only mirror on root. On main
     ``reroute_questions_from`` moves only questions/idle/hold, so the completion
-    reaches no model and the effective parent's marker for the grandchild never
-    clears. ``drain_terminal`` reroutes the completion to the live ancestor,
-    upgrading the root mirror to the model-visible report, and finishes the
-    stale marker.
+    never reaches the effective parent and its marker for the grandchild never
+    clears. ``drain_terminal`` finishes the marker and promotes the root mirror
+    only when the outcome needs attention.
     """
 
     root_store = ConversationStore(tmp_path / "root", session_id="root")
@@ -11838,7 +11838,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         "marker_key": "gc",
         "child_session_path": _GC_PATH,
         "description": "grandchild",
-        "status": "completed",
+        "status": status,
         "text": "grandchild done",
         "stats": None,
         "killed_task_ids": None,
@@ -11868,11 +11868,16 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
             if entry.data.get("kind") == "agent_completion"
             and entry.data.get("child_instance_id") == "gc"
         ]
-        # Exactly one model-visible completion on root (the upgraded mirror);
-        # agent_notifications() excludes display-only rows.
-        assert len(root_completions) == 1
-        assert root_completions[0].data.get("display_only") is not True
-        assert root_completions[0].data["orphaned_from"] == "child"
+        # Only the urgent mirror may become a model-visible completion.
+        if urgent:
+            assert len(root_completions) == 1
+            assert root_completions[0].data.get("display_only") is not True
+            assert root_completions[0].data["orphaned_from"] == "child"
+        else:
+            assert not root_completions
+            receipt = root_store.sync_agent_completion_notification("gc")
+            assert receipt is not None
+            assert receipt.data["child_disposition"] == "board_only"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"
