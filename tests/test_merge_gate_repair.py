@@ -352,3 +352,34 @@ def test_controller_starts_one_gate_run_for_its_revert_pr(gate: Harness) -> None
     assert len(started) == 1
     repair(gate)  # started REPAIR_RUN_SECONDS ago at most, and its pr lock: no second run
     assert len(intent(gate, main.red)["runs"]) == 1
+
+
+def test_red_with_no_green_in_the_walk_keeps_the_revert_pr_open(gate: Harness) -> None:
+    main = proposed(gate)
+    gate.set(f"PATCH pulls/{REVERT}", {"body": {}})
+    # no green in the walk: main stays red from main.red, and nothing older has a macOS result
+    for sha in git(gate.repo.origin, "rev-list", "--first-parent", f"{main.red}^").split():
+        gate.set(f"GET commits/{sha}/check-runs", checks(sha))
+    lock = held_lock(gate, f"pr-{REVERT}.lock")
+    try:
+        output = repair(gate)
+    finally:
+        lock.close()
+    assert intent(gate, main.red)["phase"] == "proposed", output
+    assert count(gate, f"PATCH pulls/{REVERT}") == 0, output
+    posted = [c for c in gate.calls() if c["key"] == "POST issues/22/comments"]
+    assert not [c for c in posted if any("phase=superseded" in arg for arg in c["argv"])], output
+    assert "no boundary" in output, output
+
+
+def test_newer_green_closes_the_open_pr_of_a_blocked_intent_and_deletes_its_branches(gate: Harness) -> None:
+    main = proposed(gate)
+    state = intent(gate, main.red)
+    state["phase"], state["reason"] = "blocked", "6 gate runs did not merge #40"
+    (gate.state / "repair" / f"{main.red}.json").write_text(json.dumps(state))
+    gate.set(f"PATCH pulls/{REVERT}", {"body": {}})
+    gate.set(f"GET commits/{main.tip}/check-runs", checks(main.tip, mac_check(40, main.tip, 700, "success")))
+    output = repair(gate)
+    assert intent(gate, main.red)["phase"] == "superseded", output
+    assert count(gate, f"PATCH pulls/{REVERT}") == 1
+    assert git(gate.repo.origin, "branch", "--list", "repair/*") == "", output
