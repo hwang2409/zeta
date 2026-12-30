@@ -1140,6 +1140,30 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
             pass
 
 
+@contextmanager
+def offline_maintenance(home: Path) -> Iterator[int]:
+    """Pin an existing compatible home and exclude all storage writers."""
+    drain_releases()
+    directory = private_dir(home.absolute(), create=False)
+    if isinstance(directory, Absent):
+        raise StorageFormatError("stored-format home is missing")
+    with directory:
+        fd = os.open(_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            ):
+                raise StorageFormatError("stored-format lock is not private")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _read_manifest(home, directory.fd) > WRITER_EPOCH:
+                raise StorageFormatError("stored format is newer than this writer")
+            yield directory.fd
+        finally:
+            os.close(fd)
+
+
 def advance(
     home: str | Path, *, expected_epoch: int, target_epoch: int | None = None
 ) -> None:

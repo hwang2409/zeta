@@ -1,7 +1,6 @@
 """Only synthetic callback inputs; failure messages never interpolate their values."""
 from __future__ import annotations
 
-import asyncio
 import json
 import secrets
 from io import StringIO
@@ -10,18 +9,33 @@ import pytest
 from rich.console import Console
 
 from tests.support.branch_reads import branch_messages
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.tui_render import render_full_screen
-from tests.test_server_delivery import BlockingBackend, _connect, _frames_until_event, _request, _socket_path
+from tests.test_server_delivery import (
+    BlockingBackend,
+    _connect,
+    _frames_until_event,
+    _request,
+    _socket_path,
+)
 from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
+
+pytest_plugins = ("tests.support.socket_fixtures",)
 
 
 @pytest.fixture
@@ -43,7 +57,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
     if surface == "tui":
         store = ConversationStore(tmp_path / "sessions")
         app = TUIApp(
-            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+            AgentLoop(FakeBackend([ScriptedTurn(content=[TextContent("done")])]), store, skill_catalog=SkillCatalog.empty()),
             provider="codex", model="offline", console=Console(file=StringIO()),
         )
         session = app._make_session()
@@ -55,7 +69,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             await app._handle_prompt_value(session.default_buffer.text)
             session.default_buffer.reset()
             if app._active_task is not None:
-                await asyncio.wait_for(app._active_task, 10)
+                await await_or_fail(app._active_task, what="TUI callback turn")
             rendered = render_full_screen(session, 100, 30)
             screen = "\n".join(
                 "".join(row[i].char for i in range(100))
@@ -78,9 +92,11 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             await _request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
             await _request(reader, writer, 2, "new_session", {"provider": "codex"})
             frames = await _request(reader, writer, 3, "send", {"text": text})
-            await asyncio.wait_for(backend.started.wait(), 10)
+            await await_or_fail(backend.started.wait(), what="serve callback turn")
             backend.release.set()
-            frames.extend(await asyncio.wait_for(_frames_until_event(reader, "agent_end"), 10))
+            frames.extend(await await_or_fail(
+                _frames_until_event(reader, "agent_end"), what="serve callback turn end"
+            ))
             store = server.controllers.attached().runtime.opened.store
             _safe(json.dumps(frames), code, "serve events")
             _safe(repr(branch_messages(store)), code, "serve transcript")
@@ -98,7 +114,9 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, monkeypa
     opened = manager.create(provider="codex", model="offline", auto_project=False)
     directory = opened.store.session_dir
     try:
-        opened.store.append_message(Message(MessageRole.USER, [TextContent(text)]))
+        opened.store.append_message(
+            with_message_origin(Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER)
+        )
     finally:
         opened.store.close()
         manager._storage_lease.close()
