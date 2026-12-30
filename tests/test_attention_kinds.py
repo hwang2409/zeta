@@ -233,3 +233,64 @@ def test_records_from_older_writers_keep_unbounded_fields(tmp_path: Path) -> Non
         assert path.read_bytes() == raw, "reading never rewrites an older record"
     finally:
         opened.store.close()
+
+
+LEGACY_WHY = "The implementation needs one durable database. " * 22  # about 1050 chars, the old p50
+
+
+@pytest.mark.parametrize(("payload", "stored"), [
+    (
+        {"title": "Choose database", "why": "The implementation needs one durable database.",
+         "options": ["SQLite", "Postgres"], "recommendation": "SQLite"},
+        ("Choose database", "The implementation needs one durable database.", "SQLite"),
+    ),
+    (
+        {"title": "decision:\n  pick a\tdatabase", "why": LEGACY_WHY,
+         "options": ["SQLite", "Postgres"], "recommendation": "SQLite, because it needs no server."},
+        ("decision: pick a database", LEGACY_WHY.strip(), "SQLite, because it needs no server."),
+    ),
+    (
+        {"title": "deferred: restart the home", "why": LEGACY_WHY, "kind": "deferred"},
+        ("deferred: restart the home", LEGACY_WHY.strip(), None),
+    ),
+])
+def test_legacy_request_attention_calls_still_write_through_the_registry(
+    tmp_path: Path, payload: dict, stored: tuple
+) -> None:
+    from zeta.protocol.types import ToolCall
+
+    opened = _session(tmp_path)
+    registry = ToolRegistry(tmp_path, session_store=opened.store, skill_catalog=SkillCatalog.empty())
+    try:
+        result = asyncio.run(registry.execute(ToolCall("legacy-call", "request_attention", payload)))
+        assert not result.get("isError"), result
+        (record,) = AttentionStore(opened.store.session_dir, writer_epoch=5).list()
+        assert (record.title, record.why, record.recommendation) == stored
+        assert record.options == tuple(payload.get("options", ()))
+    finally:
+        asyncio.run(registry.close())
+        opened.store.close()
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    ({"ask": "a", "title": "b", "why": "w"}, "either ask or title"),
+    ({"ask": "a", "why": "w", "options": ["x"], "default": "x", "recommendation": "x"}, "either default or recommendation"),
+    ({"why": "w"}, "ask is required"),
+    ({"ask": "a\nb", "why": "w"}, "ask must be one nonempty line"),
+    ({"ask": "a", "why": "w" * 601}, "why must be nonempty and at most 600"),
+    ({"ask": "a", "why": "w", "options": ["x"], "default": "y"}, "default must equal one of the options"),
+])
+def test_request_attention_refuses_bad_calls_through_the_registry(
+    tmp_path: Path, payload: dict, message: str
+) -> None:
+    from zeta.protocol.types import ToolCall
+
+    opened = _session(tmp_path)
+    registry = ToolRegistry(tmp_path, session_store=opened.store, skill_catalog=SkillCatalog.empty())
+    try:
+        result = asyncio.run(registry.execute(ToolCall("bad-call", "request_attention", payload)))
+        assert result.get("isError") and message in json.dumps(result), result
+        assert not AttentionStore(opened.store.session_dir, writer_epoch=5).list()
+    finally:
+        asyncio.run(registry.close())
+        opened.store.close()

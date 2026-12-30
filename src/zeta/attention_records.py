@@ -96,6 +96,14 @@ MAX_UNVERIFIED_REPLIES = 5
 # New requests only; stored records keep whatever bounds their writer had.
 MAX_ASK_CHARS = 160
 MAX_WHY_CHARS = 600
+# Calls that still use the old title/recommendation names keep the old bounds.
+_LEGACY_MAX_WHY_CHARS = 32_000
+_LEGACY_MAX_DEFAULT_CHARS = 8_000
+
+
+def _single_line(value: str) -> str:
+    """Fold whitespace runs to one space and drop other control characters."""
+    return "".join(character for character in " ".join(value.split()) if character.isprintable())
 
 
 def _one_line(value: object, name: str) -> str:
@@ -312,8 +320,13 @@ class AttentionStore:
         recommendation: str | None = None,
         lane: str = "orchestrator",
         kind: AttentionKind = "decision",
+        legacy: bool = False,
     ) -> AttentionRecord:
-        """Store one request; ``title`` holds the one-line ask, ``recommendation`` the default."""
+        """Store one request; ``title`` holds the one-line ask, ``recommendation`` the default.
+
+        ``legacy`` accepts a call made with the old title/recommendation names: the title
+        folds to one line, and why and the recommendation keep their old bounds and meaning.
+        """
         require_closed_variant("attention.kind", kind)
         if kind != "decision" and not feature_enabled(
             self.writer_epoch, StorageFeature.ATTENTION_KINDS
@@ -328,19 +341,27 @@ class AttentionStore:
             raise ValueError(
                 "non-decision attention kinds cannot have options or a default"
             )
-        ask = _one_line(title, "ask")
+        ask = _one_line(_single_line(title) if legacy and isinstance(title, str) else title, "ask")
         why = why.strip() if isinstance(why, str) else ""
-        if not why or len(why) > MAX_WHY_CHARS:
-            raise ValueError(f"why must be nonempty and at most {MAX_WHY_CHARS} characters")
+        why_limit = _LEGACY_MAX_WHY_CHARS if legacy else MAX_WHY_CHARS
+        if not why or len(why) > why_limit:
+            raise ValueError(f"why must be nonempty and at most {why_limit} characters")
         if len(options) > 20 or any(
             not isinstance(item, str) or not item.strip() or len(item) > 2_000
             for item in options
         ):
             raise ValueError("options must be 1 to 20 nonempty texts of at most 2000 characters")
         options = tuple(item.strip() for item in options)
-        default = None if recommendation is None else _one_line(recommendation, "default")
-        if default is not None and options and default not in options:
-            raise ValueError("default must equal one of the options")
+        if legacy and recommendation is not None:
+            default = recommendation.strip() if isinstance(recommendation, str) else ""
+            if not default or len(default) > _LEGACY_MAX_DEFAULT_CHARS:
+                raise ValueError(
+                    f"recommendation must be nonempty and at most {_LEGACY_MAX_DEFAULT_CHARS} characters"
+                )
+        else:
+            default = None if recommendation is None else _one_line(recommendation, "default")
+            if default is not None and options and default not in options:
+                raise ValueError("default must equal one of the options")
         record = AttentionRecord(
             id=uuid.uuid4().hex,
             created_at=_now(),

@@ -15,12 +15,23 @@ class RequestAttentionArguments(TypedDict, total=False):
     why: str
     options: list[str]
     default: str
+    title: str  # old name of ask, still sent by resumed history and older instructions
+    recommendation: str  # old name of default, free text
     kind: Literal["decision", "answer", "decided", "deferred"]
 
 
 async def _request_attention(
     registry: ToolRegistry, arguments: RequestAttentionArguments
 ) -> StructuredToolResult:
+    if "ask" in arguments and "title" in arguments:
+        raise ValueError("give either ask or title, not both")
+    if "default" in arguments and "recommendation" in arguments:
+        raise ValueError("give either default or recommendation, not both")
+    legacy = "title" in arguments or "recommendation" in arguments
+    ask = arguments.get("ask", arguments.get("title"))
+    if ask is None:
+        raise ValueError("ask is required")
+    default = arguments.get("default", arguments.get("recommendation"))
     store = registry.session_store
     refs = store.branch_refs()
     anchor = refs[-1] if refs else None
@@ -32,11 +43,12 @@ async def _request_attention(
         project_id=registry.project_id,
         entry_id=anchor.id if anchor else None,
         entry_seq=anchor.seq if anchor else None,
-        title=arguments["ask"],
+        title=ask,
         why=arguments["why"],
         options=arguments.get("options", ()),
-        recommendation=arguments.get("default"),
+        recommendation=default,
         kind=arguments.get("kind", "decision"),
+        legacy=legacy,
     )
     return _success_result(
         text_block(f"Attention requested: {record.title} ({record.id})"),
@@ -86,8 +98,10 @@ def register(registry: ToolRegistry) -> None:
                     "enum": ["decision", "answer", "decided", "deferred"],
                     "description": "Item purpose. Omit for a decision that needs the user's answer.",
                 },
+                "title": {"type": "string", "description": "Deprecated; use ask."},
+                "recommendation": {"type": "string", "description": "Deprecated; use default."},
             },
-            "required": ["ask", "why"],
+            "required": ["why"],
             "additionalProperties": False,
         },
         requires_approval=False,
