@@ -383,7 +383,13 @@ async def consume_run(
             if held_at_limit():
                 result = await wait_for_answers(settlement=True)
                 continue
-            if owner is not None and owner.finish_waits_for_answer:
+            # Without a settlement (handled above), an answer needs a normal turn.
+            # At the limit, keep the runner's turn-limit result instead of waiting.
+            if (
+                owner is not None
+                and owner.finish_waits_for_answer
+                and (control is None or not control.exhausted)
+            ):
                 result = await wait_for_answers()
                 continue
             structured = result.get("structuredContent")
