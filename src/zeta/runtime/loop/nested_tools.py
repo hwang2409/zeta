@@ -96,7 +96,7 @@ def describe_code(
     description = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
-        f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
+        f"Use `await tools.<name>(args)` with {names}; call `output(value)`."
         + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
         + (WAIT_SIGNATURE if "wait" in exposed else "")
         + (SPAWN_SIGNATURE if "agent" in exposed else "")

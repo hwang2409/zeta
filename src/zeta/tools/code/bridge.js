@@ -13,12 +13,16 @@
   }
   delete Math.random;
 
+  // Matches JSON.stringify for undefined: object fields are dropped, array elements
+  // become null, and root undefined becomes null; functions, symbols, and non-finite
+  // numbers still throw.
   function json(value) {
-    return stringify(value, (_, v) => {
-      if (typeof v === 'undefined' || typeof v === 'function' || typeof v === 'symbol' ||
+    const text = stringify(value, (_, v) => {
+      if (typeof v === 'function' || typeof v === 'symbol' ||
           (typeof v === 'number' && !Number.isFinite(v))) throw new Err('value must be JSON-compatible');
       return v;
     });
+    return text === undefined ? 'null' : text;
   }
   function send(frame) {
     const bytes = encode(stringify(frame) + '\n');
@@ -50,13 +54,14 @@
     return parse(decode(buffer.subarray(0, length)));
   }
 
-  let queue = [], emitted = false;
-  const fromTool = new WeakSet(), has = fromTool.has.bind(fromTool), add = fromTool.add.bind(fromTool);
+  let queue = [];
+  const fromTool = new WeakMap();
+  const hasTool = fromTool.has.bind(fromTool), getTool = fromTool.get.bind(fromTool), setTool = fromTool.set.bind(fromTool);
   function settle(item, reply) {
     if (reply.ok) item.resolve(reply.value);
     else if (typeof reply.rejected === 'string') item.reject(assign(item.failure, {message: reply.rejected}));
     else {
-      add(item.failure);
+      setTool(item.failure, {name: reply.error.name, content: reply.error.content});
       item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
     }
   }
@@ -92,7 +97,7 @@
   }
   function call(tool, args) {
     return new P((resolve, reject) => {
-      const request = json({tool, args});
+      const request = json({tool, args: args === undefined ? {} : args});
       // Created here so its stack names the script line of the call.
       queue.push({request, resolve, reject, failure: new Err()});
       if (queue.length === 1) enqueue(flush);
@@ -103,23 +108,24 @@
   Object.defineProperties(globalThis, {
     tools: {value: Object.freeze(tools)},
     output: {value: value => {
-      if (emitted) throw new Err('output can only be called once');
       const text = json(value);
-      if (encode(text).length > 1048576) throw new Err('output exceeds 1 MiB');
-      emitted = true;
+      if (encode(text).length > limit) throw new Err('output exceeds 1 MiB');
       stream('output', text);
     }},
   });
   // The host formats the report and decides whether the message may reach the model.
   function report(error) {
-    const text = value => typeof value === 'string' ? value.slice(0, 1024) : '';
+    const text = (value, cap = 1024) => typeof value === 'string' ? value.slice(0, cap) : '';
     const thrown = error !== null && (typeof error === 'object' || typeof error === 'function');
+    const toolError = thrown && hasTool(error) ? getTool(error) : null;
     // A thrown primitive is shown as its text; symbols have no implicit text.
     let name = '', message = thrown ? '' : text(typeof error === 'symbol' ? 'symbol' : `${error}`), stack = '';
+    if (toolError) [name, message] = [text(toolError.name), text(toolError.content, 1025)];
     try {
-      if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
+      if (toolError) stack = text(error.stack);
+      else if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
     } catch (_) { /* getters may throw; report what was read */ }
-    send({op: 'error', name, message, stack, tool: thrown && has(error)});
+    send({op: 'error', name, message, stack, tool: toolError !== null});
   }
   // Captured `then`: the script cannot replace the handler that reports its failure.
   return main => { apply(then, main(), [undefined, report]); };

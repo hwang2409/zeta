@@ -28,6 +28,8 @@ IMPORTS = {
 }
 FRAME = 64 * 1024
 OUTPUT_INPUT_LIMIT = 1024 * 1024
+NESTED_TOOL_ERROR_LIMIT = 1024
+_TRUNCATED_SUFFIX = "… [truncated]"
 # UTF-8 bytes of the call requests the bridge sends in one batch; it splits larger batches.
 REQUEST_LIMIT = 1024 * 1024
 MEMORY = 32 * 1024**2
@@ -174,15 +176,24 @@ def _holds_tool_text(message: str, replies: list[bytes]) -> bool:
     return any(part in text for part in parts)
 
 
+def _bound_utf8(text: str, limit: int) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return text
+    suffix = _TRUNCATED_SUFFIX.encode("utf-8")
+    return encoded[:max(0, limit - len(suffix))].decode("utf-8", errors="ignore") + _TRUNCATED_SUFFIX
+
+
 def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
-    """One bounded line for an uncaught script error; tool text never reaches the model."""
+    """One bounded report for an uncaught script error; unselected tool text never leaks."""
     name = report["name"] if report["name"] in ERROR_NAMES else "Error" if report["name"] else "value"
     where = _script_position(report["stack"], header)
+    if report["tool"]:
+        bounded = _bound_utf8(report["message"], NESTED_TOOL_ERROR_LIMIT).rstrip("\n")
+        return f"uncaught {name}{where}: {bounded}" if bounded else f"uncaught {name}{where}"
     message = report["message"][:256]
     if name == "InternalError" and message == "out of memory":
         return f"code mode ran out of memory (limit {MEMORY // 1024**2} MiB){where}"
-    if report["tool"]:
-        return f"uncaught {name}{where}; its message is tool output and is not shown"
     if _holds_tool_text(message, replies):
         return f"uncaught {name}{where}; its message repeats tool output and is not shown"
     return f"uncaught {name}{where}: {message}"
@@ -222,7 +233,8 @@ class _Bridge:
         self.batch: list[tuple[str, dict[str, Any]] | str] = []
         self.incoming = memoryview(b'{"event-loop":true,"simd-json-builtins":false}')
         self.frames = bytearray()
-        self.output = bytearray()
+        self.output = b""
+        self.pending_output = bytearray()
         self.stderr = bytearray()
         self.emitted = False
         self.running = False
@@ -251,12 +263,15 @@ class _Bridge:
         self._run()
 
     def _output(self, text: object, end: object) -> None:
-        if self.emitted or not isinstance(text, str) or type(end) is not bool:
+        if not isinstance(text, str) or type(end) is not bool:
             raise GuestError("invalid output message")
-        self.output.extend(text.encode())
-        if len(self.output) > OUTPUT_INPUT_LIMIT:
+        self.pending_output.extend(text.encode())
+        if len(self.pending_output) > OUTPUT_INPUT_LIMIT:
             raise GuestError("output exceeds 1 MiB")
-        self.emitted = end
+        if end:
+            self.output = bytes(self.pending_output)
+            self.pending_output.clear()
+            self.emitted = True
 
     def _call_part(self, text: object, end: object) -> None:
         if not isinstance(text, str) or type(end) is not bool:
@@ -401,16 +416,16 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
         finally:
             if bridge.error is not None:
                 raise GuestError(str(bridge.error)) from bridge.error
-        if bridge.frames or bridge.incoming or not bridge.emitted:
+        if bridge.frames or bridge.incoming or bridge.pending_output or not bridge.emitted:
             raise GuestError(
-                "script must finish with one output(value) and no pending frame.\n"
+                "script must finish with output(value) and no pending frame.\n"
                 "Use direct calls for one tool or when the shell already filters results.\n"
                 "No filesystem, network, clocks, timers or persistent state in the sandbox.\n"
                 "Nested approvals still apply; catch ToolDenied or ToolError.\n"
                 "Use Promise.all for independent calls; only read-only tools such as read and fetch run in parallel."
             )
         _json_loads(bridge.output)
-        return bytes(bridge.output)
+        return bridge.output
 
 
 async def run_guest(

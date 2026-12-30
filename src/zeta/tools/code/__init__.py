@@ -128,6 +128,20 @@ def _finalize_result(
             "structuredContent": {"code_mode": projection}}
 
 
+def _is_bash_exit_nonzero(name: str, result: ToolResult) -> bool:
+    """True when bash ran to completion with a nonzero exit code rather than failing."""
+    if name != "bash" or not result.is_error or result.is_canceled:
+        return False
+    structured = result.structured_content
+    if not isinstance(structured, dict) or structured.get("timed_out") is True:
+        return False
+    error = structured.get("error")
+    if not isinstance(error, dict) or error.get("kind") != "exit_nonzero":
+        return False
+    exit_code = structured.get("exit_code")
+    return type(exit_code) is int and exit_code != 0
+
+
 async def _code(arguments, abort_signal, *, execution_context: ToolExecutionContext):
     call = execution_context.tool_call
     execute = execution_context.nested_tool_executor
@@ -144,20 +158,26 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         error = structured.get("error") or {}
         if name == "agent" and not result.is_error and isinstance(handle := structured.get("child_instance_id"), str):
             started.append(handle)
-        state = "canceled" if result.is_canceled else "error" if result.is_error else "completed"
+        bash_nonzero = _is_bash_exit_nonzero(name, result)
+        rejected = (result.is_error or result.is_canceled) and not bash_nonzero
+        state = "canceled" if result.is_canceled else "error" if rejected else "completed"
         error_class = (
             "AbortError" if result.is_canceled else "ToolDenied"
             if isinstance(error, dict) and error.get("kind") == "denied" else "ToolError"
         )
         unexposed = result.content.startswith(f"tool {name!r} is not exposed to code mode")
         if name in execute.exposed_names and not unexposed:
-            summary = f"{name}: {state} ({len(result.content.encode(errors='surrogatepass'))} bytes)"
-            row = {"id": inner_id, "name": name, "index": index, "state": state, "summary": summary}
+            exit_code = structured.get("exit_code") if name == "bash" else None
+            exit_note = f", exit {exit_code}" if bash_nonzero and type(exit_code) is int else ""
+            summary = f"{name}: {state} ({len(result.content.encode(errors='surrogatepass'))} bytes{exit_note})"
+            row: dict[str, Any] = {"id": inner_id, "name": name, "index": index, "state": state, "summary": summary}
+            if name == "bash" and type(exit_code) is int and not rejected:
+                row["exit_code"] = exit_code
             if state != "completed":
                 row["summary"] += f" [{error_class}]"
                 row["error"] = _nested_error(result, error_class)
             summaries.append(row)
-        if result.is_error or result.is_canceled:
+        if rejected:
             holder = {
                 "name": error_class,
                 "tool": name, "callId": index, "content": result.content,
@@ -168,6 +188,8 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
             "content": result.content, "structuredContent": result.structured_content,
             "isCanceled": result.is_canceled,
         }
+        if name == "bash" and type(structured.get("exit_code")) is int:
+            holder["exit_code"] = structured["exit_code"]
         return _fit_frame({"ok": True, "value": holder}, holder)
 
     source = arguments["script"]
