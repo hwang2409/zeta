@@ -763,7 +763,9 @@ class TranscriptVirtualMixin:
         lines = ansi_lines(ansi) if ansi else [[]]
         return base_offset, lines
 
-    def _tail_lines(self, width: int, height: int) -> list[list[tuple[str, str]]]:
+    def _tail_lines(
+        self, width: int, height: int, *, streaming_tail: bool
+    ) -> list[list[tuple[str, str]]]:
         """Render only enough newest units to fill a follow-tail viewport."""
 
         lines: list[list[tuple[str, str]]] = []
@@ -772,7 +774,7 @@ class TranscriptVirtualMixin:
         for unit in reversed(self._units):
             if unit is None:
                 unit_lines = [[]]
-            elif isinstance(unit.value, StreamingText):
+            elif streaming_tail and isinstance(unit.value, StreamingText):
                 _base_offset, unit_lines = self._streaming_tail_lines(
                     unit.value, width, height
                 )

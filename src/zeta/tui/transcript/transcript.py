@@ -1372,26 +1372,27 @@ class TranscriptWidget(
         self._set_viewport_height(height)
         if self._uses_virtual_history():
             return self._virtual_content(width, height)
-        # Line-limited transcripts must apply the omission marker on their first
-        # frame, so they use the normal eager path instead of the raw lazy tail.
+        streaming_tail = (
+            bool(
+                self._units
+                and self._units[-1] is not None
+                and isinstance(self._units[-1].value, _StreamingText)
+            )
+            and width not in self._parsed_cache
+        )
+        # Active cards can change on every background flush. Do not format
+        # off-screen cards or resolve source offsets until the user scrolls or
+        # clicks. Search and line-limited views still need the full projection.
         lazy_tail = (
             self._follow_tail
             and self._max_lines is None
             and not self._search_active
             and self._anchor is None
-            and (
-                len(self._units) >= _LAZY_TAIL_MIN_UNITS
-                or bool(
-                    self._units
-                    and self._units[-1] is not None
-                    and isinstance(self._units[-1].value, _StreamingText)
-                )
-            )
-            and width not in self._parsed_cache
+            and (streaming_tail or self.has_active_agent)
         )
         self._lazy_viewport = lazy_tail
         lines = (
-            self._tail_lines(width, self._viewport_height)
+            self._tail_lines(width, height, streaming_tail=streaming_tail)
             if lazy_tail
             else self._parsed_lines(width)
         )
