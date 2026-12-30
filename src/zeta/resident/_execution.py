@@ -413,6 +413,8 @@ class ResidentExecutionOwner:
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._started_reconciliation_done = False
+        self._stalled_assignments: set[str] = set()
+        self._wake_account: tuple[str, str | None, int] | None = None
         # Trusted assignments the last admission batch deferred for ledger capacity (health only).
         self.deferred_assignments = 0
 
@@ -703,6 +705,9 @@ class ResidentExecutionOwner:
             return False
 
         records = await self._session.budget.resident_reconciliation()
+        self._stalled_assignments.intersection_update(
+            rec.assignment_id for rec in records if rec.state == "reserved"
+        )
         if records:
             ordered = await self._order_reconciliation_records(records)
             if await self._drain_terminal_records(ordered):
@@ -808,6 +813,11 @@ class ResidentExecutionOwner:
         if decision != "run" or state is None or self._stopping():
             return False
 
+        # Keep reservation/authority checks live, but don't republish an assignment
+        # that could not cross the dispatch barrier on this account.
+        if aid in self._stalled_assignments:
+            return False
+
         # Publish ordinary durable inbox notification (deduped if already present from prior boot).
         await self._publish_reserved_notification(aid, state)
         if self._stopping():
@@ -817,7 +827,10 @@ class ResidentExecutionOwner:
         if not loop.schedule_notification_turn():
             return False
         self._session._set_inbox_turn_state("scheduled")
-        return await self._execute_notification_turn()
+        progressed = await self._execute_notification_turn()
+        if not progressed and not loop.notification_gated and not self._stopping():
+            self._stalled_assignments.add(aid)
+        return progressed
 
     async def _preflight_reserved(
         self,
@@ -856,7 +869,16 @@ class ResidentExecutionOwner:
             return "progressed", None
 
         # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
-        resolution = await self._session.backend_owner.prepare_for_turn()
+        owner = self._session.backend_owner
+        resolution = await owner.prepare_for_turn()
+        context = owner.active_account_context
+        account = (
+            (owner.model, context.active_provider, context.switch_sequence)
+            if context is not None else (owner.model, None, 0)
+        )
+        if account != self._wake_account or not resolution.ready:
+            self._stalled_assignments.clear()
+            self._wake_account = account
         if not resolution.ready:
             await self._publish_and_reconcile_terminal(
                 {aid: state.envelope(aid, "provider_unavailable")}, "provider_unavailable"

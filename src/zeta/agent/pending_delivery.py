@@ -167,6 +167,7 @@ class StepDeliveryFlow:
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
+        self._stalled_inbox_wake: frozenset[str] = frozenset()
         self._low_capacity_notice_emitted = False
         self._initialize_lock = asyncio.Lock()
         self._input_admission_lock = asyncio.Lock()
@@ -833,10 +834,35 @@ class StepDeliveryFlow:
         ):
             self._edges.add("notification")
 
+    def inbox_only_wake(self) -> frozenset[str]:
+        """Message identities, not notification rows or expiring wake claims."""
+        if self.has_prompt_edge:
+            return frozenset()
+        ids: set[str] = set()
+        for entry in self.store.delivery_fold.active_notifications.values():
+            if entry.data.get("display_only") is True:
+                continue
+            if entry.data.get("kind") != "project_inbox":
+                return frozenset()
+            ids.update(entry.data.get("message_ids", ()))
+        return frozenset(ids)
+
+    @property
+    def has_wake_input(self) -> bool:
+        if not self.has_pending_edge:
+            return False
+        inbox = self.inbox_only_wake()
+        return not inbox or not inbox <= self._stalled_inbox_wake
+
+    def settle_inbox_wake(self, attempted: frozenset[str], *, retryable: bool) -> None:
+        """Only block automatic wake admission; leave normal delivery and claims intact."""
+        self._stalled_inbox_wake = frozenset() if retryable else attempted
+
     def capacity_changed(self) -> None:
         """Recheck deferred notifications after a model or account change."""
 
         self._require_owner_loop()
+        self._stalled_inbox_wake = frozenset()
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
         if any(

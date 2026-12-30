@@ -312,6 +312,13 @@ class AgentNotificationMixin:
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
+        flow = self.step_delivery
+        inbox_wake = (
+            flow.inbox_only_wake()
+            if notification_turn and self.agent_instance_id is None
+            and before_dispatch is None and flow is not None
+            else frozenset()
+        )
         # an idle compaction never runs beside a turn: cancel it before the turn reads context
         try:
             await self.idle_compaction.preempt()
@@ -420,6 +427,10 @@ class AgentNotificationMixin:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
+                    if inbox_wake and flow is not None:
+                        flow.settle_inbox_wake(
+                            inbox_wake, retryable=bool(receipt) or self.notification_gated,
+                        )
                     if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()
                     self.idle_compaction.turn_ended()
@@ -478,24 +489,25 @@ class AgentNotificationMixin:
         """The pending wake, or None; a refusal by the account gate arms its release timer."""
         if self.step_delivery is None:
             self._initialize_step_delivery(self.store)
-        flow = self.step_delivery
-        if flow is not None:
-            flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if not self._notification_wake_admitted():
             return None
         return Message(MessageRole.SYSTEM, [TextContent("background updates pending")])
 
     def schedule_notification_turn(self) -> bool:
         if self._turn_active or self._notification_turn_scheduled:
             return False
-        flow = self.step_delivery
-        if flow is not None:
-            flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if not self._notification_wake_admitted():
             return False
         self._notification_turn_scheduled = True
         self._delivery_fact(Decision.SCHEDULE)
         return True
+
+    def _notification_wake_admitted(self) -> bool:
+        flow = self.step_delivery
+        if flow is None:
+            return False
+        flow.initialize_resident_edges()
+        return flow.has_wake_input and self._notification_hold.admits(self)
 
     def cancel_scheduled_notification_turn(self) -> None:
         if self._notification_turn_scheduled:

@@ -277,3 +277,83 @@ async def test_inbox_arrival_while_finalizing_does_not_repeat_consumed_message(
             await close_serve(server, *([writer] if writer is not None else []))
         finally:
             registry._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zeta.project_inbox as project_inbox_module
+    from tests.support.branch_reads import resident_entries
+    from zeta.protocol.types import ErrorInfo, Message, MessageRole
+    from zeta.providers.completion import owned_completion
+
+    class FailOnce(FakeBackend):
+        failed = False
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            del messages, tool_schemas
+            if not self.failed:
+                self.failed = True
+                yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
+                    "http_error", "unauthorized", status_code=401,
+                ))
+                return
+            yield StreamEvent(StreamEventType.MESSAGE_START)
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent("handled")],
+            ))
+
+    # test-contract: seam expire wake claims without waiting for the filesystem TTL.
+    monkeypatch.setattr(project_inbox_module, "_WAKE_CLAIM_SECONDS", 0)
+    registry = ProjectRegistry(tmp_path / "projects")
+    (tmp_path / "settings.toml").write_text("[memory]\nauto = false\n", encoding="utf-8")
+    backend = FailOnce([])
+    server = ZetaServer(
+        home=tmp_path, cwd=tmp_path, provider="codex", port=0,
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    writer = None
+    old, new = "1" * 32, "2" * 32
+    try:
+        project = await asyncio.to_thread(registry.create_project, "project", "test", tmp_path)
+        inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
+        await server.start()
+        reader, writer = await open_serve_tcp(server)
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
+        created = (await request(reader, writer, 2, "new_session"))[-1]
+        sid = created["result"]["session"]["session_id"]
+        attached = server.controllers.attached()
+        loop = attached.runtime.loop
+
+        async def publish(message_id: str) -> None:
+            await asyncio.to_thread(
+                inbox.send_user, from_project=project.project_id, from_session=sid,
+                to_project=project.project_id, to_session=sid, kind="info",
+                title="Update", body="hello", message_id=message_id,
+            )
+            loop.notify_project_inbox_publication()
+
+        await publish(old)
+        frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="failed wake ends")
+        assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
+        loop._inbox_scanner.rescan_pending = True
+        await loop._poll_project_inbox_once()
+        if task := attached.control._turn_task:
+            await await_or_fail(task, what="rescan wake settles")
+        assert sum(
+            entry.type == "warning" and entry.data.get("kind") == "wake_start"
+            for entry in resident_entries(loop.store)
+        ) == 1, "unchanged inbox retried after a failed served wake"
+
+        await publish(new)
+        frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")
+        assert not any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        assert loop.store.delivery_fold.completed_inbox_message_ids == {old, new}
+    finally:
+        try:
+            await close_serve(server, *([writer] if writer is not None else []))
+        finally:
+            registry._storage_lease.close()

@@ -2259,3 +2259,60 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     remaining = store.agent_notifications()
     assert len(remaining) == 1
     assert remaining[0].data["description"] == "second"
+
+
+@pytest.mark.asyncio
+async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zeta.project_inbox as project_inbox_module
+    from zeta.project_inbox import ProjectInbox
+    from zeta.project_registry import ProjectRegistry
+    from zeta.tools import ToolRegistry
+
+    # test-contract: seam expire wake claims without waiting for the filesystem TTL.
+    monkeypatch.setattr(project_inbox_module, "_WAKE_CLAIM_SECONDS", 0)
+    registry = ProjectRegistry(tmp_path / "projects")
+    store = ConversationStore(tmp_path / "sessions")
+    old, new = "1" * 32, "2" * 32
+    backend = _NotificationBackend(errors={0: ErrorInfo("http_error", "unauthorized", status_code=401)})
+    try:
+        project = await asyncio.to_thread(registry.create_project, "demo", "tui", tmp_path)
+        inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
+        tools = ToolRegistry(
+            tmp_path, skill_catalog=SkillCatalog.empty(), project_registry=registry,
+            project_id=project.project_id, inbox_enabled=True,
+        )
+        loop = AgentLoop(backend, store, registry=tools, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=200))
+
+        async def publish(message_id: str) -> None:
+            await asyncio.to_thread(
+                inbox.send_user, from_project=project.project_id, from_session=store.session_id,
+                to_project=project.project_id, to_session=store.session_id, kind="info",
+                title="Update", body="hello", message_id=message_id,
+            )
+            loop.notify_project_inbox_publication()
+
+        try:
+            await loop.activate()
+            await publish(old)
+            await _rendered(app, "automatic retry stopped")
+            # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
+            loop._inbox_scanner.rescan_pending = True
+            await loop._poll_project_inbox_once()
+            await settle()
+            assert len(backend.calls) == 1, "unchanged inbox retried after a failed TUI wake"
+
+            await publish(new)
+            await _rendered(app, "done")
+            await _until(
+                lambda: store.delivery_fold.completed_inbox_message_ids == {old, new},
+                "new TUI inbox batch completes",
+            )
+        finally:
+            await app.close()
+            await loop.close()
+    finally:
+        store.close()
+        registry._storage_lease.close()
