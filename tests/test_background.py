@@ -4267,29 +4267,37 @@ async def test_background_timeout_reaps_owned_group_once(tmp_path, monkeypatch):
 @pytest.mark.platform
 @pytest.mark.parametrize("running", [True, False])
 async def test_background_timeout_receipt_recovers_once(tmp_path, running):
-    with ConversationStore(tmp_path / "recovery", cwd=tmp_path) as store:
-        flow = pending_delivery_module.StepDeliveryFlow(store)
+    with ConversationStore(tmp_path, session_id="timeout-restart", cwd=tmp_path) as store:
         (store.session_dir / "background_tasks.json").write_text(json.dumps([{
             "task_id": "task-timeout", "command": "true", "pid": 1, "running": running,
             "started_at": 1, "ended_at": None if running else 2,
             "exit_code": None if running else 0, "note": "timed out after 1s",
-            "terminal_phase": "task_timeout", "receipt_pending": not running or False,
+            "terminal_phase": "task_timeout", "receipt_pending": not running,
             "notify_on_exit": True,
         }]))
-        for _ in range(2):
-            tasks = process_module.background_tasks_for_session(store, command_niceness=10)
-            tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
+
+    expected_note = "timed out after 1s"
+    if running:
+        expected_note += "; exit not observed (zeta restarted)"
+    # Reopen the store and activate a fresh owner on both resumes, as at startup.
+    for prior_receipts in (0, 1):
+        with ConversationStore(tmp_path, session_id="timeout-restart", cwd=tmp_path) as store:
+            loop = AgentLoop(FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty())
             try:
-                # test-contract: durability inspect committed state at the persistence barrier.
-                assert tasks._records["task-timeout"].terminal_phase == "task_timeout"
-                await tasks.close()
+                assert len(store.agent_notifications(pending_only=False)) == prior_receipts
+                await loop.activate()
+                assert loop.tool_registry.background_tasks.terminal_metadata("task-timeout") == (
+                    "run_background", "task_timeout",
+                )
+                (receipt,) = store.agent_notifications(pending_only=False)
+                assert receipt.data["kind"] == "task_exited"
+                assert receipt.data["task_id"] == "task-timeout"
+                assert receipt.data["background_phase"] == "task_timeout"
+                assert receipt.data["exit_code"] == (None if running else 0)
+                assert receipt.data["note"] == expected_note
             finally:
-                await tasks.close()
+                await loop.close()
             assert len(store.agent_notifications(pending_only=False)) == 1
-            receipt = store.agent_notifications(pending_only=False)[0].data
-            assert receipt["background_phase"] == "task_timeout"
-            assert receipt["exit_code"] == (None if running else 0)
-            assert ("exit not observed" in receipt["note"]) == running
 
 
 @pytest.mark.asyncio

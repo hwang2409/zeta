@@ -35,11 +35,15 @@ _NOTE_PRIORITY_ARCHIVE = 1
 _NOTE_PRIORITY_CAUSE = 2
 
 
-def _set_terminal_note(record: _BackgroundRecord, note: str, priority: int) -> None:
-    if record.note is None:
+def _set_terminal_note(
+    record: _BackgroundRecord, note: str | None, priority: int | None, *, frozen: bool = False,
+) -> None:
+    # Publication installs the already-composed durable note, not a new diagnostic.
+    if frozen or record.note is None:
         record.note = note
         record.note_priority = priority
-    elif note not in record.note:
+    elif note is not None and note not in record.note:
+        priority = priority or _NOTE_PRIORITY_ARCHIVE
         existing_priority = record.note_priority or _NOTE_PRIORITY_ARCHIVE
         record.note = f"{note}; {record.note}" if priority > existing_priority else f"{record.note}; {note}"
         record.note_priority = max(existing_priority, priority)
@@ -348,8 +352,7 @@ class _BackgroundTaskOwner:
         self.record.process = candidate.process
         self.record.receipt_pending = candidate.receipt_pending
         self.record.terminal_phase = candidate.terminal_phase
-        self.record.note = candidate.note
-        self.record.note_priority = candidate.note_priority
+        _set_terminal_note(self.record, candidate.note, candidate.note_priority, frozen=True)
         self.record.tui_presented = candidate.tui_presented
         self.process = None
 
