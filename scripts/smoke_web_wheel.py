@@ -35,7 +35,7 @@ def offline_model():
             pass
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == "/api/show":
                 body = b'{"model_info": {}, "capabilities": ["completion", "tools"]}'
                 self.send_response(200)
@@ -46,10 +46,30 @@ def offline_model():
             if self.path != "/api/chat":
                 self.send_error(404)
                 return
+            req = json.loads(raw)
+            msgs = req.get("messages", [])
+            tools = [t["function"]["name"] for t in req.get("tools", [])]
+            last = msgs[-1] if msgs else {}
+            users = [
+                m for m in msgs
+                if m.get("role") == "user" and not (m.get("content") or "").startswith("[harness-injected")
+            ]
+            utext = (users[-1].get("content") or "") if users else ""
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
             try:
+                if "TOOLCALL" in utext and last.get("role") != "tool":
+                    name = "bash" if "bash" in tools else tools[0]
+                    args = {"command": "printf 'line 1\\n'; sleep 30"} if name == "bash" else {}
+                    self.wfile.write(b'{"message":{"content":"Running a tool. "},"done":false}\n')
+                    self.wfile.flush()
+                    payload = {
+                        "message": {"content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]},
+                        "done": True, "done_reason": "stop",
+                    }
+                    self.wfile.write((json.dumps(payload) + "\n").encode())
+                    return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
                 release.wait(15)
@@ -146,6 +166,15 @@ def check_replay(browser, base, tokens, release, artifacts):
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(3, timeout=15000)
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        # B1: live transcript order after steer must match durable history order.
+        assert page.locator("#entries .entry-text").all_text_contents() == [
+            "Synthetic replay\nexactly once",
+            "Fixture reply: complete",
+            "Second turn",
+            "Fixture reply: complete",
+            "Steer me",
+            "Fixture reply: complete",
+        ], "B1: live transcript order after steer must match durable history"
         draft_after_steer = draft.input_value()
         draft.fill("Local draft")
         expect(page.locator("#send")).to_be_enabled()
@@ -211,6 +240,7 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         peer.get_by_role("button", name="Join live work").click()
         expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
         expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+        expect(peer.get_by_role("textbox", name="Message")).to_be_focused()
 
         peer.evaluate("""() => {
           window.__deliveryHistory = [];
@@ -229,6 +259,7 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         peer.get_by_role("button", name="Join live work").click()
         expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
         expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+        expect(peer.get_by_role("textbox", name="Message")).to_be_focused()
         unresolved_notice = peer.locator("#delivery-status").inner_text()
         unresolved_draft = peer_draft.input_value()
         steer_unlocked = peer.locator("#steer").is_enabled()
@@ -247,18 +278,116 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         assert steer_unlocked
 
 
+def check_ux_regressions(browser, base, tokens, release):
+    from playwright.sync_api import expect
+
+    release.set()
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
+        page = context.new_page()
+        page.goto(base)
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+        # M3 (stored Older/Newer focus) + M2 (live older history paging).
+        page.get_by_role("button", name="Catalog fixture 21").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        older = page.locator("#older")
+        newer = page.locator("#newer")
+        older.focus()
+        older.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(older).to_be_focused()
+        newer.focus()
+        newer.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("Newest page", timeout=15000)
+        expect(newer).to_be_focused()
+
+        page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#history-position")).not_to_contain_text("reload", ignore_case=True)
+        expect(older).to_have_attribute("aria-disabled", "false", timeout=15000)
+        for step in range(1, 6):
+            if page.get_by_text("stored question 000", exact=True).count():
+                break
+            older.focus()
+            older.press("Enter")
+            label = "History · 1 page back" if step == 1 else f"History · {step} pages back"
+            expect(page.locator("#history-position")).to_have_text(label, timeout=15000)
+            expect(older).to_be_focused()
+        expect(page.get_by_text("stored question 000", exact=True)).to_be_visible(timeout=15000)
+
+        reload_btn = page.locator("#reload-history")
+        reload_btn.focus()
+        reload_btn.press("Enter")
+        expect(page.locator("#history-position")).not_to_contain_text("History ·", timeout=15000)
+        expect(reload_btn).to_be_focused()
+
+        # B2 + M3 (Stop mid-tool settles tool card without reload and keeps focus).
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = page.locator("#session-meta").inner_text().split(" · ")[0]
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("TOOLCALL bash stop")
+        page.get_by_role("button", name="Send").click()
+        expect(page.locator("#session-status")).to_have_text("Tool running", timeout=15000)
+        expect(page.locator("details.tool summary span").last).to_have_text("Running", timeout=15000)
+        stop_btn = page.locator("#stop")
+        stop_btn.focus()
+        stop_btn.press("Enter")
+        expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+        expect(stop_btn).to_be_focused()
+        expect(page.locator("details.tool summary span").last).to_have_text("Stopped", timeout=15000)
+
+        # M1: after tab reload, Join live work maps -32003/session_mismatch and offers Reclaim session.
+        page.reload()
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
+        page.locator("#acquire").click()
+        expect(page.locator("#session-status")).to_contain_text("no connected owner", timeout=15000)
+        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
+        page.locator("#acquire").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
 
     project = ProjectRegistry(zeta_home / "projects").create_project("smoke", "smoke")
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
+        long_fixture = number == 20
         opened = manager.create(
-            provider="codex", model="offline", cwd=user_home, auto_project=False,
+            provider="ollama" if long_fixture else "codex",
+            model="fixture:1" if long_fixture else "offline",
+            cwd=user_home, auto_project=False,
             project_id=project.project_id if number == 0 else None,
             name=f"Catalog fixture {number + 1:02d}",
         )
+        if long_fixture:
+            for i in range(140):
+                opened.store.append_message(
+                    with_message_origin(
+                        Message(MessageRole.USER, [TextContent(f"stored question {i:03d}")]),
+                        MessageOrigin.USER,
+                    )
+                )
+                opened.store.append_message(
+                    Message(MessageRole.ASSISTANT, [TextContent(f"stored answer {i:03d}")])
+                )
         opened.store.close()
 
 
@@ -336,6 +465,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        check_ux_regressions(browser, base, tokens, release)
 
 
 def main(artifacts: Path) -> None:
@@ -345,6 +475,11 @@ def main(artifacts: Path) -> None:
     artifacts.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
         home = Path(raw_home)
+        zeta_home = home / "zeta"
+        zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        settings = zeta_home / "settings.toml"
+        settings.write_text('[approval]\nallow = ["bash"]\n')
+        settings.chmod(0o600)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
             "HOME": str(home), "ZETA_HOME": str(home / "zeta"),
