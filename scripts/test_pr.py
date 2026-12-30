@@ -10,6 +10,8 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,7 +24,9 @@ python after an import check, and write a record under
 ${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH, select
 each test file under tests/ or src/**/tests/ that the branch changed (since the
 origin/main merge base, uncommitted, or untracked), run each alone, then all
-together. Explicit TEST_PATHs replace that selection and must exist.
+together. Explicit TEST_PATHs replace that selection and must exist. When
+using the default destination, prune inactive, automatically named records
+and plans older than 14 days. Custom destinations are not pruned.
 
 Every run writes a JSON plan next to the record (RECORD minus .txt plus
 .plan.json): {"head", "dirty", "dirty_tree_digest", "status",
@@ -40,6 +44,8 @@ exit codes:
 
 TEST_TARGET = re.compile(r"^(src/.+/)?tests/.*test_[^/]*[.]py$")
 COUNTS = re.compile(rb"[0-9]+ (?:passed|failed|skipped|xfailed|xpassed|errors?)\b")
+AUTO_ARTIFACT = re.compile(r"(.+-[0-9a-f]{4,64}-[0-9]{8}T[0-9]{6}Z-([1-9][0-9]*))(?:\.txt|\.plan\.json)")
+RETENTION_NS = 14 * 24 * 60 * 60 * 10**9
 
 
 class Refused(Exception):
@@ -84,6 +90,49 @@ def remove_scratch(path):
 
     make_removable(path)
     shutil.rmtree(path)
+
+
+def prune_test_records(directory):
+    """Best effort; never follow links or remove either file of a live/recent run."""
+    if not directory.is_absolute() or ".." in directory.parts:
+        return
+    cutoff = time.time_ns() - RETENTION_NS
+    try:
+        with ExitStack() as opened:
+            # Pin each ancestor before opening the next; a symlink at any level stops pruning.
+            fd = os.open(directory.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            opened.callback(os.close, fd)
+            for part in directory.parts[1:]:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                opened.callback(os.close, fd)
+            runs = {match.groups() for name in os.listdir(fd) if (match := AUTO_ARTIFACT.fullmatch(name))}
+            for stem, pid in runs:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    pass  # The producer PID is gone; PID reuse or permission errors keep the files.
+                except (OSError, ValueError, OverflowError):
+                    continue
+                else:
+                    continue
+                try:
+                    entries = {}
+                    for name in (stem + ".txt", stem + ".plan.json"):
+                        try:
+                            entries[name] = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                    if any(not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_mtime_ns >= cutoff
+                           for s in entries.values()):
+                        continue
+                    for name, before in entries.items():
+                        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if current == before and current.st_ctime_ns == before.st_ctime_ns:
+                            os.unlink(name, dir_fd=fd)
+                except OSError:
+                    continue  # The record directory may be in use by another invocation.
+    except OSError:
+        pass  # Pruning must not prevent tests or writing their record.
 
 
 def git(owner, *args, check=True):
@@ -139,11 +188,13 @@ def run_tests(owner, options):
         if not Path(path.split("::", 1)[0]).exists():
             raise Refused(f"explicit path not found: {path}", prefix="")
     record = options.record
+    record_override = os.environ.get("ZETA_TEST_RECORD_DIR")
+    prune = not record and not record_override
     if not record:
         branch = os.fsdecode(git(owner, "branch", "--show-current")[1].strip()).replace("/", "-")
         short_head = os.fsdecode(git(owner, "rev-parse", "--short", "HEAD")[1].strip())
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        parent = Path(os.environ.get("ZETA_TEST_RECORD_DIR") or Path.home() / ".zeta/scratch/test-runs")
+        parent = Path(record_override or Path.home() / ".zeta/scratch/test-runs")
         record = parent / f"{branch or root.name}-{short_head}-{timestamp}-{os.getpid()}.txt"
     record = Path(record)
     record.parent.mkdir(parents=True, exist_ok=True)
@@ -161,13 +212,13 @@ def run_tests(owner, options):
     # unwind between allocation and publication to this finally block.
     scratch = Path(tempfile.mkdtemp(prefix="zeta-test-pr.", dir="/tmp")).resolve()
     try:
-        return run_isolated(owner, options, root, scratch, record)
+        return run_isolated(owner, options, root, scratch, record, prune)
     finally:
         owner.clean()
         remove_scratch(scratch)
 
 
-def run_isolated(owner, options, root, scratch, record):
+def run_isolated(owner, options, root, scratch, record, prune):
     venv = root / ".venv"
     python = str(venv / "bin/python")
     import_dir = scratch / "import"
@@ -187,6 +238,9 @@ def run_isolated(owner, options, root, scratch, record):
     plan_path = Path(str(record).removesuffix(".txt") + ".plan.json")
     plan_text = json.dumps(plan, indent=2) + "\n"
     owner.check()
+    if prune:
+        prune_test_records(record.parent)
+        owner.check()
     plan_path.write_text(plan_text, encoding="utf-8")
     status = plan["status"]
     with record.open("wb", buffering=0) as log:

@@ -5,6 +5,7 @@ usage:
   worktree.py prepare <name> --branch <b> --base <rev> --owner <id>
   worktree.py cleanup <name> --owner <id> [--apply]
   worktree.py stale [--apply]
+  worktree.py sweep [<name>] [--owner <id>] [--apply]
   worktree.py list
 
 `prepare` creates `<repo>/.worktrees/<name>` on a new branch from <base>, runs
@@ -34,6 +35,12 @@ top-level zeta process, so when it exits (for example a TUI restart), the
 clean, pushed worktrees of all its children older than 6h become removable,
 even if the session is resumed later. Ignored files (.env, .venv) are deleted
 with the worktree. Run it from a checkout outside the worktrees it cleans.
+
+`sweep` reports clean worktrees whose current HEAD is an ancestor of the
+local origin/main ref. Refresh that ref before planning. --apply requires one
+exact name and its receipt owner. It rechecks under the cleanup lock but
+refuses removal: a dead receipt PID does not prove a resumed lane is idle.
+After confirming the lane is finished, use explicit owner `cleanup` instead.
 
 `list` prints each receipt with its state (present, dirty, mismatched,
 missing, gone, invalid) and each orphan. cleanup refuses every state but
@@ -74,6 +81,10 @@ SYNC_COMMAND = ("uv", "sync", "--locked")
 LAUNCHERS = {"sh", "bash", "zsh", "dash", "fish", "uv", "env", "timeout", "gtimeout", "xargs", "time", "nohup", "caffeinate", "script", "make", "gmake"}
 # stale keeps a receipt younger than this, so a wrong owner_pid (for example a python helper that ran prepare) cannot remove a fresh worktree
 GRACE_HOURS = 6
+SWEEP_UNCERTAIN = (
+    "cannot verify that the lane is inactive; after confirming it is finished, "
+    "use cleanup <name> --owner <id> --apply"
+)
 
 
 def owner_pid() -> int:
@@ -224,6 +235,77 @@ def stale(repo: Repo, apply: bool) -> None:
             print(f"kept {name}: {error}")
 
 
+def sweep_candidate(repo: Repo, name: str, owner: str | None, receipt: dict, state: str) -> str:
+    path = repo.path(name)
+    if owner is not None and receipt['owner'] != owner:
+        raise Refused(f"{name} is owned by {receipt['owner']!r}, not {owner!r}")
+    if Path(receipt['path']) != path or path.resolve() != path:
+        raise Refused(f"receipt does not identify the real worktree at {path}")
+    if state != "present":
+        raise Refused(f"{state} worktree")
+    branch = receipt['branch']
+    if branch in ("main", "master") or branch.startswith("feature/"):
+        raise Refused(f"protected branch {branch}")
+    for entry in git(repo.root, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        location, *fields = entry.split("\0")
+        if not location.startswith("worktree "):
+            continue
+        registered = Path(location.removeprefix("worktree ")).resolve()
+        if registered == path:
+            if any(field == "locked" or field.startswith("locked ") for field in fields):
+                raise Refused("protected by git worktree lock")
+        elif registered.is_relative_to(path):
+            raise Refused(f"contains another worktree: {registered}")
+    if Path.cwd().resolve().is_relative_to(path):
+        raise Refused("active: current checkout")
+    pid = receipt.get("owner_pid")
+    if type(pid) is int and pid > 0 and alive(pid):
+        raise Refused(f"active: receipt owner PID {pid} is alive")
+    head = git(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    main = git(repo.root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
+    # A common ancestor equal to HEAD means this exact commit is in main, not just pushed.
+    try:
+        merged = git(repo.root, "--no-replace-objects", "merge-base", head, main).strip()
+    except Refused as error:
+        raise Refused(f"cannot confirm HEAD {head} is merged into origin/main: {error}") from None
+    if merged != head:
+        raise Refused(f"HEAD {head} is not merged into origin/main ({main})")
+    return f"HEAD {head} merged into origin/main ({main}); owner={receipt['owner']!r}"
+
+
+def sweep(repo: Repo, name: str | None, owner: str | None, apply: bool) -> None:
+    if apply:
+        assert name is not None and owner is not None  # validated by parse_args
+
+        def allowed(receipt: dict, state: str) -> None:
+            facts = sweep_candidate(repo, name, owner, receipt, state)
+            raise Refused(f"{facts}; {SWEEP_UNCERTAIN}")
+
+        try:
+            remove(repo, name, True, allowed)
+        except OSError as error:
+            raise Refused(f"cannot check {name}: {error}") from None
+        return
+
+    if name is not None:
+        names = [name]
+    else:
+        names = {p.stem for p in repo.receipts.glob("*.json")}
+        names.update(p.name for p in repo.registered() if p.parent == repo.root / ".worktrees")
+    for selected in sorted(names):
+        try:
+            path = repo.path(selected)
+            receipt = repo.read_receipt(selected)
+            if receipt is None:
+                raise Refused("no receipt")
+            if Path(receipt['path']) != path or path.resolve() != path:
+                raise Refused(f"receipt does not identify the real worktree at {path}")
+            facts = sweep_candidate(repo, selected, owner, receipt, repo.state(receipt))
+            print(f"dry run: {selected}: {facts}; {SWEEP_UNCERTAIN}")
+        except (Refused, OSError) as error:
+            print(f"kept {selected}: {error}")
+
+
 def list_worktrees(repo: Repo) -> None:
     names = sorted(p.stem for p in repo.receipts.glob("*.json")) if repo.receipts.is_dir() else []
     for name in names:
@@ -257,8 +339,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         f" clean, pushed worktrees older than {GRACE_HOURS}h become removable"
     ))
     old.add_argument("--apply", action="store_true")
+    scan = commands.add_parser("sweep", help="report worktrees merged into origin/main without removing ambiguous lanes")
+    scan.add_argument("name", nargs="?")
+    scan.add_argument("--owner")
+    scan.add_argument("--apply", action="store_true")
     commands.add_parser("list", help="show receipts with their state, and orphans")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "sweep" and args.apply and (not args.name or not args.owner):
+        scan.error("--apply requires an exact worktree name and --owner")
+    return args
 
 
 def main(argv: list[str]) -> int:
@@ -274,6 +363,8 @@ def main(argv: list[str]) -> int:
             cleanup(repo, args.name, args.owner, args.apply)
         elif args.command == "stale":
             stale(repo, args.apply)
+        elif args.command == "sweep":
+            sweep(repo, args.name, args.owner, args.apply)
         else:
             list_worktrees(repo)
     except Refused as error:

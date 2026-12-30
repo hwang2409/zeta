@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import select
@@ -371,3 +372,71 @@ def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: P
     assert "kept young: refusing: young is younger than 6h" in applied.stdout
     assert "kept notime: refusing: notime is younger than 6h" in applied.stdout
     assert set(recorded.values()) == {os.getpid()}, "prepare records the calling process as owner"
+
+
+def test_sweep_reports_exact_head_but_will_not_remove_an_unobserved_lane(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    assert prepare(repo, "other", owner="lead-b").returncode == 0
+    git(repo, "worktree", "add", "-qb", "legacy", str(repo / ".worktrees/legacy"))
+    path = repo / ".worktrees/w1"
+    (path / "uv.lock").write_text("version = 2\n")
+    git(path, "commit", "-qam", "landed change")
+    git(repo, "merge", "-q", "--ff-only", "b-w1")
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    data = json.loads(receipt(repo).read_text())
+    receipt(repo).write_text(json.dumps({**data, "owner_pid": 2_000_000_000}))
+    head = git(path, "rev-parse", "HEAD").strip()
+    assert data["head"] != head
+    before = git(repo, "worktree", "list", "--porcelain")
+    receipts_before = {p: p.read_bytes() for p in receipt(repo).parent.iterdir()}
+
+    dry = run(repo, "sweep", "--owner", "lead-a")
+    assert dry.returncode == 0, dry.stderr
+    assert f"dry run: w1: HEAD {head} merged into origin/main ({head})" in dry.stdout
+    assert "kept other: other is owned by 'lead-b'" in dry.stdout
+    assert "kept legacy: no receipt" in dry.stdout
+    for selection in ((), ("w1",), ("--owner", "lead-a")):
+        assert run(repo, "sweep", *selection, "--apply").returncode == 2
+    assert run(repo, "sweep", "w*", "--owner", "lead-a", "--apply").returncode == 2
+    wrong_owner = run(repo, "sweep", "w1", "--owner", "lead-b", "--apply")
+    assert wrong_owner.returncode == 1 and "is owned by 'lead-a'" in wrong_owner.stderr
+    applied = run(repo, "sweep", "w1", "--owner", "lead-a", "--apply")
+    assert applied.returncode == 1 and "cannot verify that the lane is inactive" in applied.stderr
+    assert f"HEAD {head}" in applied.stderr
+    assert git(repo, "worktree", "list", "--porcelain") == before
+    assert {p: p.read_bytes() for p in receipt(repo).parent.iterdir()} == receipts_before
+    assert git(repo, "rev-parse", "refs/heads/b-w1").strip() == head
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [("commit", "not merged into origin/main"), ("untracked", "dirty worktree"),
+     ("owner", "not 'lead-a'"), ("locked", "protected by git worktree lock"),
+     ("live", "receipt owner PID"), ("concurrent", "another prepare or cleanup of w1 is running")],
+)
+def test_sweep_apply_rechecks_after_the_plan(repo: Path, change: str, reason: str) -> None:
+    assert prepare(repo).returncode == 0
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    path = repo / ".worktrees/w1"
+    data = json.loads(receipt(repo).read_text())
+    data["owner_pid"] = 2_000_000_000
+    receipt(repo).write_text(json.dumps(data))
+    selection = ("sweep", "w1", "--owner", "lead-a")
+    assert "merged into origin/main" in run(repo, *selection).stdout
+    if change == "commit":
+        git(path, "commit", "--allow-empty", "-qm", "unpushed change")
+        git(repo, "update-ref", "refs/remotes/origin/topic", "b-w1")
+    elif change == "untracked":
+        (path / "untracked.txt").write_text("keep me")
+    elif change == "owner":
+        receipt(repo).write_text(json.dumps({**data, "owner": "lead-b"}))
+    elif change == "locked":
+        git(repo, "worktree", "lock", "--reason", "keep this checkout", str(path))
+    elif change == "live":
+        receipt(repo).write_text(json.dumps({**data, "owner_pid": os.getpid()}))
+    with receipt(repo).with_suffix(".lock").open() as lock:
+        if change == "concurrent":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = run(repo, *selection, "--apply")
+    assert result.returncode == 1 and reason in result.stderr, result.stderr
+    assert path.is_dir() and receipt(repo).is_file() and git(repo, "branch", "--list", "b-w1")

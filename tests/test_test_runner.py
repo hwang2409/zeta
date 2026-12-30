@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from select import select
@@ -116,6 +117,79 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     )
     python.chmod(0o755)
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def run_with_default_record(tmp_path: Path, worktree: Path, home: Path, override: Path | None = None):
+    env = fake_venv(tmp_path, worktree, "printf '1 passed\\n'\n")
+    env.pop("ZETA_TEST_RECORD_DIR", None)
+    if override is not None:
+        env["ZETA_TEST_RECORD_DIR"] = str(override)
+    env["HOME"] = str(home)
+    return subprocess.run(
+        ["sh", "scripts/test-pr.sh", "tests/test_deleted.py"],
+        cwd=worktree, env=env, text=True, capture_output=True, timeout=hang_guard(30), check=False,
+    )
+
+
+@pytest.mark.platform
+def test_runner_prunes_only_expired_default_artifacts(tmp_path: Path, runner_repo: Path) -> None:
+    home = tmp_path.resolve() / "home"
+    records = home / ".zeta/scratch/test-runs"
+    records.mkdir(parents=True)
+    cutoff = time.time() - 14 * 24 * 60 * 60
+    dead = 2_000_000_000
+
+    def artifact(name: str, mtime: float = cutoff - 60) -> Path:
+        path = records / name
+        path.write_text("keep or prune")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    expired = [artifact(f"expired-abcd-20000101T000000Z-{dead}{suffix}") for suffix in (".txt", ".plan.json")]
+    kept = [artifact(f"active-abcd-20000101T000000Z-{os.getpid()}{suffix}") for suffix in (".txt", ".plan.json")]
+    notes = artifact("notes.txt")
+    kept.extend([
+        artifact(f"recent-abcd-20000101T000000Z-{dead}.txt", cutoff + 60),
+        artifact(f"recent-abcd-20000101T000000Z-{dead}.plan.json"),
+        notes,
+        artifact("note.plan.json"),
+        artifact(f"../sibling-abcd-20000101T000000Z-{dead}.txt"),
+    ])
+    nested = records / f"directory-abcd-20000101T000000Z-{dead}.txt"
+    nested.mkdir()
+    kept.append(artifact(f"{nested.name}/nested-abcd-20000101T000000Z-{dead}.txt"))
+    link = records / f"link-abcd-20000101T000000Z-{dead}.txt"
+    link.symlink_to(notes)
+    result = run_with_default_record(tmp_path, runner_repo, home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(not p.exists() for p in expired)
+    assert all(p.read_text() == "keep or prune" for p in kept)
+    assert link.is_symlink()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=runner_repo, text=True).strip()
+    (new_record,) = records.glob("repo-*.txt")
+    assert f"head sha: {head}\n" in new_record.read_text()
+    assert json.loads(new_record.with_suffix(".plan.json").read_text())["head"] == head
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("destination", ["symlink-parent", "symlink-root", "custom"])
+def test_runner_does_not_prune_other_directories(tmp_path: Path, runner_repo: Path, destination: str) -> None:
+    home = tmp_path.resolve() / "home"
+    default_records = home / ".zeta/scratch/test-runs"
+    outside = tmp_path / "outside/test-runs"
+    outside.mkdir(parents=True)
+    if destination == "symlink-parent":
+        default_records.parent.parent.mkdir(parents=True)
+        default_records.parent.symlink_to(outside.parent, target_is_directory=True)
+    elif destination == "symlink-root":
+        default_records.parent.mkdir(parents=True)
+        default_records.symlink_to(outside, target_is_directory=True)
+    artifact = outside / "expired-abcd-20000101T000000Z-2000000000.txt"
+    artifact.write_text("keep me")
+    os.utime(artifact, (1, 1))
+    result = run_with_default_record(tmp_path, runner_repo, home, outside if destination == "custom" else None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert artifact.read_text() == "keep me"
 
 
 def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
