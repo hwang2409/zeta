@@ -20,6 +20,9 @@ _turn_policy: ContextVar[tuple[_RegistryPolicyMixin, DeliveryPolicyBinding | Non
     "turn_delivery_tool_policy", default=None,
 )
 
+_catalog_request: ContextVar[tuple[_RegistryPolicyMixin, Sequence[ToolSchema]] | None] = ContextVar(
+    "catalog_request_schemas", default=None,
+)
 
 
 class _RegistryPolicyMixin:
@@ -87,41 +90,48 @@ class _RegistryPolicyMixin:
             schema = filtered
         return self._filter_delivery_schema(schema)
 
-    def catalog_schemas(
-        self, *, include_code_only: bool = False
-    ) -> list[tuple[ToolDefinition, ToolSchema]]:
-        """Project policy-allowed definitions and schemas for top-level or catalog use."""
-        projected: list[tuple[ToolDefinition, ToolSchema]] = []
-        for name, definition in self._tools.items():
-            if definition.code_only:
-                continue
-            if (filtered := self._project_schema(name, definition)) is not None:
-                projected.append((definition, filtered))
-        if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
+    @contextmanager
+    def catalog_request(self, schemas: Sequence[ToolSchema]) -> Iterator[None]:
+        """Bind discovery to the schemas advertised for this completion."""
+        token = _catalog_request.set((self, schemas))
+        try:
+            yield
+        finally:
+            _catalog_request.reset(token)
 
-            described = describe_code(
-                cast("ToolRegistry", self), [schema for _defn, schema in projected]
-            )
-            projected = [
-                (definition, schema)
-                for (definition, _old), schema in zip(projected, described, strict=True)
-            ]
-        if include_code_only and any(
-            self.is_code_mode_call(schema["name"]) for _defn, schema in projected
-        ):
-            for name, definition in self._tools.items():
-                if not definition.code_only:
-                    continue
-                if (filtered := self._project_schema(name, definition)) is not None:
-                    projected.append((definition, filtered))
-        return projected
+    def catalog_schemas(self) -> Iterator[tuple[ToolDefinition, ToolSchema]]:
+        """Yield current requester-visible schemas, including reachable code-only tools."""
+        from ..runtime.loop.nested_tools import exposed_names
+
+        request = _catalog_request.get()
+        schemas = (
+            self.allowed_schemas(request[1])
+            if request is not None and request[0] is self
+            else self.schemas
+        )
+        for schema in schemas:
+            name = schema["name"]
+            definition = self._tools.get(name)
+            if definition is not None and not definition.code_only and name not in self._mcp_hidden:
+                yield definition, schema
+        if any(self.is_code_mode_call(schema["name"]) for schema in schemas):
+            exposed = exposed_names(cast("ToolRegistry", self), schemas)
+            for name in sorted(exposed):
+                definition = self._tools[name]
+                if definition.code_only and (schema := self._project_schema(name, definition)) is not None:
+                    yield definition, schema
 
     @property
     def schemas(self) -> list[ToolSchema]:
-        return [
-            schema for _defn, schema in self.catalog_schemas(include_code_only=False)
+        schemas = [
+            schema for name, definition in self._tools.items()
+            if not definition.code_only and (schema := self._project_schema(name, definition)) is not None
         ]
+        if self.is_code_mode_call():
+            from ..runtime.loop.nested_tools import describe_code
+
+            schemas = describe_code(cast("ToolRegistry", self), schemas)
+        return schemas
 
     @property
     def tool_schemas(self) -> list[ToolSchema]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time  # noqa: F401 - kept as the monkey-patch seam for tests
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -139,12 +139,6 @@ class MCPMount:
             # The session clone copies this pointer; activation still writes only
             # to the registry performing the discovery call.
             self.registry._mcp_mount = self
-            # MCP discovery is a mount capability, not an optional catalog tool;
-            # this also keeps minimal/test registries usable.
-            from ..tools.mcp_discovery import register as register_discovery
-
-            if self.registry._register_builtin:
-                register_discovery(self.registry)
         self.sources = dict(sources or {})
         self.home = home
         # A pinned mount was selected explicitly for its session; management
@@ -589,53 +583,23 @@ class MCPDiscovery:
         if self._excluded(server):
             raise ValueError(f"{server} is excluded from this session")
 
-    def search_tools(
-        self,
-        query: str,
-        *,
-        server: str | None = None,
-        limit: int | None = 20,
-        include_active: bool = True,
-    ) -> tuple[tuple[str, str, bool], ...]:
-        """Search advertised names/descriptions for this session without activating."""
-        mount = self._mount
+    def inactive_tools(self, *, server: str | None = None) -> Iterator[tuple[str, str, MCPTool]]:
+        """Yield advertised candidates this registry could explicitly activate."""
         registry = self._registry
-        terms = tuple(part.casefold() for part in query.split() if part)
-        cap = None if limit is None else max(1, min(limit, 20))
-        results: list[tuple[str, str, bool]] = []
-        for name in mount.configs:
+        for qualified, (actor, tool) in self._mount._catalog.items():
+            name = actor.name
             if server is not None and name != server:
                 continue
-            if self._excluded(name):
+            if (
+                actor._client is None
+                or (actor._primary_registry_only and registry is not actor._registry)
+                or self._excluded(name, qualified)
+                or not actor.config.allows_tool(tool.name)
+                or registry.definition_reference(qualified) is not None
+                or not registry.tool_is_allowed(qualified)
+            ):
                 continue
-            actor = mount._actors.get(name)
-            if actor is None or actor._client is None:
-                continue
-            if actor._primary_registry_only and registry is not actor._registry:
-                continue
-            for tool in actor._tools:
-                if not actor.config.allows_tool(tool.name):
-                    continue
-                qualified = f"{tool_prefix(name)}{tool.name}"
-                if self._excluded(name, qualified) or not registry.tool_is_allowed(
-                    qualified
-                ):
-                    continue
-                active = (
-                    registry.is_mcp_owned(qualified, actor, actor.generation)
-                    and qualified not in registry._mcp_hidden
-                )
-                if not active and qualified in registry._tools:
-                    continue
-                if active and not include_active:
-                    continue
-                haystack = f"{qualified} {tool.description}".casefold()
-                if terms and not all(term in haystack for term in terms):
-                    continue
-                results.append((qualified, tool.description, active))
-                if cap is not None and len(results) >= cap:
-                    return tuple(results)
-        return tuple(results)
+            yield qualified, name, tool
 
     def activate_tools(self, names: list[str]) -> tuple[list[str], list[str]]:
         mount = self._mount

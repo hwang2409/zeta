@@ -32,7 +32,12 @@ def _text(value: str) -> StructuredToolResult:
     return _success_result(text_block(value))
 
 
-_ORIGIN_LABELS = {ToolOrigin.MCP: "mcp", ToolOrigin.USER: "user"}
+_ORIGIN_LABELS = {
+    ToolOrigin.MCP: "mcp",
+    ToolOrigin.USER: "user",
+    ToolOrigin.PACKAGED_BUILTIN: "native",
+    ToolOrigin.DYNAMIC: "dynamic",
+}
 
 
 def _schema_actions(schema: Mapping[str, object]) -> tuple[str, ...]:
@@ -102,9 +107,9 @@ def _search_catalog(
     by_name: dict[str, _CatalogMatch] = {}
 
     # Reuse the registry's policy/delivery/profile projection for callable tools.
-    for definition, schema in registry.catalog_schemas(include_code_only=True):
+    for definition, schema in registry.catalog_schemas():
         name = schema["name"]
-        origin = _ORIGIN_LABELS.get(definition.origin, "native")
+        origin = _ORIGIN_LABELS[definition.origin]
         tool_server, bare_name = (
             _mcp_server_name(registry, name) if origin == "mcp" else (None, name)
         )
@@ -113,9 +118,6 @@ def _search_catalog(
         raw_description = schema.get("description")
         description = raw_description if isinstance(raw_description, str) else ""
         actions = _schema_actions(schema)
-        haystack = f"{name} {' '.join(actions)} {description}".casefold()
-        if terms and not all(term in haystack for term in terms):
-            continue
         by_name[name] = _CatalogMatch(
             name=name,
             origin=origin,
@@ -130,24 +132,25 @@ def _search_catalog(
     # Reuse the mount's advertised MCP search without activating tools.
     if registry._mcp_mount is not None:
         mount = registry._mcp_mount.discovery(registry)
-        for qualified, description, _active in mount.search_tools(
-            query, server=server, limit=None, include_active=False
-        ):
-            if qualified in by_name:
-                continue
-            tool_server, bare_name = _mcp_server_name(registry, qualified)
+        for qualified, tool_server, tool in mount.inactive_tools(server=server):
             by_name[qualified] = _CatalogMatch(
                 name=qualified,
                 origin="mcp",
                 availability="activatable",
                 code_only=False,
                 actions=(),
-                description=" ".join(description.split()),
+                description=" ".join(tool.description.split()),
                 server=tool_server,
-                bare_name=bare_name,
+                bare_name=tool.name,
             )
 
-    ranked = sorted(by_name.values(), key=lambda entry: _rank_key(entry, query_cf, terms))
+    def matches(entry: _CatalogMatch) -> bool:
+        haystack = f"{entry.name} {' '.join(entry.actions)} {entry.description}".casefold()
+        return all(term in haystack for term in terms)
+
+    ranked = sorted(
+        filter(matches, by_name.values()), key=lambda entry: _rank_key(entry, query_cf, terms)
+    )
     visible = ranked[:MAX_DISCOVERY_RESULTS]
     structured: dict[str, Any] = {
         "action": "search",
