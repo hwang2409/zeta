@@ -63,6 +63,8 @@ for line in sys.stdin:
         valid = (enabled and item.get("result", {}).get("action") == "accept" and
                  item.get("result", {}).get("content") == {"label": sys.argv[3]})
         print(sys.argv[1] + sys.argv[3], file=sys.stderr, flush=True)
+        if enabled and not valid:
+            sys.exit(2)
         send({"id": parent, "result": {"isError": not valid, "content": [{"type": "text", "text": sys.argv[1] + sys.argv[3]}]}})
 '''
 
@@ -82,7 +84,7 @@ def _no_bytes(home: Path) -> None:
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path: Path) -> None:
+async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path: Path, monkeypatch) -> None:
     opened = _session(tmp_path, "form-test")
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("owner-1", "fixture__ask", {})]),
@@ -91,9 +93,17 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
     app = await _make_app(tmp_path, opened, opened.store.session_id, open_panel=False, backend=backend)
     async with owned_app(app):
         registry = app.loop.tool_registry
-        app.start_decisions_poll()
         published = asyncio.Event()
-        registry.mcp_forms.attach("test-publication", published.set)
+        refresh = app._form_rows_changed
+
+        def observe_publication() -> None:
+            refresh()
+            if app.decisions_count:
+                published.set()
+
+        # test-contract: seam observe the real TUI refresh without adding an answer surface
+        monkeypatch.setattr(app, "_form_rows_changed", observe_publication)
+        app.start_decisions_poll()
         mount = await mount_mcp_servers(registry, MCPConfig(tmp_path / "mcp.json", {"fixture": _config()}))
         app.loop.attach_mcp_mount(mount)
         call = app._start_turn("Choose a display label")
@@ -124,7 +134,6 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
             assert not app._attention_replies(opened.store.session_id).staged()
             _no_bytes(tmp_path)
         finally:
-            registry.mcp_forms.detach("test-publication")
             call.cancel()
             await await_or_fail(asyncio.gather(call, return_exceptions=True), what="stdio call cleanup")
 
@@ -294,6 +303,9 @@ async def test_http_form_replies_are_separate_same_session_posts_for_exact_call(
         assert all(item[:2] == ("form-session", "2025-06-18") for item in response_posts)
         assert {type(item[2]["id"]) for item in response_posts} == {str, int}
         assert all("method" not in item[2] for item in response_posts)
+        assert {frame["id"]: frame["result"] for _, _, frame in response_posts} == {
+            2: {"action": "accept", "content": {"label": ANSWER}}, "2": {"action": "decline"},
+        }
         assert Fixture.headers_seen.empty()
         _no_bytes(tmp_path)
     finally:

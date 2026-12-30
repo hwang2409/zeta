@@ -96,6 +96,8 @@ def _consume_task_exception(task: asyncio.Task[object]) -> None:
 class _ActiveRequest:
     task: asyncio.Task[dict[str, object]] | None = None
     response: httpx.Response | None = None
+    forms: FormConnection | None = None
+    form_retired: bool = False
 
 
 class _Sealed(MCPHTTPError):
@@ -601,7 +603,7 @@ class StreamableHTTPMCPClient(MCPClient):
             await self._await_session_ready()
         carried_session_id = self._session_id
         carried_generation = self._session_generation
-        forms = self._forms
+        forms = state.forms = self._forms
         operation = FORM_OPERATION.get() if payload["method"] == "tools/call" else None
         complete = False
         retry = False
@@ -629,7 +631,10 @@ class StreamableHTTPMCPClient(MCPClient):
                     send = partial(self._send_form_response, forms, self._session_id, oauth_token)
 
                     def dispatch(event: _SSEEvent) -> bool:
-                        return forms.dispatch(event.value, send, parent=request_id, wire_bytes=event.wire_bytes)
+                        handled = forms.dispatch(event.value, send, parent=request_id, wire_bytes=event.wire_bytes)
+                        if state.form_retired:
+                            raise MCPProtocolError("MCP form request lane was retired")
+                        return handled
 
                     def mark_complete() -> bool:
                         nonlocal complete
@@ -646,6 +651,10 @@ class StreamableHTTPMCPClient(MCPClient):
                     raise MCPProtocolError("MCP HTTP response was not JSON") from exc
                 complete = type(value) is dict and "method" not in value
                 return parse_rpc_response(value, request_id, private=operation is not None and operation.contaminated)
+        except asyncio.CancelledError:
+            if state.form_retired:
+                raise MCPProtocolError("MCP form request lane was retired") from None
+            raise
         except MCPHTTPError as exc:
             if exc.status_code == 404 and carried_session_id is not None:
                 if forms is self._forms:
@@ -656,6 +665,7 @@ class StreamableHTTPMCPClient(MCPClient):
         finally:
             forms.ended(request_id, delivered_result=complete)
             state.response = None
+            state.forms = None
         recovery = self._start_session_recovery(carried_generation, carried_session_id)
         if recovery is not None:
             await asyncio.shield(recovery)
@@ -696,6 +706,14 @@ class StreamableHTTPMCPClient(MCPClient):
             await asyncio.shield(recovery)
 
     def _retire_form_generation(self) -> None:
+        # Drop all POST streams carried on the retired generation, not only the
+        # stream that hit the bound. Recovery owns replacement of the GET lane.
+        current = asyncio.current_task()
+        for state in self._active_requests.values():
+            if state.forms is self._forms and state.task is not None:
+                state.form_retired = True
+                if state.task is not current:
+                    state.task.cancel()
         if not self._closed and not self._sealed:
             self._start_session_recovery(self._session_generation, self._session_id)
 
