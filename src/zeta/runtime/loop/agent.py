@@ -1189,6 +1189,24 @@ class AgentLoop(
                 source = provider_error_source or provider_error
                 if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
                     self._dispatch_progress.reset()
+                    if (isinstance(source, BudgetRefusal) and source.reason == "exhausted"
+                            and not notification_turn and not self.agent_background and system_message is None):
+                        snapshot = source.snapshot
+                        usage = ", ".join(
+                            f"{metric.replace('_', ' ')} {getattr(snapshot.used, metric):,}/"
+                            f"{getattr(snapshot.limits, metric):,}"
+                            for metric in snapshot.exhausted
+                        )
+                        next_step = (
+                            f"wait for the UTC reset at {snapshot.ends_at}"
+                            if isinstance(snapshot, BudgetWindowSnapshot) else
+                            "raise or clear the session budget"
+                        )
+                        provider_error = replace(
+                            provider_error,
+                            message=f"session tree usage budget exhausted ({usage}); check /status or {next_step}",
+                            provider_error=False,
+                        )
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,
                     )
