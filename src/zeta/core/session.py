@@ -674,9 +674,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         try:
             result = store.last_repair_result
             if result is None:
-                raise SessionError(
-                    f"session {session_id} transcript does not need repair"
-                )
+                raise SessionError(f"session {session_id} transcript does not need repair")
             if child_run_id is None:
                 return self._complete_root_recovery(
                     metadata,

@@ -25,14 +25,6 @@ from pathlib import Path
 from typing import Final, Protocol
 from urllib.parse import urlsplit
 
-from .._ci_facts import (
-    MACOS_CHECK,
-    MACOS_SHARD_PREFIX,
-    REQUIRED_CHECKS_PATH,
-    check_outcome,
-    latest_check_runs,
-    required_contexts,
-)
 from ..core import session_files
 from ..core.session import read_session_metadata
 from ..core.store._child_runs import child_run_segments
@@ -49,6 +41,14 @@ from . import (
     reserve_ci,
 )
 from ._ci import CiCheckOrderError
+from ._ci_facts import (
+    MACOS_CHECK,
+    MACOS_SHARD_PREFIX,
+    REQUIRED_CHECKS_PATH,
+    check_outcome,
+    latest_check_runs,
+    required_contexts,
+)
 
 MIN_POLL_SECONDS: Final[float] = 60.0
 MIN_RATE_LIMIT_SECONDS: Final[float] = 300.0
