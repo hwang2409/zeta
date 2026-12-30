@@ -285,13 +285,14 @@ async def test_uncaught_error_attributes_only_the_actual_failure(tmp_path, later
 @pytest.mark.parametrize("explicit", [True, False], ids=["explicit-diagnostic", "no-diagnostic"])
 async def test_registry_keeps_retry_excerpt_out_of_uncaught_diagnostics(tmp_path, monkeypatch, explicit):
     from zeta.tools import read
+    from zeta.tools._results import text_block
 
     async def read_miss(registry, arguments, abort_signal, *, execution_context):
         structured = {"current_excerpt": "private-excerpt-canary"}
         if explicit:
             structured["error"] = {"kind": "error", "message": "the requested text did not match"}
         return {
-            "content": [{"type": "text", "text": "retry with private-excerpt-canary"}],
+            "content": [text_block("retry with private-excerpt-canary")],
             "isError": True,
             "structuredContent": structured,
         }
