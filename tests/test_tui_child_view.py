@@ -2490,7 +2490,7 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
     two workers: ``reentry`` runs every real re-entry and the top of history,
     ``pages`` runs the show_pages check at every row of the sweep."""
 
-    from zeta.tui.agent_card import _anchored_pages
+    from zeta.tui.agent_view_state import _anchored_pages
 
     fixture = child_view_fixture
     store = await asyncio.to_thread(
