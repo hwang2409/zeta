@@ -4749,12 +4749,25 @@ A client that negotiates `operator_notification_v1` gets one
 - `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
   A client shows its own fixed text for each kind (the TUI rings the terminal
   with OSC 9 and BEL).
-- The event is live only. It has no history row: `session_history`, a join,
-  and a replay never send it. An approval recovered after a restart and a turn
-  the operator interrupted send none. Child sessions send none; their approvals
-  notify through the root.
-- It is a background event: it can arrive before or after the turn's
-  `agent_end`, so it is not turn state.
+- It is a best-effort **sideband**, not part of the event stream. The frame is
+  `{"method": "event", "params": {"event": "operator_notification",
+  "session_id", "data": {"kind"}}}` and never has `stream_id` or `seq`, even on
+  a peer with a joined replay stream. It takes no replay seq, so the stream's
+  seq order and acknowledgements are unchanged. A replay client must not treat
+  its missing `seq` as a gap. Every other event on a joined stream still
+  carries `stream_id` and `seq`.
+- Only the session's owner and peers already joined to that root (not still
+  joining) get it. Each peer holds at most one unsent notice; a newer one
+  replaces it. It is written only when the peer has no queued event, so it
+  never delays or displaces a required frame. It is dropped, not queued, when
+  the peer's output is backed up, overflowing, released, or closed.
+- It is live only. It has no history row: `session_history`, a join, and a
+  replay never send it. An approval recovered after a restart and a turn the
+  operator interrupted send none, and neither does a wake deferred before
+  its model step ran. Child sessions send none; their approvals notify
+  through the root.
+- It can arrive before or after the turn's `agent_end`, so it is not turn
+  state.
 - A TUI's observer endpoint sends it too, to observers that negotiate the
   feature. The stock `/remote` view does not negotiate it.
 - The same moment runs the `notification` hook (`hooks.toml`,
@@ -5972,7 +5985,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
-| `operator_notification_v1` | none | none | adds the live-only `operator_notification` event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
+| `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

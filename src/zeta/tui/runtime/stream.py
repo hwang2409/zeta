@@ -122,7 +122,8 @@ class StreamEventMixin:
         kind = event.data.get("kind")
         if kind not in OPERATOR_NOTIFY_TEXT:
             return
-        self.foreground_event_publisher.publish(event)
+        if self.observer_host is not None:
+            self.observer_host.publish_operator_notice(kind)
         session = self._active_session or self._session
         if session is None:
             return

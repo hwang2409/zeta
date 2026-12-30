@@ -16,7 +16,6 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
-from zeta.server import session_replay as replay_ledger
 from zeta.server.protocol import EventDescriptor
 from zeta.storage_format import advance
 
@@ -238,47 +237,92 @@ async def test_operator_notification_is_live_only_and_keeps_old_subscribers_join
         await server.close()
 
 
-# delivery table for the one noncritical owner: (pressure, capable peers that get the notice).
-# the owner is not joined, so a full replay ledger leaves its plain frame alone.
-@pytest.mark.parametrize(("pressure", "delivered"), [
-    ("none", {"owner", "joined"}), ("queue", set()), ("ledger", {"owner"}),
-])
+# One matrix for the notice sideband. Each case has a capable owner, a capable joined
+# observer, and a legacy joined observer:
+#   normal         every capable peer gets one unsequenced notice; legacy gets none
+#   deferred       a publish-first replay row is still deferred for the root
+#   last_capacity  the joined writer is stalled with room for exactly one more frame,
+#                  and a required frame follows the notice at once
+@pytest.mark.parametrize("case", ["normal", "deferred", "last_capacity"])
 @pytest.mark.asyncio
-async def test_operator_notification_under_pressure_drops_and_never_evicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pressure: str, delivered: set[str],
+async def test_operator_notice_sideband_never_touches_the_event_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    """Without queue or replay-ledger headroom the notice drops: no overflow, no stream ends."""
+    from zeta.server import connections as connections_module
+    from zeta.server.session_replay import DeferredFrame, ReplayScopeId
+
     server = replay_server(tmp_path, "unix", _backend_factory)
     await server.start()
     feature = "operator_notification_v1"
     owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    gate = asyncio.Event()
     try:
         for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
             assert "result" in await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
         session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
         for client in (capable, old):
             assert "result" in await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+        registry = server.connections
         source = server.controllers.attached().control.event_source(session_id)
+        scope = ReplayScopeId.top(session_id)
+        required = EventDescriptor.ACCOUNT_STATE_UNKNOWN
+        server.publish_session_event(source, required, data={})
+        if case == "deferred":
+            registry._defer_replay(scope, DeferredFrame(required, session_id, {}, None, None, 16))
+        held = registry.replay.deferred(scope)
+        joined = registry._connections[registry.clients()[1]]
+        if case == "last_capacity":
+            original = joined.connection._write_physical
+
+            async def stalled(payload: bytes) -> bool:
+                await await_or_fail(gate.wait(), what="stalled joined writer")
+                return await original(payload)
+
+            # test-contract: seam the joined peer's socket stops draining
+            monkeypatch.setattr(joined.connection, "_write_physical", stalled)
+            server.publish_session_event(source, required, data={})
+            await asyncio.sleep(0)  # the writer takes the frame and stalls on it
+            # room for exactly one more frame beside the overflow reserve
+            monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", joined.output.retained_frames + 2)
+
+        def untouched(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the notice reached replay admission")
+
         with monkeypatch.context() as patch:
-            if pressure == "queue":
-                # test-contract: seam every peer queue reports no room for one more frame
-                patch.setattr(server.connections, "_fits", lambda *_args, **_kwargs: False)
-            elif pressure == "ledger":
-                # test-contract: seam the shared replay ledger is full
-                patch.setattr(replay_ledger, "REPLAY_MAX_RECORDS", 0)
-            server.publish_session_event(source, EventDescriptor.OPERATOR_NOTIFICATION, data={"kind": "completion"})
-        server.publish_session_event(source, EventDescriptor.ACCOUNT_STATE_UNKNOWN, data={})
+            for name in ("_replay_covers", "release_deferred_replay", "_reserve_replay", "_publish_replay"):
+                # test-contract: seam the sideband never calls the replay admission path
+                patch.setattr(registry, name, untouched)
+            server.publish_operator_notice({"kind": "completion"}, source)
+        assert registry.replay.deferred(scope) == held, f"{case}: the notice drained deferred replay"
+        admitted = server.publish_session_event(source, required, data={})
+        assert admitted.kind == "admitted", f"{case}: the notice cost a required frame its place"
+        gate.set()
         for client, role in zip(clients, ("owner", "joined", "old"), strict=True):
+            # the notice goes only after every queued frame, so a reply can overtake it
+            if role != "old":
+                await client.event("operator_notification")
             await client.request(99, "status", {})
-            names = [frame.get("params", {}).get("event") for frame in client.wire_received]
-            expected = int(role in delivered)
-            assert names.count("operator_notification") == expected, (pressure, names)
-            assert "account_state_unknown" in names, f"{pressure}: a later frame was lost"
-            assert "replay_stream_ended" not in names, f"{pressure}: a join was evicted"
+            events = [params for frame in client.wire_received if (params := frame.get("params", {})).get("event")]
+            names = [params["event"] for params in events]
+            notices = [params for params in events if params["event"] == "operator_notification"]
+            assert notices == ([] if role == "old" else [{"event": "operator_notification", "session_id": session_id,
+                                                          "data": {"kind": "completion"}}]), (case, role)
+            if role != "old":
+                # never queued ahead of a required frame
+                assert names.index("operator_notification") > max(
+                    index for index, name in enumerate(names) if name == "account_state_unknown"
+                ), (case, role, names)
+            seqs = [params["seq"] for params in events if "seq" in params]
+            assert seqs == list(range(seqs[0], seqs[0] + len(seqs))) if seqs else True, (case, role, seqs)
+            # the later required publication (not the notice) may release the deferred copy
+            sent = names.count("account_state_unknown") - (case == "deferred" and role != "owner" and len(held) > 0)
+            assert sent == (3 if case == "last_capacity" else 2), (case, role, names)
+            assert "replay_stream_ended" not in names, f"{case}: a join ended"
             assert not any("error" in frame and frame.get("id") is None for frame in client.wire_received), (
-                f"{pressure}: the peer was sent an overflow"
+                f"{case}: the peer was sent an overflow"
             )
     finally:
+        gate.set()
         for client in clients:
             await client.close()
         await server.close()

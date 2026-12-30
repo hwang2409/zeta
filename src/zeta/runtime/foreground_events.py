@@ -102,17 +102,13 @@ class ForegroundEventPublisher:
         for subscription in subscriptions:
             subscription.close()
 
-    def publish(self, event: StreamEvent) -> None:
-        """Admit one event that is not part of a foreground turn's stream."""
-        for subscription in tuple(self._subscriptions):
-            if not subscription._admit(event):
-                self.unsubscribe(subscription)
-
     async def events(self, source: AsyncIterable[StreamEvent]) -> AsyncIterator[StreamEvent]:
         iterator = aiter(source)
         try:
             async for event in iterator:
-                self.publish(event)
+                for subscription in tuple(self._subscriptions):
+                    if not subscription._admit(event):
+                        self.unsubscribe(subscription)
                 yield event
         finally:
             close = getattr(iterator, "aclose", None)

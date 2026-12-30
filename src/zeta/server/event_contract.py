@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
+from typing import Any
 
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
@@ -54,15 +55,13 @@ def budget_window_history_row(entry: ConversationEntry) -> dict[str, object]:
             "data": dict(entry.data)}
 
 
-async def publish_owned_event(
-    event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
-) -> bool:
-    """Publish the frames this module owns: the live-only operator notification and budget frames."""
+async def publish_owned_event(event: StreamEvent, session_id: str | None, root: str | None, control: Any) -> bool:
+    """Publish the frames this module owns: the operator notice sideband and budget frames."""
     if event.type is StreamEventType.OPERATOR_NOTIFICATION:
-        # no replay row: a join or history read never repeats it
-        await notify(EventDescriptor.OPERATOR_NOTIFICATION, session_id, data={"kind": event.data["kind"]})
+        # never on the event stream: no seq, no replay row, no queue charge
+        control.server.publish_operator_notice({"kind": event.data["kind"]}, control.event_source(session_id))
         return True
-    return await publish_budget_event(event, session_id, root, notify)
+    return await publish_budget_event(event, session_id, root, control._notify)
 
 
 async def publish_budget_event(

@@ -54,6 +54,38 @@ class _OutputFrame:
 class ReplayOutput:
     """ConnectionRegistry's replay transitions: reserve, evict, admit, discard, release."""
 
+    def publish_notice(self, owner: Any | None, session_id: str, data: dict[str, object]) -> None:
+        """Offer the operator notice to the owner and peers joined to this root.
+
+        A sideband beside the event stream: no replay coverage, seq, ledger charge, or
+        queue charge, so it cannot change what mandatory frames are admitted or when.
+        Each peer holds one: a newer notice replaces an unsent one. The writer sends it
+        only when its queue is empty and the peer is still ready, so it never waits
+        ahead of a mandatory frame, and overflow, release, or close drops it.
+        """
+        event, scope = EventDescriptor.OPERATOR_NOTIFICATION, ReplayScopeId.top(session_id)
+        for state in tuple(self._connections.values()):
+            connection, output = state.connection, state.output
+            if connection is not owner and (
+                self.replay.scope_for(connection) != scope or self.replay.is_pending(connection)
+            ):
+                continue
+            if (state.paused or state.role is None or output is None or output.phase != "ready"
+                    or output.overflowed or self._feature_rejected(state, event, None, {})):
+                continue
+            frame = connection.codec.notification(event, session_id, data=data)
+            if frame is not None:
+                output.notice = frame
+                output.wake.set()
+
+    async def _write_notice(self, state: Any, output: Any) -> bool:
+        """Write the held notice if the peer is ready with an empty queue; else drop it."""
+        notice, output.notice = output.notice, None
+        if notice is None or output.queue or output.phase != "ready" or output.overflowed or output.released:
+            return False
+        await self._write_physical(state.connection, notice)
+        return True
+
     def _publish_replay_subscribers(
         self,
         event: EventDescriptor,
@@ -139,28 +171,6 @@ class ReplayOutput:
         frame.charged = self._reserve_replay(scope, frame.size)
         self.replay.defer(scope, frame)
         return frame
-
-    def _output_fits(self, state: Any, size: int) -> bool:
-        """Room in the peer's queue for one more frame with no overflow."""
-        output = state.output
-        return (
-            output is not None and not output.overflowed and output.phase != "closed"
-            and self._fits(output, size)
-        )
-
-    def _noncritical_fits(self, state: Any, key: ChargeKey, size: int, scope: ReplayScopeId) -> bool:
-        """The one admission test for a noncritical frame on a replay stream.
-
-        It goes out now or never: not held behind a join or a deferred row, and only
-        with room in both the peer's queue and the replay ledger, so dropping it can
-        neither overflow the peer nor evict any stream.
-        """
-        return (
-            not self.replay.is_pending(state.connection)
-            and self.replay.first_deferred(scope) is None
-            and self._output_fits(state, size)
-            and self.replay.has_headroom(key, size)
-        )
 
     def _reserve_replay(self, key: ChargeKey, size: int) -> bool:
         """Charge key, evicting the chosen victims; False once key itself was evicted."""
@@ -525,8 +535,6 @@ class ReplayOutput:
         frame = connection.codec.notification(event, session_id, **position, **fields)
         if frame is None:
             return False
-        if event.noncritical and not self._noncritical_fits(state, prepared.stream_id, len(frame), scope):
-            return True  # dropped before it takes a seq or a ledger charge
         if not released and self.replay.first_deferred(scope) is not None:
             if self._reserve_replay(prepared.stream_id, len(frame)):
                 self.replay.defer(scope, DeferredOutput(

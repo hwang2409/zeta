@@ -197,6 +197,8 @@ NOT_PUBLISHED = frozenset(
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
         EventDescriptor.SERVER_CLOSING,
+        # an unsequenced sideband beside the stream (ReplayOutput.publish_notice)
+        EventDescriptor.OPERATOR_NOTIFICATION,
     }
 )
 _LIVE_KINDS = (
@@ -215,8 +217,6 @@ _LIVE_KINDS = (
     EventDescriptor.TURN_END,
     EventDescriptor.AGENT_END,
     EventDescriptor.ERROR,
-    # live only: no history row presents it, so a join never repeats it
-    EventDescriptor.OPERATOR_NOTIFICATION,
     EventDescriptor.MEMORY_UPDATED,
     EventDescriptor.TURN_ABORTED,
     EventDescriptor.USAGE,

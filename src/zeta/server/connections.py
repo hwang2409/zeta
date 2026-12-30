@@ -127,6 +127,7 @@ class _OutputState:
     drained: asyncio.Event = field(default_factory=asyncio.Event)
     # set when a shutdown flush deadline expired: shutdown waits on a stalled peer once
     flush_expired: bool = False
+    notice: _Frame | None = None  # see ReplayOutput.publish_notice
 
 
 @dataclass
@@ -584,8 +585,6 @@ class ConnectionRegistry(ReplayOutput):
                 # the frame holds a stream seq: a canceled publisher must not withdraw it
                 return Admission("admitted", owner, self._await_frame(output, replayed, keep_admitted=True))
             return outcome
-        if event.noncritical and not self._output_fits(state, len(frame)):
-            return Admission("capacity_rejected")  # dropped, never an overflow
         return self._publish_local(
             state, output, frame, wait_for_write=wait_for_write,
             keep_admitted=keep_admitted, receipt=receipt,
@@ -810,6 +809,8 @@ class ConnectionRegistry(ReplayOutput):
                     item = output.queue.popleft()
                     await self._write_output_frame(state, output, item)
                     item = None
+                if await self._write_notice(state, output):
+                    continue  # wake is still set: recheck the queue first
                 output.drained.set()
                 output.wake.clear()
                 if await self._complete_output_phase(state, output):

@@ -343,15 +343,6 @@ class SessionReplay:
             ),
         )
 
-    def has_headroom(self, key: ChargeKey, size: int) -> bool:
-        """Whether reserve would charge key now, with no eviction."""
-        owner = self._charges.get(key)
-        records, used = (owner.records, owner.bytes) if owner is not None else (0, 0)
-        return (
-            records + 1 <= REPLAY_STREAM_MAX_RECORDS and used + size <= REPLAY_STREAM_MAX_BYTES
-            and self._records + 1 <= REPLAY_MAX_RECORDS and self._bytes + size <= REPLAY_MAX_BYTES
-        )
-
     def reserve(self, key: ChargeKey, size: int) -> ChargeKey | None:
         """Charge one record to key, or return the key to evict first.
 

@@ -42,7 +42,10 @@ from zeta.protocol.types import (
     ToolSchema,
 )
 from zeta.remote.host import ObserverHost
-from zeta.runtime.foreground_events import ForegroundEventPublisher
+from zeta.runtime.foreground_events import (
+    ForegroundEventPublisher,
+    ForegroundEventSubscription,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
@@ -340,7 +343,9 @@ async def test_serve_sends_approval_then_completion_once_and_only_with_the_featu
 
 
 @pytest.mark.asyncio
-async def test_tui_root_observer_endpoint_forwards_the_signal_once_to_negotiated_peers(tmp_path: Path) -> None:
+async def test_tui_root_observer_endpoint_forwards_the_signal_once_to_negotiated_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     backend = FakeBackend([ScriptedTurn(content=[TextContent("ok")])])
     runtime = ServerRuntime(tmp_path, provider="codex", backend_factory=lambda _p, model, _h: (backend, model or "offline"))
     publisher = ForegroundEventPublisher()
@@ -360,6 +365,7 @@ async def test_tui_root_observer_endpoint_forwards_the_signal_once_to_negotiated
         app = TUIApp(
             state.loop, provider="codex", model="offline",
             console=Console(file=StringIO(), force_terminal=False), foreground_event_publisher=publisher,
+            observer_host=host,
         )
         for extra in (("operator_notification_v1",), ()):
             reader, writer = await asyncio.open_unix_connection(str(host.socket))
@@ -370,10 +376,22 @@ async def test_tui_root_observer_endpoint_forwards_the_signal_once_to_negotiated
             joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
             assert "result" in joined, joined
         capable = clients[0]
+        admitted: list[StreamEventType] = []
+        admit = ForegroundEventSubscription._admit
+
+        def record(subscription: ForegroundEventSubscription, event: StreamEvent) -> bool:
+            admitted.append(event.type)
+            return admit(subscription, event)
+
+        # test-contract: seam records what enters the shared observer feed
+        monkeypatch.setattr(ForegroundEventSubscription, "_admit", record)
         # the composer's path: the foreground stream goes through the borrowed publisher
         events = [event async for event in publisher.events(state.loop.run_turn("go", origin=MessageOrigin.USER))]
         assert events[-1].type is StreamEventType.AGENT_END
         await capable.event("operator_notification", match={"data": {"kind": "completion"}})
+        # the notice is a sideband: it never takes (or can fill and close) the shared feed
+        assert StreamEventType.OPERATOR_NOTIFICATION not in admitted and StreamEventType.AGENT_END in admitted
+        assert len(publisher._subscriptions) == 1
         for client in clients:
             await client.request(3, "status", {})
             notices = [params["data"] for frame in client.wire_received
