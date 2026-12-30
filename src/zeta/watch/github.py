@@ -29,6 +29,12 @@ class EvidenceUnavailable(ValueError):
     """Missing, inaccessible, inconsistent or oversized evidence is not terminal."""
 
 
+class RequiredContextsUnknown(EvidenceUnavailable):
+    """Status only: the complete pinned-PR required policy cannot be established."""
+
+    status = "required_contexts_unknown"
+
+
 def _int(value: object) -> int:
     if type(value) is not int or not 0 < value < 2**63:
         raise EvidenceUnavailable("invalid positive identifier")
@@ -154,7 +160,7 @@ class _RepoEvidence:
         for row in self.pages(f"{path}/jobs", key="jobs"):
             job_id = _int(row.get("id"))
             if (job_id in seen or _int(row.get("run_id")) != spec.run_id
-                or _int(row.get("run_attempt")) != spec.attempt
+                or ("run_attempt" in row and _int(row["run_attempt"]) != spec.attempt)
                 or _sha(row.get("head_sha")) != head or row.get("status") != "completed"):
                 return None
             job_conclusion = row.get("conclusion")
@@ -216,64 +222,88 @@ def _read_pull(repo: _RepoEvidence, number: int) -> _Pull:
 
 def _requires_status(row: Mapping[str, Any], name_key: str, app_key: str) -> _Requirement:
     name, app = _text(row.get(name_key)), row.get(app_key)
-    return _Requirement(name, 0 if app is None or app == -1 else _int(app))
+    return _Requirement(name, 0 if app is None or type(app) is int and app == -1 else _int(app))
 
 
-def _policy(repo: _RepoEvidence, pull: _Pull) -> tuple[tuple[_Requirement, ...], bool, tuple[int, ...]]:
+# These known rule types do not add a check, status or workflow requirement.
+_NON_CHECK_RULES = frozenset({
+    "creation", "update", "deletion", "required_linear_history", "required_signatures",
+    "pull_request", "non_fast_forward", "commit_message_pattern", "commit_author_email_pattern",
+    "committer_email_pattern", "branch_name_pattern", "tag_name_pattern", "file_path_restriction",
+    "max_file_path_length", "file_extension_restriction", "max_file_size",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class _Policy:
+    required: tuple[_Requirement, ...]
+    strict: bool
+    snapshot: object
+
+
+def _policy(repo: _RepoEvidence, pull: _Pull) -> _Policy:
     branch = quote(pull.base, safe="")
-    # The effective rules endpoint includes active, inherited rulesets. A 404
-    # is not an empty result. The classic endpoint requires branch-admin read
-    # access; do not interpret its ambiguous 404 under a narrower grant.
-    permission = _object(_object(repo.get("")).get("permissions"))
-    if permission.get("admin") is not True:
-        raise EvidenceUnavailable("cannot verify the effective classic policy")
-    branch_row = _object(repo.get(f"/branches/{branch}"))
-    if branch_row.get("name") != pull.base or _sha(_object(branch_row.get("commit")).get("sha")) != pull.base_sha:
-        raise EvidenceUnavailable("base ref moved")
-    protection = _object(branch_row.get("protection"))
-    if type(protection.get("enabled")) is not bool:
-        raise EvidenceUnavailable("ambiguous classic protection")
-    classic_raw = repo.get(f"/branches/{branch}/protection/required_status_checks")
-    if classic_raw is None and protection["enabled"]:
-        branch_checks = _object(protection.get("required_status_checks"))
-        if branch_checks.get("enforcement_level") != "off" or branch_checks.get("contexts") != []:
-            raise EvidenceUnavailable("classic required checks inaccessible")
-    required: set[_Requirement] = set()
-    strict = False
-    if classic_raw is not None:
-        classic = _object(classic_raw)
-        if type(classic.get("strict")) is not bool or type(classic.get("contexts")) is not list:
+    try:
+        branch_row = _object(repo.get(f"/branches/{branch}"))
+        if branch_row.get("name") != pull.base or _sha(_object(branch_row.get("commit")).get("sha")) != pull.base_sha:
+            raise EvidenceUnavailable("base ref moved")
+        # Only an authoritative classic 200 can complete this half of policy.
+        # A branch summary, empty active rules, or 404 cannot prove absence.
+        classic = _object(repo.get(f"/branches/{branch}/protection/required_status_checks"))
+        strict = classic.get("strict")
+        contexts = classic.get("contexts")
+        if type(strict) is not bool or type(contexts) is not list:
             raise EvidenceUnavailable("incomplete classic policy")
-        strict = classic["strict"]
-        checks = _list(classic.get("checks", []))
-        producers = {_requires_status(row, "context", "app_id") for row in checks}
-        names = {req.name for req in producers}
-        required.update(producers)
-        required.update(_Requirement(_text(name), 0) for name in classic["contexts"] if _text(name) not in names)
-    rulesets: set[int] = set()
-    for rule in repo.pages(f"/rules/branches/{branch}"):
-        kind = _text(rule.get("type"))
-        rulesets.add(_int(rule.get("ruleset_id")))
-        if kind in {"merge_queue", "workflows", "code_scanning", "required_deployments"}:
-            raise EvidenceUnavailable("policy requires evidence outside PR checks; use an exact workflow attempt")
-        if kind != "required_status_checks":
-            continue
-        params = _object(rule.get("parameters"))
-        flag = params.get("strict_required_status_checks_policy")
-        if type(flag) is not bool:
-            raise EvidenceUnavailable("incomplete ruleset policy")
-        strict = strict or flag
-        required.update(
-            _requires_status(row, "context", "integration_id")
-            for row in _list(params.get("required_status_checks"))
-        )
-    if not required or len(required) > 40:
-        raise EvidenceUnavailable("no bounded decisive required-check policy")
-    return tuple(sorted(required)), strict, tuple(sorted(rulesets))
+        names = {_text(name) for name in contexts}
+        checks = _list(classic.get("checks"))
+        if any("app_id" not in row for row in checks):
+            raise EvidenceUnavailable("missing classic source binding")
+        classic_checks = tuple(sorted({_requires_status(row, "context", "app_id") for row in checks}))
+        if {row.name for row in classic_checks} != names:
+            raise EvidenceUnavailable("inconsistent classic source bindings")
+        required = set(classic_checks)
+        # GitHub.com documents effective active rules at every applicable
+        # level. Keep their provenance in the comparison between samples.
+        observed = set()
+        effective_strict = strict
+        for rule in repo.pages(f"/rules/branches/{branch}"):
+            kind = _text(rule.get("type"))
+            source = rule.get("ruleset_source_type")
+            if source not in ("Repository", "Organization", "Enterprise"):
+                raise EvidenceUnavailable("unproved effective ruleset source")
+            provenance = _int(rule.get("ruleset_id")), source, _text(rule.get("ruleset_source")), kind
+            flag = create_exemption = False
+            checks_from_rule = ()
+            if kind == "required_status_checks":
+                params = _object(rule.get("parameters"))
+                if params.keys() - {"strict_required_status_checks_policy", "required_status_checks", "do_not_enforce_on_create"}:
+                    raise EvidenceUnavailable("unknown required-check policy parameter")
+                flag = params.get("strict_required_status_checks_policy")
+                create_exemption = params.get("do_not_enforce_on_create", False)
+                if type(flag) is not bool or type(create_exemption) is not bool:
+                    raise EvidenceUnavailable("incomplete ruleset policy")
+                checks_from_rule = tuple(sorted({
+                    _requires_status(row, "context", "integration_id")
+                    for row in _list(params.get("required_status_checks"))
+                }))
+                required.update(checks_from_rule)
+                effective_strict = effective_strict or flag
+            elif kind not in _NON_CHECK_RULES:
+                raise EvidenceUnavailable("unsupported effective branch rule")
+            snapshot = (*provenance, flag, create_exemption, checks_from_rule)
+            if snapshot in observed:
+                raise EvidenceUnavailable("duplicate ruleset page evidence")
+            observed.add(snapshot)
+        if not required or len(required) > 40:
+            raise EvidenceUnavailable("no bounded decisive required-check policy")
+        return _Policy(tuple(sorted(required)), effective_strict, (strict, classic_checks, frozenset(observed)))
+    except EvidenceUnavailable:
+        raise RequiredContextsUnknown("required contexts are unknown") from None
 
 
 def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str, Any]]:
-    checks: dict[tuple[str, int], dict[str, Any]] = {}
+    runs: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    seen_ids: set[int] = set()
     for row in repo.pages(f"/commits/{sha}/check-runs?filter=all", key="check_runs"):
         name = _text(row.get("name"))
         if name not in names:
@@ -281,21 +311,26 @@ def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str
         if _sha(row.get("head_sha")) != sha:
             raise EvidenceUnavailable("check commit mismatch")
         check_id = _int(row.get("id"))
-        app = _int(_object(row.get("app")).get("id"))
-        key = name, app
-        if check_id == checks.get(key, {}).get("id"):
+        if check_id in seen_ids:
             raise EvidenceUnavailable("duplicate check id")
-        if check_id < checks.get(key, {}).get("id", 0):
-            continue
+        seen_ids.add(check_id)
+        app = _int(_object(row.get("app")).get("id"))
+        suite_id = _int(_object(row.get("check_suite")).get("id"))
         status = _text(row.get("status"), 48)
         conclusion = row.get("conclusion") if status == "completed" else None
         if status == "completed" and (not isinstance(conclusion, str) or conclusion not in _CONCLUSIONS):
             raise EvidenceUnavailable("check conclusion unavailable")
-        checks[key] = {
+        runs.setdefault((name, app), []).append({
             "kind": "check", "name": name, "app_id": app, "id": check_id,
-            "suite_id": _int(_object(row.get("check_suite")).get("id")), "conclusion": conclusion,
-            "status": status,
-        }
+            "suite_id": suite_id, "conclusion": conclusion, "status": status,
+        })
+    checks: dict[tuple[str, int], dict[str, Any]] = {}
+    for key, entries in runs.items():
+        latest = max(entries, key=lambda entry: entry["id"])
+        conclusions = {entry["conclusion"] for entry in entries}
+        if len(conclusions) != 1 or None in conclusions:
+            latest = {**latest, "conclusion": None}
+        checks[key] = latest
     statuses: dict[str, dict[str, Any]] = {}
     for row in repo.pages(f"/commits/{sha}/statuses"):
         name = _text(row.get("context"))
@@ -322,20 +357,20 @@ def _required_rows(requirements: tuple[_Requirement, ...], rows: list[dict[str, 
             row for row in rows
             if row["name"] == req.name and (not req.app_id or row.get("app_id") == req.app_id)
         ]
-        if (
-            not matched
-            or not req.app_id and sum(row["kind"] == "check" for row in matched) > 1
-            or req.app_id and any(row["name"] == req.name and row["kind"] == "status" for row in rows)
-        ):
-            raise EvidenceUnavailable("required source missing or ambiguous")
+        if (not req.app_id and sum(row["kind"] == "check" for row in matched) > 1
+            or req.app_id and any(row["name"] == req.name and row["kind"] == "status" for row in rows)):
+            # Commit status payloads identify the creator, not its App id.
+            raise RequiredContextsUnknown("required source cannot be established")
+        if not matched:
+            raise EvidenceUnavailable("required evidence has not been observed")
         for row in matched:
             result[row["kind"], row["id"]] = row
     return list(result.values())
 
 
-def _pr_sample(repo: _RepoEvidence, pull: _Pull) -> tuple[object, str, list[dict[str, Any]]]:
-    policy = _policy(repo, pull)
-    required, strict, _rulesets = policy
+def _pr_sample(
+    repo: _RepoEvidence, pull: _Pull, required: tuple[_Requirement, ...], strict: bool,
+) -> tuple[str, list[dict[str, Any]]]:
     names = {r.name for r in required}
     if pull.mergeable is None:
         raise EvidenceUnavailable("GitHub has not evaluated the test merge")
@@ -360,11 +395,11 @@ def _pr_sample(repo: _RepoEvidence, pull: _Pull) -> tuple[object, str, list[dict
     decisive = _required_rows(required, rows)
     if len(decisive) > 40 or any(row["conclusion"] is None for row in decisive):
         raise EvidenceUnavailable("required conclusions are not decisive")
-    return policy, evaluated, decisive
+    return evaluated, decisive
 
 
 def collect_pr_checks(spec: PullRequestChecks, read: ReadREST) -> dict[str, Any] | None:
-    """Observe required checks on the evaluated commit, not overall mergeability."""
+    """Return terminal facts, None for no decision, or raise RequiredContextsUnknown."""
     repo = _RepoEvidence(spec.repo, read)
     try:
         pull = _read_pull(repo, spec.pr)
@@ -373,18 +408,22 @@ def collect_pr_checks(spec: PullRequestChecks, read: ReadREST) -> dict[str, Any]
             "head_sha": spec.head, "observed_head_sha": pull.head, "base_ref": pull.base,
             "base_sha": pull.base_sha,
         }
-        if pull.state == "closed" or pull.head != spec.head:
-            if _read_pull(repo, spec.pr) != pull:
-                return None
-            state = "merged" if pull.merged else "closed" if pull.state == "closed" else "superseded"
-            return {**result, "state": state, "merge_sha": (pull.test_merge or "unavailable") if pull.merged else "not_applicable"}
-        sample = _pr_sample(repo, pull)
-        if _read_pull(repo, spec.pr) != pull or _pr_sample(repo, pull) != sample or _read_pull(repo, spec.pr) != pull:
+        if pull.state != "open" or pull.head != spec.head:
             return None
-        _, sha, rows = sample
+        policy = _policy(repo, pull)
+        sample = _pr_sample(repo, pull, policy.required, policy.strict)
+        if _read_pull(repo, spec.pr) != pull:
+            return None
+        if _policy(repo, pull) != policy:
+            raise RequiredContextsUnknown("required contexts changed during collection")
+        if _pr_sample(repo, pull, policy.required, policy.strict) != sample or _read_pull(repo, spec.pr) != pull:
+            return None
+        sha, rows = sample
         return {
             **result, "evaluated_sha": sha, "required": rows,
             "state": "checks_passed" if all(row["conclusion"] in _ACCEPTED for row in rows) else "checks_failed",
         }
+    except RequiredContextsUnknown:
+        raise
     except EvidenceUnavailable:
         return None

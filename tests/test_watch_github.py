@@ -8,6 +8,7 @@ import pytest
 
 from zeta.watch.github import (
     PullRequestChecks,
+    RequiredContextsUnknown,
     RunAttempt,
     collect_pr_checks,
     collect_run_attempt,
@@ -94,11 +95,13 @@ def checks(*checks):
 def pr_responses():
     return {
         "/pulls/23": pr_record(),
-        "": {"permissions": {"admin": True}},
-        "/branches/main": {"name": "main", "commit": {"sha": BASE}, "protection": {"enabled": False}},
-        "/branches/main/protection/required_status_checks": None,
+        "/branches/main": {"name": "main", "commit": {"sha": BASE}},
+        "/branches/main/protection/required_status_checks": {
+            "strict": False, "contexts": ["test"], "checks": [{"context": "test", "app_id": 66}],
+        },
         "/rules/branches/main": [{
-            "type": "required_status_checks", "ruleset_id": 35, "parameters": {
+            "type": "required_status_checks", "ruleset_id": 35, "ruleset_source_type": "Organization",
+            "ruleset_source": "hwang2409", "parameters": {
                 "strict_required_status_checks_policy": True,
                 "required_status_checks": [{"context": "test", "integration_id": 66}],
             },
@@ -109,7 +112,7 @@ def pr_responses():
     }
 
 
-def test_ruleset_only_policy_records_the_evaluated_merge_commit_and_actual_conclusion():
+def test_complete_policy_records_the_evaluated_merge_commit_and_actual_conclusion():
     result = collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(pr_responses()))
     assert result is not None
     assert result["head_sha"] == HEAD and result["evaluated_sha"] == MERGE
@@ -142,4 +145,114 @@ def test_pinned_pr_cannot_settle_on_ambiguous_or_drifting_evidence(change):
     elif change == "attempt_drift":
         runs = iter((data[check_path], checks(check_record(MERGE, id=42))))
         data[check_path] = lambda: next(runs)
+    if change in {"status_collision", "policy_drift"}:
+        with pytest.raises(RequiredContextsUnknown):
+            collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(data))
+    else:
+        assert collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(data)) is None
+
+
+@pytest.mark.parametrize("invalid", ["unknown_rule", "missing_classic_sources", "unproved_inheritance"])
+def test_unproved_policy_never_emits_a_terminal_result(invalid):
+    data = pr_responses()
+    if invalid == "unknown_rule":
+        data["/rules/branches/main"][0]["type"] = "unrecognized_policy"
+    elif invalid == "unproved_inheritance":
+        del data["/rules/branches/main"][0]["ruleset_source_type"]
+    else:
+        del data["/branches/main/protection/required_status_checks"]["checks"]
+    read = ScriptedREST(data)
+    with pytest.raises(RequiredContextsUnknown):
+        collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), read)
+    assert all("/check-runs" not in path for path in read.calls)
+
+
+def test_new_pr_head_cannot_substitute_for_the_pinned_head():
+    data = pr_responses()
+    data["/pulls/23"] = pr_record(head={"sha": "d" * 40})
+    read = ScriptedREST(data)
+    assert collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), read) is None
+    assert read.calls == [f"{PREFIX}/pulls/23"]
+
+
+@pytest.mark.parametrize("case", [
+    "failure_hidden_by_higher_id_success",
+    "success_hidden_by_higher_id_failure",
+    "in_progress_hidden_by_higher_id_success",
+    "different_accepted_conclusions",
+    "rerun_in_one_suite_conflicts_with_other_suite",
+    "in_progress_earlier_run_same_suite",
+    "same_suite_failure_then_success",
+    "same_suite_success_then_failure",
+])
+def test_conflicting_same_app_check_runs_return_non_decisive(case):
+    data = pr_responses()
+    check_path = f"/commits/{MERGE}/check-runs"
+    if case == "failure_hidden_by_higher_id_success":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="failure"),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="success"),
+        )
+    elif case == "success_hidden_by_higher_id_failure":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="failure"),
+        )
+    elif case == "in_progress_hidden_by_higher_id_success":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, status="in_progress", conclusion=None),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="success"),
+        )
+    elif case == "different_accepted_conclusions":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="neutral"),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="success"),
+        )
+    elif case == "rerun_in_one_suite_conflicts_with_other_suite":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="failure"),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="failure"),
+            check_record(MERGE, id=43, check_suite={"id": 51}, conclusion="success"),
+        )
+    elif case == "in_progress_earlier_run_same_suite":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, status="in_progress", conclusion=None),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
+        )
+    elif case == "same_suite_failure_then_success":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="failure"),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
+        )
+    else:
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="failure"),
+        )
     assert collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(data)) is None
+
+
+@pytest.mark.parametrize("case", ["agreeing_same_suite", "agreeing_suites", "unrelated_app_conflict_ignored"])
+def test_agreeing_duplicate_check_runs_remain_decisive(case):
+    data = pr_responses()
+    check_path = f"/commits/{MERGE}/check-runs"
+    if case == "agreeing_same_suite":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
+        )
+    elif case == "agreeing_suites":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="success"),
+        )
+    else:
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=51, app={"id": 99}, check_suite={"id": 61}, conclusion="failure"),
+            check_record(MERGE, id=52, app={"id": 99}, check_suite={"id": 62}, conclusion="success"),
+        )
+    result = collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(data))
+    assert result is not None
+    assert result["state"] == "checks_passed"
+    assert [(row["app_id"], row["conclusion"]) for row in result["required"]] == [(66, "success")]
