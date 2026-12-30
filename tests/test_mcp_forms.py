@@ -531,12 +531,23 @@ async def test_oversize_form_staging_contains_no_readable_canary(monkeypatch) ->
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_http_form_reply_404_settles_live_post_before_peer_eof(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("source", ["reply", "get", "other-post"])
+async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path: Path, monkeypatch, source: str) -> None:
     release_old_stream = threading.Event()
+    release_old_get = threading.Event()
     replies = queue.Queue()
+    list_sessions = queue.Queue()
     initializations = queue.Queue()
 
     class Fixture(_HTTPFormFixture):
+        def do_GET(self) -> None:
+            session = self.headers.get("mcp-session-id")
+            if source == "get" and session == "original":
+                if release_old_get.wait(hang_guard(60)):
+                    self._respond(404, session=session)
+            else:
+                self._respond(405, session=session)
+
         def do_POST(self) -> None:
             frame = json.loads(self.rfile.read(int(self.headers["content-length"])))
             method, request_id = frame.get("method"), frame.get("id")
@@ -552,6 +563,12 @@ async def test_http_form_reply_404_settles_live_post_before_peer_eof(tmp_path: P
             elif method is None:
                 replies.put((session, frame))
                 self._respond(404, session=session)
+            elif method == "tools/list":
+                list_sessions.put(session)
+                if session == "original":
+                    self._respond(404, session=session)
+                else:
+                    self._respond(200, {"jsonrpc": "2.0", "id": request_id, "result": {"tools": []}}, session=session)
             elif method == "tools/call" and session == "original" and frame["params"]["name"] == "ask":
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
@@ -598,22 +615,34 @@ async def test_http_form_reply_404_settles_live_post_before_peer_eof(tmp_path: P
             FORM_OPERATION.reset(token)
         await await_or_fail(visible.wait(), what="original form publication")
         [row] = forms.list()
-        forms.submit(row["id"], "accept", {"label": ANSWER})
+        if source == "reply":
+            forms.submit(row["id"], "accept", {"label": ANSWER})
+        elif source == "get":
+            release_old_get.set()
+        else:
+            assert await await_or_fail(client.list_tools(), what="retry triggering POST") == []
+            assert [list_sessions.get_nowait(), list_sessions.get_nowait()] == ["original", "replacement"]
         await await_or_fail(recovered.wait(), what="replacement session initialization")
         replacement = await await_or_fail(client.call_tool("check", {}, AbortSignal()), what="replacement tool call")
         assert not replacement.get("isError") and "replacement works" in str(replacement)
         completed, _ = await asyncio.wait({original}, timeout=hang_guard())
-        assert original in completed, "reply 404 left the old tools/call waiting on the still-open SSE stream"
+        assert original in completed, f"{source} 404 left the old tools/call waiting on the still-open SSE stream"
         assert original.result().get("isError") is True
         assert not forms.list()
         assert not release_old_stream.is_set()
         assert [initializations.get_nowait(), initializations.get_nowait()] == ["original", "replacement"]
         assert initializations.empty()
-        session, reply = replies.get_nowait()
-        assert session == "original" and reply["id"] == "original-form"
-        assert reply["result"] == {"action": "accept", "content": {"label": ANSWER}}
+        if source == "reply":
+            session, reply = replies.get_nowait()
+            assert session == "original" and reply["id"] == "original-form"
+            assert reply["result"] == {"action": "accept", "content": {"label": ANSWER}}
+        else:
+            with pytest.raises(FormError, match="no longer available"):
+                forms.submit(row["id"], "accept", {"label": ANSWER})
+        assert list_sessions.empty()
         assert replies.empty(), "the answer must not be retried on either session"
     finally:
+        release_old_get.set()
         release_old_stream.set()
         await client.close()
         if original is not None:
