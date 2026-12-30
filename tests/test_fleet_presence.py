@@ -503,7 +503,9 @@ async def test_tui_slash_fleet_real_render_and_child_view_isolation(
             assert line in rendered
 
         assert await app.slash_fleet("list") == expected
-        assert await app.slash_fleet("unknown-subcmd") == "usage: /fleet [list]"
+        assert await app.slash_fleet("unknown-subcmd") == (
+            "usage: /fleet [list|send <session-id>[@<activation-id>] <text>]"
+        )
 
         # Child view must not mislabel the parent root as "(this)".
         child_dir = opened.store.session_dir / "agents" / "1"

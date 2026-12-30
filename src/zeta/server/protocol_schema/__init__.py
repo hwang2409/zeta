@@ -314,6 +314,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'enables read-only `fleet.list`, `/fleet [list]`, and sessionless `role: "fleet_controller"` hello '
         'over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature)'
     ),
+    FeatureDescriptor.FLEET_SEND_V1: (
+        'protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless '
+        '`role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature)'
+    ),
 }
 
 
@@ -394,6 +398,9 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
             ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+            ErrorDescriptor.FLEET_TARGET_OFFLINE,
+            ErrorDescriptor.FLEET_OPERATION_CONFLICT,
+            ErrorDescriptor.FLEET_SPOOL_FULL,
         }
         or item is ErrorDescriptor.SECRET_DETECTED
     ):

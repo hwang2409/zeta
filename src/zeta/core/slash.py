@@ -1353,7 +1353,7 @@ def _register_builtins(
         reason=native,
     ))
     registry.register(safe(
-        "fleet", delegate("slash_fleet"), "list active fleet roots: /fleet [list]",
+        "fleet", delegate("slash_fleet"), "list active fleet roots or send in TUI: /fleet [list|send <session-id>[@<activation-id>] <text>]",
         serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="fleet_read_v1"), reason=native))
     registry.register(
         safe(
