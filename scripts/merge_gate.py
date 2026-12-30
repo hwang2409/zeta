@@ -52,27 +52,14 @@ any labeled PR; parked fixes do not block the queue. On resume the gate
 rechecks admission on the head it parked; a demoted fix resumes solo in FIFO
 order.
 
-macOS revert (ZETA-639): `repair-macos` is one pass of the protected revert controller; a host timer runs it
-(scripts/repair_macos_timer.sh). repair.lock (never the merge lock) keeps one pass at a time; a pass never waits,
-so every wait is a later pass and nothing depends on another merge. Main macOS red is the streak after the newest
-first-parent commit whose own push macOS ran green (the boundary): red is its oldest red commit, so the range
-(boundary, red] and the intent under repair/<red>.json never move. Evidence comes only from GitHub Actions'
-`pytest (macos-latest)` check of a ci-macos-main.yml run of the expected event, branch, and exact SHA (every gate
-reader skips the confirmation's check on the red commit, so it never masks the push result), with an exact "red" verdict and
-`FAILED tests/x.py::node` lines; a shard no runner took, a cancel, or an unreadable log is no failure. The pass then
-pushes CONFIRM_BRANCH at red (never forced) and dispatches ci-macos-main.yml there once: its concurrency group is
-per ref, so it never replaces a pending main run, and no main run is rerun. A dispatch recorded but not listed is
-retried at most once, 20 min later. Green: unreproduced; red on none of the first run's nodes: inconclusive; red on
-some: confirmed. Confirmed builds one commit with the exact rollback tree (scripts/macos_revert_tree.py: every merge
-of the range reverted onto origin/main), pushes it as REVERT_BRANCH (red and boundary in the name) and opens one
-same-repo PR, adopting a branch or PR an earlier pass left once its tree is exact. It comments once per phase on
-every suspect PR (marker-checked, so a crash never double-posts) with the owner lanes from the merge receipts,
-and keeps one `run <pr> --head <h> --macos-revert` alive for the PR. That run is admitted (else exit 7) only on the
-proposed intent, the intent's branch, main macOS still red from that red after that boundary, and the exact tree;
-it then queues as a fix, never rides a train, passes the macOS file hold (not branch protection), waits for the
-required checks and `merge resolution` on the exact head, and right before the merge re-reads main macOS and the
-tree with no wait; any change refuses (exit 1), never a normal merge. Once main macOS is no longer red from that
-commit, the pass closes an open revert PR unmerged.
+macOS revert (ZETA-639): `repair-macos` is one pass of the protected revert controller in
+scripts/merge_gate_repair.py (a host timer runs it; see that module). For a confirmed red main macOS it opens one
+same-repo PR whose tree is the exact rollback of the red range and keeps one `run <pr> --head <h> --macos-revert`
+alive for it. That run is admitted (else exit 7) only on the controller's proposed intent, the intent's branch,
+main macOS still red from that red after that boundary (macos_streak), and the exact tree; it then queues as a
+fix, never rides a train, passes the macOS file hold (not branch protection), waits for the required checks and
+`merge resolution` on the exact head, and right before the merge re-reads main macOS and the tree with no wait;
+any change refuses (exit 1), never a normal merge.
 
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
@@ -247,13 +234,7 @@ TERMINAL = ("green", "red", "abandoned")
 REPAIR_PHASES = ("observed", "confirming", "confirmed", "proposed",
                  "unreproduced", "inconclusive", "conflict", "blocked", "closed", "merged", "superseded")
 REPAIR_OPEN = ("observed", "confirming", "confirmed", "proposed")
-MACOS_WORKFLOW = ".github/workflows/ci-macos-main.yml"
 CONFIRM_BRANCH = "repair/macos-confirm-{red}"
-REVERT_BRANCH = "repair/macos-revert-{red}-{boundary}"
-REPAIR_MARK = "<!-- zeta-macos-repair red={red} boundary={boundary} -->"
-REPAIR_EVIDENCE_SECONDS = 900  # a red with no readable failed test node is read again at most this often
-REPAIR_RUN_SECONDS = 900  # the controller starts a gate run for its revert PR at most this often
-REPAIR_RUN_STARTS = 6  # gate runs one revert PR gets before its intent is blocked
 
 
 class GateExit(Exception):
@@ -420,6 +401,7 @@ class State:
         for red, intent in self.repairs().items():
             if intent["phase"] not in REPAIR_OPEN and time.time() - intent.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
                 self.path(f"repair/{red}.json").unlink(missing_ok=True)
+                self.path(f"repair/{red}.run.log").unlink(missing_ok=True)
         for key, receipt in self.receipts().items():
             if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
                 fd = try_flock(self.verifier_lock(key))
@@ -597,13 +579,18 @@ class Gate:
     def own_macos(self, checks: list[dict]) -> dict | None:
         """The newest macOS check that is not a repair-macos confirmation: that dispatch runs on CONFIRM_BRANCH
         and lands its check on the red main commit, which must keep its own push result for every gate reader.
-        Only a commit with several macOS checks reads their runs; an unreadable run counts as the commit's own."""
+        Only a commit with several macOS checks reads their runs; a check whose run cannot be read is skipped (it may
+        be the confirmation), and a check with no Actions run is the commit's own."""
         checks = sorted(checks, key=lambda run: run.get("id", 0), reverse=True)
         if len(checks) < 2:
             return checks[0] if checks else None
         for check in checks:
-            status, run = self.api(f"actions/runs/{run_id(check)}") if run_id(check) else (0, None)
-            if not (status == 200 and isinstance(run, dict) and run.get("event") == "workflow_dispatch"
+            if not run_id(check):
+                return check
+            status, run = self.api(f"actions/runs/{run_id(check)}")
+            if status != 200 or not isinstance(run, dict):
+                continue
+            if not (run.get("event") == "workflow_dispatch"
                     and str(run.get("head_branch", "")).startswith(CONFIRM_BRANCH.format(red=""))):
                 return check
         return None
@@ -2441,86 +2428,48 @@ def keep_hold(gate: Gate) -> int:
 # repair-macos: the protected revert controller (ZETA-639)
 
 
-def revert_tree_module():
-    """scripts/macos_revert_tree.py: the one rollback-tree algorithm, for the revert commit and its verification."""
-    module = sys.modules.get("macos_revert_tree")
+def script_module(name: str):
+    """scripts/<name>.py, loaded once by path: the scripts directory is not a package and need not be on sys.path."""
+    module = sys.modules.get(name)
     if module is None:
-        spec = importlib.util.spec_from_file_location("macos_revert_tree",
-                                                      Path(__file__).with_name("macos_revert_tree.py"))
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
         module = importlib.util.module_from_spec(spec)
-        sys.modules["macos_revert_tree"] = module  # its dataclasses resolve their module while it loads
+        sys.modules[name] = module  # its dataclasses resolve their module while it loads
         spec.loader.exec_module(module)
     return module
+
+
+def revert_tree_module():
+    """scripts/macos_revert_tree.py: the one rollback-tree algorithm, for the revert commit and its verification."""
+    return script_module("macos_revert_tree")
+
+
+def repair_command(gate: Gate) -> int:
+    """repair-macos: one pass of scripts/merge_gate_repair.py, which imports this module as merge_gate (run as a
+    script this module is __main__, so it is registered first: one Gate and one GateExit for both)."""
+    sys.modules.setdefault("merge_gate", sys.modules[__name__])
+    return script_module("merge_gate_repair").repair_macos(gate)
 
 
 def macos_streak(gate: Gate) -> tuple[str, dict, str] | None:
     """Red main macOS as (red, its push check, boundary): red is the oldest first-parent main commit whose own push
     macOS ran red after the newest one that ran green (boundary), so a later red of the same streak never moves the
-    range (boundary, red]. None when the newest result is green, or no green is within MAIN_WALK (no boundary: act
-    on nothing). The caller fetched origin/main."""
+    range (boundary, red]. None only when a green is seen first: main macOS is not red. GateExit(REQUEUE) when main
+    cannot be read or no green is within MAIN_WALK: with no boundary nothing is known, so nothing may act on it or
+    settle by it. The caller fetched origin/main."""
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
+    if code:
+        raise GateExit(REQUEUE, "cannot list origin/main for main macOS")
     reds: list[tuple[str, dict]] = []
-    for sha in out.split() if not code else []:
+    for sha in out.split():
         check = gate.check_runs(sha).get(MACOS_CHECK)
         if not macos_ran(gate, sha, check):
             continue
         if outcome(check) == "success":
             return (*reds[-1], sha) if reds else None
         reds.append((sha, check))
-    return None
-
-
-def range_owners(gate: Gate, boundary: str, red: str) -> list[dict]:
-    """The PRs merged in (boundary, red], oldest first, train members after their train, each with the lane its
-    merge receipt names: who the controller tells."""
-    code, out = gate.git("log", "--first-parent", "--reverse", "--format=%H %s", f"{boundary}..{red}")
-    owners = []
-    for line in out.splitlines() if not code else []:
-        sha, _, subject = line.partition(" ")
-        if match := re.match(r"Merge pull request #(\d+)", subject):
-            receipt = gate.state.receipt(sha) or {}
-            lanes = {m.get("pr"): m.get("lane") for m in receipt.get("members", []) if isinstance(m, dict)}
-            for pr in [int(match.group(1)), *train_members(gate, sha)]:
-                owners.append({"pr": pr, "lane": lanes.get(pr) or receipt.get("lane") or "unknown", "merge": sha})
-    return owners
-
-
-def macos_run(gate: Gate, check: dict | None, sha: str, event: str, branch: str, run: int | None = None) -> bool:
-    """check is GitHub Actions' macOS aggregate on exactly sha from a ci-macos-main.yml run of event on branch (and
-    the run with id run, when given): the only checks the controller takes evidence from."""
-    number = run_id(check)
-    if (not check or check.get("name") != MACOS_CHECK or check.get("head_sha") != sha or not number
-            or (check.get("app") or {}).get("slug") != "github-actions" or run not in (None, int(number))):
-        return False
-    status, body = gate.api(f"actions/runs/{number}")
-    return status == 200 and isinstance(body, dict) and str(body.get("path", "")).split("@")[0] == MACOS_WORKFLOW \
-        and (body.get("event"), body.get("head_branch"), body.get("head_sha")) == (event, branch, sha)
-
-
-def macos_evidence(gate: Gate, check: dict | None, sha: str, event: str, branch: str,
-                   run: int | None = None) -> tuple[str, set[str]]:
-    """(macos_verdict, failed test nodes) of a check macos_run accepts; ("invalid", set()) for any other source. Only
-    an exact "red" names nodes: a shard no runner took, a cancel, or an unreadable log is never a test failure."""
-    if not macos_run(gate, check, sha, event, branch, run):
-        return "invalid", set()
-    verdict = macos_verdict(gate, sha, check)[0]
-    return verdict, failing_nodes(gate, check) if verdict == "red" else set()
-
-
-def remote_branch(gate: Gate, branch: str) -> str | None:
-    code, out = gate.git("ls-remote", "origin", f"refs/heads/{branch}")
-    if code:
-        raise GateExit(REQUEUE, f"git ls-remote origin {branch} failed")
-    return out.split()[0] if out else None
-
-
-def ensure_branch(gate: Gate, branch: str, sha: str) -> bool:
-    """branch on origin points at sha, pushed now when absent; never forced. False when it points elsewhere."""
-    tip = remote_branch(gate, branch)
-    if tip is None:
-        gate.git("push", "-q", "origin", f"{sha}:refs/heads/{branch}")
-        tip = remote_branch(gate, branch)  # a failed push or a lost race reads what is there
-    return tip == sha
+    raise GateExit(REQUEUE, f"no green main macOS in the last {MAIN_WALK} first-parent commits"
+                            + (f" (red since at least {reds[-1][0][:12]})" if reds else "") + "; no boundary")
 
 
 def rollback(gate: Gate, intent: dict, main_tip: str):
@@ -2555,7 +2504,12 @@ def macos_revert(gate: Gate, head: str) -> dict:
     pr = gate.read_pr()
     if not same_repo_branch(pr, intent["branch"]) or pr["head"]["sha"] != head:
         raise GateExit(REFUSED, f"#{gate.pr} is not {intent['branch']} of this repository at {head[:12]}")
-    streak = macos_streak(gate)
+    try:
+        streak = macos_streak(gate)
+    except GateExit as error:
+        if error.code != REQUEUE:
+            raise
+        raise GateExit(REFUSED, f"main macOS is unknown: {error}; the revert is not re-checked") from error
     if streak is None or (streak[0], streak[2]) != (intent["red"], intent["boundary"]):
         raise GateExit(REFUSED, f"main macOS is no longer red from {intent['red'][:12]} after "
                                 f"{intent['boundary'][:12]}; the revert is stale")
@@ -2573,271 +2527,6 @@ def same_repo_branch(pr: dict, branch: str) -> bool:
     return (head.get("ref") == branch and base.get("ref") == "main" and bool((head.get("repo") or {}).get("full_name"))
             and (head.get("repo") or {}).get("full_name") == (base.get("repo") or {}).get("full_name"))
 
-
-def repair_set(gate: Gate, intent: dict, phase: str, reason: str = "") -> None:
-    intent["phase"], intent["reason"] = phase, reason
-    gate.state.write_repair(intent)
-
-
-def repair_observe(gate: Gate, intent: dict, check: dict) -> None:
-    """observed -> confirming once the red push run names failed test nodes; else read again later."""
-    if time.time() - intent.get("evidence_at", 0) < REPAIR_EVIDENCE_SECONDS:
-        return
-    verdict, nodes = macos_evidence(gate, check, intent["red"], "push", "main")
-    intent["evidence_at"] = time.time()
-    if not nodes:
-        return repair_set(gate, intent, "observed", f"main macOS {verdict} names no failed test node; no action")
-    intent["initial"] = {"run": int(run_id(check)), "check": check.get("id"), "nodes": sorted(nodes)}
-    repair_set(gate, intent, "confirming")
-
-
-def confirm_runs(gate: Gate, branch: str, red: str) -> list[dict] | None:
-    """The ci-macos-main.yml dispatch runs on branch at exactly red; None when github cannot list them."""
-    status, body = gate.api(f"actions/workflows/{Path(MACOS_WORKFLOW).name}/runs?event=workflow_dispatch"
-                            f"&branch={branch}&head_sha={red}&per_page=100")
-    runs = body.get("workflow_runs") if status == 200 and isinstance(body, dict) else None
-    if not isinstance(runs, list):
-        return None
-    return [run for run in runs if isinstance(run, dict) and str(run.get("path", "")).split("@")[0] == MACOS_WORKFLOW
-            and (run.get("event"), run.get("head_branch"), run.get("head_sha")) == ("workflow_dispatch", branch, red)]
-
-
-def repair_confirm(gate: Gate, intent: dict, _check: dict) -> None:
-    """One isolated confirmation: ci-macos-main.yml dispatched on CONFIRM_BRANCH at the red commit (its concurrency
-    group is per ref, so it never replaces a pending main run; no main run is rerun). Confirmed only when that run
-    is red on at least one test node the push run failed; green is unreproduced; anything else is inconclusive."""
-    red = intent["red"]
-    branch = CONFIRM_BRANCH.format(red=red)
-    confirm = intent.setdefault("confirm", {"branch": branch, "requests": 0})
-    if not ensure_branch(gate, branch, red):
-        return repair_set(gate, intent, "blocked", f"{branch} exists at another commit")
-    runs = confirm_runs(gate, branch, red)
-    if runs is None:
-        return
-    if len(runs) > 1 or (runs and confirm.get("run") not in (None, runs[0].get("id"))):
-        return repair_set(gate, intent, "blocked", f"ambiguous confirmation runs on {branch}")
-    if not runs:
-        if time.time() - confirm.get("requested_at", 0) < NO_RUN_SECONDS:
-            return  # a request github may not list yet
-        if confirm.get("accepted") or confirm["requests"] >= 2:
-            return repair_set(gate, intent, "blocked", f"no confirmation run on {branch} {NO_RUN_SECONDS // 60} min "
-                                                       "after its dispatch")
-        # recorded before the call: after a crash the listing above settles whether it ran before any retry
-        confirm.update(requested_at=time.time(), requests=confirm["requests"] + 1, accepted=None)
-        gate.state.write_repair(intent)
-        status, _ = gate.api(f"actions/workflows/{Path(MACOS_WORKFLOW).name}/dispatches", "POST", (f"ref={branch}",))
-        confirm["accepted"] = status == 204
-        gate.state.write_repair(intent)
-        say(f"repair {red[:12]}: confirmation dispatch on {branch}: HTTP {status}")
-        return
-    run = runs[0]
-    confirm["run"] = run.get("id")
-    if run.get("status") != "completed":
-        return gate.state.write_repair(intent)
-    checks = [c for c in gate.check_run_list(red) if c.get("name") == MACOS_CHECK and run_id(c) == str(run.get("id"))]
-    verdict, nodes = macos_evidence(gate, checks[0] if len(checks) == 1 else None, red, "workflow_dispatch", branch,
-                                    run.get("id"))
-    if verdict == "wait":
-        return gate.state.write_repair(intent)
-    confirm.update(verdict=verdict, nodes=sorted(nodes))
-    intent["nodes"] = sorted(set(intent["initial"]["nodes"]) & nodes)
-    if verdict == "green":
-        return repair_set(gate, intent, "unreproduced", f"confirmation run {run.get('id')} on {red[:12]} is green")
-    if not intent["nodes"]:
-        return repair_set(gate, intent, "inconclusive", f"confirmation run {run.get('id')} is {verdict} and fails none "
-                                                        "of the first run's test nodes")
-    repair_set(gate, intent, "confirmed")
-
-
-def revert_title(intent: dict) -> str:
-    prs = ", ".join(f"#{n}" for n in dict.fromkeys(o["pr"] for o in intent["owners"]))
-    return f"revert(main): main macOS red at {intent['red'][:12]} ({prs})"
-
-
-def revert_body(intent: dict) -> str:
-    rows = "\n".join(f"| #{o['pr']} | {o['lane']} | `{o['merge']}` |" for o in intent["owners"])
-    nodes = "\n".join(f"- `{node}`" for node in intent["nodes"])
-    confirm = intent["confirm"]
-    return (f"{REPAIR_MARK.format(red=intent['red'], boundary=intent['boundary'])}\n"
-            f"Generated by `scripts/merge_gate.py repair-macos`. Main macOS failed on `{intent['red']}`, the first "
-            f"main commit with red macOS after `{intent['boundary']}` (green). The push run "
-            f"{intent['initial']['run']} and the isolated confirmation run {confirm['run']} on "
-            f"`{confirm['branch']}` failed the same test nodes:\n\n{nodes}\n\n"
-            f"This PR reverts every merge of that first-parent range as one commit:\n\n"
-            f"| PR | owner lane | merge |\n|---|---|---|\n{rows}\n\n"
-            "It merges only through `merge_gate.py run --macos-revert`: the required checks and `merge resolution` "
-            "on its exact head, then, right before the merge, main macOS still red from that commit and the head "
-            "tree exactly this rollback onto current main. To keep a PR, close this one and fix forward.")
-
-
-def repair_propose(gate: Gate, intent: dict, _check: dict) -> None:
-    """confirmed -> proposed: the one revert branch for (red, boundary), never forced, and its one PR. A branch or PR
-    left by a crashed pass is adopted once its tree is the exact rollback; anything else blocks."""
-    branch = intent["branch"] = REVERT_BRANCH.format(red=intent["red"][:12], boundary=intent["boundary"][:12])
-    _, main = gate.git("rev-parse", "origin/main")
-    tree_errors = revert_tree_module().RevertTreeError
-    tip = remote_branch(gate, branch)
-    if tip is None:
-        try:
-            result = rollback(gate, intent, main)
-        except revert_tree_module().RevertConflictError as error:
-            return repair_set(gate, intent, "conflict", f"the revert conflicts with main: {error}")
-        except tree_errors as error:
-            return repair_set(gate, intent, "blocked", f"no rollback tree: {error}")
-        intent["merges"] = list(result.merge_commits)
-        prs = ", ".join(f"#{n}" for n in dict.fromkeys(o["pr"] for o in intent["owners"]))
-        code, commit = gate.git("commit-tree", result.tree, "-p", main, "-m",
-                                f"Revert main macOS red range {intent['boundary'][:12]}..{intent['red'][:12]}\n\n"
-                                f"Reverts {prs}: main macOS failed {', '.join(intent['nodes'])} twice.")
-        if code:
-            raise GateExit(REFUSED, f"cannot build the revert commit for {branch}")
-        gate.git("push", "-q", "origin", f"{commit}:refs/heads/{branch}")
-        tip = remote_branch(gate, branch)
-        if tip is None:
-            return gate.state.write_repair(intent)  # the push failed: the next pass retries
-    if gate.git("fetch", "-q", "origin", f"refs/heads/{branch}")[0] or not revert_tree_matches(gate, intent, tip):
-        return repair_set(gate, intent, "blocked", f"{branch} at {tip[:12]} is not the exact rollback tree")
-    pr = find_revert_pr(gate, branch)
-    if pr is None:
-        status, pr = gate.api("pulls", "POST", (f"title={revert_title(intent)}", f"head={branch}", "base=main",
-                                                f"body={revert_body(intent)}"))
-        if status != 201 or not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
-            say(f"repair {intent['red'][:12]}: creating the revert PR: HTTP {status}; the next pass finds or retries it")
-            return gate.state.write_repair(intent)
-    intent["pr"] = pr["number"]
-    repair_set(gate, intent, "proposed")
-
-
-def find_revert_pr(gate: Gate, branch: str) -> dict | None:
-    """The PR, of any state, whose same-repo head branch is branch (newest 100 PRs)."""
-    status, body = gate.api("pulls?state=all&sort=created&direction=desc&per_page=100")
-    if status != 200 or not isinstance(body, list):
-        raise GateExit(REQUEUE, f"cannot list pull requests: HTTP {status}")
-    return next((pr for pr in body if isinstance(pr, dict) and same_repo_branch(pr, branch)), None)
-
-
-def repair_proposed(gate: Gate, intent: dict, _check: dict) -> None:
-    """Follow the revert PR: merged or closed settles the intent; else keep one gate run for it alive (pr lock),
-    started at most every REPAIR_RUN_SECONDS. The gate run waits outside this controller and its lock."""
-    pr = gate.read_pr(intent["pr"])
-    if merged_sha(pr):
-        return repair_set(gate, intent, "merged", f"#{intent['pr']} merged as {merged_sha(pr)[:12]}")
-    if pr.get("state") != "open":
-        return repair_set(gate, intent, "closed", f"#{intent['pr']} closed without merging")
-    head = pr["head"]["sha"]
-    if not same_repo_branch(pr, intent["branch"]) or gate.git("fetch", "-q", "origin", f"refs/heads/{intent['branch']}")[0] \
-            or not revert_tree_matches(gate, intent, head):
-        return repair_set(gate, intent, "blocked", f"#{intent['pr']} head {head[:12]} is not the exact rollback tree")
-    with gate.state.locked():
-        live = gate.state.live(intent["pr"])
-    starts = intent.setdefault("runs", [])
-    if live or (starts and time.time() - starts[-1] < REPAIR_RUN_SECONDS):
-        return
-    if len(starts) >= REPAIR_RUN_STARTS:
-        return repair_set(gate, intent, "blocked", f"{len(starts)} gate runs did not merge #{intent['pr']}")
-    starts.append(time.time())
-    gate.state.write_repair(intent)
-    with gate.state.path(f"repair/{intent['red']}.run.log").open("ab") as log:
-        proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--state-dir", str(gate.state.root.absolute()), "run",
-             str(intent["pr"]), "--head", head, "--macos-revert", "--lane", "macos-repair"],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    say(f"repair {intent['red'][:12]}: gate run for #{intent['pr']} at {head[:12]} started (pid {proc.pid})")
-
-
-REPAIR_STEPS = {"observed": repair_observe, "confirming": repair_confirm, "confirmed": repair_propose,
-                "proposed": repair_proposed}
-
-
-def repair_supersede(gate: Gate, intent: dict) -> None:
-    """Main macOS is no longer red from this intent's red commit (a newer green covers it, or a newer streak): a
-    merged revert settles as merged; an open one is closed, never merged."""
-    pr = gate.read_pr(intent["pr"]) if intent.get("pr") else None
-    if pr and merged_sha(pr):
-        return repair_set(gate, intent, "merged", f"#{intent['pr']} merged as {merged_sha(pr)[:12]}")
-    if pr and pr.get("state") == "open":
-        status, _ = gate.api(f"pulls/{intent['pr']}", "PATCH", ("state=closed",))
-        if status != 200:
-            say(f"repair {intent['red'][:12]}: closing #{intent['pr']}: HTTP {status}; the next pass retries")
-            return
-    repair_set(gate, intent, "superseded", f"main macOS is no longer red from {intent['red'][:12]}")
-
-
-REPAIR_NOTES = {
-    "proposed": "opened the revert PR #{pr}; it merges through the protected gate",
-    "merged": "the revert PR #{pr} merged",
-    "closed": "the revert PR #{pr} was closed without merging; nothing is reverted",
-    "superseded": "main macOS is no longer red from this commit; the revert PR #{pr} is closed unmerged",
-    "unreproduced": "the isolated confirmation run is green: not reproduced, nothing is reverted",
-    "inconclusive": "the confirmation gave no matching test failure: nothing is reverted",
-    "conflict": "the revert conflicts with current main: nothing is reverted; fix forward",
-    "blocked": "the controller stopped: nothing more is reverted automatically",
-}
-
-
-def repair_notify(gate: Gate, intent: dict) -> None:
-    """One comment per suspect PR and phase, found again by its marker after a crash. Delivery never changes the
-    intent's safety state: a failed comment is retried on a later pass."""
-    phase = intent["phase"]
-    if phase not in REPAIR_NOTES or (phase == "superseded" and not intent.get("pr")):
-        return
-    mark = f"<!-- zeta-macos-repair red={intent['red']} phase={phase} -->"
-    owners = "\n".join(f"- #{o['pr']} (lane {o['lane']}, merge `{o['merge'][:12]}`)" for o in intent["owners"])
-    body = (f"{mark}\nmain macOS red at `{intent['red']}` (range after `{intent['boundary'][:12]}`): "
-            f"{REPAIR_NOTES[phase].format(pr=intent.get('pr'))}. {intent.get('reason', '')}\n\n"
-            f"Failed test nodes: {', '.join(f'`{n}`' for n in intent.get('nodes') or intent.get('initial', {}).get('nodes', [])) or 'none'}\n\n"
-            f"Suspect PRs and owner lanes:\n{owners}")
-    for pr in dict.fromkeys(o["pr"] for o in intent["owners"]):
-        key = f"{pr}:{phase}"
-        if key in intent["notified"]:
-            continue
-        status, comments = gate.api(f"issues/{pr}/comments?per_page=100")
-        if not (status == 200 and isinstance(comments, list)
-                and any(isinstance(c, dict) and mark in str(c.get("body", "")) for c in comments)):
-            status, _ = gate.api(f"issues/{pr}/comments", "POST", (f"body={body}",))
-            if status != 201:
-                say(f"repair {intent['red'][:12]}: comment on #{pr}: HTTP {status}; the next pass retries")
-                continue
-        intent["notified"].append(key)
-        gate.state.write_repair(intent)
-
-
-def repair_macos(gate: Gate) -> int:
-    """One controller pass (a host timer runs it; see the module doc). Only one runs: repair.lock, never the merge
-    lock. It reads main once, settles intents main moved past, and advances the intent of the current red streak
-    as far as it can without waiting; every wait is a later pass."""
-    fd = try_flock(gate.state.path("repair.lock"))
-    if fd is None:
-        say("another repair-macos pass holds repair.lock")
-        return 0
-    try:
-        gate.fetch()
-        streak = macos_streak(gate)
-        for red, intent in gate.state.repairs().items():
-            if intent["phase"] in REPAIR_OPEN and (streak is None or streak[0] != red):
-                repair_supersede(gate, intent)
-            repair_notify(gate, intent)
-        if streak is None:
-            say("main macOS is not red after a green boundary; nothing to repair")
-            return 0
-        red, check, boundary = streak
-        intent = gate.state.repair(red)
-        if intent is None:
-            intent = {"red": red, "boundary": boundary, "phase": "observed", "created_at": time.time(),
-                      "owners": range_owners(gate, boundary, red), "notified": []}
-            gate.state.write_repair(intent)
-        if intent["boundary"] != boundary:
-            repair_set(gate, intent, "blocked", f"the boundary moved from {intent['boundary'][:12]} to {boundary[:12]}")
-        while intent["phase"] in REPAIR_STEPS:
-            phase = intent["phase"]
-            REPAIR_STEPS[phase](gate, intent, check)
-            if intent["phase"] == phase:
-                break
-        repair_notify(gate, intent)
-        say(f"repair {red[:12]}: {intent['phase']}" + (f" ({intent['reason']})" if intent.get("reason") else ""))
-        return 0
-    finally:
-        os.close(fd)
 
 
 def default_state_dir() -> Path:
@@ -2936,7 +2625,7 @@ def main(argv: list[str]) -> int:
         commands = {"run": run, "verify": verify_command, "verify-worker": verify_worker,
                     "hold": keep_hold, "take": take, "renew": renew,
                     "release": release, "leave": leave, "status": status, "macos-cover": cover_command,
-                    "repair-macos": repair_macos}
+                    "repair-macos": repair_command}
         return commands[args.command](gate)
     except GateExit as error:
         if gate is not None and gate.merged:

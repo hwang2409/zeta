@@ -40,4 +40,5 @@ if ! git -C "$wt" merge-base --is-ancestor HEAD origin/main; then
   log "$wt is not an ancestor of origin/main; not running"; exit 1
 fi
 git -C "$wt" checkout -q --detach origin/main || { log "checkout of origin/main failed"; exit 1; }
-cd "$wt" && exec python3 scripts/merge_gate.py repair-macos
+# a child, not exec: the EXIT trap must run to remove the lock dir, or every later tick exits at mkdir
+cd "$wt" && python3 scripts/merge_gate.py repair-macos
