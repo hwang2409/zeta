@@ -49,11 +49,17 @@ def scrub_sessions(home: Path) -> int:
             offline_maintenance(home) as home_fd,
             _directory(home_fd, "sessions", optional=True) as sessions,
         ):
+            # Retention owns quarantined generations and their recorded fingerprints.
+            with _directory(home_fd, "session-trash", optional=True) as trash:
+                if trash is not None and any(_ROOT_ID.fullmatch(name) for name in os.listdir(trash)):
+                    raise SessionScrubError("finish pending session retention before scrubbing")
             # Refuse unsafe sources/owners before invalidating even a cache.
             for _ in _sessions(sessions, _check_store):
                 pass
             with _invalidate_projects(home_fd):
                 return sum(_sessions(sessions, _scrub_store))
+    except SessionScrubError:
+        raise
     except BlockingIOError:
         raise SessionScrubError("home is in use; stop all zeta writers and retry") from None
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
@@ -143,7 +149,7 @@ def _check_store(directory: int) -> int:
         # Recovery evidence is immutable and hash-linked. Refuse rather than
         # silently leave an unsanitized copy or invalidate recovery receipts.
         if name.startswith(("conversation.quarantine.", "conversation.recovery.")):
-            raise ValueError("session has retained transcript recovery evidence")
+            raise SessionScrubError("scrub refused: home has retained transcript recovery evidence")
         if name in _JSON_FILES or name in {"draft", "conversation.jsonl"} or _HISTORY_CACHE.fullmatch(name):
             with _file(directory, name):
                 pass
@@ -267,6 +273,8 @@ def _rewrite(directory: int, name: str) -> bool:
             source.seek(0)
             temporary = f".oauth-scrub-{secrets.token_hex(16)}.tmp"
             target_fd = open_session_file(directory, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            staged = os.fstat(target_fd)
+            staging_identity = (staged.st_dev, staged.st_ino)
             try:
                 with os.fdopen(target_fd, "wb") as target:
                     os.fchmod(target.fileno(), 0o600)
@@ -277,10 +285,13 @@ def _rewrite(directory: int, name: str) -> bool:
                     _check_named(directory, temporary, os.fstat(target.fileno()))
                     _check_named(directory, name, original)
                     os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-                os.fsync(directory)
+                    os.fsync(directory)
             finally:
                 try:
-                    os.unlink(temporary, dir_fd=directory)
+                    current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
                 except FileNotFoundError:
                     pass
+                else:
+                    if (current.st_dev, current.st_ino) == staging_identity:
+                        os.unlink(temporary, dir_fd=directory)
             return True
