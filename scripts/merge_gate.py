@@ -57,8 +57,8 @@ macOS revert (ZETA-639): `repair-macos` is one pass of the protected revert cont
 so every wait is a later pass and nothing depends on another merge. Main macOS red is the streak after the newest
 first-parent commit whose own push macOS ran green (the boundary): red is its oldest red commit, so the range
 (boundary, red] and the intent under repair/<red>.json never move. Evidence comes only from GitHub Actions'
-`pytest (macos-latest)` check of a ci-macos-main.yml run of the expected event, branch, and exact SHA (a commit
-with several macOS checks reads only its push one, so a dispatch never masks it), with an exact "red" verdict and
+`pytest (macos-latest)` check of a ci-macos-main.yml run of the expected event, branch, and exact SHA (every gate
+reader skips the confirmation's check on the red commit, so it never masks the push result), with an exact "red" verdict and
 `FAILED tests/x.py::node` lines; a shard no runner took, a cancel, or an unreadable log is no failure. The pass then
 pushes CONFIRM_BRANCH at red (never forced) and dispatches ci-macos-main.yml there once: its concurrency group is
 per ref, so it never replaces a pending main run, and no main run is rerun. A dispatch recorded but not listed is
@@ -412,11 +412,14 @@ class State:
         return number
 
     def prune(self) -> None:
-        """Drop old green and red receipts with their verifier lock (a live verifier keeps its receipt), and old
-        train outcomes."""
+        """Drop old green and red receipts with their verifier lock (a live verifier keeps its receipt), old
+        train outcomes, and old settled repair-macos intents."""
         for path in self.root.glob("outcome-*.json"):
             if time.time() - path.stat().st_mtime > RECEIPT_KEEP_SECONDS:
                 path.unlink(missing_ok=True)
+        for red, intent in self.repairs().items():
+            if intent["phase"] not in REPAIR_OPEN and time.time() - intent.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
+                self.path(f"repair/{red}.json").unlink(missing_ok=True)
         for key, receipt in self.receipts().items():
             if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
                 fd = try_flock(self.verifier_lock(key))
@@ -580,14 +583,30 @@ class Gate:
 
     def check_runs(self, sha: str) -> dict[str, dict]:
         latest: dict[str, dict] = {}
+        macs = []
         for run in self.check_run_list(sha):
             name = run.get("name")
             # duplicate label events add skipped macOS runs; a skipped run is never a macOS result
-            if name == MACOS_CHECK and run.get("conclusion") == "skipped":
-                continue
-            if name not in latest or run.get("id", 0) > latest[name].get("id", 0):
+            if name == MACOS_CHECK:
+                macs += [run] if run.get("conclusion") != "skipped" else []
+            elif name not in latest or run.get("id", 0) > latest[name].get("id", 0):
                 latest[name] = run
-        return latest
+        mac = self.own_macos(macs)
+        return {**latest, MACOS_CHECK: mac} if mac else latest
+
+    def own_macos(self, checks: list[dict]) -> dict | None:
+        """The newest macOS check that is not a repair-macos confirmation: that dispatch runs on CONFIRM_BRANCH
+        and lands its check on the red main commit, which must keep its own push result for every gate reader.
+        Only a commit with several macOS checks reads their runs; an unreadable run counts as the commit's own."""
+        checks = sorted(checks, key=lambda run: run.get("id", 0), reverse=True)
+        if len(checks) < 2:
+            return checks[0] if checks else None
+        for check in checks:
+            status, run = self.api(f"actions/runs/{run_id(check)}") if run_id(check) else (0, None)
+            if not (status == 200 and isinstance(run, dict) and run.get("event") == "workflow_dispatch"
+                    and str(run.get("head_branch", "")).startswith(CONFIRM_BRANCH.format(red=""))):
+                return check
+        return None
 
     # merge lock
 
@@ -942,25 +961,9 @@ def main_check_red(gate: Gate, name: str = MACOS_CHECK) -> tuple[str, dict] | No
     gate.fetch()
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
     for sha in out.split() if not code else []:
-        check = main_macos_check(gate, sha) if name == MACOS_CHECK else gate.check_runs(sha).get(name)
+        check = gate.check_runs(sha).get(name)
         if macos_ran(gate, sha, check) if name == MACOS_CHECK else outcome(check) in ("success", "failure"):
             return None if outcome(check) == "success" else (sha, check)
-    return None
-
-
-def main_macos_check(gate: Gate, sha: str) -> dict | None:
-    """sha's own main-push macOS check: the newest one, unless sha has several and that one's run is readable and
-    not a push to main. A repair-macos confirmation dispatch adds checks to the red commit from another ref; they
-    never mask or replace the push result (one check, the common case, costs no extra read)."""
-    checks = sorted((run for run in gate.check_run_list(sha)
-                     if run.get("name") == MACOS_CHECK and run.get("conclusion") != "skipped"),
-                    key=lambda run: run.get("id", 0), reverse=True)
-    if len(checks) < 2:
-        return checks[0] if checks else None
-    for check in checks:
-        status, run = gate.api(f"actions/runs/{run_id(check)}") if run_id(check) else (0, None)
-        if status != 200 or not isinstance(run, dict) or (run.get("event"), run.get("head_branch")) == ("push", "main"):
-            return check
     return None
 
 
@@ -2458,7 +2461,7 @@ def macos_streak(gate: Gate) -> tuple[str, dict, str] | None:
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
     reds: list[tuple[str, dict]] = []
     for sha in out.split() if not code else []:
-        check = main_macos_check(gate, sha)
+        check = gate.check_runs(sha).get(MACOS_CHECK)
         if not macos_ran(gate, sha, check):
             continue
         if outcome(check) == "success":
