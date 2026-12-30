@@ -1027,6 +1027,14 @@ def test_changed_generation_join_matches_full_projection(tmp_path, monkeypatch, 
                 for append in hosted_turn():
                     append()
                     compare(fallback=False)
+            # A queued steer resolves against its later delivery row.
+            store.append_client_delivery(
+                f"steer-{i}", "steer", "queued", {"accepted": True},
+                accepted_message=with_message_origin(
+                    Message(MessageRole.USER, [TextContent("steer")]), MessageOrigin.USER,
+                ),
+            )
+            compare(fallback=True)
             call_id = f"call-{i}"
             tool_call(call_id)
             assert any(block["type"] == "tool_use" and "approval_origin" not in block["tool_call"]
@@ -1034,6 +1042,14 @@ def test_changed_generation_join_matches_full_projection(tmp_path, monkeypatch, 
             tool_result(call_id)
             assert any(block.get("tool_call", {}).get("approval_origin") == "user"
                        for row in compare(fallback=True) for block in row.get("content", ()))
+            # `_approval_origins` reads a tool result on any role.
+            store.append_message(with_message_origin(Message(
+                MessageRole.USER, [TextContent("result on a user row")],
+                tool_result=ToolResult(call_id, "ok"), metadata={"zeta.approval_origin": "automatic"},
+            ), MessageOrigin.USER))
+            compare(fallback=True)
+            store.append_task_notification(task_id=f"task-{i}", command="true", exit_code=0)
+            compare(fallback=True)
             branchpoint = text(MessageRole.USER, size=1)
             text(MessageRole.ASSISTANT, size=900)
             compare(fallback=False)
