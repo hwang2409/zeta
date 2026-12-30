@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,6 +32,8 @@ RECEIPT_KEYS = ("path", "owner", "branch")
 GIT_TIMEOUT = 120
 _HEX_CHARS = frozenset("0123456789abcdef")
 _MAX_RECEIPT_BYTES = 65_536
+_CONFIG_LOCK_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.23, 0.25)
+_LOGGER = logging.getLogger(__name__)
 
 
 class Refused(Exception):
@@ -194,13 +197,38 @@ def _base_remote(repo: Repo, base: str | None) -> str | None:
     return remotes[0] if len(remotes) == 1 else None
 
 
+def _is_config_lock_error(message: str) -> bool:
+    lower = message.lower()
+    return "could not lock config file" in lower or "config.lock" in lower
+
+
+def _git_config_set(repo: Repo, key: str, value: str) -> bool:
+    for attempt in range(len(_CONFIG_LOCK_RETRY_DELAYS) + 1):
+        try:
+            git(repo.root, "config", key, value)
+            return True
+        except (Refused, OSError) as exc:
+            if attempt < len(_CONFIG_LOCK_RETRY_DELAYS) and _is_config_lock_error(str(exc)):
+                jitter = 0.8 + 0.4 * (secrets.randbelow(1000) / 1000)
+                time.sleep(_CONFIG_LOCK_RETRY_DELAYS[attempt] * jitter)
+                continue
+            _LOGGER.warning("failed to set git config %s=%s in %s: %s", key, value, repo.root, exc)
+            return False
+    return False
+
+
 def _set_branch_upstream(repo: Repo, branch: str, base: str | None) -> None:
-    """Configure branch.<b>.remote and branch.<b>.merge so plain `git push` works without `-u`."""
-    remote = _base_remote(repo, base)
+    """Best-effort: configure branch.<b>.remote and branch.<b>.merge so plain `git push` works without `-u`."""
+    try:
+        remote = _base_remote(repo, base)
+    except (Refused, OSError) as exc:
+        _LOGGER.warning("failed to resolve base remote for %s in %s: %s", branch, repo.root, exc)
+        return
     if remote is None:
         return
-    git(repo.root, "config", f"branch.{branch}.remote", remote)
-    git(repo.root, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+    if not _git_config_set(repo, f"branch.{branch}.remote", remote):
+        return
+    _git_config_set(repo, f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
 class Repo:

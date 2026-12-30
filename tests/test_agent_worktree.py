@@ -294,3 +294,19 @@ def test_create_allows_plain_git_push_without_u(tmp_path: Path, repo: Path) -> N
 
     remote_sha = git(tmp_path / "remote.git", "rev-parse", "refs/heads/feat/push").strip()
     assert remote_sha == pushed_sha
+
+
+def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -> None:
+    lock_file = repo / ".git" / "config.lock"
+    lock_file.write_text("")
+    try:
+        record = child_worktree.create_worktree(
+            child_worktree.WorktreeRequest("w-locked", "main", "feat/locked"), repo, "parent:1"
+        )
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+    assert Path(record["path"]).is_dir()
+    assert (repo / ".git/worktree-receipts/w-locked.json").is_file()
+    assert _git_config_get(repo, "branch.feat/locked.remote") is None
+    assert _git_config_get(repo, "branch.feat/locked.merge") is None

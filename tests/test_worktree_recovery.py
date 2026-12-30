@@ -467,3 +467,34 @@ def test_reserve_or_recover_sets_upstream_from_base_and_supports_plain_push(tmp_
     pushed_sha = _commit_file(wt_up, "up.txt", "upstream\n")
     _git(wt_up, "-c", "push.autoSetupRemote=false", "push", "-q")
     assert _git(upstream, "rev-parse", "refs/heads/feat/up").strip() == pushed_sha
+
+    # Recovery case 2 (registered worktree without receipt) sets missing upstream.
+    target_adopt = resolve_target(WorktreeRequest("w-adopt", "upstream/main", "feat/adopt"), repo_a)
+    _git(repo_a, "worktree", "add", "-q", "-b", "feat/adopt", str(target_adopt.path), base_sha)
+    assert _git_config_get(repo_a, "branch.feat/adopt.remote") is None
+    adopted = reserve_or_recover(target_adopt, "parent:1")
+    assert adopted.outcome == "adopted_without_receipt"
+    assert _git_config_get(repo_a, "branch.feat/adopt.remote") == "upstream"
+    assert _git_config_get(repo_a, "branch.feat/adopt.merge") == "refs/heads/feat/adopt"
+
+
+def test_reserve_or_recover_succeeds_without_upstream_when_config_lock_is_held(tmp_path: Path) -> None:
+    repo_a, _ = _init_repo(tmp_path / "repo-a")
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo_a, "remote", "add", "origin", str(origin))
+    _git(repo_a, "push", "-q", "origin", "main")
+    target = resolve_target(WorktreeRequest("w-locked", "main", "feat/locked"), repo_a)
+
+    lock_file = repo_a / ".git" / "config.lock"
+    lock_file.write_text("")
+    try:
+        reserved = reserve_or_recover(target, "parent:1")
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+    assert reserved.outcome == "created"
+    assert Path(target.path).is_dir()
+    assert (repo_a / ".git/worktree-receipts/w-locked.json").is_file()
+    assert _git_config_get(repo_a, "branch.feat/locked.remote") is None
+    assert _git_config_get(repo_a, "branch.feat/locked.merge") is None
