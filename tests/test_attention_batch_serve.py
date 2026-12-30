@@ -229,7 +229,7 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
     async def defer_inbox_activation(_loop):
         pass
 
-    # test-contract: seam start the real supervisor only at the dismiss below, not for the earlier batch.
+    # test-contract: seam start the real supervisor only for the concurrent-seal case.
     monkeypatch.setattr(AgentLoop, "_activate_project_inbox", defer_inbox_activation)
     project = _seed_slash_fixtures(tmp_path)
     server = ZetaServer(home=tmp_path / "home", cwd=project, port=0, provider="codex")
@@ -426,8 +426,15 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
             )
         )[-1]["result"]
         assert dismissed["text"] == f"dismissed {dismissible.id}"
-        # the dismiss publishes in-process, waking the owner's supervisor to
-        # deliver the pending inbox message as one durable notification.
+        assert store.get(dismissible.id).status == "resolved"
+        assert store.get(sealed.id).status == "open"
+        assert not watcher.done()
+        assert not loop._project_inbox_publication_event.is_set()
+        # Explicit recovery still replays the journal and wakes the supervisor.
+        await _request(reader, writer, "recover", "slash_run", {
+            "session_id": session_id, "text": "/decisions action",
+        })
+        assert store.get(sealed.id).status == "resolved"
         notices = await _await_inbox_notice(
             opened.store, what="serve owner inbox delivery", message_id=seeded
         )
@@ -588,7 +595,7 @@ async def test_serve_checks_recovery_outcome_before_unexpected_operation_error(
         project_id = opened.metadata.project_id
         store = AttentionStore(opened.store.session_dir, writer_epoch=5)
         sealed = await _seed_attention_record(store, session_id, project_id, "sealed")
-        target = await asyncio.to_thread(_seed_attention, opened, project_id, "target", kind="deferred")
+        target = await asyncio.to_thread(_seed_attention, opened, project_id, "target")
         _leave_sealed_reply(tmp_path / "home", session_id, sealed.id, monkeypatch)
 
         real_record = AttentionReplies._record
@@ -616,7 +623,7 @@ async def test_serve_checks_recovery_outcome_before_unexpected_operation_error(
                 "slash_run",
                 {
                     "session_id": session_id,
-                    "text": f"/decisions dismiss {target.id}",
+                    "text": f"/decisions reply {target.id} yes",
                 },
             )
         )[-1]["error"]
@@ -778,30 +785,36 @@ async def test_dismiss_requires_an_unowned_decision_session(tmp_path: Path, surf
         lease.unlink()
         lease.symlink_to(tmp_path / "missing-lease")
 
-        async def dismiss(item_id):
+        async def dismiss(item_id: str, expected: str) -> None:
             text = f"/decisions dismiss {item_id}"
             if surface == "tui":
-                try:
-                    return await app.slash_decisions(text.removeprefix("/decisions "))
-                except ValueError as exc:
-                    return str(exc)
+                await await_or_fail(app._handle_prompt_value(text), what="submit dismiss in TUI")
+                rendered = _rendered_text(app)
+                assert expected in rendered, rendered
+                return
             response = (await _request(reader, writer, "dismiss", "slash_run", {
                 "session_id": session_id, "text": text,
             }))[-1]
-            return response["error"]["message"] if "error" in response else response["result"]["text"]
+            result = response["error"]["message"] if "error" in response else response["result"]["text"]
+            assert expected in result, result
 
         app = await _make_app(home, opened, session_id)
         async with owned_app(app):
             assert records[2].title in _rendered_text(app)
             assert AttentionStore(stale.store.session_dir, writer_epoch=5).get(records[2].id).status == "open"
-            for root, record in zip(roots[:2], records[:2], strict=True):
-                result = await dismiss(record.id)
-                assert not result.startswith("dismissed"), result
+            app.close_decisions_panel()
+            for root, record, reason in zip(roots[:2], records[:2], (
+                "owner session is live", "owner session state is unknown",
+            ), strict=True):
+                await dismiss(record.id, reason)
                 assert AttentionStore(root.store.session_dir, writer_epoch=5).get(record.id).status == "open"
-            result = await dismiss(records[2].id)
-            assert result == f"dismissed {records[2].id}", result
-            await app._decisions_tick()
-            assert records[2].title not in _rendered_text(app)
+            await dismiss(records[2].id, f"dismissed {records[2].id}")
+            opening = app.open_decisions_panel()
+            assert opening is not None
+            await await_or_fail(opening, what="render the decisions queue after dismiss")
+            rendered = _rendered_text(app)
+            assert records[2].title not in rendered
+            assert all(record.title in rendered for record in records[:2])
             resolved = AttentionStore(stale.store.session_dir, writer_epoch=5).get(records[2].id)
             assert (resolved.status, resolved.decision, resolved.resolved_by) == ("resolved", None, None)
             inbox = ProjectInbox(registry, sessions_root=home / "sessions")

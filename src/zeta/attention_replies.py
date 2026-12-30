@@ -144,14 +144,19 @@ class AttentionReplies:
             os.close(fd)
 
     @contextmanager
-    def _operation(self) -> Iterator[ReplyOutcome]:
+    def _locked_operation(self) -> Iterator[None]:
         with self._lock():
             try:
-                yield self._recover_locked()
+                yield
             except ReplyConflict:
                 raise
             except Exception as exc:
                 raise RuntimeError(str(exc)) from exc
+
+    @contextmanager
+    def _operation(self) -> Iterator[ReplyOutcome]:
+        with self._locked_operation():
+            yield self._recover_locked()
 
     def recover(self) -> ReplyOutcome:
         with self._operation() as recovered:
@@ -495,13 +500,19 @@ class AttentionReplies:
 
     def _dismiss(self, attention_id: str, *, stale_owner: SessionMetadata | None = None) -> ReplyOutcome:
         attention_id = self._validate_attention_id(attention_id)
-        with self._operation() as recovered:
-            self._reject_staged(attention_id, recovered)
+        with self._locked_operation():
+            # Dismissal is not a reply operation: leave all sending journals intact.
+            if (self.staged_dir / attention_id).is_file():
+                self._raise_staged_conflict(attention_id)
+            if any(
+                os.path.lexists(journal / attention_id)
+                for journal in self.attention_dir.glob("sending-*-*")
+            ):
+                self._raise_conflict(f"attention {attention_id} has a pending reply in a sending journal")
             record = self._record(attention_id)
             self._check_session(record)
             if record.status == "resolved":
-                return self._outcome(
-                    recovered,
+                return ReplyOutcome(
                     items=(ReplyItemOutcome(attention_id, "already-resolved"),),
                 )
             if stale_owner is not None and (
@@ -513,9 +524,7 @@ class AttentionReplies:
             AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
                 replace(record, status="resolved", resolved_at=_now(), decision=None)
             )
-            return self._outcome(
-                recovered, items=(ReplyItemOutcome(attention_id, "applied"),)
-            )
+            return ReplyOutcome(items=(ReplyItemOutcome(attention_id, "applied"),))
 
     def stage_and_flush(
         self, replies: list[tuple[str, str]], from_session: str
