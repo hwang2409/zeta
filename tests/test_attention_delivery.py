@@ -358,6 +358,9 @@ def test_list_attention_pages_and_keeps_broken_timestamps_visible(tmp_path: Path
         )
         for index in range(103)
     ]
+    # The open queue still pages historical FYIs alongside actionable and broken rows.
+    for index in (4, 100):
+        attention.replace(replace(records[index], status="open", resolved_at=None))
     for record, created_at in zip(records[:3], (None, "not-a-time", "2026-01-01T00:00:00"), strict=True):
         path = attention.directory / f"{record.id}.json"
         value = json.loads(path.read_text())
