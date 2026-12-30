@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from .....fleet.machine import FleetMachineIdError
 from .....fleet.presence import FleetPresenceError, read_fleet_list_page
+from .....machine_identity import MachineIdError
 from .....read_page import InvalidParams, TooLarge
 from ....resource_protocol import Access, ResourceMethod, require_params
 
@@ -35,7 +35,7 @@ async def fleet_list(client, request_id, params, controller):
                 ErrorDescriptor.RESULT_TOO_LARGE,
                 "result exceeds frame limit",
             ) from None
-        except (FleetPresenceError, FleetMachineIdError):
+        except (FleetPresenceError, MachineIdError):
             raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
 
     return await client.connections.run_blocking(_read)

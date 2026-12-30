@@ -113,8 +113,9 @@ def _side_call_error(exc: CodexSideCallError) -> ImageGenerationError:
         return ImageGenerationError("account_limit", str(exc))
     status = exc.status
     if status == 429:
+        # a verified usage limit never reaches here (the side call records it and moves on)
         return ImageGenerationError(
-            "account_limit", f"Codex account {exc.account} reached its usage limit"
+            "unavailable", "Codex is rate limiting image requests (HTTP 429); try again shortly"
         )
     if _is_refusal(_error_code(exc.body)):
         return ImageGenerationError("refused", "Codex refused the image request (content policy)")
