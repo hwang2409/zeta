@@ -179,7 +179,7 @@ function startConnection() {
     state.rpc = openSocket(token, () => {
       if (current === state && state.connected) {
         offline(
-          "The server closed the connection. If you restarted `zeta serve`, open the new URL it printed and paste its new token.",
+          "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token.",
           document.activeElement !== document.body,
           true,
         );
@@ -196,6 +196,7 @@ function startConnection() {
 async function negotiate(state, role) {
   setConnection("Connecting…", "pending");
   $("connection-error").textContent = "";
+  if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
   $("disconnect").hidden = false;
   $("disconnect").focus();
   $("connect-form").hidden = true;

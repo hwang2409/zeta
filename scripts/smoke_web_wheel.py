@@ -27,7 +27,7 @@ def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
 
-    project = ProjectRegistry(zeta_home).create_project("smoke", "smoke")
+    project = ProjectRegistry(zeta_home / "projects").create_project("smoke", "smoke")
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
         opened = manager.create(
