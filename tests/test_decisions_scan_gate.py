@@ -24,7 +24,7 @@ from zeta.attention_decisions import (
 from zeta.attention_records import AttentionRecord, AttentionStore, ResolvedBy
 from zeta.attention_replies import AttentionReplies, ReplyConflict
 from zeta.core.session import SessionManager
-from zeta.storage_format import verify
+from zeta.storage_format import StorageFormatError, verify
 
 
 def _staged(home: Path) -> dict[str, tuple[tuple[str, str], ...]]:
@@ -238,7 +238,7 @@ def test_gate_refuses_symlinked_inputs_and_unsettled_or_old_stamps(tmp_path: Pat
 def _outcome(scan) -> object:
     try:
         return scan()
-    except Exception as exc:  # a scan that fails shows an error; reuse must not hide it
+    except StorageFormatError as exc:  # a scan that fails shows an error; reuse must not hide it
         return type(exc)
 
 
