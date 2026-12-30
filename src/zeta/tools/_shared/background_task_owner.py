@@ -80,6 +80,7 @@ class _BackgroundTaskOwner:
         self.storage_lock = asyncio.Lock()
         self.state = _OwnerState.RUNNING if process is not None else _OwnerState.TERMINAL
         self.lifecycle: asyncio.Task[None] | None = None
+        self._start_publication: asyncio.Future[bool] | None = None
         self._claim: _StopClaim | None = None
         self._stop_job: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
@@ -97,7 +98,16 @@ class _BackgroundTaskOwner:
     def start(self) -> None:
         if self.process is None or self.lifecycle is not None:
             return
+        self._start_publication = asyncio.get_running_loop().create_future()
         self.lifecycle = asyncio.create_task(self._run())
+
+    def settle_start(self, *, published: bool) -> None:
+        assert self._start_publication is not None
+        self._start_publication.set_result(published)
+
+    def interrupt_start(self) -> None:
+        self.claim_stop("background start interrupted", "task_kill", False)
+        self._bound_reaped_drain()
 
     async def wait(self, timeout: float | None = None) -> None:
         lifecycle = self.lifecycle
@@ -152,8 +162,10 @@ class _BackgroundTaskOwner:
             errors: list[Exception] = []
             diagnostics: list[str] = []
             self.state = _OwnerState.DRAINING
+            assert self._start_publication is not None
+            published = await self._start_publication
             try:
-                if self._claim is not None:
+                if published and self._claim is not None:
                     try:
                         await self._persist_intent(self._claim)
                     except Exception as error:  # noqa: BLE001 — join stop and terminal before reporting
@@ -194,8 +206,16 @@ class _BackgroundTaskOwner:
                     reader.cancel()
                 await asyncio.gather(process_wait, reader, stop_requested, return_exceptions=True)
                 await self.registry._close_stdin(self.record)
-                if writer is not None:
-                    await writer.close()
+                try:
+                    if writer is not None:
+                        await writer.close()
+                finally:
+                    if not published:
+                        self._close_log()
+            if not published:
+                if errors:
+                    raise errors[0]
+                return
             if self._output_cut_off:
                 diagnostics.append(OUTPUT_CUTOFF_NOTE)
             if self.log_fd is not None:
@@ -244,10 +264,19 @@ class _BackgroundTaskOwner:
             else:
                 self.registry._archived_lengths[self.record.task_id] = self.record.total_bytes
             finally:
-                if self.log_handle is not None:
-                    self.log_handle.close()
-                self.log_handle = None
-                self.log_fd = None
+                self._close_log()
+
+    def _close_log(self) -> None:
+        if self.log_handle is not None:
+            self.log_handle.close()
+        self.log_handle = None
+        self.log_fd = None
+
+    def _record_terminal_notes(self, record: _BackgroundRecord, diagnostics: list[str]) -> None:
+        if self._claim is not None:
+            _set_terminal_note(record, self._claim.cause, _NOTE_PRIORITY_CAUSE)
+        for note in diagnostics:
+            _set_terminal_note(record, note, _NOTE_PRIORITY_ARCHIVE)
 
     async def _finish_terminal(self, exit_code: int | None, diagnostics: list[str]) -> None:
         async with self.registry._transition_lock:
@@ -266,9 +295,7 @@ class _BackgroundTaskOwner:
             if self._claim is not None:
                 candidate.terminal_phase = self._claim.phase
                 candidate.tui_presented = self._claim.tui_presented
-                _set_terminal_note(candidate, self._claim.cause, _NOTE_PRIORITY_CAUSE)
-            for note in diagnostics:
-                _set_terminal_note(candidate, note, _NOTE_PRIORITY_ARCHIVE)
+            self._record_terminal_notes(candidate, diagnostics)
             rows = self._rows_with(candidate)
             attempts = 0
             while not self.terminal_durable.is_set():
@@ -286,7 +313,7 @@ class _BackgroundTaskOwner:
                     )
                     await self.registry._commit_transition(
                         rows,
-                        lambda: self._publish_terminal(candidate),
+                        lambda: self._publish_terminal(candidate, diagnostics),
                         notice,
                     )
                 except asyncio.CancelledError:
@@ -309,7 +336,7 @@ class _BackgroundTaskOwner:
                 raise
         self.state = _OwnerState.TERMINAL
 
-    def _publish_terminal(self, candidate: _BackgroundRecord) -> None:
+    def _publish_terminal(self, candidate: _BackgroundRecord, diagnostics: list[str]) -> None:
         if candidate.receipt_pending:
             # same step as running=False, so an observer never sees neither
             self.registry._begin_exit_delivery(candidate.task_id)
@@ -319,8 +346,7 @@ class _BackgroundTaskOwner:
         self.record.process = candidate.process
         self.record.receipt_pending = candidate.receipt_pending
         self.record.terminal_phase = candidate.terminal_phase
-        self.record.note = candidate.note
-        self.record.note_priority = candidate.note_priority
+        self._record_terminal_notes(self.record, diagnostics)
         self.record.tui_presented = candidate.tui_presented
         self.process = None
 
@@ -373,8 +399,7 @@ class _BackgroundTaskOwner:
 
             def publish() -> None:
                 self.record.terminal_phase = candidate.terminal_phase
-                self.record.note = candidate.note
-                self.record.note_priority = candidate.note_priority
+                _set_terminal_note(self.record, claim.cause, _NOTE_PRIORITY_CAUSE)
                 self.record.tui_presented = candidate.tui_presented
                 if (sink := self.registry._committed_transition_sink) is not None:
                     sink(BackgroundTaskNotice(

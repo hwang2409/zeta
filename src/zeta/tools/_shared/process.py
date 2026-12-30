@@ -32,6 +32,7 @@ from ...core.session_files import (
     session_root,
     write_session_file,
 )
+from ...core.store import ConversationStoreClosedError
 from ...core.thread_call import run_owned_thread_call
 from ...protocol import TOOL_OUTPUT_MAX_BYTES
 from ...storage_format import StorageFeature, WriterLease, feature_enabled
@@ -39,7 +40,6 @@ from .background_log_writer import _OrderedLogWriter
 from .background_output_archive import _BackgroundOutputArchive
 from .background_spawn import (
     BackgroundSpawnCleanupError,
-    _terminate_process,
     _terminate_processes,
     create_subprocess_shell_in_fd,
     spawn_background,
@@ -442,29 +442,28 @@ class BackgroundTaskRegistry:
             owner=owner,
             policy_bounds=policy_bounds,
         )
+        # Runtime ownership starts before any wait for durable publication.
+        # Close sees this owner immediately; readers and persistence see only _records.
+        task_owner = _BackgroundTaskOwner(self, record, process=process, log_handle=log_handle)
+        self._owners[task_id] = task_owner
+        task_owner.start()
         try:
-            await self._register_start(record, log_handle)
+            await self._register_start(task_owner)
         except BaseException:
-            owner_state = self._owners.get(record.task_id)
-            if owner_state is None:
-                try:
-                    await _terminate_process(
-                        process, self.term_grace, close_stdin=lambda: self._close_stdin(record)
-                    )
-                finally:
-                    log_handle.close()
-            else:
-                owner_state.claim_stop("background start interrupted", "task_kill", False)
-                await self._finish_owned(owner_state.wait())
+            task_owner.interrupt_start()
+            published = task_id in self._records
+            if not published:
+                task_owner.settle_start(published=False)
+            try:
+                await self._finish_owned(task_owner.wait())
+            finally:
+                if not published:
+                    del self._owners[task_id]
             raise
         return task_id, process.pid
 
-    async def _register_start(
-        self, record: _BackgroundRecord, log_handle: IO[bytes]
-    ) -> None:
-        owner = _BackgroundTaskOwner(
-            self, record, process=record.process, log_handle=log_handle
-        )
+    async def _register_start(self, owner: _BackgroundTaskOwner) -> None:
+        record = owner.record
         async with self._transition_lock:
             rows = self._persistence_rows(
                 (*self._records.values(), record),
@@ -473,12 +472,7 @@ class BackgroundTaskRegistry:
 
             def publish() -> None:
                 self._records[record.task_id] = record
-                self._owners[record.task_id] = owner
-                owner.start()
-                if self._closing:
-                    self._claim_close(owner)
-                else:
-                    owner.claim_expired_deadline()
+                owner.settle_start(published=True)
                 self._task_start_generation += 1
 
             await self._commit_transition(
@@ -819,10 +813,15 @@ class BackgroundTaskRegistry:
         stream: asyncio.StreamReader,
         log_writer: _OrderedLogWriter | None = None,
     ) -> None:
-        while chunk := await stream.read(65_536):
+        async def commit_chunk(chunk: bytes) -> None:
             if log_writer is not None:
                 await log_writer.write(chunk)
             self._append(record, chunk)
+
+        while chunk := await stream.read(65_536):
+            # A drain cutoff can cancel pipe input, not a chunk already read.
+            # Join the log write and cursor update before propagating cancellation.
+            await self._finish_owned(commit_chunk(chunk))
 
     async def _drain_stdin(self, writer: asyncio.StreamWriter) -> bool:
         """Drain queued bytes without letting cancellation make them retryable."""
@@ -981,7 +980,12 @@ class BackgroundTaskRegistry:
         self, sink: Callable[[TaskExitInput], Awaitable[object]], item: TaskExitInput
     ) -> None:
         task_id = item.task_id
-        await sink(item)
+        try:
+            await sink(item)
+        except ConversationStoreClosedError:
+            # The notification writer cannot accept another mutation. Keep the
+            # durable pending bit for the next store instead of retrying here.
+            return
         record = self._records.get(task_id)
         if record is not None and record.receipt_pending:
             async with self._transition_lock:

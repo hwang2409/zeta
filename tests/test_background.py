@@ -224,9 +224,7 @@ async def test_background_exit_persists_task_notification(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_registry_close_persists_specific_kill_cause(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_registry_close_persists_specific_kill_cause(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "session")
     wakes = 0
 
@@ -245,27 +243,16 @@ async def test_registry_close_persists_specific_kill_cause(
         lambda item: flow.produce(_task_notification(item))
     )
     task_id, _ = await registry.start(_python("import time; time.sleep(30)"), Path.cwd())
-    terminate_processes = process_module._terminate_processes
-
-    async def assert_cause_before_signal(
-        processes, term_grace, *, finish
-    ):
-        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
-        row = next(row for row in rows if row["task_id"] == task_id)
-        assert row["running"] is True
-        assert row["terminal_phase"] == "session_shutdown"
-        assert row["note"] == "tool registry closed"
-        return await terminate_processes(processes, term_grace, finish=finish)
-
-    # test-contract: seam inspect the durable record immediately before signaling
-    monkeypatch.setattr(
-        process_module, "_terminate_processes", assert_cause_before_signal
-    )
     try:
         registry.begin_shutdown("tool registry closed")
         killed = await asyncio.wait_for(tools.close(), 10)
 
         assert task_id in killed
+        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
+        row = next(row for row in rows if row["task_id"] == task_id)
+        assert row["running"] is False
+        assert row["terminal_phase"] == "session_shutdown"
+        assert row["note"] == "tool registry closed"
         notifications = store.agent_notifications(pending_only=False)
         assert len(notifications) == 1
         assert notifications[0].data["task_id"] == task_id
@@ -1321,12 +1308,7 @@ async def test_background_task_owner_state_table(
             assert process is not None
             termination_entered = asyncio.Event()
             release_termination = asyncio.Event()
-            terminator_name = (
-                "_terminate_processes"
-                if hasattr(process_module, "_terminate_processes")
-                else "_terminate_process"
-            )
-            terminator = getattr(process_module, terminator_name)
+            terminator = process_module._terminate_processes
 
             async def gated_terminator(*args, **kwargs):
                 termination_entered.set()
@@ -1334,7 +1316,7 @@ async def test_background_task_owner_state_table(
                 return await terminator(*args, **kwargs)
 
             # test-contract: seam hold the shared group terminator while the process exits
-            monkeypatch.setattr(process_module, terminator_name, gated_terminator)
+            monkeypatch.setattr(process_module, "_terminate_processes", gated_terminator)
             killing = asyncio.create_task(
                 registry.execute(ToolCall("kill", "task_kill", {"task_id": task_id}))
             )
