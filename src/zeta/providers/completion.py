@@ -963,6 +963,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             or self._clock.now() < self._model_deadline
         ):
             return signal
+        # The wire wake already satisfied the transport watchdog. The grace
+        # arbitrates only against the still-expired model progress watchdog.
+        stalled = ProviderStallError("model progress", self._model_idle)
         # The coalesced fast read cannot resolve a model-expiry tie. Replay
         # the queued wire wakes using the old arbitration, but do not grant
         # another window for wire arriving during grace.
@@ -985,12 +988,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 ready = await self._await_step(
                     attempt.read_during_model_expiry(replays),
                     deadline=self._model_deadline,
-                    deadline_error=self._idle_error(),
+                    deadline_error=stalled,
                     deadline_wins_tie=False,
                 )
                 if ready.activity is not TransportActivity.TRANSPORT_ONLY:
                     return ready
-        raise self._idle_error()
+        raise stalled
 
     async def _read_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         if self._transport_deadline is None:
