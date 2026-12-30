@@ -670,6 +670,7 @@ class HistoryIndex:
         connection: sqlite3.Connection,
         facts: object,
         entries: tuple[object, ...],
+        stored: Mapping[str, object],
     ) -> None:
         if not entries:
             return
@@ -678,7 +679,6 @@ class HistoryIndex:
         )
         if expected_seq != self._row(entries[0])[0]:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
-        stored = history_status.stored_facts(connection) or {}
         if stored.get("schema_version") != self.SCHEMA_VERSION:
             raise HistoryIndexUnavailableError("outdated history index schema")
         if association_history.requires_rebuild(connection, entries):
@@ -688,42 +688,41 @@ class HistoryIndex:
             int(stored.get("history_groups", 0)),
             int(stored.get("tui_groups", 0)),
         )
-        with connection:
-            connection.executemany(
-                "INSERT INTO entries("
-                "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    (*self._row(entry), group, tui_group)
-                    for entry, group, tui_group in projected
-                ),
-            )
-            from ._rows import row_facts
+        connection.executemany(
+            "INSERT INTO entries("
+            "seq,id,parent_id,lane,type,data,history_group,tui_group) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                (*self._row(entry), group, tui_group)
+                for entry, group, tui_group in projected
+            ),
+        )
+        from ._rows import row_facts
 
-            lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
-            offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
-            warm_rows = []
-            for entry, length in zip(entries, lengths, strict=True):
-                warm_rows.append(
-                    (
-                        entry.seq,
-                        offset,
-                        length,
-                        self._value(history_status.warm_facts(row_facts(entry))),
-                    )
+        lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
+        offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
+        warm_rows = []
+        for entry, length in zip(entries, lengths, strict=True):
+            warm_rows.append(
+                (
+                    entry.seq,
+                    offset,
+                    length,
+                    self._value(history_status.warm_facts(row_facts(entry))),
                 )
-                offset += length
-            connection.executemany(
-                "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)",
-                warm_rows,
             )
-            self._write_correlations(connection, entries)
-            self._set_meta(
-                connection, facts, total=total, tui_total=tui_total
-            )
-            self._status_projection = history_status.update(
-                connection, self._status_projection, entries
-            )
+            offset += length
+        connection.executemany(
+            "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)",
+            warm_rows,
+        )
+        self._write_correlations(connection, entries)
+        self._set_meta(
+            connection, facts, total=total, tui_total=tui_total
+        )
+        self._status_projection = history_status.update(
+            connection, self._status_projection, entries
+        )
 
     def catch_up_validated(
         self, source_facts: object, validated_rows: Sequence[object]
@@ -739,33 +738,29 @@ class HistoryIndex:
         if self._observer:
             return False
         expected = history_status.facts(source_facts)
-        connection: sqlite3.Connection | None = None
         try:
-            connection = self._connection(write=True)
-            self._create_schema(connection)
-            stored = history_status.stored_facts(connection)
-            if stored is None:
-                return False
-            if all(
-                stored.get(key) == value for key, value in expected.items()
-            ) and stored.get("schema_version") == self.SCHEMA_VERSION:
-                self._status_projection = history_status.load(connection)
-                self._available = True
-                return True
-            suffix_start = self._suffix_start(stored, expected, validated_rows)
-            if suffix_start is None:
-                return False
-            self._append_entries(
-                connection, source_facts, tuple(validated_rows[suffix_start:])
-            )
+            with closing(self._connection(write=True)) as connection, connection:
+                self._create_schema(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                stored = history_status.stored_facts(connection)
+                if stored is None:
+                    return False
+                if all(
+                    stored.get(key) == value for key, value in expected.items()
+                ) and stored.get("schema_version") == self.SCHEMA_VERSION:
+                    self._status_projection = history_status.load(connection)
+                else:
+                    suffix_start = self._suffix_start(stored, expected, validated_rows)
+                    if suffix_start is None:
+                        return False
+                    self._append_entries(
+                        connection, source_facts, tuple(validated_rows[suffix_start:]), stored
+                    )
             self._available = True
             return True
         except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
             self._available = False
             return False
-        finally:
-            if connection is not None:
-                connection.close()
 
     def sync_validated(
         self,
@@ -844,6 +839,7 @@ class HistoryIndex:
         branch: Sequence[object],
         entries: tuple[object, ...] = (),
         *,
+        predecessor: Mapping[str, object] | None = None,
         catch_up: bool = True,
         rebuild: RebuildSource | None = None,
     ) -> bool | None:
@@ -854,8 +850,8 @@ class HistoryIndex:
         and None when a later append raced it: it writes only while the log
         still ends at ``facts``, and any mark since ``generation`` keeps the
         index unavailable, so a later append always wins. ``entries`` is a
-        commit's delta; a non-contiguous delta falls through to the suffix
-        catch-up, then to ``rebuild``.
+        commit's delta. Direct apply requires a match with the validated
+        ``predecessor``; otherwise use checked suffix catch-up, then ``rebuild``.
         """
         with self._lock:
             try:
@@ -867,7 +863,11 @@ class HistoryIndex:
                     facts["st_dev"], facts["st_ino"], facts["byte_boundary"]
                 ):
                     return None  # the later append's update owns the index now
-                done = bool(entries) and (self._available or not catch_up) and self._apply_unlocked(facts, entries)
+                done = (
+                    bool(entries) and predecessor is not None
+                    and (self._available or not catch_up)
+                    and self._apply_unlocked(facts, entries, predecessor)
+                )
                 if not done and catch_up:
                     done = self._catch_up_unlocked(facts, branch)
                     if not done and rebuild is not None:
@@ -875,7 +875,7 @@ class HistoryIndex:
                             return None  # a later writer won after the log check
                         refs = rebuild.refs()
                         self._sync_unlocked(rebuild.facts, refs, lambda: rebuild.rows(refs))
-                        done = self._apply_unlocked(facts, entries)
+                        done = self._apply_unlocked(facts, entries, rebuild.facts)
             except HistoryIndexClosedError:
                 return False  # the store closed first; nothing to write
             except Exception:  # derived state never fails the commit
@@ -900,19 +900,26 @@ class HistoryIndex:
         last_seq = stored.get("last_seq") if stored is not None else None
         return isinstance(last_seq, int) and last_seq > facts["last_seq"]  # type: ignore[operator]
 
-    def _apply_unlocked(self, facts: object, entries: tuple[object, ...]) -> bool:
-        """Append a post-fsync delta; False when it does not follow the index."""
-        connection: sqlite3.Connection | None = None
+    def _apply_unlocked(
+        self, facts: object, entries: tuple[object, ...], predecessor: Mapping[str, object],
+    ) -> bool:
+        """Append a post-fsync delta only to its validated predecessor."""
         try:
-            connection = self._connection(write=True)
-            self._append_entries(connection, facts, entries)
+            with closing(self._connection(write=True)) as connection, connection:
+                # A different store can write the sidecar. Keep the prefix check,
+                # registration lookup and delta write in one SQLite transaction.
+                connection.execute("BEGIN IMMEDIATE")
+                stored = history_status.stored_facts(connection) or {}
+                if not all(
+                    key in stored and stored[key] == predecessor[key]
+                    for key in ("st_dev", "st_ino", "repair_generation", "last_seq", "last_id", "prefix_digest")
+                ):
+                    return False
+                self._append_entries(connection, facts, entries, stored)
             self._available = True
             return True
         except (HistoryIndexUnavailableError, OSError, sqlite3.Error, TypeError, ValueError):
             return False
-        finally:
-            if connection is not None:
-                connection.close()
 
     def _page_bounds(
         self, request: Mapping[str, object], total: int

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -102,6 +104,49 @@ async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, f
         await store.switch_to_branch_async(original_tip)
         assert _associations(await asyncio.to_thread(_read, store, before=None)) == [owner]
         assert len(_rows(store)) == 1
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+async def test_off_loop_ack_rebuilds_after_live_transcript_replacement(tmp_path):
+    store = await _new_store(tmp_path / "live", epoch=17)
+    try:
+        source = await _notice(store)
+        prefix = store.path.read_bytes()
+        replacement = await _new_store(tmp_path / "replacement", epoch=17)
+        try:
+            replacement.path.write_bytes(prefix)
+            _task_catalog(replacement, [TASK])
+            receipt = await _register(replacement, terminal_association=True)
+            assert receipt["status"] == "registered"
+            replacement_log = replacement.path.read_bytes()
+        finally:
+            await asyncio.to_thread(replacement.close)
+
+        await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("unrelated")], metadata={"zeta.origin": "user"},
+        ))
+        assert replacement_log.count(b"\n") == store.path.read_bytes().count(b"\n")
+        assert not _associations(await asyncio.to_thread(_read, store, before=None))
+        index_path = store.session_dir / "history-index.sqlite3"
+        with closing(sqlite3.connect(index_path)) as db:
+            assert db.execute("SELECT 1 FROM entries WHERE type = 'notification_context_registered'").fetchone() is None
+            old_facts = json.loads(db.execute("SELECT value FROM meta WHERE key = 'facts'").fetchone()[0])
+        assert old_facts["prefix_digest"] == store._history_index_facts()["prefix_digest"]
+
+        swapped = store.path.with_suffix(".replacement")
+        swapped.write_bytes(replacement_log)
+        swapped.replace(store.path)
+        await asyncio.to_thread(store._acknowledge_staged_delivery, None, (source.id,))
+        ack = store.branch_refs()[-1]
+        assert ack.type == "notification_ack"
+        owners = _associations(await asyncio.to_thread(_read, store, before=None))
+        assert [owner["id"] for owner in owners] == [f"{ack.id}:{EVENT}"]
+        assert owners[0]["data"]["items"][0]["source"] == {"notification_id": source.id}
+        with closing(sqlite3.connect(index_path)) as db:
+            assert db.execute("SELECT seq FROM entries WHERE type = 'notification_context_registered'").fetchone() == (ack.seq - 1,)
+            facts = json.loads(db.execute("SELECT value FROM meta WHERE key = 'facts'").fetchone()[0])
+        assert all(facts[key] == value for key, value in store._history_index_facts().items())
     finally:
         await asyncio.to_thread(store.close)
 
