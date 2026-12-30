@@ -734,12 +734,30 @@ def verify_existing_worktree(
         return receipt
 
 
+def _check_release_path(path: Path) -> None:
+    """Allow a directory or true absence beneath the canonical repo root, without following links."""
+    try:
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refused(f"refusing: cannot safely open {path.parent}: {exc.strerror or exc}") from exc
+    try:
+        info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    finally:
+        os.close(parent_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing: {path} is not a real directory")
+
+
 def remove(
-    repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None], *, keep_ignored: bool = False,
+    repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None], *, automatic_release: bool = False,
 ) -> str:
     """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals.
 
-    With keep_ignored, any ignored path blocks removal. Returns what was or would be done.
+    Automatic release also refuses ambiguous paths and ignored data. Returns what was or would be done.
     """
     path = repo.path(name)
     no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
@@ -752,6 +770,9 @@ def remove(
             raise Refused(no_receipt)
         if Path(receipt.get("path", "")) != path:
             raise Refused(f"receipt path {receipt.get('path')!r} is not {path}")
+        if automatic_release:
+            # state() resolves paths, so a dangling link could otherwise look genuinely gone.
+            _check_release_path(path)
         state = repo.state(receipt)
         allowed(receipt, state)
         if state == "gone":
@@ -771,7 +792,7 @@ def remove(
         nested = sorted(str(p) for p in repo.registered() if p != path.resolve() and p.is_relative_to(path.resolve()))
         if nested:
             raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
-        if keep_ignored and git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
+        if automatic_release and git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
             raise Refused(f"refusing: {path} contains ignored paths; explicit cleanup required")
         if not apply:
             return f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply"
@@ -802,4 +823,4 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
             noun = "commit" if unpushed == 1 else "commits"
             raise Refused(f"{unpushed} unpushed {noun} on {receipt['branch']}")
 
-    remove(repo, name, True, finished, keep_ignored=True)
+    remove(repo, name, True, finished, automatic_release=True)
