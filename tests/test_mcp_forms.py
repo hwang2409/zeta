@@ -32,6 +32,8 @@ from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer
 from zeta.tools._spill import SpillStore
 
+_REAL_ASYNC_HTTP = httpx.AsyncHTTPTransport.handle_async_request
+
 PROMPT = "form-body-canary: Pick the display label"
 ANSWER = "answer-canary-42"
 SCHEMA = {"type": "object", "properties": {"label": {"type": "string", "minLength": 3}}, "required": ["label"]}
@@ -85,7 +87,7 @@ def _no_bytes(home: Path) -> None:
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path: Path, monkeypatch) -> None:
-    opened = _session(tmp_path, "form-test")
+    opened = await asyncio.to_thread(_session, tmp_path, "form-test")
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("owner-1", "fixture__ask", {})]),
         ScriptedTurn([TextContent("finished")]),
@@ -143,7 +145,7 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
 async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: Path) -> None:
     home = tmp_path / "home"
     config_path = home_config_path(home)
-    config_path.parent.mkdir(parents=True)
+    config_path.parent.mkdir(mode=0o700, parents=True)
     fixture = tmp_path / "fixture.py"
     fixture.write_text(f"import sys; sys.argv[1:] = {[PROMPT, json.dumps(SCHEMA), ANSWER]!r}\n" + STDIO)
     config_path.write_text(json.dumps({"servers": {"fixture": {
@@ -261,7 +263,13 @@ class _HTTPFormFixture(BaseHTTPRequestHandler):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_http_form_replies_are_separate_same_session_posts_for_exact_call(tmp_path: Path) -> None:
+async def test_http_form_replies_are_separate_same_session_posts_for_exact_call(tmp_path: Path, monkeypatch) -> None:
+    async def send_loopback(transport, request):
+        assert request.url.host == "127.0.0.1" and request.url.port == http.server_port
+        return await _REAL_ASYNC_HTTP(transport, request)
+
+    # test-contract: seam permit HTTP only to the fixture's loopback listener
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send_loopback)
     class Fixture(_HTTPFormFixture):
         replies: ClassVar[dict] = {}
         headers_seen = queue.Queue()
