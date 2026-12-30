@@ -212,6 +212,7 @@ class AutoMemoryReconciler:
         self._login_pause_announced = False
         self._login_retry_at = 0.0
         self._login_credential: object = None
+        self._login_trigger_generation = 0
         self._provider_calls = 0
         # a resume skip moved the cursor, but nothing was extracted yet
         self._skip_only = False
@@ -398,8 +399,7 @@ class AutoMemoryReconciler:
         # the worker reads the authoritative durable sequence itself.
         if seq is not None:
             self._latest_seq = max(self._latest_seq, seq)
-        if self._login_gate_closed():
-            return
+        self._login_trigger_generation += 1
         self._begin_work_cycle()
         self._activity_generation += 1
         self._idle_deadline = self._clock() + self.config.idle_seconds
@@ -414,9 +414,9 @@ class AutoMemoryReconciler:
             or self._closing
             or self.state.broken is not None
             or seq_end < seq_start
-            or self._login_gate_closed()
         ):
             return
+        self._login_trigger_generation += 1
         self._begin_work_cycle()
         self._add_pending(seq_start, seq_end, "eviction")
         self._ensure_worker()
@@ -425,7 +425,11 @@ class AutoMemoryReconciler:
 
     async def drain(self) -> None:
         """Wait until all work currently caused by activity has settled."""
-        if not self.config.enabled or self.state.broken is not None or self._login_gate_closed():
+        if not self.config.enabled or self._closing or self.state.broken is not None:
+            return
+        if (
+            self._worker_task is None or self._worker_task.done()
+        ) and await self._login_gate_closed():
             return
         self._begin_work_cycle()
         self._ensure_worker()
@@ -461,9 +465,9 @@ class AutoMemoryReconciler:
             not self.config.enabled
             or self._closing
             or self.state.broken is not None
-            or self._login_gate_closed()
         ):
             return
+        self._login_trigger_generation += 1
         self._begin_work_cycle()
         self._resume_catch_up = True
         self._drained.clear()
@@ -600,6 +604,19 @@ class AutoMemoryReconciler:
         if self._closing:
             self._drained.set()
             return True
+        if self._login_pause is not None and self._retry_clock() < self._login_retry_at:
+            trigger_generation = self._login_trigger_generation
+            if await self._login_gate_closed():
+                if self._login_trigger_generation != trigger_generation:
+                    return False
+                self._seen_activity_generation = self._activity_generation
+                self._pending.clear()
+                self._resume_catch_up = False
+                self._early_pending_end = None
+                self._early_deadline = None
+                self._early_window_started_at = None
+                self._drained.set()
+                return True
         self._queue_ready_retries()
         if (
             self._early_pending_end is not None
@@ -694,7 +711,7 @@ class AutoMemoryReconciler:
                     self._skip_only = False
                 self._last_progress = self._retry_clock()
             except ProviderLoginRequiredError:
-                self._pause_for_login()
+                await self._pause_for_login()
                 if not self._login_pause_announced:
                     self._login_pause_announced = True
                     await self._storage.run(
@@ -978,26 +995,33 @@ class AutoMemoryReconciler:
             return self.invoke(prompt)  # type: ignore[call-arg]
         return self.invoke(prompt, budget)
 
-    def _pause_for_login(self) -> None:
+    async def _pause_for_login(self) -> None:
         provider = self.config.provider
         self._login_pause = (
             f"model {self.config.model} uses provider {provider}, but {provider} is not logged in"
         )
         self._login_retry_at = self._retry_clock() + self.config.retry_backoff_seconds
-        self._login_credential = self._credential_generation()
+        self._login_credential = (
+            None
+            if self._closing
+            else await self._storage.run(self._credential_generation)
+        )
         self._pending.clear()
         self._resume_catch_up = False
         self._early_pending_end = None
         self._early_deadline = None
         self._early_window_started_at = None
 
-    def _login_gate_closed(self) -> bool:
+    async def _login_gate_closed(self) -> bool:
         """While paused for login, open for one attempt per backoff, or at once after a re-login."""
-        return (
-            self._login_pause is not None
-            and self._retry_clock() < self._login_retry_at
-            and self._credential_generation() == self._login_credential
-        )
+        if self._login_pause is None or self._retry_clock() >= self._login_retry_at:
+            return False
+        if self._closing:
+            return True
+        if await self._storage.run(self._credential_generation) == self._login_credential:
+            return True
+        self._login_retry_at = 0.0
+        return False
 
     def _publish_failure_notice(self) -> None:
         if self.notice is not None and not self._closing:

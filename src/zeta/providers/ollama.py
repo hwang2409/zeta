@@ -550,6 +550,7 @@ class OllamaBackend(CompletionBackend):
                     http_error_type=OllamaError,
                     diagnostics_path=self.diagnostics_path,
                     provider="ollama",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

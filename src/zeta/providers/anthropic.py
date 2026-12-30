@@ -728,6 +728,7 @@ class AnthropicBackend(CompletionBackend):
                     http_error_type=AnthropicHTTPError,
                     diagnostics_path=self.diagnostics_path,
                     provider="claude",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

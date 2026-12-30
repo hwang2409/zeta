@@ -69,6 +69,7 @@ async def _report_cleanup_failure(
     primary_exception: BaseException | None = None,
     diagnostics_path: Path | None = None,
     provider: str = "provider",
+    local_effects: ProviderLocalEffects | None = None,
 ) -> None:
     if diagnostics_path is None:
         _report_loop_cleanup_failure(
@@ -84,8 +85,9 @@ async def _report_cleanup_failure(
         index=index,
         primary_exception=primary_exception,
     )
-    try:
-        await StreamDiagnostics.record_cleanup_failure(
+
+    def start_write() -> Awaitable[None]:
+        return StreamDiagnostics.record_cleanup_failure(
             diagnostics_path,
             provider=provider,
             stage=stage,
@@ -93,6 +95,14 @@ async def _report_cleanup_failure(
             exception_type=str(context["exception_type"]),
             primary_outcome=str(context["primary_outcome"]),
         )
+
+    try:
+        if local_effects is None:
+            await start_write()
+        else:
+            await local_effects.run_coroutine(start_write)
+    except LocalEffectClosedError:
+        return
     except BaseException as diagnostic_error:
         if is_control_exception(diagnostic_error):
             raise merge_exception(primary_exception, diagnostic_error)
@@ -112,8 +122,19 @@ def _schedule_cleanup_failure(
     primary_exception: BaseException | None,
     diagnostics_path: Path | None,
     provider: str,
+    local_effects: ProviderLocalEffects | None = None,
 ) -> None:
     global _dropped_cleanup_reports
+    if diagnostics_path is None:
+        _report_loop_cleanup_failure(
+            error,
+            stage=stage,
+            index=index,
+            primary_exception=primary_exception,
+        )
+        return
+    if local_effects is not None and local_effects.sealed:
+        return
     if len(_BACKGROUND_CLEANUP_REPORT_TASKS) >= _MAX_BACKGROUND_CLEANUP_REPORTS:
         _dropped_cleanup_reports += 1
         _report_loop_cleanup_failure(
@@ -123,8 +144,9 @@ def _schedule_cleanup_failure(
             primary_exception=primary_exception,
         )
         return
-    task = asyncio.create_task(
-        _report_cleanup_failure(
+
+    def start_report() -> Awaitable[None]:
+        return _report_cleanup_failure(
             error,
             stage=stage,
             index=index,
@@ -132,10 +154,16 @@ def _schedule_cleanup_failure(
             diagnostics_path=diagnostics_path,
             provider=provider,
         )
-    )
+
+    if local_effects is not None:
+        task = local_effects.schedule(start_report)
+        if task is None:
+            return
+    else:
+        task = asyncio.create_task(start_report())
+        _retain_background_closes((task,), None)
     _BACKGROUND_CLEANUP_REPORT_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_CLEANUP_REPORT_TASKS.discard)
-    _retain_background_closes((task,), None)
 
 
 # no provider window is longer than a year; a larger Retry-After is a bad header, not a wait
@@ -233,18 +261,46 @@ class ProviderLocalEffects:
     def active_count(self) -> int:
         return len(self._effects)
 
+    def _track[R](self, task: asyncio.Task[R]) -> asyncio.Task[R]:
+        self._effects.add(task)
+        task.add_done_callback(self._effects.discard)
+        return task
+
     async def run[**P, R](
         self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
     ) -> R:
+        return await self.run_coroutine(
+            lambda: asyncio.to_thread(call, *args, **kwargs)
+        )
+
+    async def run_coroutine[R](
+        self, start: Callable[[], Awaitable[R]]
+    ) -> R:
         if self._sealed:
             raise LocalEffectClosedError(f"{self._name} owner is closed")
-        task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
-        self._effects.add(task)
-        task.add_done_callback(self._effects.discard)
+        task = self._track(asyncio.create_task(start()))
         lifetime = JoinedLifetime()
         await lifetime.join(self._name, task)
         lifetime.finish()
         return task.result()
+
+    def schedule[R](
+        self, start: Callable[[], Awaitable[R]]
+    ) -> asyncio.Task[R] | None:
+        if self._sealed:
+            return None
+        task = self._track(asyncio.create_task(start()))
+        task.add_done_callback(self._consume_scheduled_exception)
+        return task
+
+    @staticmethod
+    def _consume_scheduled_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None or is_control_exception(error):
+            return
+        _report_loop_cleanup_failure(error, stage="provider_local_effect", index=0)
 
     async def close(self) -> None:
         self._sealed = True
@@ -474,9 +530,11 @@ async def cleanup_transport[ErrorT: RuntimeError](
     http_error_type: type[ErrorT],
     diagnostics_path: Path | None = None,
     provider: str = "provider",
+    lease: HTTPClientLease | None = None,
 ) -> BaseException | None:
     """Close one request while preserving and diagnosing its primary outcome."""
 
+    local_effects = lease._local_effects if lease is not None else None
     closes: list[Awaitable[object]] = []
     resources: list[str] = []
     if entered and stream_context is not None:
@@ -505,6 +563,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
             primary_exception=primary_exception,
             diagnostics_path=diagnostics_path,
             provider=provider,
+            local_effects=local_effects,
         )
 
     try:
@@ -529,6 +588,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
                 primary_exception=primary_exception,
                 diagnostics_path=diagnostics_path,
                 provider=provider,
+                local_effects=local_effects,
             )
     if task_is_cancelling():
         primary_exception = merge_exception(primary_exception, asyncio.CancelledError())

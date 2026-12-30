@@ -310,6 +310,7 @@ class OpenAICompatBackend(CompletionBackend):
                 primary = await cleanup_transport(
                     stream_context=context, entered=entered, client=client, owns_client=False,
                     primary_exception=primary, http_error_type=OpenAICompatError, provider=self.provider,
+                    lease=self._lease,
                 )
                 if primary is not None and not (reject_401 and isinstance(primary, OpenAICompatError)):
                     raise primary from None

@@ -392,6 +392,7 @@ class CodexBackend(CompletionBackend):
                     http_error_type=CodexHTTPError,
                     diagnostics_path=self.diagnostics_path,
                     provider="codex",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

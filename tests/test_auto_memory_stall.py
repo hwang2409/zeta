@@ -399,3 +399,104 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
         assert await _status_lines(tmp_path, runner) == ("healthy", "healthy")
     finally:
         await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_relogin(
+    tmp_path: Path,
+) -> None:
+    import functools
+    import threading
+
+    from tests.support.storage_homes import initialize_storage_home
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.accounts.static import StaticCredentials
+    from zeta.providers.rate_limit_hold import credential_fingerprint
+
+    accounts_home = tmp_path / "accounts"
+    initialize_storage_home(accounts_home)
+    account = AccountId("openai", "mem")
+    creds = StaticCredentials(AccountStore(accounts_home), account)
+    await asyncio.to_thread(creds.save, "initial-secret-key-canary")
+    await asyncio.to_thread(creds.reject, "initial-secret-key-canary")
+
+    now = [1_000.0]
+    calls: list[str | None] = []
+
+    async def invoke(prompt: str, budget=None) -> str:
+        key = await asyncio.to_thread(creds.read)
+        calls.append(key)
+        if key is None:
+            raise ProviderLoginRequiredError("openai account unavailable")
+        return _no_op_proposal(prompt)
+
+    runner, _registry, _project_id, notices = await asyncio.to_thread(
+        _runner,
+        tmp_path,
+        invoke,
+        provider="openai",
+        model="openai:fixture/vendor/model",
+        token_threshold=1,
+        minimum_interval=0,
+        retry_backoff_seconds=60,
+        retry_clock=lambda: now[0],
+    )
+    loop_thread = threading.get_ident()
+    check_threads: list[int] = []
+    check_entered = asyncio.Event()
+    release_check = threading.Event()
+    block_next_check = False
+    event_loop = asyncio.get_running_loop()
+    real_fingerprint = functools.partial(credential_fingerprint, creds)
+
+    def observed_fingerprint() -> tuple[int, int] | None:
+        nonlocal block_next_check
+        check_threads.append(threading.get_ident())
+        if block_next_check and threading.get_ident() != loop_thread:
+            block_next_check = False
+            event_loop.call_soon_threadsafe(check_entered.set)
+            assert release_check.wait(10), "credential fingerprint barrier timed out"
+        return real_fingerprint()
+
+    runner._credential_generation = observed_fingerprint
+    try:
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what="first paused attempt")
+        assert calls == [None]
+        assert check_threads, "pause must record credential fingerprint"
+        assert loop_thread not in check_threads, (
+            "pause credential fingerprint ran synchronously on the event loop thread"
+        )
+        tui, serve = await _status_lines(tmp_path, runner)
+        assert tui == serve and tui.startswith("paused: "), tui
+
+        # Foreground transcript activity inside backoff must not block on stat I/O.
+        block_next_check = True
+        runner.activity(4)
+        await await_or_fail(check_entered.wait(), what="off-loop credential check starts")
+        # Event loop remains responsive while the credential stat is held off-loop.
+        tick = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(tick, what="event loop ticks while credential check is held")
+        release_check.set()
+        await await_or_fail(runner.drain(), what="paused drain settles")
+        assert calls == [None], "still-rejected credential inside backoff must not call provider"
+        assert loop_thread not in check_threads, (
+            "login gate credential fingerprint ran synchronously on the event loop thread"
+        )
+
+        # Actual static-key relogin wakes the gate inside backoff without polling or key exposure.
+        relogin_key = "relogin-replacement-secret-key-canary"
+        await asyncio.to_thread(creds.save, relogin_key)
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what="relogin drain")
+        assert calls == [None, relogin_key]
+        assert runner.last_reconciled_seq == 4
+        assert loop_thread not in check_threads
+        tui_after, serve_after = await _status_lines(tmp_path, runner)
+        assert (tui_after, serve_after) == ("healthy", "healthy")
+        rendered_state = repr((notices, tui, serve, tui_after, serve_after, _diagnostics(runner)))
+        assert "initial-secret-key-canary" not in rendered_state
+        assert relogin_key not in rendered_state
+    finally:
+        release_check.set()
+        await runner.close()

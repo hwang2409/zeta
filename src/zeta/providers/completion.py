@@ -1039,7 +1039,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._pending_retry = plan
         self._rate_limit_hold = plan.is_rate_limit_hold
         if plan.is_rate_limit_hold:
-            self._rate_limit_state = self._hold_generation()
+            self._rate_limit_state = await self._hold_generation()
         return True
 
     def _reset_emitted_output(self) -> None:
@@ -1050,12 +1050,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
-    def _hold_generation(self) -> tuple[object, object]:
+    async def _hold_generation(self) -> tuple[object, object]:
         account = self._control.account_generation
-        return (
-            credential_fingerprint(getattr(self._adapter, "token_store", None)),
-            account() if account is not None else None,
-        )
+        token_store = getattr(self._adapter, "token_store", None)
+        credential = None if token_store is None else await asyncio.to_thread(credential_fingerprint, token_store)
+        return credential, (account() if account is not None else None)
 
     def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
         call = self._logical_call
@@ -1102,7 +1101,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         while remaining > 0:
             step = min(remaining, RATE_LIMIT_CREDENTIAL_POLL_SECONDS)
             await self._wait_step(step)
-            credential, account = self._hold_generation()
+            credential, account = await self._hold_generation()
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
                 self._closed = True

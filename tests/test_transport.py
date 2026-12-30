@@ -827,3 +827,239 @@ async def test_http_client_lease_aclose_owner_joins_local_effect_when_cancelled(
             release.set()
             await asyncio.wait_for(asyncio.gather(effect, return_exceptions=True), 10)
             await asyncio.wait_for(lease.aclose_owner(), 10)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "successful-report",
+        "cancel-held-write",
+        "close-failure",
+        "sealed-admission",
+        "repeated-close",
+    ],
+)
+@pytest.mark.asyncio
+async def test_provider_cleanup_diagnostic_lifecycle(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.providers.ollama import OllamaBackend
+
+    loop = asyncio.get_running_loop()
+    diagnostics_path = tmp_path / f"provider-{case}.jsonl"
+    stream_started = asyncio.Event()
+    close_entered = asyncio.Event()
+    release_stream_close = asyncio.Event()
+    write_entered = asyncio.Event()
+    release_write = threading.Event()
+    write_exited = threading.Event()
+    write_calls: list[Path] = []
+    report_calls: list[Path] = []
+    real_write = stream_diagnostics_module.write_stream_diagnostic
+    real_record = stream_diagnostics_module.StreamDiagnostics.record_cleanup_failure
+
+    async def observed_record(path: Path, **kwargs: object) -> None:
+        report_calls.append(path)
+        await real_record(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        stream_diagnostics_module.StreamDiagnostics,
+        "record_cleanup_failure",
+        observed_record,
+    )
+
+    class _FailingCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            stream_started.set()
+            if case == "successful-report":
+                yield b'{"message":{"role":"assistant","content":"ok"},"done":true}\n'
+                return
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+
+        async def aclose(self) -> None:
+            close_entered.set()
+            if case == "successful-report":
+                raise RuntimeError("stream-close-secret-canary")
+            if case == "sealed-admission":
+                while not release_stream_close.is_set():
+                    try:
+                        await asyncio.wait_for(release_stream_close.wait(), 10)
+                    except asyncio.CancelledError:
+                        continue
+                raise RuntimeError("stream-close-secret-canary")
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0)
+                raise RuntimeError("stream-close-secret-canary") from None
+
+    def observed_write(path: Path, record: object, **kwargs: object) -> bool:
+        write_calls.append(path)
+        if case in {"cancel-held-write", "close-failure", "repeated-close"}:
+            loop.call_soon_threadsafe(write_entered.set)
+            try:
+                assert release_write.wait(10), "diagnostic write barrier timed out"
+                return real_write(path, record, **kwargs)  # type: ignore[arg-type]
+            finally:
+                write_exited.set()
+        return real_write(path, record, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(stream_diagnostics_module, "write_stream_diagnostic", observed_write)
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_FailingCloseStream())
+
+    real_async_client = httpx.AsyncClient
+    owned_client = case == "close-failure"
+    if owned_client:
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kw: real_async_client(**{**kw, "transport": httpx.MockTransport(handle)}),
+        )
+        client: httpx.AsyncClient | None = None
+    else:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+    backend = OllamaBackend(
+        base_url="https://fixture.invalid",
+        client=client,
+        diagnostics_path=diagnostics_path,
+    )
+    if owned_client:
+        orig_client_aclose = backend._lease.client.aclose
+
+        async def failing_client_aclose() -> None:
+            await orig_client_aclose()
+            raise RuntimeError("client-close-secret-canary")
+
+        monkeypatch.setattr(backend._lease.client, "aclose", failing_client_aclose)
+
+    async def flush_callbacks() -> None:
+        for _ in range(10):
+            flushed = loop.create_future()
+            loop.call_soon(flushed.set_result, None)
+            await asyncio.wait_for(flushed, 10)
+
+    reader: asyncio.Task[object] | None = None
+    attempt = backend.create_attempt([], [])
+    try:
+        if case == "successful-report":
+            events = []
+            while True:
+                try:
+                    events.append(await asyncio.wait_for(attempt.__anext__(), 10))
+                except StopAsyncIteration:
+                    break
+            outcome = await asyncio.wait_for(backend.aclose(), 10)
+            assert outcome.failures == ()
+            assert len(write_calls) == 1
+            raw = diagnostics_path.read_text(encoding="utf-8")
+            record = json.loads(raw)
+            assert record["type"] == "provider_cleanup_failed"
+            assert record["provider"] == "ollama"
+            assert record["stage"] == "response"
+            assert record["exception"] == "builtins.RuntimeError"
+            assert "stream-close-secret-canary" not in raw
+            return
+
+        reader = asyncio.create_task(attempt.__anext__())
+        await asyncio.wait_for(stream_started.wait(), 10)
+        attempt_close = asyncio.create_task(attempt.aclose())
+        await asyncio.wait_for(close_entered.wait(), 10)
+        attempt_close.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt_close, 10)
+        reader.cancel()
+        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+        await flush_callbacks()
+        if case == "sealed-admission":
+            await asyncio.wait_for(backend._lease.close_local_effects(), 10)
+            release_stream_close.set()
+            await asyncio.wait_for(flush_callbacks(), 10)
+            outcome = await asyncio.wait_for(backend.aclose(), 10)
+            assert outcome.failures == ()
+            assert report_calls == [], (
+                "diagnostic write was admitted after provider lease sealed"
+            )
+            assert write_calls == [], "diagnostic write was admitted after provider lease sealed"
+            assert not diagnostics_path.exists()
+            return
+
+        assert backend._lease._active_borrows == 0
+        assert not write_exited.is_set()
+
+        await asyncio.wait_for(write_entered.wait(), 10)
+        assert not write_exited.is_set()
+
+        if case == "cancel-held-write":
+            backend_close = asyncio.create_task(backend.aclose())
+            await asyncio.wait({backend_close}, timeout=0.2)
+            assert not backend_close.done(), (
+                "backend close returned while cleanup diagnostic write was still held"
+            )
+            assert not write_exited.is_set()
+            release_write.set()
+            outcome = await asyncio.wait_for(backend_close, 10)
+            assert outcome.failures == ()
+            assert write_exited.is_set()
+            raw = diagnostics_path.read_text(encoding="utf-8")
+            record = json.loads(raw)
+            assert record["type"] == "provider_cleanup_failed"
+            assert record["cancelled"] is True
+            assert "stream-close-secret-canary" not in raw
+            return
+
+        if case == "close-failure":
+            backend_close = asyncio.create_task(backend.aclose())
+            await asyncio.wait({backend_close}, timeout=0.2)
+            assert not backend_close.done(), (
+                "backend close with failing client returned before held diagnostic write drained"
+            )
+            assert not write_exited.is_set()
+            release_write.set()
+            outcome = await asyncio.wait_for(backend_close, 10)
+            assert write_exited.is_set()
+            assert len(outcome.failures) == 1
+            assert isinstance(outcome.failures[0].error, RuntimeError)
+            raw = diagnostics_path.read_text(encoding="utf-8")
+            assert json.loads(raw)["type"] == "provider_cleanup_failed"
+            assert "stream-close-secret-canary" not in raw
+            assert "client-close-secret-canary" not in raw
+            return
+
+        # repeated-close
+        close_first = asyncio.create_task(backend.aclose())
+        close_second = asyncio.create_task(backend.aclose())
+        await asyncio.wait({close_first, close_second}, timeout=0.2)
+        close_first.cancel()
+        await asyncio.sleep(0)
+        close_first.cancel()
+        await asyncio.sleep(0)
+        assert not close_first.done(), (
+            "cancelled backend close returned while cleanup diagnostic write was still held"
+        )
+        assert not close_second.done(), (
+            "concurrent repeated backend close returned while cleanup diagnostic write was still held"
+        )
+        assert not write_exited.is_set()
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_first, 10)
+        assert write_exited.is_set()
+        assert (await asyncio.wait_for(close_second, 10)).failures == ()
+        assert (await asyncio.wait_for(backend.aclose(), 10)).failures == ()
+        assert len(write_calls) == 1
+    finally:
+        release_stream_close.set()
+        release_write.set()
+        if reader is not None and not reader.done():
+            reader.cancel()
+        if reader is not None:
+            await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+        await asyncio.wait_for(attempt.aclose(), 10)
+        await asyncio.wait_for(backend.aclose(), 10)
+        if client is not None:
+            await asyncio.wait_for(client.aclose(), 10)

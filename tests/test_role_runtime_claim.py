@@ -727,3 +727,231 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
         release_writer.set()
         if not armed:
             assert await asyncio.to_thread(writer_exited.wait, hang_guard(10)), "writer did not exit during cleanup"
+
+
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
+    tmp_path, monkeypatch, surface,
+):
+    import zeta.providers.stream_diagnostics as stream_diagnostics_module
+    from tests.support.credentials import named_account_credentials
+    from tests.test_accounts_exhaustion import _codex_token
+    from zeta.oauth import OAuthTokens
+
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER", raising=False)
+    monkeypatch.chdir(tmp_path)
+    initialize_storage_home(home)
+    codex_account = AccountId("codex", "fixture")
+    await asyncio.to_thread(
+        build_account_home, home, [codex_account], defaults=[codex_account], available=[codex_account],
+    )
+    await asyncio.to_thread(
+        named_account_credentials(home, "codex", "fixture").save,
+        OAuthTokens(_codex_token("fixture"), "refresh", 4_000_000_000),
+    )
+    manager = await asyncio.to_thread(SessionManager, home)
+    registry = await asyncio.to_thread(lambda: manager.project_registry)
+    project = (
+        await asyncio.to_thread(
+            registry.create_project, "role fixture", "runtime", tmp_path,
+        )
+    ).project_id
+
+    stream_started = asyncio.Event()
+    close_entered = asyncio.Event()
+    real_client = httpx.AsyncClient
+
+    class _CancelledCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            stream_started.set()
+            await asyncio.wait_for(asyncio.Event().wait(), hang_guard(30))
+            yield b""
+
+        async def aclose(self) -> None:
+            close_entered.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), hang_guard(30))
+            except asyncio.CancelledError:
+                raise RuntimeError("transport-close-secret-canary") from None
+
+    def mock_http(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_CancelledCloseStream(),
+        )
+
+    # test-contract: seam keep real Codex backend and diagnostics path over mock HTTP.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(mock_http)}),
+    )
+    monkeypatch.setattr("zeta.tui.app.build_backend", real_tui_build_backend)
+
+    opened = await asyncio.to_thread(
+        manager.create, provider="codex", model=MODEL, cwd=tmp_path, project_id=project,
+    )
+    root = opened.metadata.session_id
+    opened.store.close()
+
+    def permit(root_id, item):
+        return root_id == root and item is None
+
+    def read():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.read()
+
+    def adopt():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+
+    committed = await asyncio.to_thread(adopt)
+    binding = RoleResume(project, ROLE, root, permit)
+
+    async def exclude():
+        with pytest.raises(RoleBusy):
+            await asyncio.to_thread(read)
+        with ExitStack() as stores, pytest.raises(SessionOwnedError):
+            stores.enter_context((await asyncio.to_thread(manager.open, root)).store)
+
+    diagnostics_path = home / "logs" / "stream-diagnostics.jsonl"
+    event_loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release_writer = threading.Event()
+    writer_exited = threading.Event()
+    writer_saw_busy = False
+    armed = True
+    orig_write = stream_diagnostics_module.write_stream_diagnostic
+
+    # test-contract: seam hold the real provider cleanup diagnostic write on the isolated log file.
+    def gated_write(path, record, **kwargs):
+        nonlocal armed, writer_saw_busy
+        if armed and path == diagnostics_path and record.get("type") == "provider_cleanup_failed":
+            armed = False
+            event_loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release_writer.wait(hang_guard(30)), "diagnostic writer barrier timed out"
+                try:
+                    read()
+                except RoleBusy:
+                    writer_saw_busy = True
+                return orig_write(path, record, **kwargs)
+            finally:
+                writer_exited.set()
+        return orig_write(path, record, **kwargs)
+
+    monkeypatch.setattr(stream_diagnostics_module, "write_stream_diagnostic", gated_write)
+
+    async def assert_shutdown_excludes(close_task):
+        await asyncio.wait({close_task}, timeout=0.5)
+        assert not writer_exited.is_set()
+        try:
+            await asyncio.to_thread(read)
+        except RoleBusy:
+            pass
+        else:
+            pytest.fail(
+                "competing role claim succeeded while the provider cleanup diagnostic write was still held"
+            )
+        assert not close_task.done()
+        await exclude()
+
+    try:
+        if surface == "tui":
+            args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            async with owned_app(app) as owner:
+                owner.release_with(release_writer.set)
+                activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+                await await_or_fail(activation, what="TUI role activation")
+                turn_task = owner.task(asyncio.create_task(app._consume_turn("check diagnostics")))
+                await await_or_fail(stream_started.wait(), what="TUI enters codex stream")
+                turn_task.cancel()
+                await await_or_fail(close_entered.wait(), what="TUI enters stream close")
+                turn_task.cancel()
+                await await_or_fail(asyncio.gather(turn_task, return_exceptions=True), what="TUI turn cancels")
+                await await_or_fail(entered.wait(), what="TUI cancelled transport enters diagnostic write")
+                close_task = owner.task(asyncio.create_task(app.close()))
+                await assert_shutdown_excludes(close_task)
+                release_writer.set()
+                await await_or_fail(close_task, what="TUI close finishes after diagnostic write")
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+        else:
+            server = await asyncio.to_thread(
+                ZetaServer,
+                home=home,
+                cwd=tmp_path,
+                socket_path=short_socket_path(home),
+                role_resume=binding,
+            )
+            await server.start()
+            client = await connect_replay(server, "unix")
+            close_task = None
+            send_task = None
+            try:
+                await negotiate(client)
+                result = await client.request(2, "resume", {"session_id": root})
+                assert "error" not in result, result
+                send_task = asyncio.create_task(client.request(3, "send", {"text": "check diagnostics"}))
+                await await_or_fail(stream_started.wait(), what="serve enters codex stream")
+                abort_result = await client.request(4, "abort", {})
+                assert "error" not in abort_result, abort_result
+                await await_or_fail(close_entered.wait(), what="serve enters stream close")
+                close_task = asyncio.create_task(server.close())
+                await await_or_fail(entered.wait(), what="serve cancelled transport enters diagnostic write")
+                await assert_shutdown_excludes(close_task)
+                release_writer.set()
+                await await_or_fail(close_task, what="serve close finishes after diagnostic write")
+                await await_or_fail(asyncio.gather(send_task, return_exceptions=True), what="serve send settles")
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+            finally:
+                release_writer.set()
+                if send_task is not None and not send_task.done():
+                    send_task.cancel()
+                if send_task is not None:
+                    await await_or_fail(asyncio.gather(send_task, return_exceptions=True), what="drain send task")
+                await client.close()
+                await await_or_fail(
+                    server.close() if close_task is None else close_task, what="serve cleanup",
+                )
+
+        assert await asyncio.to_thread(read) == committed
+        raw_diag = diagnostics_path.read_text(encoding="utf-8")
+        assert json.loads(raw_diag)["type"] == "provider_cleanup_failed"
+        assert "transport-close-secret-canary" not in raw_diag
+        # Cold reopen on the same frontend must succeed cleanly after release.
+        async with AsyncExitStack() as frontend:
+            if surface == "tui":
+                args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                await frontend.enter_async_context(owned_app(app))
+                activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+                await await_or_fail(activation, what="TUI cold reopen activation")
+                await exclude()
+            else:
+                server = await asyncio.to_thread(
+                    ZetaServer,
+                    home=home,
+                    cwd=tmp_path,
+                    socket_path=short_socket_path(home),
+                    role_resume=binding,
+                )
+                frontend.push_async_callback(server.close)
+                await server.start()
+                client = await connect_replay(server, "unix")
+                frontend.push_async_callback(client.close)
+                await negotiate(client)
+                result = await client.request(2, "resume", {"session_id": root})
+                assert "error" not in result, result
+                await exclude()
+        assert await asyncio.to_thread(read) == committed
+    finally:
+        release_writer.set()
+        if not armed:
+            assert await asyncio.to_thread(writer_exited.wait, hang_guard(10)), "writer did not exit during cleanup"
