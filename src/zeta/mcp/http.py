@@ -688,8 +688,8 @@ class StreamableHTTPMCPClient(MCPClient):
             "POST", self.config.url, headers=headers, json=payload,
             timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False,
         ) as response:
-            if response.status_code == 404 and forms is self._forms:
-                self._start_session_recovery(self._session_generation, session_id)
+            # The form job retires this generation on any failed reply. Do not
+            # start recovery here: retirement first cancels the linked POSTs.
             # Never read or log the response body on this lane.
             if response.status_code != 202:
                 raise MCPProtocolError("MCP form response was not acknowledged")
