@@ -109,6 +109,7 @@ from ...tools.registry import (
     ToolOrigin,
     _validate_unique_tool_call_ids,
 )
+from ...tools.watch import register as register_watch
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
@@ -361,6 +362,8 @@ class AgentLoop(
         self.context_assembler.request_admission.source_session_id = self.conversation_id
         self.context_assembler.request_admission.tree_budget = session_tree_budget
         self._initialize_step_delivery(store)
+        if store.child_park_enabled:
+            register_watch(self.tool_registry, action=self.watch_action)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
             agent_catalog=self.tool_registry.agent_catalog,

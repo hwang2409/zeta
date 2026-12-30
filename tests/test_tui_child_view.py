@@ -2870,7 +2870,8 @@ async def test_agent_list_down_from_the_composer_always_lands_on_the_first_child
 
 @pytest.mark.asyncio
 async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_path: Path) -> None:
-    from zeta.agent.presets import AgentCatalog, AgentPreset
+    from zeta.agent.presets import GENERAL_PRESET, AgentPreset
+    from zeta.skills.agent_catalog import AgentCatalog
 
     home = initialize_storage_home(tmp_path)
     preset = AgentPreset("parker", None, "Wait on owned work.", "park test", accepts_follow_ups=True, explicit_finish=True)
@@ -2886,8 +2887,8 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_pa
         },
         parent_prompt="start work", gated_child_prompts={"owned work"}, parent_waits_for_children=False,
     )
-    opened = SessionManager(home).create(provider="claude", model="claude-haiku-4-5", cwd=tmp_path)
-    loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog((preset,)))
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="claude", model="claude-haiku-4-5", cwd=tmp_path)
+    loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog((GENERAL_PRESET, preset)))
     loop.explicit_finish = True
     app = TUIApp(loop, provider="claude", model="claude-haiku-4-5", zeta_home=home)
     output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)

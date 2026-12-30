@@ -250,6 +250,13 @@ class AgentNotificationMixin:
         self._runtime_watches = watches
         await watches.start()
 
+    async def watch_action(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        await self._ensure_step_delivery()
+        watches = self._runtime_watches
+        if watches is None:
+            raise ValueError("watches are unavailable for this session")
+        return await watches.action(arguments)
+
     def notify_background_persisted(self) -> None:
         """Arm an external durable notification and wake only an idle loop."""
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from ..core.store._child_runs import child_run_segments
 from ..session_incarnation import current_owner
+from .authority import WatchAccessRefused
 from .collector import WatchCollector
 from .dispatch import RECONCILE_SECONDS, WatchDispatch
+from .ledger import Record, new_operation_id
 from .references import WatchOwner
 from .service import WatchAccess, WatchService
 
@@ -56,6 +58,38 @@ class RuntimeWatches:
         if self.run_id is None:
             self._tasks += (asyncio.create_task(self._collect(WatchCollector(lease))),)
 
+    async def action(self, arguments: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Execute an owner-scoped action without exposing credential bindings."""
+        service = self.service
+        if service is None or self._stop.is_set():
+            raise WatchAccessRefused("watch owner is unavailable")
+        action = arguments.get("action")
+        if action == "register" and set(arguments) <= {"action", "spec", "operation_id"}:
+            spec = arguments.get("spec")
+            operation = arguments.get("operation_id", new_operation_id())
+            if not isinstance(spec, dict) or type(operation) is not str:
+                raise ValueError("invalid watch registration")
+            rows = await asyncio.to_thread(service.register, operation, spec)
+            # Count synchronously with admission: there may be no other event
+            # between registration and this child's last streamed token.
+            current = await asyncio.to_thread(service.list)
+            self._set_pending(sum(row.state == "pending" for row in current))
+            # Registration only acknowledges; it never presents old results.
+            return [_public_row(row, include_result=False) for row in rows]
+        if action == "list" and set(arguments) == {"action"}:
+            rows = await asyncio.to_thread(service.list)
+            return [_public_row(row) for row in rows]
+        if action == "cancel" and set(arguments) == {"action", "watch_id"}:
+            watch_id = arguments["watch_id"]
+            if type(watch_id) is str:
+                row = await asyncio.to_thread(service.cancel, watch_id)
+                if row is not None:
+                    current = await asyncio.to_thread(service.list)
+                    self._set_pending(sum(item.state == "pending" for item in current))
+                    return [_public_row(row, include_result=False)]
+                raise WatchAccessRefused("watch is unavailable")
+        raise ValueError("invalid watch action")
+
     def _can_read_child(self, handle: str) -> bool:
         try:
             parts = child_run_segments(self.session_id, handle)
@@ -70,6 +104,9 @@ class RuntimeWatches:
         except (OSError, ValueError):
             _LOG.warning("watch destination could not be reconciled", exc_info=True)
             return
+        self._set_pending(count)
+
+    def _set_pending(self, count: int) -> None:
         if count != self.pending_count:
             self.pending_count = count
             if self.run_id is not None:
@@ -101,3 +138,10 @@ class RuntimeWatches:
     async def close(self) -> None:
         self._stop.set()
         await asyncio.gather(*self._tasks)
+
+
+def _public_row(row: Record, *, include_result: bool = True) -> dict[str, Any]:
+    value = {"watch_id": row.watch_id, "state": row.state, "spec": row.spec}
+    if include_result and row.result is not None:
+        value.update(result_id=row.result_id, result=row.result)
+    return value
