@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.store._validation import validate_watch_result_data
 from ..protocol.types import Message, harness_notice
-from .ledger import _encode, _encode_utf8
+from .ledger import WatchResultTooLarge, _encode, encode_watch_json, encode_watch_result
 
 if TYPE_CHECKING:
     from ..core.checkpoints import ConversationEntry
@@ -15,7 +15,7 @@ MAX_INPUT_TOKENS = 4096
 _MAX_MESSAGE_BYTES = 20 * 1024
 
 
-class WatchInputTooLarge(ValueError):
+class WatchInputTooLarge(WatchResultTooLarge):
     pass
 
 
@@ -24,7 +24,12 @@ def result_message(watch_id: str, result: dict[str, Any]) -> Message:
 
 
 def _result_message(watch_id: str, result: dict[str, Any], *, legacy_ascii: bool) -> Message:
-    encode = _encode if legacy_ascii else _encode_utf8
+    if not legacy_ascii:
+        try:
+            encode_watch_result(result)
+        except WatchResultTooLarge as exc:
+            raise WatchInputTooLarge(str(exc)) from exc
+    encode = _encode if legacy_ascii else encode_watch_json
     evidence = encode({"result_id": watch_id, "result": result}).decode("utf-8")
     evidence = evidence.replace("<", r"\u003c").replace(">", r"\u003e")
     message = harness_notice(

@@ -246,7 +246,10 @@ class AgentNotificationMixin:
             return
         instance_id = self.agent_instance_id
         session_id = run_row_identity(instance_id)[0] if instance_id else self.store.session_id
-        watches = RuntimeWatches(flow, session_id, instance_id, self._wake_consumer)
+        watches = RuntimeWatches(
+            flow, session_id, instance_id, self._wake_consumer,
+            on_projection=self._background_owner.watch_projection_changed,
+        )
         self._runtime_watches = watches
         await watches.start()
 

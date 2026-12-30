@@ -21,8 +21,10 @@ from ..storage_format import StorageFeature, WriterLease, feature_enabled
 WATCH_RETRY_SECONDS = 24 * 60 * 60
 _MAX_OPERATIONS = 128
 _MAX_WATCHES = 64
-_MAX_RESULT_BYTES = 16 * 1024
-_MAX_SPEC_BYTES = 2048
+MAX_RESULT_BYTES = 16 * 1024
+MAX_SCOPE_BYTES = 2048
+_MAX_RESULT_BYTES = MAX_RESULT_BYTES
+_MAX_SPEC_BYTES = MAX_SCOPE_BYTES
 _MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _NAME = "watches.json"
 _UUID = re.compile(r"[a-f0-9]{32}")
@@ -34,16 +36,48 @@ WATCH_RETRY_HINTS = {
     "watch_no_capacity": "change capacity, then /watch retry",
     "watch_delivery_blocked": "input retained; restore route, then /watch retry",
 }
+WATCH_STATUS_HINTS = {
+    **WATCH_RETRY_HINTS,
+    "watch_evidence_too_large": "evidence exceeded size limit",
+}
+
+
+class WatchResultTooLarge(ValueError):
+    pass
+
+
+def encode_watch_json(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 def _encode_utf8(value: object) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    return encode_watch_json(value)
 
 
 def _encode(value: object) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
     ).encode("ascii")
+
+
+def encode_watch_scope(scope: object) -> bytes:
+    """Canonical ASCII-bounded serialization for a watch scope/binding."""
+    if type(scope) is not dict or not scope:
+        raise ValueError("invalid watch result scope")
+    encoded = _encode(scope)
+    if len(encoded) > MAX_SCOPE_BYTES:
+        raise ValueError("invalid watch result scope bound")
+    return encoded
+
+
+def encode_watch_result(result: object) -> bytes:
+    """Canonical UTF-8 serialization and size check for watch result payloads."""
+    if type(result) is not dict or not result:
+        raise ValueError("invalid watch result payload")
+    encoded = encode_watch_json(result)
+    if len(encoded) > MAX_RESULT_BYTES:
+        raise WatchResultTooLarge("watch result exceeds reserved space")
+    return encoded
 
 
 def new_operation_id(now: float | None = None) -> str:
@@ -86,11 +120,10 @@ class Record:
         state, spec, binding, result = row["state"], row["spec"], row["binding"], row["result"]
         if (state not in {"pending", "settled", "canceled"} or type(spec) is not dict or not spec
             or type(binding) is not dict or not binding or len(_encode([spec, binding])) > _MAX_SPEC_BYTES
-            or state != "settled" and result is not None
-            or state == "settled" and result is not None and (
-                type(result) is not dict or not result or len(_encode_utf8(result)) > _MAX_RESULT_BYTES
-            )):
+            or state != "settled" and result is not None):
             raise ValueError("invalid watch record values")
+        if state == "settled" and result is not None:
+            encode_watch_result(result)
         admission = row.get("admission")
         if admission is not None and (
             spec.get("selector") == "child" or state != "settled"
@@ -242,18 +275,33 @@ class Ledger:
 
     def settle(self, record: Record, result: Mapping[str, Any]) -> bool:
         """CAS pending to terminal; return true only after fsync. Do not hint here."""
-        if not result:
+        if not isinstance(result, Mapping) or not result:
             raise ValueError("watch result is empty")
-        encoded = _encode_utf8(result)
-        oversized = len(encoded) > _MAX_RESULT_BYTES
+        payload = result if type(result) is dict else dict(result)
+        oversized = False
+        canonical: dict[str, Any] | None = None
+        try:
+            encoded = encode_watch_result(payload)
+        except WatchResultTooLarge:
+            oversized = True
+        else:
+            canonical = json.loads(encoded)
+            if record.spec.get("selector") != "child":
+                from .input import result_message
+
+                try:
+                    result_message(record.watch_id, canonical)
+                except WatchResultTooLarge:
+                    oversized = True
+                    canonical = None
         if oversized and record.spec.get("selector") == "child":
-            raise ValueError("child watch result exceeds reserved space")
+            raise WatchResultTooLarge("child watch result exceeds reserved space")
         with self._mutation() as rows:
             current = rows.records.get(record.watch_id)
             if current != record or current.state != "pending":
                 return False
             saved = rows.watches[record.watch_id]
-            saved.update(state="settled", result=None if oversized else json.loads(encoded))
+            saved.update(state="settled", result=None if oversized else canonical)
             if oversized:
                 saved["admission"] = "watch_evidence_too_large"
             rows.save(self._fd)

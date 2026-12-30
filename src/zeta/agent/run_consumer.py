@@ -487,9 +487,7 @@ async def consume_run(
             if settled is None and (recovery_code in WATCH_RETRY_HINTS or recovery_code in {
                 "watch_delivery_interrupted", "watch_access_refused",
             }):
-                await child_store._commit_storage_command(_ChildActivityCommand(
-                    state="idle", current_step=recovery_code if recovery_code in WATCH_RETRY_HINTS else None,
-                ))
+                await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
                 channel = child_loop._background_owner.conversation_channel
                 if running_tasks:
                     start_task_deadline()

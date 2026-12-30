@@ -2871,21 +2871,28 @@ async def test_agent_list_down_from_the_composer_always_lands_on_the_first_child
 @pytest.mark.asyncio
 @pytest.mark.parametrize("block_watch", [False, True])
 async def test_child_status_bar_shows_parked_count_without_parking_parent(
-    tmp_path: Path, block_watch: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_watch: bool,
 ) -> None:
     from zeta.agent.presets import GENERAL_PRESET, AgentPreset
     from zeta.skills.agent_catalog import AgentCatalog
 
     home = initialize_storage_home(tmp_path)
     preset = AgentPreset("parker", None, "Wait on owned work.", "park test", accepts_follow_ups=True, explicit_finish=True)
+    owner_turns = [
+        ScriptedTurn(tool_calls=[ToolCall("owned", "agent", {
+            "prompt": "owned work", "description": "active child", "background": True,
+        })]),
+        ScriptedTurn(content=[TextContent("waiting")]),
+    ]
+    if block_watch:
+        owner_turns.append(ScriptedTurn(content=[TextContent("follow-up ok")]))
+        owner_turns.append(ScriptedTurn(content=[TextContent("watch resumed")]))
     backend = PerActorFakeBackend(
         [ScriptedTurn(tool_calls=[ToolCall("owner", "agent", {
             "prompt": "owner work", "description": "parked owner", "background": True, "preset": "parker",
         })]), ScriptedTurn(content=[TextContent("delegated")])],
         {
-            "owner work": [ScriptedTurn(tool_calls=[ToolCall("owned", "agent", {
-                "prompt": "owned work", "description": "active child", "background": True,
-            })]), ScriptedTurn(content=[TextContent("waiting")]), ScriptedTurn(content=[TextContent("watch resumed")])],
+            "owner work": owner_turns,
             "owned work": [ScriptedTurn(content=[TextContent("done")])],
         },
         parent_prompt="start work", gated_child_prompts={"owned work"}, parent_waits_for_children=False,
@@ -2912,6 +2919,9 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 from types import SimpleNamespace
 
                 from tests.test_watch_acceptance import _fixture_result
+                from zeta.agent.pending_delivery import send_to_run
+                from zeta.core.store._async_writes import _ChildSuspensionCommand
+                from zeta.protocol.types import MessageOrigin
                 from zeta.server.handlers.registry import watch as serve_watch
                 from zeta.watch.service import WatchService
 
@@ -2922,13 +2932,15 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 dispatch = runtime.flow.watch_dispatch
                 assert dispatch is not None
                 dispatch.authorize = lambda _: True
-                runtime.service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: True))
+                permitting_service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: True))
+                runtime.service = permitting_service
                 child.set_token_budget(1)
                 watch_id, evidence = await asyncio.to_thread(_fixture_result, child.store, dispatch.owner)
                 calls_before = backend.child_calls["owner work"]
                 await dispatch.reconcile()
                 await _wait_for_screen(app, "watch_no_capacity", "viewed child watch action card")
                 assert "job 40" not in await _terminal_text(app)
+                assert child.store.agent_lifecycle().get("current_step") != "watch_no_capacity"
                 assert loop._background_owner.loop_for_run(run_id) is child
                 controller = SimpleNamespace(runtime=SimpleNamespace(loop=loop, session_id=opened.metadata.session_id))
                 projection = await serve_watch(None, None, {"action": "list", "child_run_id": run_id}, controller)
@@ -2936,10 +2948,61 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                     "spec": {k: evidence[k] for k in ("selector", "repo", "run_id", "attempt")}}]}
                 await dispatch.reconcile()
                 assert not dispatch.ready and backend.child_calls["owner work"] == calls_before
+
+                # Unrelated follow-up overwrites transient step/state, yet durable watch refusal stays visible.
                 child.set_token_budget(32_000)
+                await send_to_run(
+                    loop.store, run_id, "status check",
+                    owner=loop._background_owner, channel=loop._background_owner.conversation_channel,
+                    origin=MessageOrigin.USER,
+                )
+                await _wait_for_screen(app, "follow-up ok", "unrelated child follow-up")
+                await _wait_until(
+                    lambda: (child.store.agent_lifecycle() or {}).get("state") in {"idle", "parked"},
+                    what="child settled after unrelated follow-up",
+                )
+                await _wait_for_screen(app, "watch_no_capacity", "durable watch card after unrelated follow-up")
+                assert child.store.agent_lifecycle().get("current_step") != "watch_no_capacity"
+
+                # Suspension changes lifecycle state/step to suspended, yet durable watch refusal stays visible.
+                suspended = await child.store._commit_storage_command(_ChildSuspensionCommand(reason="shutdown"))
+                assert suspended is not None and suspended["state"] == "suspended"
+                session.app.invalidate()
+                assert "watch_no_capacity" in await _terminal_text(app)
+                await child.store._commit_storage_command(_ChildSuspensionCommand(activate=suspended["suspension_episode"]))
+
+                # Exact viewed owner: root view does not show child's watch card; child view still does.
+                await _return_to_root(app, pipe)
+                assert "watch_no_capacity" not in await _terminal_text(app)
+                await _enter_child(app, pipe, child_id="1")
+                await _wait_for_screen(app, "watch_no_capacity", "viewed child watch card after returning")
+
+                # Missing access hides status and never leaks result.
+                runtime.service = WatchService(dispatch.lease, dispatch.owner, SimpleNamespace(permits=lambda _: False))
+                await runtime.project_watches()
+                await _wait_until(
+                    lambda: "watch_no_capacity" not in _drawn_terminal_text(app),
+                    what="unauthorized watch hidden from viewed child",
+                )
+                assert "job 40" not in await _terminal_text(app)
+                runtime.service = permitting_service
+                await runtime.project_watches()
+                await _wait_for_screen(app, "watch_no_capacity", "restored access watch card")
+
+                # UI-loop read uses cached durable projection with zero blocking ledger I/O.
+                with monkeypatch.context() as patch:
+                    def no_ui_io(_self):
+                        raise AssertionError("UI loop performed blocking watch ledger I/O")
+
+                    patch.setattr(WatchService, "list", no_ui_io)
+                    cached_rows = app._viewed_watch_rows()
+                    assert cached_rows == tuple(projection["watches"])
+
+                # Exact-run retry delivers the retried watch to the same child and clears the card.
+                calls_before_retry = backend.child_calls["owner work"]
                 await serve_watch(None, None, {"action": "retry", "child_run_id": run_id, "watch_id": watch_id}, controller)
                 await _wait_for_screen(app, "watch resumed", "same child handled the retried watch")
-                assert backend.child_calls["owner work"] == calls_before + 1
+                assert backend.child_calls["owner work"] == calls_before_retry + 1
                 assert "watch_no_capacity" not in await _terminal_text(app)
         finally:
             backend.release_children.set()

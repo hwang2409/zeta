@@ -44,7 +44,7 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
-from ...watch.ledger import WATCH_RETRY_HINTS
+from ...watch.ledger import WATCH_STATUS_HINTS
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -1269,8 +1269,11 @@ class AgentRunCommandMixin:
                 return "watch registration requires a JSON selector object"
         else:
             return "use /watch list, /watch register <selector JSON> or /watch cancel|retry <watch-id>"
-        run = self._agent_navigation.child_instance_id()
-        loop = self.loop if run is None else self.loop._background_owner.loop_for_run(run)
+        if self._agent_navigation.child_view_active:
+            run = self._agent_navigation.child_instance_id()
+            loop = self.loop._background_owner.loop_for_run(run) if run is not None else None
+        else:
+            loop = self.loop
         if loop is None:
             return "watch owner is not active"
         try:
@@ -1284,7 +1287,7 @@ class AgentRunCommandMixin:
         lines = []
         for row in rows:
             state = row["state"]
-            guidance = WATCH_RETRY_HINTS.get(state)
+            guidance = WATCH_STATUS_HINTS.get(state)
             hint = f" · {guidance}" if guidance else ""
             lines.append(f"{row['watch_id']}  {state}  " + json.dumps(row["spec"], ensure_ascii=True) + hint)
         return "\n".join(lines)

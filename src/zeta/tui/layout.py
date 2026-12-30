@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from prompt_toolkit.application.current import get_app
@@ -33,7 +33,7 @@ import zeta
 
 from ..core.session_tree_budget import BudgetWindowSnapshot, ceiling_percent, format_count
 from ..runtime.update_notice import process_update_monitor
-from ..watch.ledger import WATCH_RETRY_HINTS
+from ..watch.ledger import WATCH_STATUS_HINTS
 from ..core.session import _preview_text
 from ..core.slash import context_window
 from ..models.catalog import OpenAIModelMetadata, provider_for_model
@@ -703,6 +703,21 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
     return fragments
 
 
+def format_watch_card(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Format the viewed owner's durable per-watch status without leaking results."""
+    blocked = [
+        (row.get("watch_id"), row.get("state"), WATCH_STATUS_HINTS[row["state"]])
+        for row in rows
+        if isinstance(row.get("state"), str) and row["state"] in WATCH_STATUS_HINTS
+    ]
+    if not blocked:
+        return ""
+    watch_id, state, hint = blocked[0]
+    label = f"watch {watch_id[:8]}" if isinstance(watch_id, str) and watch_id else "watch"
+    extra = f" (+{len(blocked) - 1} more)" if len(blocked) > 1 else ""
+    return f"  {label} · {state} · {hint}{extra}"
+
+
 def full_screen_content(
     transcript: AnyContainer,
     composer_rows: Sequence[AnyContainer],
@@ -723,6 +738,7 @@ def full_screen_content(
     finder_window: AnyContainer | None = None,
     finder_active: Callable[[], bool] | None = None,
     queued_messages: Callable[[], Sequence[str]] = tuple,
+    watch_card_rows: Callable[[], Sequence[Mapping[str, Any]]] = tuple,
     decisions_answer_window: AnyContainer | None = None,
     overlay_field_windows: Sequence[AnyContainer] = (),
     picker_card: PickerCardControl | None = None,
@@ -802,12 +818,7 @@ def full_screen_content(
         Condition(lambda: bool(viewed_queue().messages or viewed_queue().main_waiting)),
     )
     def viewed_watch_card() -> str:
-        child = agent_navigation.child_metadata() if agent_navigation is not None else None
-        if child is None or child.get("state") != "idle":
-            return ""
-        status = child.get("current_step")
-        hint = WATCH_RETRY_HINTS.get(status) if isinstance(status, str) else None
-        return f"  watch · {status} · {hint}" if hint else ""
+        return format_watch_card(watch_card_rows())
 
     watch_card = ConditionalContainer(
         Window(FormattedTextControl(viewed_watch_card), height=1, style="class:status-bar"),

@@ -122,6 +122,7 @@ class BackgroundAgentOwner:
         self._parent_ids: dict[str, str | None] = {}
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
+        self._watch_projection_listeners: set[Callable[[], None]] = set()
         self.first_storage_failure: SessionFileIntegrityError | None = None
         self.event_sink: Callable[[StreamEvent], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
@@ -152,6 +153,14 @@ class BackgroundAgentOwner:
     def notify_wake(self) -> None:
         """Wake the frontend after a durable completion notification."""
         self._notify_frontend()
+
+    def register_watch_projection_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        self._watch_projection_listeners.add(callback)
+        return lambda: self._watch_projection_listeners.discard(callback)
+
+    def watch_projection_changed(self) -> None:
+        for listener in tuple(self._watch_projection_listeners):
+            listener()
 
     def start_child_setup[Result](
         self, setup: Callable[[], Coroutine[Any, Any, Result]],

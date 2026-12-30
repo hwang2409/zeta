@@ -166,6 +166,18 @@ async def _fake_watch_loop(store, owner, backend, *, token_budget=32_000):
     return loop, dispatch
 
 
+def _record_watch_wakes(flow: StepDeliveryFlow) -> list[str]:
+    wakes: list[str] = []
+    real_wake = flow.wake_watch_admission
+
+    def tracked() -> None:
+        wakes.append(flow.watch_dispatch.ready or "")
+        real_wake()
+
+    flow.wake_watch_admission = tracked  # type: ignore[method-assign]
+    return wakes
+
+
 def _fixture_result(store, owner):
     spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
     # Each complete row is needed, including escaping that cannot close the framing.
@@ -199,13 +211,18 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
     loop, dispatch = await _fake_watch_loop(store, owner, backend, token_budget=1 if refuse_first else 32_000)
     try:
+        wakes = _record_watch_wakes(dispatch.flow)
         watch_id, evidence = _fixture_result(store, owner)
         await dispatch.reconcile()
+        assert dispatch.ready == watch_id and wakes == [watch_id]
+        await dispatch.reconcile()
+        assert wakes == [watch_id], "repeated reconcile emitted duplicate wake while ready"
         assert not store.delivery_fold.watch_results
         if refuse_first:
             events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
             assert [event.error.code for event in events if event.type == StreamEventType.ERROR] == ["watch_no_capacity"]
             assert not backend.calls and not store.delivery_fold.watch_results and not store.agent_notifications()
+            assert dispatch.ready is None and not loop.schedule_notification_turn()
             runtime_watches = loop._runtime_watches
             assert runtime_watches is not None
             runtime_watches.service = WatchService(store._storage_lease, owner, SimpleNamespace(permits=lambda _: True))
@@ -213,12 +230,14 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_
                                            SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
             assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
                                                 "spec": {k: evidence[k] for k in ("selector", "repo", "run_id", "attempt")}}]}
-            tui = SimpleNamespace(loop=loop, _agent_navigation=SimpleNamespace(child_instance_id=lambda: None))
+            tui = SimpleNamespace(loop=loop, _agent_navigation=SimpleNamespace(child_view_active=False, child_instance_id=lambda: None))
             assert "watch_no_capacity" in await AgentRunCommandMixin.slash_watch(tui, "list")
             await dispatch.reconcile()
+            assert dispatch.ready is None and wakes == [watch_id]
             assert not loop.schedule_notification_turn()
             loop.set_token_budget(32_000)
             assert "awaiting_admission" in await AgentRunCommandMixin.slash_watch(tui, f"retry {watch_id}")
+            assert dispatch.ready == watch_id and wakes == [watch_id, watch_id]
         events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
         assert not [event.error for event in events if event.type == StreamEventType.ERROR]
         [(messages, _schemas)] = backend.calls
@@ -232,7 +251,10 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_
         [committed] = [store.entry(ref) for ref in store.branch_refs() if ref.id == watch_id]
         assert committed.data["message"] == singleton.to_dict()
         assert not store.agent_notifications()
+        assert dispatch.ready is None
+        wakes_after = len(wakes)
         await dispatch.reconcile()
+        assert dispatch.ready is None and len(wakes) == wakes_after
         assert not loop.schedule_notification_turn()
     finally:
         await loop.close()
@@ -348,6 +370,9 @@ async def test_watch_restarts_after_fsync_before_provider(tmp_path, monkeypatch)
         assert [m.to_dict() for m in messages if m.metadata.get("zeta.step_delivery")] == [committed.data["message"]]
         assert not store.agent_notifications()
         assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
+        wakes = _record_watch_wakes(dispatch.flow)
+        await dispatch.reconcile()
+        assert dispatch.ready is None and wakes == [] and not loop.schedule_notification_turn()
     finally:
         await loop.close()
         store.close()
@@ -368,8 +393,10 @@ async def test_abandoned_watch_reconciles_on_same_owner(tmp_path, monkeypatch, i
     backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
     loop, dispatch = await _fake_watch_loop(store, owner, backend)
     try:
+        wakes = _record_watch_wakes(dispatch.flow)
         watch_id, _ = _fixture_result(store, owner)
         await dispatch.reconcile()
+        assert wakes == [watch_id]
 
         async def interrupt(*_):
             raise asyncio.CancelledError
@@ -407,13 +434,17 @@ async def test_abandoned_watch_reconciles_on_same_owner(tmp_path, monkeypatch, i
                 with pytest.raises(asyncio.CancelledError):
                     [event async for event in loop.run_notification_turn(before_dispatch=interrupt)]
         assert not backend.calls
+        assert dispatch.ready is None and not loop.schedule_notification_turn(), "abandoned watch triggered a busy turn"
         assert (watch_id in store.delivery_fold.watch_results) == (interruption == "lost_receipt")
         await dispatch.reconcile()
-        assert dispatch.ready == watch_id, "abandoned watch was hidden on its original owner"
+        assert dispatch.ready == watch_id and wakes == [watch_id, watch_id], "abandoned watch was hidden on its original owner"
         [event async for event in loop.run_notification_turn()]
         assert len(backend.calls) == 1
         assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
         assert not store.agent_notifications()
+        assert dispatch.ready is None
+        await dispatch.reconcile()
+        assert dispatch.ready is None and wakes == [watch_id, watch_id] and not loop.schedule_notification_turn()
     finally:
         await loop.close()
         store.close()
@@ -422,22 +453,39 @@ async def test_abandoned_watch_reconciles_on_same_owner(tmp_path, monkeypatch, i
 @pytest.mark.asyncio
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkeypatch, oversized):
+    import json
     from contextlib import contextmanager
+    from types import SimpleNamespace
 
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.core.store._validation import validate_watch_result_data
+    from zeta.protocol.types import StreamEventType, TextContent
+    from zeta.server.handlers.registry import watch as serve_watch
     from zeta.watch import service
     from zeta.watch.collector import WatchCollector
+    from zeta.watch.input import WatchInputTooLarge, result_message
+    from zeta.watch.ledger import (
+        MAX_RESULT_BYTES,
+        WatchResultTooLarge,
+        encode_watch_result,
+    )
 
     home = tmp_path / "home"
-    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    sid = opened.metadata.session_id
     store = opened.store
     try:
-        root = current_owner(home, opened.metadata.session_id)
+        root = current_owner(home, sid)
         assert root is not None
         owner = WatchOwner(root)
         spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
         evidence = {**spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable",
                     "jobs": [{"job_id": i, "name": "\\" * 256 if oversized else "é" * 128, "conclusion": "failure"}
                              for i in range(1, 41)]}
+        if not oversized:
+            assert len(json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()) > MAX_RESULT_BYTES
+            assert len(encode_watch_result(evidence)) <= MAX_RESULT_BYTES
         visits = []
 
         @contextmanager
@@ -465,5 +513,177 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
             assert visits == [1], "collector repolled settled terminal evidence"
         finally:
             collector.close()
+
+        notice_base = {
+            "kind": "watch_result", "origin": "notification", "result_id": row.watch_id,
+            "owner": {"session_id": sid, "incarnation_id": root.source_incarnation_id, "run_id": None},
+            "scope": {"principal": "fixture"}, "result": evidence,
+        }
+        if oversized:
+            with pytest.raises(WatchInputTooLarge):
+                result_message(row.watch_id, evidence)
+            with pytest.raises(WatchResultTooLarge):
+                validate_watch_result_data(notice_base)
+            # Framing-expansion oversize (<= 16 KiB raw UTF-8, > 20 KiB message) also settles typed oversize.
+            framing_spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 2, "attempt": 1}
+            framing_evidence = {**framing_spec, "head_sha": "b" * 40, "conclusion": "failure",
+                                "first_failing_test": "unavailable",
+                                "jobs": [{"job_id": i, "name": "<" * 100, "conclusion": "failure"} for i in range(1, 41)]}
+            assert len(encode_watch_result(framing_evidence)) <= MAX_RESULT_BYTES
+            with owner.open(lease) as ledger:
+                framing_row, = ledger.register(new_operation_id(), (framing_spec,), {"principal": "fixture"},
+                                               publish_refs=lambda _: None)
+                assert ledger.settle(framing_row, framing_evidence)
+                [framing_settled] = ledger.records(lambda item: item.watch_id == framing_row.watch_id)
+            assert framing_settled.result is None and framing_settled.admission == "watch_evidence_too_large"
+
+            backend = FakeBackend([])
+            loop, dispatch = await _fake_watch_loop(store, owner, backend)
+            try:
+                assert loop._runtime_watches is not None
+                loop._runtime_watches.service = WatchService(lease, owner, SimpleNamespace(permits=lambda _: True))
+                projection = await serve_watch(None, None, {"action": "list"},
+                                               SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
+                by_id = {item["watch_id"]: item for item in projection["watches"]}
+                assert by_id[row.watch_id] == {"watch_id": row.watch_id, "state": "watch_evidence_too_large", "spec": spec}
+                assert by_id[framing_row.watch_id]["state"] == "watch_evidence_too_large"
+                await dispatch.reconcile()
+                assert dispatch.ready is None and not loop.schedule_notification_turn()
+                with pytest.raises(ValueError, match="watch is not awaiting recovery"):
+                    await dispatch.retry(row.watch_id)
+                assert not backend.calls
+            finally:
+                await loop.close()
+        else:
+            # Keep the separate 2 KiB scope bound enforced.
+            with pytest.raises(ValueError, match="scope"):
+                validate_watch_result_data({**notice_base, "scope": {"pad": "x" * 2049}})
+
+            # First turn commits fitting non-ASCII watch_input then cancels before provider ack so cold replay is tested.
+            class CancelAtProvider(FakeBackend):
+                def complete(self, messages, tool_schemas, *, control):
+                    raise asyncio.CancelledError
+
+            loop, dispatch = await _fake_watch_loop(store, owner, CancelAtProvider([]))
+            try:
+                await dispatch.reconcile()
+                assert dispatch.ready == row.watch_id
+                with pytest.raises(asyncio.CancelledError):
+                    [event async for event in loop.run_notification_turn()]
+                assert row.watch_id in store.delivery_fold.watch_results
+                assert [n.id for n in store.agent_notifications()] == [row.watch_id]
+                [committed_before] = [store.entry(ref) for ref in store.branch_refs() if ref.id == row.watch_id]
+            finally:
+                await loop.close()
+                store.close()
+
+            reopened = await asyncio.to_thread(manager.open, sid)
+            store = reopened.store
+            backend = FakeBackend([ScriptedTurn(content=[TextContent("unicode delivered")])])
+            loop, dispatch = await _fake_watch_loop(store, owner, backend)
+            try:
+                assert [n.id for n in store.agent_notifications()] == [row.watch_id]
+                await dispatch.reconcile()
+                events = [event async for event in loop.run_notification_turn()]
+                assert not [event.error for event in events if event.type == StreamEventType.ERROR]
+                [(messages, _)] = backend.calls
+                [singleton] = [message for message in messages if message.metadata.get("zeta.step_delivery")]
+                assert singleton.to_dict() == committed_before.data["message"]
+                start, body, end = singleton.content[0].text.splitlines()
+                assert (start, end) == ("[zeta] watch result: <watch_result>", "</watch_result>")
+                assert json.loads(body) == {"result_id": row.watch_id, "result": evidence}
+                assert not store.agent_notifications()
+                assert [ref.id for ref in store.branch_refs() if ref.id == row.watch_id] == [row.watch_id]
+            finally:
+                await loop.close()
     finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_path):
+    import threading
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import TextContent
+    from zeta.watch.dispatch import WatchClaim
+    from zeta.watch.input import result_message
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    store = opened.store
+    root = current_owner(home, opened.metadata.session_id)
+    assert root is not None
+    owner = WatchOwner(root)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("delivered once")])])
+    loop, dispatch = await _fake_watch_loop(store, owner, backend)
+    try:
+        wakes = _record_watch_wakes(dispatch.flow)
+        watch_id, evidence = _fixture_result(store, owner)
+        await dispatch.reconcile()
+        assert dispatch.ready == watch_id and wakes == [watch_id]
+
+        auth_entered = threading.Event()
+        release_auth = threading.Event()
+        block_auth = True
+
+        def gated_authorize(_row):
+            if block_auth:
+                auth_entered.set()
+                assert release_auth.wait(hang_guard()), "blocked authorization was not released"
+            return True
+
+        dispatch.authorize = gated_authorize
+
+        async def run_turn():
+            return [event async for event in loop.run_notification_turn()]
+
+        # Overlap reconcile while claim() is deterministically blocked in async authorization, then cancel.
+        first_turn = asyncio.create_task(run_turn())
+        assert await asyncio.to_thread(auth_entered.wait, hang_guard())
+        assert dispatch.ready is None
+        await dispatch.reconcile()
+        await dispatch.reconcile()
+        assert dispatch.ready is None and wakes == [watch_id], "blocked authorization exposed a duplicate wake"
+
+        first_turn.cancel()
+        release_auth.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first_turn
+        assert not backend.calls
+        assert dispatch.ready is None and not loop.schedule_notification_turn(), "cancelled claim triggered a busy turn"
+
+        # Reconcile after cancellation re-signals once.
+        block_auth = False
+        await dispatch.reconcile()
+        assert dispatch.ready == watch_id and wakes == [watch_id, watch_id]
+
+        # Overlap reconcile again during a successful claim -> in-flight -> settled transition.
+        auth_entered.clear()
+        release_auth.clear()
+        block_auth = True
+        second_turn = asyncio.create_task(run_turn())
+        assert await asyncio.to_thread(auth_entered.wait, hang_guard())
+        assert dispatch.ready is None
+        await dispatch.reconcile()
+        assert dispatch.ready is None and wakes == [watch_id, watch_id], "overlapping reconcile woke during claim"
+
+        block_auth = False
+        release_auth.set()
+        await second_turn
+        assert len(backend.calls) == 1
+        assert dispatch.ready is None and not loop.schedule_notification_turn()
+        await dispatch.reconcile()
+        assert dispatch.ready is None and wakes == [watch_id, watch_id] and not loop.schedule_notification_turn()
+
+        # Duplicate external commit for an already committed watch input is refused without duplicate rows or wakes.
+        with owner.open(store._storage_lease) as ledger:
+            [row] = ledger.records(lambda item: item.watch_id == watch_id)
+        with pytest.raises(ValueError, match="already committed"):
+            await dispatch.commit(WatchClaim(row, result_message(watch_id, evidence)),
+                                  ("codex", "offline"), store.conversation_generation)
+        assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
+        assert dispatch.ready is None and wakes == [watch_id, watch_id] and not loop.schedule_notification_turn()
+    finally:
+        await loop.close()
         store.close()

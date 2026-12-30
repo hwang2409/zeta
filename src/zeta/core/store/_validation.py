@@ -20,6 +20,7 @@ from ...protocol.types import (
     bounded_child_harness,
 )
 from ...storage_format import reject_unknown_keys
+from ...watch.ledger import encode_watch_result, encode_watch_scope
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
@@ -355,10 +356,8 @@ def validate_watch_result_data(data: Mapping[str, Any]) -> None:
         or type(owner["incarnation_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", owner["incarnation_id"]) is None
         or owner["run_id"] is not None and (type(owner["run_id"]) is not str or not 0 < len(owner["run_id"]) <= 256)):
         raise ValueError("invalid watch result owner")
-    for key, limit in (("scope", 2048), ("result", 16 * 1024)):
-        value = data[key]
-        if type(value) is not dict or not value or len(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()) > limit:
-            raise ValueError("invalid watch result payload bound")
+    encode_watch_scope(data["scope"])
+    encode_watch_result(data["result"])
 
 
 NOTIFICATION_VALIDATORS = {
