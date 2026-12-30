@@ -11,12 +11,23 @@ module stays within the module-size budget.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from prompt_toolkit.data_structures import Point
 from rich.console import Console
 
 from ..cards.base import TallFallback
+
+
+@dataclass(frozen=True)
+class PaintedFoldRow:
+    unit: Any
+    local_row: int
+    value: Any
+    revision: int
+    state: tuple[Any, bool]
+    header: int
 
 
 class TranscriptFoldMixin:
@@ -53,13 +64,6 @@ class TranscriptFoldMixin:
             output.seek(0)
             output.truncate()
             console.print(renderable.taller)
-
-    def _visible_locations(self) -> list[tuple[Any, int]]:
-        if self._uses_virtual_history():
-            return self._virtual_locations[: self._viewport_height]
-        self._materialize_for_interaction()
-        start = self._scroll_offset
-        return self._line_locations[start : start + self._viewport_height]
 
     def shows_unit(self, unit: Any) -> bool:
         """Whether every row of ``unit`` is on the screen, reading no more than one screen of rows."""
@@ -108,9 +112,9 @@ class TranscriptFoldMixin:
     def toggle_fold_in_view(self) -> bool:
         """Toggle the lowest foldable unit on screen; a code call means its code cell."""
 
-        for unit, _offset in reversed(self._visible_locations()):
-            if (state := self._fold_state(unit)) is not None:
-                return self.toggle_fold(self._code_cell(state[0]) or unit)
+        for hit in reversed(self._painted_fold_rows.values()):
+            if self._valid_painted_fold(hit):
+                return self.toggle_fold(self._code_cell(hit.state[0]) or hit.unit)
         return False
 
     def toggle_all_folds(self) -> bool:
@@ -129,38 +133,52 @@ class TranscriptFoldMixin:
         self._bump_revision()
         return True
 
-    def _clicked_fold(self, position: Point) -> Any:
-        """Return the unit a click toggles: any row of a folded unit, or a header row."""
+    def _snapshot_fold_rows(self, width: int, first: int, rows: list[tuple[Any, int]]) -> None:
+        """Record fold hits in UIContent coordinates, not live scroll coordinates."""
 
-        # Search shows every card open, so a toggle there would not be visible.
-        if self._search_active:
-            return None
-        if self._uses_virtual_history():
-            locations, index = self._virtual_locations, position.y
-        else:
-            was_lazy = self._materialize_for_interaction()
-            # A lazy frame drew only the tail, so its rows start at the scroll offset.
-            index = position.y - self._prefix_lines + (self._scroll_offset if was_lazy else 0)
-            locations = self._line_locations
-        if not 0 <= index < len(locations):
-            return None
-        unit, offset = locations[index]
+        hits: dict[int, PaintedFoldRow] = {}
+        cards = {}
+        if not self._search_active:
+            for y, (unit, local) in enumerate(rows, first):
+                if unit not in cards:
+                    cards[unit] = self._painted_fold_card(unit, width)
+                if (card := cards[unit]) is not None:
+                    hits[y] = PaintedFoldRow(unit, local, *card)
+        self._painted_fold_rows = hits
+
+    def _painted_fold_card(
+        self, unit: Any, width: int
+    ) -> tuple[Any, int, tuple[Any, bool], int] | None:
         state = self._fold_state(unit)
-        if unit is None or state is None:
+        if state is None:
             return None
-        if not state[1]:
-            return unit
-        lines, offsets = self._unit_locations(unit, self._content_width)
-        row = offsets.index(offset) if offset in offsets else len(lines)
-        header = next(
-            (number for number, line in enumerate(lines) if re.search(r"\w", line)), 0
+        header = 0
+        if state[1]:
+            lines = self._unit_parsed_lines(unit, width)
+            header = next(
+                (
+                    number
+                    for number, line in enumerate(lines)
+                    if any(re.search(r"\w", text) for _, text in line)
+                ),
+                0,
+            )
+        return unit.value, self._unit_revision(unit), state, header
+
+    def _valid_painted_fold(self, hit: PaintedFoldRow) -> bool:
+        unit = hit.unit
+        return (
+            not self._search_active
+            and unit in self._unit_set
+            and unit.value is hit.value
+            and self._unit_revision(unit) == hit.revision
+            and self._fold_state(unit) == hit.state
         )
-        return unit if row <= header else None
 
     def _click_fold(self, position: Point) -> bool:
-        """Toggle the clicked card; a view at the tail keeps following it."""
+        """Toggle only the painted header; a view at the tail keeps following it."""
 
-        unit = self._clicked_fold(position)
-        if unit is None:
+        hit = self._painted_fold_rows.get(position.y)
+        if hit is None or (hit.state[1] and hit.local_row > hit.header):
             return False
-        return self.toggle_fold(unit)
+        return self._valid_painted_fold(hit) and self.toggle_fold(hit.unit)
