@@ -33,7 +33,6 @@ from .._unix_permissions import Absent, private_dir
 from ..core.session_files import (
     child_directory,
     open_session_file,
-    read_session_file,
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
@@ -56,7 +55,7 @@ from ..storage_format import (
     feature_enabled,
     open_writer,
 )
-from . import availability, publication
+from . import availability, pins, publication
 from .files import (
     exists as _exists,
 )
@@ -434,7 +433,7 @@ class AccountStore(_AccountRegistry):
             if key not in value["accounts"]:
                 raise AccountError(f"account {account} does not exist")
             with self._lifecycle_guard(home_fd, account):
-                if _live_session_pins(sessions_root, account):
+                if pins.live_session_pins(sessions_root, account):
                     raise AccountError(
                         f"account {account} is pinned by a live session; close it first"
                     )
@@ -1231,70 +1230,6 @@ def _bounded_guard(
         yield home_fd
     finally:
         stack.close()
-
-
-def _read_child_account_pins(path: Path) -> Mapping[str, Any]:
-    directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        lifecycle = json.loads(read_session_file(directory_fd, "agent_lifecycle.json"))
-    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise AccountError("could not verify live child account pins") from exc
-    finally:
-        os.close(directory_fd)
-    if not isinstance(lifecycle, Mapping) or not isinstance(
-        lifecycle.get("selected_accounts"), Mapping
-    ):
-        raise AccountError("could not verify live child account pins")
-    return lifecycle["selected_accounts"]
-
-
-def _live_child_pins(session_path: Path, account: AccountId) -> bool:
-    from ..session_liveness import session_is_live
-
-    agents = session_path / "agents"
-    try:
-        agents_info = agents.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISDIR(agents_info.st_mode):
-        return False
-    for root, directories, files in os.walk(agents, followlinks=False):
-        directories[:] = [
-            name for name in directories if not (Path(root) / name).is_symlink()
-        ]
-        if "agent_lifecycle.json" not in files or not session_is_live(Path(root)):
-            continue
-        pins = _read_child_account_pins(Path(root))
-        if str(account) in pins.values():
-            return True
-    return False
-
-
-def _live_session_pins(sessions_root: Path, account: AccountId) -> bool:
-    from ..core.session import SessionError, SessionManager
-    from ..session_liveness import session_is_live
-
-    try:
-        entries = list(os.scandir(sessions_root))
-    except FileNotFoundError:
-        return False
-    manager = SessionManager(sessions_root.parent)
-    for entry in entries:
-        if not entry.is_dir(follow_symlinks=False):
-            continue
-        path = sessions_root / entry.name
-        if session_is_live(path):
-            try:
-                metadata = manager.read_metadata(entry.name)
-            except (OSError, SessionError, ValueError) as exc:
-                raise AccountError(
-                    "could not verify live session account pins"
-                ) from exc
-            if str(account) in metadata.selected_accounts.values():
-                return True
-        if _live_child_pins(path, account):
-            return True
-    return False
 
 
 @contextmanager
