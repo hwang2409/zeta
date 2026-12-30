@@ -329,43 +329,34 @@ def _select_notification_delivery(
         )
 
     fleet_batches, nonfleet_batches = [], []
-    blocked_ids: set[str] = set()
     for batch in fold.staged_notification_batches.newest_first:
-        # Read the original membership, not just the live remainder. Older
-        # shipped formats have no fleet kind; a mixed row from a provisional
-        # build must not be split or replaced based on ID-level settlement.
-        ids = staged_notification_ids(batch.message.metadata)
-        if fleet_ids.isdisjoint(ids):
+        if fleet_ids.isdisjoint(staged_notification_ids(batch.message.metadata)):
             nonfleet_batches.append(batch)
-        elif fleet_ids.issuperset(ids):
-            fleet_batches.append(batch)
         else:
-            blocked_ids.update(batch.notification_ids)
+            fleet_batches.append(batch)
 
     if not fleet_only:
         result = _select_nonfleet_delivery(
-            store, [entry for entry in pending if entry.id not in fleet_ids and entry.id not in blocked_ids],
-            nonfleet_batches,
-            {item: entry for item, entry in fold.active_ordinary_updates.items() if item not in blocked_ids},
+            store, [entry for entry in pending if entry.id not in fleet_ids],
+            nonfleet_batches, fold.active_ordinary_updates,
             notification_budget, token_counter, include_update_digest,
         )
         if result[1] is not None:
             return result
 
-    fleet = {entry.id: entry for entry in pending if entry.id in fleet_ids and entry.id not in blocked_ids}
+    fleet = {entry.id: entry for entry in pending if entry.id in fleet_ids}
     for batch in fleet_batches:
-        ids = staged_notification_ids(batch.message.metadata)
-        if all(item in fleet for item in ids) and _notification_fits(
-            batch.message, notification_budget, token_counter,
-        ):
-            return [fleet[item] for item in ids], batch.message, True
-        # An over-budget receipt stays frozen; do not stage a fitting subset.
-        for item in batch.notification_ids:
-            fleet.pop(item, None)
-    selected, message = _largest_fitting_notification_delivery(
-        tuple(fleet.values()), notification_budget, token_counter,
-    )
-    return selected, message, False
+        # Fleet staging always writes exactly one ID, independent of other sends.
+        item, = staged_notification_ids(batch.message.metadata)
+        # An over-budget receipt stays frozen, but cannot block a different send.
+        entry = fleet.pop(item, None)
+        if entry is not None and _notification_fits(batch.message, notification_budget, token_counter):
+            return [entry], batch.message, True
+    for entry in fleet.values():
+        message = _notification_message([entry])
+        if _notification_fits(message, notification_budget, token_counter):
+            return [entry], message, False
+    return [], None, False
 
 
 def _select_nonfleet_delivery(

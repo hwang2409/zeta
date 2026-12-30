@@ -35,6 +35,23 @@ def public_entry_data(kind: str, data: dict) -> dict:
     return data
 
 
+def discussion_message(message: dict, *, fleet: bool) -> dict:
+    """Preserve the notice body, not the source session's delivery or private context."""
+    metadata = message.get("metadata", {})
+    if not fleet and STAGED_CONTEXT not in metadata:
+        return message
+    result = {**message, "metadata": {
+        key: value for key, value in metadata.items()
+        if key not in {STAGED_CONTEXT, "zeta.step_delivery"}
+    }}
+    if STAGED_CONTEXT in metadata:
+        from ....protocol.host_context import without_notification_frame
+
+        block, = message["content"]
+        result["content"] = [{**block, "text": without_notification_frame(block["text"])}]
+    return result
+
+
 def create_table(connection: sqlite3.Connection) -> None:
     connection.execute(
         'CREATE TABLE IF NOT EXISTS association_owners ('

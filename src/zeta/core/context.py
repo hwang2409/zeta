@@ -1335,15 +1335,17 @@ class ContextAssembler(ContextMarkerMixin):
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))
 
-    def _is_pending_delivery_metadata(self, metadata: Mapping[str, Any]) -> bool:
+    def _is_undelivered_input(self, metadata: Mapping[str, Any]) -> bool:
         prompt_id = metadata.get("zeta.pending_prompt_id")
         if (
             type(prompt_id) is str
             and prompt_id in self.store.delivery_fold.active_prompts
         ):
             return True
+        fold = self.store.delivery_fold
+        # A sibling ACK retires the root-owned send, not this branch's staged input.
         return any(
-            notification_id in self.store.delivery_fold.active_notifications
+            notification_id in fold.active_notifications or notification_id in fold.off_branch_fleet_acks
             for notification_id in staged_notification_ids(metadata)
         )
 
@@ -1414,14 +1416,14 @@ class ContextAssembler(ContextMarkerMixin):
                 covered
                 and type(raw_metadata) is dict
                 and not raw_metadata.get(FAILED_TURN_MARKER)
-                and not self._is_pending_delivery_metadata(raw_metadata)
+                and not self._is_undelivered_input(raw_metadata)
             ):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             # Read-only: the cache owns this object; items get provider copies.
             message = projections.decoded(entry)
-            if self._is_pending_delivery_metadata(message.metadata):
+            if self._is_undelivered_input(message.metadata):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_ROLE] += 1
                     excluded[Decision.NOTIFICATION_PENDING] += len(staged_notification_ids(message.metadata))

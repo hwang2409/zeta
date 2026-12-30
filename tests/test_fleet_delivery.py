@@ -10,16 +10,23 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.branch_reads import branch_messages
+from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import read_pty_until, reap_process
 from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
+from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
+from zeta.core.store.eviction_view import stored_eviction_view
+from zeta.core.store.notification_context import (
+    NotificationContextRegistry,
+    claimed_event,
+)
 from zeta.fleet import list_active_fleet_roots
 from zeta.fleet.provenance import FleetAttributionClaim, FleetIngress, FleetSendRequest
 from zeta.fleet.spool import FleetSpoolError, accept_fleet_send, pending_fleet_sends
@@ -152,6 +159,107 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
 
 
 @pytest.mark.asyncio
+async def test_fleet_ack_on_sibling_cannot_strand_next_message(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    # test-contract: seam scan the real spool only at the chosen transcript cuts.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 3600)
+    session = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False)
+    sid = session.metadata.session_id
+    owner = await asyncio.to_thread(current_owner, home, sid)
+    assert owner is not None
+    loop = None
+
+    async def activate(opened):
+        nonlocal loop
+        backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")])])
+        loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+        loop.session_metadata = opened.metadata
+        await loop.activate()
+        return backend
+
+    async def reopen():
+        await loop.close()
+        await asyncio.to_thread(loop.store.close)
+
+        def open_active():
+            opened = manager.open(sid)
+            try:
+                with opened.store.prompt_resume_lease() as should_compose:
+                    assert should_compose
+                return opened
+            except BaseException:
+                opened.store.close()
+                raise
+
+        return await activate(await asyncio.to_thread(open_active))
+
+    async def deliver():
+        async with asyncio.timeout(hang_guard(30)):
+            return [event.data["event_id"] async for event in loop.run_notification_turn()
+                    if "fleet" in event.data]
+
+    try:
+        await activate(session)
+        session.store.append_checkpoint("earlier")
+        address = loop.fleet_presence.address.to_wire()
+        receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
+        first = await asyncio.to_thread(accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER)
+        await receiver.poll()
+        a, = session.store.agent_notifications()
+        x = (await loop.step_delivery.claim_request("idle_start")).staged
+        assert x.notification_ids == (a.id,)
+        loop.step_delivery.release_active()
+        await session.store.append_fork_async("earlier")
+        request = FleetSendRequest.from_wire({"target": address, "operation_id": "next", "text": "next message"})
+        second = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+        await receiver.poll()
+        _, b = session.store.agent_notifications()
+        y = (await loop.step_delivery.claim_request("idle_start")).staged
+        loop.step_delivery.release_active()
+
+        await reopen()
+        retried = (await loop.step_delivery.claim_request("retry")).staged
+        assert retried.notification_ids == y.notification_ids
+        assert retried.notification_source == y.notification_source
+        loop.step_delivery.release_active()
+        await loop.store.switch_to_branch_async(x.notification_source[0])
+        assert await deliver() == [first.event_id]
+        settled_x = loop.store.active_branch_head_id()
+        await loop.store.switch_to_branch_async(y.notification_source[0])
+
+        backend = await reopen()
+        assert [entry.id for entry in loop.store.agent_notifications()] == [b.id]
+        assert await deliver() == [second.event_id], "physical ACK of A stranded B on the sibling branch"
+        assert y.notification_ids == (a.id,)
+        assert len(backend.calls) == 1
+        messages, _ = backend.calls[0]
+        notices = [item for msg in messages for item in msg.metadata.get("notifications", [])]
+        assert [item["event_id"] for item in notices] == [second.event_id]
+        assert notices[0]["fleet"]["authority"] == "information"
+        await loop.store.switch_to_branch_async(settled_x)
+        await reopen()
+        assert not loop.store.agent_notifications()
+        assert not loop.schedule_notification_turn()
+        assembler = ContextAssembler(loop.store, token_budget=10_000)
+        history = await assembler.assemble()
+        assert [item["event_id"] for msg in history for item in msg.metadata.get("notifications", [])] == [first.event_id]
+        assert not (await asyncio.to_thread(pending_fleet_sends, home, owner)).items
+    finally:
+        try:
+            if loop is not None:
+                try:
+                    await loop.close()
+                finally:
+                    await asyncio.to_thread(loop.store.close)
+        finally:
+            await asyncio.to_thread(manager._storage_lease.close)
+            if manager.project_registry is not None:
+                await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
 async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
     root = tmp_path / "serve"
     root.mkdir()
@@ -196,6 +304,18 @@ async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
         assert "result" in switched, switched
         restored = await ctrl.request("restored", "session_history", {"session_id": sid})
         assert restored["result"]["messages"] == rows
+
+        # A queued burst must make progress in order: one live card and one
+        # provider turn per receipt, without another user prompt or reconnect.
+        burst = []
+        for index in range(3):
+            request = FleetSendRequest.from_wire({
+                "target": address, "operation_id": f"burst-{index}", "text": f"burst message {index}",
+            })
+            burst.append(await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER))
+        for receipt in burst:
+            frames = (await await_or_fail(ctrl.event("agent_end", collect=True), what="fleet burst turn"))["events"]
+            assert [frame["data"]["event_id"] for frame in frames if frame.get("event") == "fleet_message"] == [receipt.event_id]
     finally:
         try:
             if ctrl is not None:
@@ -268,7 +388,8 @@ async def test_tui_pty_crash_recovers_pending_fleet_and_can_fork(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_fleet", [True, False], ids=["fleet-and-child", "child-only"])
+async def test_discussion_copy_keeps_settled_fleet_and_child_run_history(tmp_path, monkeypatch, with_fleet):
     home = tmp_path / "home"
     await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
     manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
@@ -276,7 +397,7 @@ async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monke
     source = await asyncio.to_thread(
         manager.create, provider="codex", model="offline", cwd=tmp_path, project_id=project.project_id,
     )
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")])])
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")]) for _ in range(1 + with_fleet)])
     loop = AgentLoop(backend, source.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
     loop.session_metadata = source.metadata
     # test-contract: seam drive the real spool scan at an exact transcript cut.
@@ -285,36 +406,90 @@ async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monke
     try:
         await loop.activate()
         address = loop.fleet_presence.address.to_wire()
-        first = await asyncio.to_thread(
-            accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER,
-        )
         owner = await asyncio.to_thread(current_owner, home, sid)
         receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
-        await receiver.poll()
+        if with_fleet:
+            first = await asyncio.to_thread(
+                accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER,
+            )
+            await receiver.poll()
+            async with asyncio.timeout(hang_guard(30)):
+                async for _ in loop.run_notification_turn():
+                    pass
+        async def record_completion(index):
+            run_id = f"{sid}:{index}"
+            started = await source.store.append_child_run_started_async(run_id, None, "worker", "task", "now")
+            registry = NotificationContextRegistry(source.store)
+            registered = await registry.register({
+                "session_id": sid, "work": {"kind": "child_run", "id": run_id},
+                "correlation_key": "worker-finished", "context": {"data": "source-only context"},
+            })
+            assert registered["accepted"]
+            child, created = await source.store.append_agent_notification_if_absent_async({
+                **notification_payloads()["agent_completion"],
+                "child_instance_id": run_id, "child_session_path": str(source.store.session_dir / f"agents/{index}"),
+            })
+            assert created
+            return started, child
+
+        started, child = await record_completion(1)
+        run_id = started.data["run_id"]
         async with asyncio.timeout(hang_guard(30)):
             async for _ in loop.run_notification_turn():
                 pass
         assert not source.store.agent_notifications()
+        child_input = next(message for message in backend.calls[-1][0] if claimed_event(message))
+        child_stage = next(row for row in branch_entries(source.store) if row.type == "message"
+                           and claimed_event(Message.from_dict(row.data["message"])))
+        assert claimed_event(child_input) == {"items": [{
+            "correlation_key": "worker-finished", "work": {"kind": "child_run", "id": run_id},
+        }]}
+        # Exercise a compressed view and its delta: both can contain the source
+        # provider frame even when the transcript row is safely projected.
+        view = [{"seq": child_stage.seq, "message": child_stage.data["message"]}]
+        replaces = []
+        for _ in range(2):
+            stored = stored_eviction_view(view, replaces, branch_entries(source.store))
+            assert stored.view_base == (replaces[0] if replaces else None)
+            marker_id = source.store.commit_compaction_marker(
+                "evicted child update", child_stage.seq, child_stage.seq,
+                replaces=replaces, expected_parent_id=source.store.active_branch_head_id(),
+                kind="evict", stored_view=stored,
+            )
+            replaces = [marker_id]
         source.store.append_checkpoint("discussion-base")
         await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("sibling-only input")]))
         source.store.append_fork("discussion-base")
-        request = FleetSendRequest.from_wire({"target": address, "operation_id": "still-pending", "text": "not inherited"})
-        receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
-        await receiver.poll()
-        assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
-        pending_claim = await loop.step_delivery.claim_request("after_tools")
-        assert pending_claim.staged.notification_ids
+        pending_ids = []
+        if with_fleet:
+            request = FleetSendRequest.from_wire({"target": address, "operation_id": "still-pending", "text": "not inherited"})
+            receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+            await receiver.poll()
+            pending, = source.store.agent_notifications()
+            assert pending.data["event_id"] == receipt.event_id
+            pending_ids.append(pending.id)
+            pending_claim = await loop.step_delivery.claim_request("after_tools")
+            assert pending_claim.staged.notification_ids
+            loop.step_delivery.release_active()
+        _, pending_child = await record_completion(2)
+        pending_ids.append(pending_child.id)
+        staged_child = (await loop.step_delivery.claim_request("after_tools")).staged
+        assert staged_child.notification_ids == (pending_child.id,)
+        assert claimed_event(staged_child.notification_message)
         loop.step_delivery.release_active()
         compacted = await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("old compacted input")]))
         await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("retained newer input")]))
-        source.store.append_compaction_marker("digest", 1, compacted.seq)
+        source.store.append_compaction_marker("digest", compacted.seq, compacted.seq)
         anchor = await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
         record = await asyncio.to_thread(
             AttentionStore(source.store.session_dir, writer_epoch=WRITER_EPOCH).request,
             session_id=sid, project_id=project.project_id, entry_id=anchor.id, entry_seq=anchor.seq,
             title="Pick one", why="Decide how to continue",
         )
-        fork_id = await asyncio.to_thread(create_discussion_fork, home, sid, record.id)
+        try:
+            fork_id = await asyncio.to_thread(create_discussion_fork, home, sid, record.id)
+        except ConversationIntegrityError as exc:
+            pytest.fail(f"discussion could not reopen settled history without source authority: {exc}")
         fork = await asyncio.to_thread(manager.open, fork_id)
         try:
             assert not fork.store.agent_notifications(), "discussion inherited the source root's live delivery"
@@ -323,16 +498,36 @@ async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monke
             texts = [block.text for msg in messages for block in msg.content if isinstance(block, TextContent)]
             assert "retained newer input" in texts, "fork compaction hid newer input outside the source range"
             assert "old compacted input" not in texts, "fork compaction exposed compacted input"
-            notice, = [msg for msg in branch_messages(fork.store) if msg.metadata.get("zeta_event") == "agent_notifications"]
-            delivered, = notice.metadata["notifications"]
-            assert delivered["event_id"] == first.event_id
-            assert delivered["fleet"]["authority"] == "information"
+            notices = [msg for msg in branch_messages(fork.store) if msg.metadata.get("zeta_event") == "agent_notifications"]
+            delivered = [item for msg in notices for item in msg.metadata["notifications"]]
+            child_result, = [item for item in delivered if item["kind"] == "agent_completion"]
+            assert child_result == child_input.metadata["notifications"][0]
+            assert child_result["child_instance_id"] == run_id
+            assert not any(claimed_event(msg) for msg in notices)
+            assert not any("source-only context" in text for text in texts)
+            assert not any(message.metadata.get("eviction_view_invalid") for message in messages)
+            retained, = [item for message in messages for item in message.metadata.get("notifications", [])
+                         if item["kind"] == "agent_completion"]
+            assert retained == child_result
+            if with_fleet:
+                fleet, = [item for item in delivered if item["kind"] == "fleet_message"]
+                assert fleet["event_id"] == first.event_id
+                assert fleet["fleet"]["authority"] == "information"
             assert not fork.store.delivery_fold.fleet_notifications
+            original_rows = resident_entries(source.store)
+            copied = resident_entries(fork.store)[:len(original_rows)]
+            assert [(row.id, row.seq, row.parent_id) for row in copied] == [
+                (row.id, row.seq, row.parent_id) for row in original_rows
+            ]
+            assert not any(row.type == "notification_context_registered" for row in copied)
+            # The start and the completion are historical facts, not fork-owned work.
+            assert next(row for row in copied if row.id == started.id) == started
+            assert next(row for row in copied if row.id == child.id) == child
             assert not any(
                 block.text == "sibling-only input"
                 for msg in branch_messages(fork.store) for block in msg.content if isinstance(block, TextContent)
             )
-            assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
+            assert [entry.id for entry in source.store.agent_notifications()] == pending_ids
         finally:
             await asyncio.to_thread(fork.store.close)
     finally:
@@ -369,9 +564,7 @@ async def test_fleet_receiver_handles_transcript_fault(tmp_path, monkeypatch, fa
             attempted = True
             owner_loop.call_soon_threadsafe(failed.set)
             if fault == "fatal":
-                from zeta.core.checkpoints import ConversationIntegrityError
-
-                raise ConversationIntegrityError("irrecoverable transcript integrity failure")
+                        raise ConversationIntegrityError("irrecoverable transcript integrity failure")
             if fault == "after_write":
                 original(store, line)
             raise OSError("transient transcript append failure")

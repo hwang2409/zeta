@@ -118,6 +118,7 @@ class DeliveryFold:
         "last_turn_end",
         "latest_update_by_child",
         "notification_ids",
+        "off_branch_fleet_acks",
         "open_tool_calls",
         "presented",
         "prompt_ids",
@@ -143,6 +144,7 @@ class DeliveryFold:
         self.notification_ids: set[str] = set()
         self.fleet_notifications: dict[str, FleetNotificationReceipt] = {}
         self.fleet_notification_ids: set[str] = set()
+        self.off_branch_fleet_acks: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
@@ -204,6 +206,7 @@ class DeliveryFold:
         new.notification_ids = set(self.notification_ids)
         new.fleet_notifications = dict(self.fleet_notifications)
         new.fleet_notification_ids = set(self.fleet_notification_ids)
+        new.off_branch_fleet_acks = set(self.off_branch_fleet_acks)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
@@ -239,6 +242,8 @@ class DeliveryFold:
             and entry.data.get("notification_id") in self.fleet_notification_ids
         ):
             self.apply(entry)
+            if entry.type == "notification_ack":
+                self.off_branch_fleet_acks.add(entry.data["notification_id"])
 
     def apply(
         self,
