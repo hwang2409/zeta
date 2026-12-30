@@ -12130,7 +12130,16 @@ async def test_child_to_parent_publisher_window(
             # recovering hold are board-only facts: stored, never model-visible.
             board = kind in {"completion", "hold"}
             assert visible(root_store) == (0 if board else 1)
-            assert stored(root_store) == 1
+            if kind == "completion":
+                # The retry upgrades the board-only root mirror to the client-visible receipt.
+                rows = [
+                    entry for entry in root_store.agent_notifications(pending_only=False)
+                    if entry.data.get("kind") == durable and entry.data.get("child_instance_id") == "gc"
+                ]
+                assert stored(root_store) == 2
+                assert [entry.data.get("display_only") for entry in rows] == [True, None]
+            else:
+                assert stored(root_store) == 1
             assert visible(child_store) == 0
             if kind == "completion":
                 assert "gc" not in root_store.agent_children()

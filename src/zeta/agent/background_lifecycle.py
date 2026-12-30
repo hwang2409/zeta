@@ -696,6 +696,28 @@ async def finish_background_child(
                 killed_task_count=killed_task_count or None,
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 report=notification_report,
+                announce=publish_terminal,
+            )
+
+        def publish_terminal(notification: ConversationEntry) -> None:
+            # Before the receipt's own client frame, so clients see the tool end first.
+            event_data: dict[str, object] = {
+                "notification_id": notification.id, **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
+            }
+            if agent_instance_id is not None:
+                event_data["agent_instance_id"] = agent_instance_id
+            publish_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_END,
+                    tool_call=tool_call,
+                    tool_result=replace(
+                        validate_result(terminal_payload, tool_call.id),
+                        # the live lifecycle is already unpublished; cards read the durable one
+                        lifecycle_projection=child_store.agent_lifecycle() or {},
+                    ),
+                    data=event_data,
+                    row_seq=notification.seq,
+                )
             )
 
         transition = asyncio.create_task(run_owner.publish_background(lifecycle_state, commit_adopt_publish))
@@ -708,25 +730,7 @@ async def finish_background_child(
                 current = asyncio.current_task()
                 if current is not None:
                     current.uncancel()
-        notification = transition.result()
-        event_data: dict[str, object] = {
-            "notification_id": notification.id, **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
-        }
-        if agent_instance_id is not None:
-            event_data["agent_instance_id"] = agent_instance_id
-        publish_event(
-            StreamEvent(
-                StreamEventType.TOOL_EXECUTION_END,
-                tool_call=tool_call,
-                tool_result=replace(
-                    validate_result(terminal_payload, tool_call.id),
-                    # the live lifecycle is already unpublished; cards read the durable one
-                    lifecycle_projection=child_store.agent_lifecycle() or {},
-                ),
-                data=event_data,
-                row_seq=notification.seq,
-            )
-        )
+        transition.result()
         if deferred_cancel:
             raise asyncio.CancelledError
     finally:

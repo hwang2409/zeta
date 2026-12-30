@@ -541,8 +541,9 @@ class ConversationChannel:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
     async def produce_to(
-        self, target_instance_id: str | None, item: DeliveryInput, /
+        self, target_instance_id: str | None, item: DeliveryInput, /, *, show: bool = True,
     ) -> ProducerResult:
+        """Commit one input; ``show=False`` leaves its client frame to the caller."""
         target = self._delivery_targets.get(target_instance_id)
         if target is None:
             raise LookupError(f"no live delivery flow: {target_instance_id!r}")
@@ -553,18 +554,25 @@ class ConversationChannel:
                 target.flow.store, item.data, root=target_instance_id is None,
             ))
         result = await self._produce_to_target(target, item)
+        if show:
+            self._show_new_rows(result)
+        return result
+
+    def _show_new_rows(self, result: ProducerResult) -> None:
         if result.affected:
             for entry in result.entries:
                 if owes_client_frame(entry):
                     self.publish_client_frame(entry)
-        return result
 
     def publish_client_frame(self, entry: ConversationEntry) -> None:
         """The one client frame (TUI card, serve receipt) for a row no turn publishes."""
 
+        from .turn_limit import project_notification_data
+
+        # The same projection a staging turn and history replay apply (turn-limit handoff).
         self._owner.publish_event(StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
-            data={"notification_id": entry.id, **public_notification_fields(entry.data)},
+            data={"notification_id": entry.id, **project_notification_data(public_notification_fields(entry.data))},
             row_seq=entry.seq,
         ))
 
@@ -591,6 +599,8 @@ class ConversationChannel:
         self,
         child_instance_id: str,
         build: Callable[[ConversationStore], DeliveryInput],
+        *,
+        show: bool = True,
     ) -> tuple[ProducerResult, ConversationStore]:
         """Single owner for every child->parent publication.
 
@@ -617,7 +627,7 @@ class ConversationChannel:
                     and item.kind in {"child_completion", "child_idle", "child_question", "child_hold", "child_stall"}
                 ):
                     item = replace(item, data={**item.data, "orphaned_from": original_parent})
-                return await self.produce_to(parent_id, item), store
+                return await self.produce_to(parent_id, item, show=show), store
             except TerminalTargetSealedError:
                 continue
         raise TerminalTargetSealedError(child_instance_id)
@@ -835,11 +845,14 @@ class ConversationChannel:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         report: dict[str, object] | None = None,
+        announce: Callable[[ConversationEntry], None] | None = None,
     ) -> ConversationEntry:
         """Persist a child completion through each resident recipient flow.
 
         Only the immediate parent's newly installed receipt publishes ``child_ended``;
-        the root display mirror never does.
+        the root display mirror never does. ``announce`` gets the returned row
+        before a board-only receipt's client frame, so the terminal tool event
+        that names it reaches clients first.
         """
 
         from .pending_delivery import NotificationInput
@@ -895,23 +908,29 @@ class ConversationChannel:
             )
             root_mirror = root_result.entries[0]
         result, final_store = await self.produce_to_live_parent(
-            child_instance_id, build
+            child_instance_id, build, show=False,
         )
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store, which upgrades the root mirror),
         # never for a refused attempt and never for the root display-only mirror.
-        if result.affected:
-            publish_child_ended(
-                child_instance_id, result.entries[0].seq, owner.lifecycle()
-            )
         notification = (
             result.entries[0] if self._root_store is final_store else root_mirror
         )
         assert notification is not None
-        self._owner.causal_episodes.associate_member(
-            child_instance_id, (entry.id for entry in result.entries)
-        )
+        try:
+            if result.affected:
+                publish_child_ended(
+                    child_instance_id, result.entries[0].seq, owner.lifecycle()
+                )
+        finally:
+            # The row is durable: clients get its frames even if child_ended fails.
+            self._owner.causal_episodes.associate_member(
+                child_instance_id, (entry.id for entry in result.entries)
+            )
+            if announce is not None:
+                announce(notification)
+            self._show_new_rows(result)
         return notification
 
     async def publish_question(

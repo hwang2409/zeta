@@ -341,7 +341,8 @@ async def test_board_only_root_rows_show_one_client_frame_and_never_wake(tmp_pat
         assert row.data["child_disposition"] == "board_only"
         assert wakes == [], "a board-only row must not wake the root model"
         assert [(event.data["notification_id"], event.row_seq) for event in shown] == [(row_id, row.seq)]
-        assert {key: shown[0].data[key] for key in row.data} == row.data
+        projected = project_notification_data(row.data)
+        assert {key: shown[0].data[key] for key in projected} == projected
         staged = await channel._delivery_targets[None].flow.claim_request("after_tools", include_update_digest=True)
         assert staged.staged.notification_ids == () and staged.staged.notification_message is None
         channel._delivery_targets[None].flow.release_active()

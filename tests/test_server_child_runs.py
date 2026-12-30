@@ -1340,11 +1340,13 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             await publish(lambda: channel.publish_completion(**facts, text=text))
             first = await check(kind, live=parent is None)
             if parent is None:
+                # Only an urgent completion reaches the root model; success and cancel are board-only.
                 assert any(
                     item.get("notification_id") == first.id and item["status"] == facts["status"]
                     for request, _ in backend.calls for message in request
                     for item in message.metadata.get("notifications", ())
-                )
+                ) == (scenario == "error")
+                assert (first.data.get("child_disposition") == "board_only") == (scenario != "error")
             await channel.publish_completion(**facts, text="duplicate")
             assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
             if parent is not None:
