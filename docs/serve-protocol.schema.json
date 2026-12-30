@@ -10742,6 +10742,9 @@
               },
               {
                 "properties": {
+                  "background_phase": {
+                    "type": "string"
+                  },
                   "exit_code": {
                     "anyOf": [
                       {
@@ -10761,6 +10764,9 @@
                   },
                   "kind": {
                     "const": "task_exited"
+                  },
+                  "note": {
+                    "type": "string"
                   },
                   "origin": {
                     "const": "notification"
@@ -10995,6 +11001,9 @@
         "properties": {
           "data": {
             "properties": {
+              "background_phase": {
+                "type": "string"
+              },
               "exit_code": {
                 "anyOf": [
                   {
@@ -11014,6 +11023,9 @@
               },
               "kind": {
                 "const": "task_exited"
+              },
+              "note": {
+                "type": "string"
               },
               "origin": {
                 "const": "notification"

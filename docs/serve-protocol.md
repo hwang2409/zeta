@@ -3496,8 +3496,10 @@ not in a provider hold, and neither it nor any live descendant made progress
 `status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
 child's subtree), `stalled_seconds` (integer), and `current_step` (string or
 null). The child stays running; progress re-arms the notice.
-`task_exit_notification.data.note` contains the task kill cause when
-the server stopped the task. `child_message_delivered` is emitted for the parent
+`task_exit_notification.data.note` contains the stop cause when the server
+stopped the task. `data.background_phase: "task_timeout"` identifies a deadline
+expiry even if the process handles TERM and exits with code `0`. The same fields
+remain in the legacy `sub_agent_receipt` envelope. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
 contains the child label and the bounded one-line message preview.
 
