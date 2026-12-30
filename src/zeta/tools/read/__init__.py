@@ -6,6 +6,7 @@ import base64
 import codecs
 import hashlib
 import os
+from collections import deque
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
@@ -13,6 +14,7 @@ from ...core.abort import AbortSignal
 from ...media.image_normalization import prepare_image
 from ...media.images import detect_image_media_type
 from ...protocol.types import StructuredToolResult
+from .._shared.file_arguments import MAX_FILES, PATH, file_subject
 from .._shared.sandbox import open_target
 from ..code import output_budget
 from ..registry import (
@@ -38,7 +40,12 @@ async def _read_handle(
     output: _BoundedText,
     digest: _Digest,
     abort_signal: AbortSignal,
+    *,
+    ranges: list[list[int]] | None = None,
+    numbered: bool = False,
+    remaining_input: int | None = None,
 ) -> StructuredToolResult:
+    pending = deque(sorted(ranges or []))
     line_count = 0
     last_byte: int | None = None
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -48,71 +55,50 @@ async def _read_handle(
     line_started = False
     pending_carriage_return = False
 
+    def selected() -> bool:
+        if ranges is None:
+            return line_index >= offset and (limit is None or selected_count < limit)
+        while pending and pending[0][1] <= line_index:
+            pending.popleft()
+        return bool(pending and pending[0][0] <= line_index + 1)
+
+    def begin_line() -> None:
+        output.begin_line()
+        if numbered:
+            output.append(f"{line_index + 1}\t")
+
     def append_newline() -> None:
         nonlocal line_has_data, line_index, line_started, selected_count
-        selected = line_index >= offset and (limit is None or selected_count < limit)
-        if selected:
+        if selected():
             if not line_started:
-                output.begin_line()
+                begin_line()
             selected_count += 1
         line_index += 1
         line_has_data = False
         line_started = False
 
     def append_chunk(text: str) -> None:
-        nonlocal line_has_data, line_index, line_started, pending_carriage_return, selected_count
+        nonlocal line_has_data, line_started, pending_carriage_return
         if not text:
             return
         if pending_carriage_return:
             pending_carriage_return = False
             append_newline()
-            if text[0] == "\n":
-                text = text[1:]
-                if not text:
-                    return
-        if text[-1] == "\r":
+            text = text.removeprefix("\n")
+        if text.endswith("\r"):
             pending_carriage_return = True
             text = text[:-1]
-            if not text:
-                return
-        if limit is not None and selected_count >= limit:
-            return
-        if "\r" in text:
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
-        if "\n" not in text:
-            line_has_data = True
-            if line_index >= offset:
-                if not line_started:
-                    output.begin_line()
-                    line_started = True
-                output.append(text)
-            return
-        parts = text.split("\n")
-        newline_count = len(parts) - 1
-        if line_index + newline_count < offset:
-            line_index += newline_count
-            line_has_data = bool(parts[-1])
-            line_started = False
-            return
-        for part in parts[:-1]:
+        parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for index, part in enumerate(parts):
             if part:
                 line_has_data = True
-                if line_index >= offset and (limit is None or selected_count < limit):
+                if selected():
                     if not line_started:
-                        output.begin_line()
+                        begin_line()
                         line_started = True
                     output.append(part)
-            append_newline()
-            if limit is not None and selected_count >= limit:
-                return
-        tail = parts[-1]
-        if tail:
-            line_has_data = True
-            if line_index >= offset and (limit is None or selected_count < limit):
-                if not line_started:
-                    output.begin_line()
-                    line_started = True
-                output.append(tail)
+            if index + 1 < len(parts):
+                append_newline()
 
     await _yield_for_abort(abort_signal)
     while True:
@@ -120,6 +106,10 @@ async def _read_handle(
         if not chunk:
             await _yield_for_abort(abort_signal)
             break
+        if remaining_input is not None:
+            remaining_input -= len(chunk)
+            if remaining_input < 0:
+                raise ValueError("batch read exceeds its 32 MiB input budget")
         digest.update(chunk)
         line_count += chunk.count(b"\n")
         last_byte = chunk[-1]
@@ -129,12 +119,8 @@ async def _read_handle(
     if pending_carriage_return:
         pending_carriage_return = False
         append_newline()
-    if line_has_data:
-        selected = line_index >= offset and (limit is None or selected_count < limit)
-        if selected:
-            if not line_started:
-                output.begin_line()
-            selected_count += 1
+    if line_has_data and selected() and not line_started:
+        begin_line()
     if last_byte is not None and last_byte != ord("\n"):
         line_count += 1
     return _success_result(
@@ -147,7 +133,7 @@ async def _read_handle(
     )
 
 
-async def _read(
+async def _read_single(
     registry: ToolRegistry,
     arguments: dict[str, Any],
     abort_signal: AbortSignal,
@@ -265,14 +251,56 @@ async def _read(
         raise ValueError(f"could not read file: {exc}") from exc
 
 
+
+async def _read(
+    registry: ToolRegistry,
+    arguments: dict[str, Any],
+    abort_signal: AbortSignal,
+    *,
+    execution_context: ToolExecutionContext,
+) -> StructuredToolResult:
+    if "files" not in arguments:
+        if "path" not in arguments or "numbered" in arguments:
+            raise ValueError("supply files, or path with optional offset and limit")
+        return await _read_single(registry, arguments, abort_signal, execution_context=execution_context)
+
+    file_subject(arguments)
+    files = arguments["files"]
+    for file in files:
+        if any(start > end for start, end in file.get("ranges", [])):
+            raise ValueError("range start must not exceed range end")
+    output = _BoundedText(output_budget(registry, execution_context))
+    receipts = []
+    remaining_input = 32 * 1024 * 1024
+    for file in files:
+        with (
+            open_target(registry, file["path"], flags=os.O_RDONLY | os.O_CLOEXEC,
+                        execution_context=execution_context) as (fd, path),
+            os.fdopen(fd, "rb", closefd=False) as handle,
+        ):
+            if detect_image_media_type(os.pread(fd, 12, 0)) is not None:
+                raise ValueError("batch read accepts text only; read images with path")
+            output.begin_line()
+            output.append(f"==> {path} <==")
+            result = await _read_handle(
+                handle, path, 0, None, output, hashlib.sha256(), abort_signal,
+                ranges=file.get("ranges"), numbered=arguments.get("numbered", True),
+                remaining_input=remaining_input,
+            )
+            remaining_input -= handle.tell()
+            receipts.append(result["structuredContent"])
+    return _success_result(output.render(), structured_content={"files": receipts})
+
 def register(registry: ToolRegistry) -> None:
     registry.register_session_tool(
         "read",
         _read,
         binding="shared",
         approval_subject="path",
+        approval_subject_resolver=file_subject,
         description=(
-            "Read a UTF-8 text file or a PNG, JPEG, GIF, or WebP image. "
+            "Read UTF-8 files with 1-based inclusive ranges and numbered lines (default). "
+            "Use a single path for PNG, JPEG, GIF, or WebP images or legacy line paging. "
             "Image reads return the image bytes. Relative paths use the bash session cwd, "
             "which follows cd; "
             "~ and absolute paths outside the cwd are allowed."
@@ -281,11 +309,20 @@ def register(registry: ToolRegistry) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "minLength": 1},
+                "path": PATH,
+                "files": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {
+                    "type": "object", "required": ["path"], "additionalProperties": False,
+                    "properties": {"path": PATH, "ranges": {
+                        "type": "array", "minItems": 1, "maxItems": 32, "items": {
+                            "type": "array", "minItems": 2, "maxItems": 2,
+                            "items": {"type": "integer", "minimum": 1},
+                        },
+                    }},
+                }},
+                "numbered": {"type": "boolean"},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1},
             },
-            "required": ["path"],
             "additionalProperties": False,
         },
     )

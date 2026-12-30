@@ -38,6 +38,7 @@ from ..core.approval import (
     ApprovalRule,
     ApprovedExecution,
     ApprovedPathExecution,
+    ApprovedPathsExecution,
     BashApprovalBatch,
     parse_approval_rule,
 )
@@ -186,7 +187,7 @@ class ToolDefinition:
     requires_approval: bool = True
     # Argument that ``tool(pattern)`` approval rules match against (ZETA-86).
     approval_subject: str | None = None
-    approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None
+    approval_subject_resolver: Callable[[Mapping[str, object]], str | tuple[str, ...] | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
     code_only: bool = False  # callable only inside `code`; never in the top-level tool list
@@ -470,7 +471,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         handler_factory: ToolHandlerFactory | None = None,
         binding: HandlerBinding = "loop",
         approval_subject: str | None = None,
-        approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
+        approval_subject_resolver: Callable[[Mapping[str, object]], str | tuple[str, ...] | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
         code_only: bool = False,
     ) -> ToolDefinition:
@@ -506,6 +507,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 isinstance(properties, Mapping)
                 and properties
                 and approval_subject not in properties
+                and approval_subject_resolver is None
             )
         ):
             raise ValueError(
@@ -1380,8 +1382,11 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             if start_check is not None else None,
         )
         if (
-            isinstance(approved_execution, ApprovedPathExecution)
+            isinstance(approved_execution, (ApprovedPathExecution, ApprovedPathsExecution))
             and not execution_context.path_binding_consumed
+            and not (isinstance(approved_execution, ApprovedPathsExecution)
+                     and (isinstance(result, ToolResult) and result.is_error
+                          or isinstance(result, Mapping) and result.get("isError")))
         ):
             result = ToolResult(
                 tool_call.id,

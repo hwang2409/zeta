@@ -59,6 +59,8 @@ def card_path(call: ToolCall, result: Any | None = None) -> str:
     arguments_path = call.arguments.get("path")
     if isinstance(arguments_path, str) and arguments_path:
         return strip_terminal_controls(arguments_path)
+    if isinstance(files := call.arguments.get("files"), list):
+        return f"{len(files)} files"
     structured = getattr(result, "structured_content", None)
     result_path = structured.get("path") if isinstance(structured, dict) else None
     return strip_terminal_controls(result_path) if isinstance(result_path, str) else "<unknown>"
@@ -112,6 +114,10 @@ def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> 
             if isinstance(original, dict)
             else "image"
         )
+    elif isinstance(files := call.arguments.get("files"), list):
+        ranges = sum(len(file["ranges"]) for file in files
+                     if isinstance(file, dict) and isinstance(file.get("ranges"), list))
+        span = f"{ranges} requested ranges" if ranges else "whole files"
     elif not content:
         span = "empty"
     else:
@@ -351,6 +357,19 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
 def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int] | None:
     """The diff an edit call's arguments describe, or None when they hold no edit."""
 
+    if isinstance(files := arguments.get("files"), list):
+        lines: list[str] = []
+        omitted = 0
+        for file in files[:16]:
+            if not isinstance(file, dict) or not isinstance(file.get("path"), str):
+                continue
+            diff = edit_argument_diff({"edits": file.get("edits")})
+            if diff is not None and diff[0]:
+                path = strip_terminal_controls(file["path"])[:MAX_CARD_COLUMNS]
+                lines.extend((f"--- {path}", f"+++ {path}", *diff[0]))
+                omitted += diff[2]
+        visible, hidden = cap_diff_lines(lines)
+        return visible, f"{len(files)} files", omitted + hidden
     old = arguments.get("old_string")
     new = arguments.get("new_string")
     if isinstance(old, str) and isinstance(new, str):

@@ -26,7 +26,14 @@ class ApprovedCwdExecution:
     identity: tuple[int, int]
 
 
-ApprovedExecution = ApprovedPathExecution | ApprovedCwdExecution
+@dataclass(frozen=True, slots=True)
+class ApprovedPathsExecution:
+    """Path bindings indexed by the original arguments, in request order."""
+
+    paths: tuple[tuple[str, ApprovedPathExecution], ...]
+
+
+ApprovedExecution = ApprovedPathExecution | ApprovedPathsExecution | ApprovedCwdExecution
 
 def _canonical_path(value: str, cwd: str | None) -> str:
     """Resolve a file-tool path, allowing only genuinely absent components."""

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
-    "read", "write", "edit", "bash", "fetch", "websearch", "project",
+    "read", "write", "edit", "search", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "task_input", "task_kill",
     "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
     "resolve_attention", "todo", "skill", "inbox", "wait", "agent",

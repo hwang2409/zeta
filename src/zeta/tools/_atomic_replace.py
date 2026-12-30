@@ -10,6 +10,8 @@ import secrets
 import stat
 import threading
 from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -294,3 +296,98 @@ def atomic_replace(
             except FileNotFoundError:
                 pass
         os.close(parent_fd)
+
+
+@contextmanager
+def stage_replacement(file_descriptor: int, path: str, original: bytes, updated: bytes):
+    """Stage both versions on the target filesystem without replacing the target."""
+    target = Path(path)
+    state = os.fstat(file_descriptor)
+    if state.st_nlink != 1 or not stat.S_ISREG(state.st_mode):
+        raise ValueError(f"not a singly linked regular file: {path}")
+    parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    names = []
+    try:
+        identities = []
+        for content in (original, updated):
+            name = _temporary_name("zeta-edit")
+            names.append(name)
+            fd = _write_temporary(parent, name, content, 0o600)
+            try:
+                os.fchmod(fd, stat.S_IMODE(state.st_mode))
+                os.fsync(fd)
+                staged = os.fstat(fd)
+                identities.append((staged.st_dev, staged.st_ino))
+            finally:
+                os.close(fd)
+        yield _StagedReplacement(
+            path, parent, target.name, names[0], names[1],
+            (state.st_dev, state.st_ino), identities[1],
+            hashlib.sha256(original).digest(), hashlib.sha256(updated).digest(),
+        )
+    finally:
+        try:
+            for name in names:
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(parent)
+
+
+@dataclass(slots=True)
+class _StagedReplacement:
+    path: str
+    parent: int
+    name: str
+    backup: str
+    replacement: str
+    original_identity: tuple[int, int]
+    replacement_identity: tuple[int, int]
+    original_digest: bytes
+    replacement_digest: bytes
+
+    def verify(self, *, rollback: bool = False) -> None:
+        fd = _open_current(self.parent, self.name)
+        try:
+            _verify_current(
+                fd,
+                self.replacement_identity if rollback else self.original_identity,
+                self.replacement_digest if rollback else self.original_digest,
+            )
+        except ConcurrentFileChangeError as exc:
+            raise ConcurrentFileChangeError(f"target changed: {self.path}") from exc
+        finally:
+            os.close(fd)
+
+    def replace(self, name: str) -> None:
+        os.replace(name, self.name, src_dir_fd=self.parent, dst_dir_fd=self.parent)
+
+
+def publish_replacements(staged: list[_StagedReplacement], check_cancel: Callable[[], None]) -> None:
+    """Publish in order; on an exception, restore published paths in reverse order."""
+    published = []
+    try:
+        for entry in staged:
+            check_cancel()
+            entry.verify()
+        for entry in staged:
+            check_cancel()
+            entry.verify()
+            entry.replace(entry.replacement)
+            published.append(entry)
+            os.fsync(entry.parent)
+        check_cancel()
+    except BaseException as exc:
+        failed = []
+        for entry in reversed(published):
+            try:
+                entry.verify(rollback=True)
+                entry.replace(entry.backup)
+                os.fsync(entry.parent)
+            except (OSError, ValueError) as rollback_error:
+                failed.append(f"{entry.path}: {rollback_error}")
+        if failed:
+            raise RuntimeError(f"edit failed ({exc}); rollback incomplete: {'; '.join(failed)}") from exc
+        raise

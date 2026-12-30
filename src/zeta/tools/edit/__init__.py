@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from itertools import pairwise
 from typing import NotRequired, TypedDict
 
@@ -26,8 +28,11 @@ from .._atomic_replace import (
     FilePublishedWithoutDurabilityError,
     PublicationGuard,
     atomic_replace,
+    publish_replacements,
     run_file_worker,
+    stage_replacement,
 )
+from .._shared.file_arguments import MAX_FILES, PATH, file_subject
 from .._shared.sandbox import _path_from_fd, open_target
 from ..registry import (
     AbortSignal,
@@ -45,7 +50,8 @@ class EditReplacement(TypedDict):
 
 
 class EditArguments(TypedDict):
-    path: str
+    path: NotRequired[str]
+    files: NotRequired[list[dict]]
     old_string: NotRequired[str]
     new_string: NotRequired[str]
     edits: NotRequired[list[EditReplacement]]
@@ -68,6 +74,26 @@ def _count_overlapping(content: str, old_string: str, start: int) -> int:
     return count
 
 
+_EDIT_LOCK = threading.Lock()
+_BATCH_BYTES = 32 * 1024 * 1024
+
+
+def _near_current(content: str, old: str) -> str:
+    """Prefer a surviving exact line, then a short prefix, then the file start."""
+    anchors = [line.strip()[:120] for line in old.split("\n", 24)[:24] if line.strip()]
+    position = -1
+    for anchor in sorted(anchors, key=len, reverse=True):
+        for key in (anchor, anchor[:24], anchor[:12]):
+            if len(key) >= 4 and (position := content.find(key)) >= 0:
+                break
+        if position >= 0:
+            break
+    start = max(0, position - 240)
+    end = min(len(content), start + 800)
+    line = content.count("\n", 0, start) + 1
+    return f"\ncurrent excerpt (from line {line}):\n{content[start:end]}"
+
+
 def _match_replacements(
     content: str,
     replacements: list[tuple[str, str]],
@@ -84,7 +110,7 @@ def _match_replacements(
         label = f"edits {index + 1}: " if batch else ""
         start = content.find(old_string)
         if start == -1:
-            return f"{label}old_string not found in {raw_path}"
+            return f"{label}old_string not found in {raw_path}" + _near_current(content, old_string)
         if content.find(old_string, start + 1) != -1:
             # only the error message needs the exact overlapping count
             return (
@@ -99,6 +125,23 @@ def _match_replacements(
         if current[0] < previous[1]:
             return f"edits {previous[3] + 1} and {current[3] + 1} overlap in {raw_path}"
     return matches
+
+
+def _apply_matches(content: str, matches: list[tuple[int, int, str, int]]) -> bytes:
+    parts: list[str] = []
+    position = 0
+    for start, end, new_string, _ in matches:
+        parts.extend((content[position:start], new_string))
+        position = end
+    parts.append(content[position:])
+    return "".join(parts).encode("utf-8")
+
+
+def _serial_edit_target(*args, **kwargs) -> StructuredToolResult:
+    with _EDIT_LOCK:
+        if kwargs["abort_signal"].is_set():
+            raise asyncio.CancelledError
+        return _edit_target(*args, **kwargs)
 
 
 def _edit_target(
@@ -137,13 +180,7 @@ def _edit_target(
         if isinstance(matches, str):
             return _error_result(matches)
 
-        parts: list[str] = []
-        position = 0
-        for start, end, new_string, _index in matches:
-            parts.extend((content[position:start], new_string))
-            position = end
-        parts.append(content[position:])
-        updated_bytes = "".join(parts).encode("utf-8")
+        updated_bytes = _apply_matches(content, matches)
         expected_digest = hashlib.sha256(content_bytes).digest()
         if current_effect_link() is not None:
             opened(begin_current_effect(FileEffectSpec(
@@ -181,6 +218,79 @@ def _edit_target(
     )
 
 
+def _edit_files(
+    registry: ToolRegistry, files: list[dict], execution_context: ToolExecutionContext,
+    check_cancel: Callable[[], None],
+) -> StructuredToolResult:
+    with _EDIT_LOCK, ExitStack() as stack:
+        prepared = []
+        receipts = []
+        identities = set()
+        remaining = _BATCH_BYTES
+        for file in files:
+            check_cancel()
+            raw_path = file["path"]
+            replacements = [(edit["old_string"], edit["new_string"]) for edit in file["edits"]]
+            for old, new in replacements:
+                old.encode("utf-8")
+                new.encode("utf-8")
+            fd, resolved = stack.enter_context(open_target(
+                registry, raw_path, flags=os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                execution_context=execution_context,
+            ))
+            state = os.fstat(fd)
+            identity = state.st_dev, state.st_ino
+            if identity in identities:
+                raise ValueError(f"duplicate edit target: {resolved}")
+            identities.add(identity)
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                before = handle.read(remaining + 1)
+            remaining -= len(before)
+            if remaining < 0:
+                raise ValueError("batch edit exceeds its 32 MiB input/output budget")
+            content = before.decode("utf-8")
+            matches = _match_replacements(content, replacements, raw_path, batch=True)
+            if isinstance(matches, str):
+                return _error_result(matches)
+            if sum(len(new.encode("utf-8")) for _, _, new, _ in matches) > _BATCH_BYTES:
+                raise ValueError("batch replacement text exceeds 32 MiB")
+            after = _apply_matches(content, matches)
+            remaining -= len(after)
+            if remaining < 0:
+                raise ValueError("batch edit exceeds its 32 MiB input/output budget")
+            path = str(resolved)
+            prepared.append((fd, path, before, after))
+            receipts.append({"path": path, "bytes_before": len(before), "bytes_after": len(after),
+                             "sha256_after": hashlib.sha256(after).hexdigest()})
+
+        staged = []
+        for entry in prepared:
+            check_cancel()
+            staged.append(stack.enter_context(stage_replacement(*entry)))
+        publish_replacements(staged, check_cancel)
+        return _success_result(text_block(f"edited {len(receipts)} files"),
+                               structured_content={"files": receipts})
+
+
+async def _run_batch(registry, files, execution_context, abort_signal):
+    cancelled = threading.Event()
+
+    def check_cancel():
+        if cancelled.is_set() or abort_signal.is_set():
+            raise asyncio.CancelledError
+
+    task = asyncio.create_task(asyncio.to_thread(
+        _edit_files, registry, files, execution_context, check_cancel,
+    ))
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if task.done():
+                return task.result()
+
+
 async def _edit(
     registry: ToolRegistry,
     arguments: EditArguments,
@@ -188,6 +298,11 @@ async def _edit(
     *,
     execution_context: ToolExecutionContext,
 ) -> StructuredToolResult:
+    if "files" in arguments:
+        file_subject(arguments)
+        return await _run_batch(registry, arguments["files"], execution_context, abort_signal)
+    if "path" not in arguments:
+        raise ValueError("supply files or a single path")
     batch = arguments.get("edits")
     if batch is None:
         if "old_string" not in arguments or "new_string" not in arguments:
@@ -225,7 +340,7 @@ async def _edit(
 
     try:
         result = await run_file_worker(
-            _edit_target,
+            _serial_edit_target,
             registry,
             arguments["path"],
             replacements,
@@ -251,49 +366,38 @@ async def _edit(
     return result
 
 
+_EDITS = {
+    "type": "array", "minItems": 1, "maxItems": 50,
+    "items": {
+        "type": "object", "required": ["old_string", "new_string"], "additionalProperties": False,
+        "properties": {
+            "old_string": {"type": "string", "minLength": 1},
+            "new_string": {"type": "string"},
+        },
+    },
+}
+
+
 def register(registry: ToolRegistry) -> None:
     registry.register_session_tool(
-        "edit",
-        _edit,
-        binding="shared",
-        approval_subject="path",
+        "edit", _edit, binding="shared",
+        approval_subject="path", approval_subject_resolver=file_subject,
         description=(
-            "Replace one unique UTF-8 string, or several non-overlapping unique "
-            "strings in one file with edits. Match all edits against the original "
-            "file and validate them before one write. "
-            "Relative paths use the bash session cwd, "
-            "which follows cd; "
-            "~ and absolute paths outside the cwd are allowed."
+            "Replace unique, non-overlapping exact UTF-8 strings in files; all matches "
+            "are checked against the originals before publication. A handled failure "
+            "rolls back published files where possible. Relative paths use the bash session cwd."
         ),
         parameters={
-            "type": "object",
+            "type": "object", "additionalProperties": False,
             "properties": {
-                "path": {"type": "string", "minLength": 1},
-                "old_string": {
-                    "type": "string",
-                    "description": "Single replacement: exact text to find once.",
-                },
-                "new_string": {
-                    "type": "string",
-                    "description": "Single replacement: text to insert.",
-                },
-                "edits": {
-                    "type": "array",
-                    "description": "Multiple replacements in this file, matched against its original content.",
-                    "minItems": 1,
-                    "maxItems": 50,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "old_string": {"type": "string", "minLength": 1},
-                            "new_string": {"type": "string"},
-                        },
-                        "required": ["old_string", "new_string"],
-                        "additionalProperties": False,
-                    },
-                },
+                "path": PATH,
+                "old_string": {"type": "string", "minLength": 1},
+                "new_string": {"type": "string"},
+                "edits": _EDITS,
+                "files": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {
+                    "type": "object", "required": ["path", "edits"], "additionalProperties": False,
+                    "properties": {"path": PATH, "edits": _EDITS},
+                }},
             },
-            "required": ["path"],
-            "additionalProperties": False,
         },
     )

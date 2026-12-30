@@ -302,13 +302,15 @@ async def create_tool_subprocess_shell(
 
 
 async def create_tool_subprocess_exec(
-    argv: Sequence[str], *, cwd: str, env: Mapping[str, str], pass_fds: Sequence[int],
-    prepare: Callable[[int], Awaitable[None]], limit: int,
+    argv: Sequence[str], *, cwd: str | None = None, cwd_fd: int | None = None,
+    env: Mapping[str, str], pass_fds: Sequence[int] = (),
+    prepare: Callable[[int], Awaitable[None]] | None = None, limit: int,
+    stdin: int = asyncio.subprocess.PIPE,
 ) -> ToolProcess:
     """Commit ownership before exec; caller must explicitly stop the owned group."""
     return await _create_tool_subprocess(
-        (argv[0], *argv), cwd=cwd, env=env, pass_fds=pass_fds,
-        stdin=asyncio.subprocess.PIPE, prepare=prepare, limit=limit,
+        (argv[0], *argv), cwd=cwd, cwd_fd=cwd_fd, env=env, pass_fds=pass_fds,
+        stdin=stdin, prepare=prepare, limit=limit,
     )
 
 
@@ -434,7 +436,7 @@ class _PipeOwner:
             self.parent_stdin = os.fdopen(parent_stdin, "wb", buffering=0)
             self.opened.remove(parent_stdin)
         else:
-            child_stdin = os.open(os.devnull, os.O_RDONLY)
+            child_stdin = os.dup(stdin) if stdin >= 0 else os.open(os.devnull, os.O_RDONLY)
             self.opened.add(child_stdin)
         self.child_stdin = child_stdin
 

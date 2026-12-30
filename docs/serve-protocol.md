@@ -3224,6 +3224,16 @@ needs no feature negotiation; history rows do not carry it.
 {"jsonrpc":"2.0","method":"event","params":{"event":"assistant_message","session_id":"abc123","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}}
 ```
 
+Workspace tools use these same events. A batch `read` has
+`arguments.files: [{path, ranges?}]`, where each range is a 1-based
+inclusive pair. Its text has file headers and numbered lines by default;
+`structured_content.files` has one receipt per file. A batch `edit` has
+`arguments.files: [{path, edits}]` and returns one receipt per file only
+on success. `search` has `pattern`, optional `paths`, `context`, and `max`;
+its structured result gives `match_count` (matching lines, not context
+lines) and `stopped` (null if no limit stopped it). No new event types are
+required. Single-path read and edit rows keep their existing shapes.
+
 `tool_start` and `tool_end` carry `tool_call` (`id`, `name`, `arguments`) and
 `data`. Clients that negotiate `tool_approval_origin` also receive
 `approval_origin: "automatic" | "user"` on `tool_start` calls and history

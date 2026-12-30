@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..core.abort import AbortSignal
-from ..core.approval import ApprovedExecution, ApprovedPathExecution, canceled_result
+from ..core.approval import (
+    ApprovedExecution,
+    ApprovedPathExecution,
+    ApprovedPathsExecution,
+    canceled_result,
+)
 from ..protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -63,6 +68,7 @@ class ToolExecutionContext:
     approved_execution: ApprovedExecution | None = None
     host_environment: Mapping[str, str] = field(default_factory=dict)
     path_binding_consumed: bool = False
+    consumed_paths: set[str] = field(default_factory=set)
     nested_tool_executor: NestedToolExecutor | None = None
     code_frame: bool = False  # an inner call of `code`: its result goes to the script
 
@@ -70,6 +76,13 @@ class ToolExecutionContext:
         """Consume this call's path binding exactly once through the shared opener."""
 
         binding = self.approved_execution
+        if isinstance(binding, ApprovedPathsExecution):
+            for raw, target in binding.paths:
+                if raw == raw_path and raw not in self.consumed_paths:
+                    self.consumed_paths.add(raw)
+                    self.path_binding_consumed = len(self.consumed_paths) == len(binding.paths)
+                    return target
+            raise ValueError("approved path is absent or was already consumed")
         if not isinstance(binding, ApprovedPathExecution):
             return None
         if self.path_binding_consumed:

@@ -118,7 +118,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
                     arguments.get("cwd"),
                 )
             )
-        if tool_name in {"read", "edit", "write"}:
+        if tool_name in {"read", "edit", "write", "search"}:
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
