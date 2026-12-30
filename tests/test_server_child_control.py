@@ -929,7 +929,7 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
 @pytest.mark.platform
 async def test_external_report_survives_normalized_reply_truncation(tmp_path):
     async with _external_session(tmp_path, "long-report") as (
-        _server, client, scope, run_id, output, tui,
+        server, client, scope, run_id, output, tui,
     ):
         child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
@@ -939,9 +939,17 @@ async def test_external_report_survives_normalized_reply_truncation(tmp_path):
         history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
         messages = json.dumps(history["result"]["messages"], ensure_ascii=False)
         assert messages.count("Retained opening.") == 1
-        assert messages.count("[ACP reply truncated]") == 1
-        assert messages.count("é") == (10_000 - len("Retained opening.\n")) // 2
+        assert "... [truncated: 2022 bytes]" in messages
         assert "Closing report after long output." not in messages
+        # Serve history applies a second, smaller cap; inspect the durable reply
+        # to verify the ACP prefix and its single marker before that projection.
+        parent = server.controllers.attached().runtime.loop.store
+        child_dir = parent.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
+        rows = [json.loads(line) for line in (child_dir / "conversation.jsonl").read_text().splitlines()]
+        [reply] = [msg["content"][0]["text"] for row in rows if row["type"] == "message"
+                   and (msg := row["data"]["message"])["role"] == "assistant"]
+        opening = "Retained opening.\n"
+        assert reply == opening + "é" * ((10_000 - len(opening)) // 2) + "\n[ACP reply truncated]"
 
 
 @pytest.mark.asyncio
