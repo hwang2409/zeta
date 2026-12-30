@@ -693,6 +693,7 @@ class CheckpointTranscriptMixin:
                     self._finish_startup_replay(completed=False)
                 self._restore_startup_submissions()
                 return False
+            self.loop.tool_registry.mcp_forms.set_tui(self._form_rows_changed)
             await self.loop.ensure_mcp_servers()
             if not self._startup_presented:
                 self._present_startup_output()

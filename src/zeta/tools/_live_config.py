@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -17,6 +18,19 @@ class _LiveConfigRegistryMixin:
 
     def definition_reference(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
+
+    def mcp_form_binding(self, name: str, definition: ToolDefinition) -> Callable[[], bool]:
+        store = self._session_store
+        branch = store.active_branch_head_id() if store is not None else None
+
+        def form_binding_live() -> bool:
+            return (not self._closed and self._session_store is store
+                    and (store is None or not store.closed and (branch is None or any(
+                        ref.id == branch for ref in reversed(store.branch_refs())
+                    )))
+                    and self.definition_reference(name) is definition
+                    and name not in self._mcp_hidden and self.tool_is_allowed(name))
+        return form_binding_live
 
     def approval_definition_identity(self, name: str) -> tuple[str, str | None]:
         if name not in self._tools:

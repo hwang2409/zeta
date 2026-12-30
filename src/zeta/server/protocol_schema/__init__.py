@@ -246,6 +246,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'nothing; when present the field is part of the `operation_id` request identity'
     ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
+    FeatureDescriptor.ATTENTION_FORM_V1: "enables live MCP server forms in `attention_form` and `attention_forms_changed`",
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
         'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '
         'reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature)'

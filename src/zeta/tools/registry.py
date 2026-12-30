@@ -266,6 +266,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             raise ValueError("enforced approvals require a policy")
         self.image_policy = image_policy
         self.account_context = account_context
+        from ..mcp.forms import SessionForms
+
+        self.mcp_forms = SessionForms()
         self.mcp_limits = mcp_limits
         self._delivery_policy: DeliveryPolicyBinding | None = None
         self.tool_policy = ToolPolicy.create(
@@ -704,6 +707,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
+        clone.mcp_forms = self.mcp_forms.child(store.session_dir)
         clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
         clone._tool_starts = {}
@@ -867,6 +871,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         """
         if self._close_task is None:
             self._closed = True
+            self.mcp_forms.close()
             self._close_task = asyncio.create_task(self._close(background_task_cause))
         cancellation = DeferredCancellation()
         close_task = self._close_task
@@ -1371,6 +1376,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
             nested_tool_executor=_nested_tool_executor, code_frame=_code_frame,
+            mcp_forms=self.mcp_forms if definition.origin is ToolOrigin.MCP else None,
+            form_binding_live=self.mcp_form_binding(tool_call.name, definition)
+            if definition.origin is ToolOrigin.MCP else None,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(
