@@ -160,11 +160,14 @@ def check_replay(browser, base, tokens, release, artifacts):
 
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
+    from zeta.project_registry import ProjectRegistry
 
+    project = ProjectRegistry(zeta_home / "projects").create_project("smoke", "smoke")
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
         opened = manager.create(
             provider="codex", model="offline", cwd=user_home, auto_project=False,
+            project_id=project.project_id if number == 0 else None,
             name=f"Catalog fixture {number + 1:02d}",
         )
         opened.store.close()
@@ -205,7 +208,9 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         token.fill(tokens["observer_token"])
         token.press("Enter")
         expect(page.locator("#role")).to_have_text("Observer · read-only")
-        expect(page.locator("#list-status")).to_have_text("No sessions on this server yet.")
+        expect(page.locator("#list-status")).to_have_text(
+            "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh."
+        )
         page.get_by_role("button", name="Disconnect").click()
         expect(token).to_be_focused()
 
@@ -227,6 +232,11 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         page.screenshot(path=artifacts / "03-narrow-dark.png", full_page=True)
         page.get_by_role("button", name="Previous").press("Enter")
         expect(page.get_by_role("listitem")).to_have_count(20)
+        project = page.locator("#project")
+        project.focus()
+        project.select_option(label="smoke")
+        expect(page.get_by_role("listitem")).to_have_count(1)
+        expect(project).to_be_focused()
         expect(token).to_have_value("")
         assert page.url == base
         assert not page.evaluate("localStorage.length + sessionStorage.length")

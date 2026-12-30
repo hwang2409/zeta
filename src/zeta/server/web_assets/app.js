@@ -34,7 +34,11 @@ function sessionRow(row) {
   const tags = node("div", "", "tags");
   const owner = row.in_use && row.owner_pid ? `${holding} · PID ${row.owner_pid}` : holding;
   tags.append(node("span", owner, row.resident ? "tag resident" : "tag"));
-  if (row.in_scope === false) tags.append(node("span", "Outside scope", "tag scope"));
+  if (row.in_scope === false) {
+    const scope = node("span", "Outside scope", "tag scope");
+    scope.title = "This server cannot open sessions from other projects";
+    tags.append(scope);
+  }
   if (row.in_scope === null) tags.append(node("span", "Scope unknown", "tag"));
   head.append(tags);
   item.append(head);
@@ -57,7 +61,7 @@ function setConnection(text, state) {
   $("connection").dataset.state = state;
 }
 
-function offline(message = "", focus = false) {
+function offline(message = "", focus = false, keepRows = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
@@ -72,10 +76,19 @@ function offline(message = "", focus = false) {
   $("projects").hidden = true;
   $("project-status").textContent = "";
   $("project").replaceChildren(new Option("All projects", ""));
+  $("project").removeAttribute("aria-disabled");
   $("pagination").hidden = true;
-  $("rows").replaceChildren();
-  $("rows").hidden = true;
-  $("list-status").textContent = "Connect to load sessions.";
+  $("rows").removeAttribute("aria-busy");
+  if (keepRows && $("rows").childElementCount) {
+    $("rows").dataset.stale = "true";
+    $("list-status").textContent = "Offline · showing last loaded sessions (stale).";
+  } else {
+    delete $("rows").dataset.stale;
+    $("rows").replaceChildren();
+    $("rows").hidden = true;
+    $("scope-legend").hidden = true;
+    $("list-status").textContent = "Connect to load sessions.";
+  }
   if (focus) $("token").focus();
 }
 
@@ -88,18 +101,18 @@ function catalogControls(state) {
   $("refresh").setAttribute("aria-disabled", state.loading);
   $("previous").setAttribute("aria-disabled", state.loading || state.offsets.length < 2);
   $("next").setAttribute("aria-disabled", state.loading || state.next === null);
-  $("project").disabled = state.loading;
+  $("project").setAttribute("aria-disabled", state.loading);
 }
 
-async function loadSessions(state, offsets) {
+async function loadSessions(state, offsets, {scrollTop = false} = {}) {
   if (state.loading) return;
   state.loading = true;
   const offset = offsets.at(-1);
   const project = $("project").value;
+  state.project = project;
   catalogControls(state);
   $("list-status").textContent = "Loading sessions…";
-  $("rows").hidden = true;
-  $("rows").replaceChildren();
+  if ($("rows").childElementCount) $("rows").setAttribute("aria-busy", "true");
   try {
     const params = {offset, limit: pageSize};
     if (project) params.project_id = project;
@@ -111,21 +124,30 @@ async function loadSessions(state, offsets) {
     }
     state.offsets = offsets;
     state.next = page.next_offset;
+    delete $("rows").dataset.stale;
     $("rows").replaceChildren(...page.sessions.map(sessionRow));
     $("rows").hidden = !page.sessions.length;
+    $("scope-legend").hidden = !page.sessions.some((row) => row.in_scope === false);
     $("list-status").textContent = page.sessions.length ?
       `Showing ${offset + 1}–${offset + page.sessions.length}${state.next !== null ? " · more available" : ""}` :
       offset ? "No sessions on this page. Go back or refresh." :
-        project ? "No sessions in this project." : "No sessions on this server yet.";
+        project ? "No sessions in this project." :
+          "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh.";
     if (state.offsets.length < 2 && state.next === null) hidePagination();
     else $("pagination").hidden = false;
+    if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
   } catch {
     if (state !== current) return;
+    delete $("rows").dataset.stale;
+    $("rows").replaceChildren();
+    $("rows").hidden = true;
+    $("scope-legend").hidden = true;
     hidePagination();
     $("list-status").textContent = "Could not load sessions. Refresh to try again.";
   } finally {
     if (state === current) {
       state.loading = false;
+      $("rows").removeAttribute("aria-busy");
       catalogControls(state);
     }
   }
@@ -142,11 +164,13 @@ async function loadProjects(state) {
     if (state !== current) return;
     state.projectOffset = page.next_offset;
     for (const project of page.projects) $("project").add(new Option(project.name, project.id));
+    $("projects").hidden = $("project").options.length < 2;
     if (page.next_offset === null && document.activeElement === more) $("project").focus();
     more.hidden = page.next_offset === null;
     $("project-status").textContent = "";
   } catch {
     if (state !== current) return;
+    $("projects").hidden = false;
     more.hidden = false;
     $("project-status").textContent = "Could not load projects. Use More projects to retry.";
   } finally {
@@ -176,7 +200,7 @@ function startConnection() {
     return;
   }
   const role = $("requested-role").value;
-  const state = {offsets: [0], next: null, projectOffset: 0, role};
+  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role};
   state.open = (onClose, onEvent, sessionId) => {
     const target = {};
     target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
@@ -193,11 +217,19 @@ function startConnection() {
       state.connected = false;
       setConnection("Reconnecting…", "pending");
       $("refresh").disabled = true;
+      if ($("rows").childElementCount) {
+        $("rows").dataset.stale = "true";
+        $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
+      }
       try {
         state.rpc = openCatalog();
         void negotiate(state, role, true);
       } catch {
-        offline("Connection lost. Paste a current token to reconnect.", true);
+        offline(
+          "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token.",
+          document.activeElement !== document.body,
+          true,
+        );
       }
     });
     return rpc;
@@ -212,8 +244,9 @@ function startConnection() {
 }
 
 async function negotiate(state, role, restoring = false) {
-  setConnection("Connecting…", "pending");
+  setConnection(restoring ? "Reconnecting…" : "Connecting…", "pending");
   $("connection-error").textContent = "";
+  if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
   $("disconnect").hidden = false;
   if (!restoring) $("disconnect").focus();
   $("connect-form").hidden = true;
@@ -239,16 +272,18 @@ async function negotiate(state, role, restoring = false) {
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
     if (!restoring && state === current && role === "controller" && requests.includes("list_projects")) {
-      $("projects").hidden = false;
       loadProjects(state);
     }
   } catch (error) {
     if (current !== state) return;
-    const recovery = stage === "upgrade" ? "Could not connect. Check the URL and paste a current token." :
+    const recovery = stage === "upgrade" ?
+      (restoring ?
+        "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token." :
+        "Could not connect. Check the URL and paste a current token.") :
       error.code === -32602 && role === "controller" ? "This token may be observer-only. Select Observer or paste a controller token." :
       error.code === -32001 ? "No slot available for this role. Try again when a slot is free." :
       "Could not negotiate a connection. Check that this server is current and reconnect.";
-    offline(recovery, true);
+    offline(recovery, !restoring || document.activeElement !== document.body, restoring);
   }
 }
 
@@ -260,13 +295,20 @@ $("connect-form").addEventListener("submit", (event) => {
 });
 $("disconnect").addEventListener("click", () => offline("", true));
 $("refresh").addEventListener("click", () => { if (current) loadSessions(current, [0]); });
-$("project").addEventListener("change", () => { if (current) loadSessions(current, [0]); });
+$("project").addEventListener("change", () => {
+  if (!current) return;
+  if (current.loading) {
+    $("project").value = current.project;
+    return;
+  }
+  loadSessions(current, [0]);
+});
 $("more-projects").addEventListener("click", () => { if (current) loadProjects(current); });
 $("previous").addEventListener("click", () => {
-  if (current?.offsets.length > 1) loadSessions(current, current.offsets.slice(0, -1));
+  if (current?.offsets.length > 1) loadSessions(current, current.offsets.slice(0, -1), {scrollTop: true});
 });
 $("next").addEventListener("click", () => {
-  if (current && current.next !== null) loadSessions(current, [...current.offsets, current.next]);
+  if (current && current.next !== null) loadSessions(current, [...current.offsets, current.next], {scrollTop: true});
 });
 window.addEventListener("pagehide", () => {
   $("token").value = "";

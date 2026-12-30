@@ -66,15 +66,15 @@ fieldset { display: grid; gap: .4rem; min-inline-size: 0; margin: 0; border: 0; 
 label { font-size: .8125rem; font-weight: 650; }
 fieldset label:not(:first-child) { margin-top: .35rem; }
 button, input, select {
-  color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 3px;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--muted); border-radius: 3px;
   font: inherit; min-width: 0; padding: .35rem .65rem;
 }
-button { font-size: .8125rem; font-weight: 650; min-height: 2rem; touch-action: manipulation; }
-input, select { border-color: var(--muted); }
+button, select { font-size: .8125rem; }
+button { font-weight: 650; min-height: 2rem; touch-action: manipulation; }
 #token { font-family: var(--mono); }
 .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); margin-top: .4rem; }
 button:not(:disabled, [aria-disabled="true"]):active { border-color: var(--ink); text-decoration: underline; }
-button:disabled, button[aria-disabled="true"] { opacity: .55; }
+button:disabled, button[aria-disabled="true"], select[aria-disabled="true"] { opacity: .55; }
 @media (hover: hover) and (pointer: fine) {
   button:not(:disabled, [aria-disabled="true"], .primary):hover { background: var(--tint); }
   .primary:not(:disabled):hover { text-decoration: underline; }
@@ -89,7 +89,9 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 #project { max-width: min(100%, 21rem); }
 #project-status:not(:empty) { margin-top: .35rem; }
 .list-status { color: var(--muted); margin-top: 1.2rem; padding: .45rem 0; border-top: 1px solid var(--line); font: .75rem/1.5 var(--mono); }
+.scope-legend { margin-bottom: .5rem; }
 .rows { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }
+.rows[aria-busy="true"], .rows[data-stale="true"] { opacity: .55; }
 .session { padding: .65rem .8rem; overflow-wrap: anywhere; }
 .session + .session { border-top: 1px solid var(--line); }
 .row-head strong { font-size: .9375rem; }
@@ -108,6 +110,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .rail { border-inline-end: 0; border-bottom: 1px solid var(--line); }
   fieldset { max-width: 26rem; }
   button, select, input { min-height: 2.75rem; }
+  select { font-size: 1rem; }
 }
 
 /* The catalog becomes a rail once a transcript is selected. */

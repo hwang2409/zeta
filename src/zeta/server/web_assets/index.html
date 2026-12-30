@@ -27,7 +27,7 @@
           <label for="token">Serve token</label>
           <input id="token" type="password" autocomplete="off" spellcheck="false"
                  autocapitalize="off" maxlength="128" aria-describedby="token-help" required>
-          <p class="help" id="token-help">Paste a token from the credentials file printed by <code>zeta serve --web</code>. It is not saved.</p>
+          <p class="help" id="token-help">Paste <code>controller_token</code>, or <code>observer_token</code> for read-only, from the credentials file printed by <code>zeta serve --web</code>. It is not saved.</p>
           <label for="requested-role">Connect as</label>
           <select id="requested-role"><option value="controller">Controller</option><option value="observer">Observer (read-only)</option></select>
           <button class="primary" type="submit">Connect</button>
@@ -51,6 +51,7 @@
       </div>
       <p role="status" id="project-status" class="help"></p>
       <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+      <p id="scope-legend" class="help scope-legend" hidden>Outside scope: this server cannot open sessions from other projects.</p>
       <ol id="rows" class="rows" aria-label="Sessions on this page" hidden></ol>
       <nav aria-label="Session pages" id="pagination" class="pagination" hidden>
         <button type="button" id="previous">Previous</button>
