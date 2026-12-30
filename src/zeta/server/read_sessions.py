@@ -19,7 +19,6 @@ from ..core.process.background_catalog import read_background_task_records
 from ..core.session import (
     list_session_metadata_read_only,
     read_session_metadata,
-    validate_session_id,
 )
 from ..core.session_execution import session_owner, session_owner_status
 from ..core.session_files import (
@@ -27,6 +26,7 @@ from ..core.session_files import (
     SessionNotFoundError,
     child_directory,
     session_root,
+    validate_session_id,
 )
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from .page_snapshot import Dependencies, Snapshot, SortedRows

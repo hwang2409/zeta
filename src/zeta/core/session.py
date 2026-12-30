@@ -77,6 +77,7 @@ from .session_files import (
     atomic_publish_file,
     child_directory,
     copy_session_metadata,
+    validate_session_id,
     write_session_file,
 )
 from ..project_registry import ProjectRegistryError
@@ -157,18 +158,6 @@ def account_home(home: str | Path | None = None) -> Path:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
-
-
-def validate_session_id(session_id: str) -> None:
-    path = Path(session_id)
-    if (
-        not session_id
-        or session_id in {".", ".."}
-        or "\x00" in session_id
-        or path.is_absolute()
-        or path.parts != (session_id,)
-    ):
-        raise SessionError(f"invalid session id: {session_id!r}")
 
 
 def read_session_metadata(

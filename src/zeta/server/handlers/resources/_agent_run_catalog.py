@@ -22,13 +22,13 @@ from ....core.child_runs import (
     project_orphaned_lifecycle,
     run_row_identity,
 )
-from ....core.session import validate_session_id
 from ....core.session_execution import execution_owner_state
 from ....core.session_files import (
     SessionFileTooLarge,
     child_directory,
     read_session_file,
     session_root,
+    validate_session_id,
 )
 from ....core.store._child_runs import parse_child_run_id
 

@@ -53,17 +53,9 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
     read_scope = (lambda: list_scope(server)) if in_scope else server.read_scope
 
     try:
-        def fits(result):
-            return client.codec.response_fits(request_id, result)
-
-        if method is MethodDescriptor.STATE_AGENTS:
-            return await client.connections.run_blocking(lambda: read_agent_page(
-                server.home, method, params, fits, read_scope=server.read_scope,
-                registry=server.manager.project_registry, snapshots=client.connections.state_reader.snapshots,
-            ))
         snapshot = server.session_statuses()
         return await client.connections.run_blocking(lambda: read_session_page(
-            server.home, method, params, fits, snapshot,
+            server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
             registry=server.manager.project_registry, in_scope=in_scope,
         ))
@@ -82,7 +74,17 @@ async def state_session(client, request_id, params, controller):
 
 
 async def state_agents(client, request_id, params, controller):
-    return await _session_read(client, request_id, params, MethodDescriptor.STATE_AGENTS, collection="agents")
+    server = client.server
+    try:
+        return await client.connections.run_blocking(lambda: read_agent_page(
+            server.home, MethodDescriptor.STATE_AGENTS, params,
+            lambda result: client.codec.response_fits(request_id, result), read_scope=server.read_scope,
+            registry=server.manager.project_registry, snapshots=client.connections.state_reader.snapshots,
+        ))
+    except InvalidParams:
+        raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
+    except TooLarge:
+        raise ProtocolError(ErrorDescriptor.RESULT_TOO_LARGE, "result exceeds frame limit") from None
 
 
 async def state_background_tasks(client, request_id, params, controller):

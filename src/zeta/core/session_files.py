@@ -472,6 +472,18 @@ def session_directory(
         yield root_fd, session_fd
 
 
+def validate_session_id(session_id: str) -> None:
+    path = Path(session_id)
+    if (
+        not session_id
+        or session_id in {".", ".."}
+        or "\x00" in session_id
+        or path.is_absolute()
+        or path.parts != (session_id,)
+    ):
+        raise SessionError(f"invalid session id: {session_id!r}")
+
+
 def _component(name: str) -> None:
     if not name or name in {".", ".."} or "/" in name or "\x00" in name:
         raise SessionError("session filename must be one path component")
