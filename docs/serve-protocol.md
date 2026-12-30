@@ -5795,15 +5795,19 @@ The shared slash registry has this order and surface availability:
 `/brief` is a read-only view of the attached session. It never calls the
 provider or starts a turn, and it runs while a turn is running
 (`runs_while_busy: "always"`). Its text has a header with the child count by
-state, an `attention:` line with the open items that need action and the FYI
-items of the session's project queue (the same queue as `/decisions`, plus
-broken records and actionable items in other projects when present), and one
-or two lines per child: handle, state (with the finish report status), age
-since the last progress or since it finished, agent type, description, and
-one bounded line (at most 160 characters) from its latest update, finish
-summary, or failure reason. Live children are listed first; only the ten
-newest finished children are listed. It reads lifecycle records and indexed
-child updates, never a transcript. Arguments are refused with `usage: /brief`.
+state, an `attention · project queue:` line with the open items that need
+action and the FYI items of the session's project queue (the same queue and
+rules as `/decisions`, plus broken records and actionable items in other
+projects when present), and one or two lines per direct child: handle, state
+(with the finish report status), age since the last progress or since it
+finished, agent type, description, and one bounded line (at most 160
+characters) from its latest update, finish result, or reason. Live children
+are listed first (at most 50); only the ten newest finished children are
+listed. It reads lifecycle records, owner leases, and the parent's indexed
+child updates; it never opens a child store or reads a transcript. A child
+with no owner process whose recovery is still possible shows
+`reason: no owner process; recovery state unknown`. Arguments are refused with
+`usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With

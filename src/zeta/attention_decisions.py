@@ -360,6 +360,40 @@ def open_decisions(
     return tuple(sorted((*items, *elsewhere), key=_decision_sort_key))
 
 
+def open_attention_counts(home: Path, session_id: str) -> tuple[int, int, int, int]:
+    """Count what `open_decisions` lists, in one walk and with no item list or sort.
+
+    Returns the viewed queue's open action, FYI, and broken counts, and the open
+    items that need action in other projects' queues.
+    """
+    home = Path(home)
+    try:
+        project_id = read_session_metadata(home / "sessions", session_id).project_id
+        epoch = verify(home).writer_epoch
+    except (OSError, SessionError, ValueError):
+        return 0, 0, 0, 0
+    action = fyi = broken = elsewhere = 0
+    for metadata, session_dir in attention_owners(home, None):
+        own = metadata.project_id == project_id and (
+            project_id is not None or metadata.session_id == session_id
+        )
+        try:
+            records = AttentionStore(session_dir, writer_epoch=epoch).list()
+        except (OSError, ValueError):
+            continue
+        for record in records:
+            if isinstance(record, Broken):
+                broken += own
+            elif not _is_open_for_owner(record, metadata):
+                continue
+            elif own:
+                action += record.requires_action
+                fyi += not record.requires_action
+            elif record.requires_action and record.project_id not in (None, project_id):
+                elsewhere += 1
+    return action, fyi, broken, elsewhere
+
+
 CLOSED_DAYS = 7
 CLOSED_LIMIT = 20
 
@@ -460,4 +494,4 @@ def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) 
     return "\n".join(lines)
 
 
-__all__ = ["DecisionItem", "open_decisions"]
+__all__ = ["DecisionItem", "open_attention_counts", "open_decisions"]

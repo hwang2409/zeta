@@ -8,6 +8,7 @@ import subprocess
 from contextlib import aclosing
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -40,24 +41,46 @@ from zeta.storage_format import WRITER_EPOCH
 from zeta.tui.app import TUIApp
 
 
-def _child_store(parent_dir: Path, handle: str, index: int, finished: bool) -> None:
+def _child_store(
+    parent_dir: Path, handle: str, index: int, finished: bool,
+    *, result: str = "done\nsecond result line", keep: bool = False,
+) -> ConversationStore | None:
     child = ConversationStore(parent_dir / "agents", session_id=handle.rsplit(":", 1)[1])
     try:
         child.mark_agent_parent(f"call-{handle}")
         child.start_agent_lifecycle(
             model="offline", handle=handle, started_at=f"2026-11-08T00:00:{index:02d}+00:00",
-            depth=1, agent_type="general", description=handle,
+            depth=handle.count(":"), agent_type="general", description=handle,
         )
         if finished:
             child.finish_agent_lifecycle(
-                "completed", final_result="done\nsecond result line", turns_used=1,
+                "completed", final_result=result, turns_used=1,
                 finished_at="2026-11-08T00:01:00+00:00",
             )
         else:
             child.agent_lifecycle_path.write_text(json.dumps(child.agent_lifecycle()), encoding="utf-8")
         remove_live_agent_lifecycle(child.agent_lifecycle_path)
-    finally:
+    except BaseException:
         child.close()
+        raise
+    if keep:
+        return child
+    child.close()
+    return None
+
+
+def _register(store: ConversationStore, handle: str, index: int, **marker: object) -> None:
+    """Write the parent's agent marker on the store's owner thread."""
+    call = ToolCall(f"call-{handle}", "agent", {"prompt": handle})
+    store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    store.register_agent_child(
+        call, child_session_path=str(store.session_dir / "agents" / handle.rsplit(":", 1)[1]),
+        description=handle, background=True, child_instance_id=handle, **marker,
+    )
+    parent = handle.rpartition(":")[0]
+    store.append_child_run_started(
+        handle, parent if ":" in parent else None, "general", handle, f"2026-11-08T00:00:{index:02d}+00:00"
+    )
 
 
 async def _seed_children(store: ConversationStore) -> tuple[str, str]:
@@ -68,13 +91,7 @@ async def _seed_children(store: ConversationStore) -> tuple[str, str]:
     root = store.session_id
     live, done = f"{root}:1", f"{root}:2"
     for index, (handle, finished) in enumerate(((live, False), (done, True)), start=1):
-        call = ToolCall(f"call-{handle}", "agent", {"prompt": handle})
-        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
-        store.register_agent_child(
-            call, child_session_path=str(store.session_dir / "agents" / str(index)),
-            description=handle, background=True, child_instance_id=handle,
-        )
-        store.append_child_run_started(handle, None, "general", handle, f"2026-11-08T00:00:{index:02d}+00:00")
+        _register(store, handle, index)
         await asyncio.to_thread(_child_store, store.session_dir, handle, index, finished)
     blocker = child_note_prefix(live, "blocker") + "needs a \x1b[2Jcredential\nsecond line"
     with store._append_lock():
@@ -133,7 +150,7 @@ async def test_tui_brief_shows_children_and_attention_without_a_provider_call(tm
         await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="placeholder watcher")
     text = output.getvalue()
     assert f"brief · session {store.session_id[:8]} · 2 children: 1 completed, 1 running" in text
-    assert "attention: 1 need action · 2 FYI" in text
+    assert "attention · project queue: 1 need action · 2 FYI" in text
     live_row = next(line for line in text.splitlines() if line.strip().startswith(live))
     assert "running  progress" in live_row and "[general]" in live_row
     assert "update: reports a blocker (it keeps working): needs a  [2Jcredential" in text
@@ -144,8 +161,87 @@ async def test_tui_brief_shows_children_and_attention_without_a_provider_call(tm
     assert store.active_branch_length() == branch_before
 
 
+def _resume(cwd: Path, handle: str) -> dict[str, object]:
+    from zeta.agent.presets import GENERAL_PRESET
+    from zeta.agent.resume_descriptor import preset_snapshot
+
+    return {
+        "preset": preset_snapshot(GENERAL_PRESET), "requested_model": "offline", "model": "offline",
+        "provider": "codex", "requested_max_turns": 4, "effective_max_turns": 4, "depth": 1,
+        "cwd": str(cwd), "description": handle, "background": True, "follow_up": True,
+        "explicit_finish": False, "account_pins": "selected", "selected_accounts": {},
+    }
+
+
 @pytest.mark.asyncio
-async def test_serve_brief_runs_while_busy_without_a_provider_call(tmp_path: Path) -> None:
+async def test_tui_brief_in_a_nested_child_view_reads_that_child_not_a_same_numbered_one(
+    tmp_path: Path,
+) -> None:
+    """root:1 and root:2:1 both have store id "1"; viewing root:2:1 must brief root:2:1."""
+    home = tmp_path / "home"
+    root = await asyncio.to_thread(
+        lambda: SessionManager(home).create(
+            provider="codex", model="fake", cwd=tmp_path, project_id=None, auto_project=False,
+        ).store
+    )
+    await asyncio.to_thread(_seed_attention, root, None)
+    rid = root.session_id
+    stores: list[ConversationStore] = []
+    try:
+        _register(root, f"{rid}:1", 1)
+        _register(root, f"{rid}:2", 2)
+        first = await asyncio.to_thread(_child_store, root.session_dir, f"{rid}:1", 1, False, keep=True)
+        second = await asyncio.to_thread(_child_store, root.session_dir, f"{rid}:2", 2, False, keep=True)
+        stores += [first, second]
+        _register(second, f"{rid}:2:1", 3)
+        nested = await asyncio.to_thread(_child_store, second.session_dir, f"{rid}:2:1", 3, False, keep=True)
+        stores.append(nested)
+        _register(first, f"{rid}:1:1", 4)
+        await asyncio.to_thread(_child_store, first.session_dir, f"{rid}:1:1", 4, True, result="wrong subtree")
+        _register(nested, f"{rid}:2:1:1", 5)
+        await asyncio.to_thread(_child_store, nested.session_dir, f"{rid}:2:1:1", 5, True, result="nested grandchild")
+        backend = FakeBackend([])
+        output = StringIO()
+        app = TUIApp(
+            AgentLoop(backend, root, skill_catalog=SkillCatalog.empty()),
+            provider="codex", model="fake", zeta_home=home,
+            console=Console(file=output, force_terminal=False, width=400),
+        )
+        owner = app.loop._background_owner
+        # Later attach wins a store-id keyed slot: attach the nested child first.
+        loops = [SimpleNamespace(store=nested, agent_instance_id=f"{rid}:2:1"),
+                 SimpleNamespace(store=first, agent_instance_id=f"{rid}:1")]
+        for loop in loops:
+            owner.attach_loop(loop)
+        try:
+            async with owned_app(app):
+                app._input_loop_active = True
+                app._agent_navigation.current_path = nested.session_dir
+                await app._handle_prompt_value("/brief")
+                await _drain_submission_consumer(app)
+                app._agent_navigation.current_path = root.session_dir / "agents" / "9"
+                await app._handle_prompt_value("/brief")
+                await _drain_submission_consumer(app)
+        finally:
+            for loop in loops:
+                owner._loops_by_run.pop(loop.agent_instance_id, None)
+                owner.project_context_loops.pop(loop.store.session_id, None)
+    finally:
+        for store in stores:
+            await asyncio.to_thread(store.close)
+    text = output.getvalue()
+    assert f"brief · child {rid}:2:1 · 1 children: 1 completed" in text, text
+    assert f"attention · project queue of root session {rid[:8]}: 1 need action · 2 FYI" in text
+    assert f"{rid}:2:1:1  completed" in text and "result: nested grandchild" in text
+    assert "wrong subtree" not in text
+    assert f"brief · child {rid}:9: not live in this process" in text
+    assert backend.calls == []
+
+
+@pytest.mark.asyncio
+async def test_serve_brief_runs_while_busy_without_a_provider_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await asyncio.to_thread(
         subprocess.run, ["git", "init", "--quiet", str(tmp_path)], check=True, capture_output=True,
     )
@@ -177,17 +273,36 @@ async def test_serve_brief_runs_while_busy_without_a_provider_call(tmp_path: Pat
             runtime = server.controllers.attached().runtime
             store = runtime.loop.store
             _live, done = await _seed_children(store)
+            # A recoverable orphan with a large transcript: its recovery check would load it.
+            orphan = f"{store.session_id}:3"
+            _register(store, orphan, 3, resume=_resume(tmp_path, orphan), accepts_follow_ups=True)
+            await asyncio.to_thread(_child_store, store.session_dir, orphan, 3, False)
             await asyncio.to_thread(_seed_attention, store, runtime.opened.metadata.project_id)
+            opened_stores: list[Path] = []
+            real_init = ConversationStore.__init__
+
+            def tracked_init(self, *args, **kwargs):
+                opened_stores.append(Path(args[0]) if args else Path())
+                real_init(self, *args, **kwargs)
+
+            # test-contract: seam count store opens (each loads a transcript) during the brief
+            monkeypatch.setattr(ConversationStore, "__init__", tracked_init)
             await _request(reader, writer, 3, "send", {"text": "slow"})
             await asyncio.wait_for(started.wait(), TIMEOUT)
             reply = (await _request(reader, writer, "brief", "slash_run", {"session_id": sid, "text": "/brief"}))[-1]
             assert reply["result"]["kind"] == "output", reply
             text = reply["result"]["text"]
-            assert text.startswith(f"brief · session {sid[:8]} · 2 children"), text
-            assert "attention: 1 need action · 2 FYI" in text
+            assert text.startswith(f"brief · session {sid[:8]} · 3 children"), text
+            assert "attention · project queue: 1 need action · 2 FYI" in text
             assert f"{done}  completed/done" in text and "result: done" in text
             # Nothing tracks the live child in this serve, so it shows as lost, not running.
             assert "reason: lost: owner process exited" in text
+            orphan_row = text.split(orphan, 1)[1].splitlines()
+            assert orphan_row[0].startswith("  running"), text
+            assert orphan_row[1] == "    reason: no owner process; recovery state unknown", text
+            again = (await _request(reader, writer, "brief-2", "slash_run", {"session_id": sid, "text": "/brief"}))[-1]
+            assert again["result"]["text"].splitlines()[:2] == text.splitlines()[:2]
+            assert opened_stores == []
             refused = (await _request(reader, writer, "args", "slash_run", {"session_id": sid, "text": "/brief x"}))[-1]
             assert refused["result"]["text"] == "usage: /brief"
             assert calls == [1]
@@ -199,7 +314,12 @@ async def test_serve_brief_runs_while_busy_without_a_provider_call(tmp_path: Pat
 
 
 def test_brief_lists_live_children_first_and_bounds_finished_ones() -> None:
-    from zeta.fleet_brief import FINISHED_SHOWN, LINE_MAX, render_brief
+    from zeta.fleet_brief import (
+        FINISHED_SHOWN,
+        LINE_MAX,
+        project_fleet_brief,
+        render_brief,
+    )
 
     def child(index: int, state: str) -> dict[str, object]:
         return {
@@ -211,10 +331,39 @@ def test_brief_lists_live_children_first_and_bounds_finished_ones() -> None:
 
     children = [child(index, "completed") for index in range(1, FINISHED_SHOWN + 3)]
     children.append(child(99, "idle"))
-    text = render_brief("session root", children, None)
+    brief = project_fleet_brief(children, None)
+    assert (brief.total, brief.finished_omitted, brief.live_omitted) == (FINISHED_SHOWN + 3, 2, 0)
+    assert dict(brief.state_counts) == {"completed": FINISHED_SHOWN + 2, "idle": 1}
+    assert all(len(child.description) <= LINE_MAX for child in brief.children)
+    assert all(child.detail is None or len(child.detail) <= LINE_MAX for child in brief.children)
+    text = render_brief("session root", brief)
     rows = [line for line in text.splitlines() if line.startswith("  root:")]
     assert rows[0].startswith("  root:99  idle  progress at unknown time")
     assert [row.split()[0] for row in rows[1:]] == [f"root:{index}" for index in range(FINISHED_SHOWN + 2, 2, -1)]
     assert text.splitlines()[-1] == "  +2 older finished children not shown"
-    assert "attention: unavailable" in text
-    assert all(len(line) <= LINE_MAX + 80 for line in text.splitlines())
+    assert "attention · project queue: unavailable" in text
+
+
+def test_attention_counts_match_the_decisions_list(tmp_path: Path) -> None:
+    from zeta.attention_decisions import open_attention_counts, open_decisions
+    from zeta.attention_records import Broken
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+    sessions = {
+        name: manager.create(provider="codex", model="fake", cwd=tmp_path, project_id=project, auto_project=False)
+        for name, project in (("own", "p1"), ("peer", "p1"), ("other", "p2"), ("loose", None))
+    }
+    for name, opened in sessions.items():
+        _seed_attention(opened.store, opened.metadata.project_id)
+    (sessions["peer"].store.session_dir / "attention" / "junk.json").write_bytes(b"{")
+    for name in ("own", "loose"):
+        sid = sessions[name].metadata.session_id
+        items = open_decisions(home, sid)
+        own = [item for item in items if not item.other_project]
+        broken = sum(isinstance(item.record, Broken) for item in own)
+        fyi = sum(item.is_fyi for item in own)
+        expected = (len(own) - broken - fyi, fyi, broken, len(items) - len(own))
+        assert open_attention_counts(home, sid) == expected, name
+    assert open_attention_counts(home, sessions["own"].metadata.session_id) == (2, 4, 1, 1)
+    assert open_attention_counts(home, sessions["loose"].metadata.session_id) == (1, 2, 0, 3)
