@@ -221,9 +221,10 @@ def _catalog() -> AgentCatalog:
 @pytest.mark.parametrize(
     ("ending", "profile", "expected_state"),
     [
-        ("thinking_only", "explicit-test", "idle"),
+        # An explicit child that still owns running work rests parked; with none left it rests idle.
+        ("thinking_only", "explicit-test", "parked"),
         ("low_capacity", "explicit-test", "idle"),
-        ("empty_turn", "explicit-test", "idle"),
+        ("empty_turn", "explicit-test", "parked"),
         ("non_explicit", "plain-test", "failed"),
     ],
 )
@@ -299,31 +300,54 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
         # test-contract: seam record actual admission, not a mutable capacity hint
         monkeypatch.setattr("zeta.runtime.loop.agent.delivery_disposition", record_disposition)
 
-    def observe(event: StreamEvent) -> None:
+    def rest(child_instance_id: str) -> None:
+        # The child rests either idle (idle notice) or parked on owned work (park commit).
         nonlocal idle_count, status_at_clean_silence
+        idle_count += 1
+        if idle_count == 1:
+            initial_idle.set()
+            if ending == "empty_turn":
+                status_at_clean_silence = _read_agent_status(
+                    store,
+                    requested_handle=child_instance_id,
+                    running_handles=loop._background_owner.active_instance_ids,
+                )[0]
+                silence_done.set()
+                terminal_done.set()
+        elif ending != "low_capacity" or deferred_update:
+            status_at_clean_silence = _read_agent_status(
+                store,
+                requested_handle=child_instance_id,
+                running_handles=loop._background_owner.active_instance_ids,
+            )[0]
+            silence_done.set()
+
+    commit_storage_command = ConversationStore._commit_storage_command
+
+    async def observe_park(child_store: ConversationStore, command):
+        before = (child_store.agent_lifecycle() or {}).get("state")
+        result = await commit_storage_command(child_store, command)
+        lifecycle = child_store.agent_lifecycle() or {}
+        child_id = lifecycle.get("handle")
+        if (
+            before != "parked"
+            and lifecycle.get("state") == "parked"
+            and isinstance(child_id, str)
+            and (child_id == handle if handle is not None else child_id.count(":") == 1)
+        ):
+            rest(child_id)
+        return result
+
+    # test-contract: seam observes the child's exact park commit without a sleep
+    monkeypatch.setattr(ConversationStore, "_commit_storage_command", observe_park)
+
+    def observe(event: StreamEvent) -> None:
         if (
             event.type is StreamEventType.AGENT_NOTIFICATION
             and event.data.get("kind") == "child_idle"
             and (handle is None or event.data.get("child_instance_id") == handle)
         ):
-            idle_count += 1
-            if idle_count == 1:
-                initial_idle.set()
-                if ending == "empty_turn":
-                    status_at_clean_silence = _read_agent_status(
-                        store,
-                        requested_handle=str(event.data["child_instance_id"]),
-                        running_handles=loop._background_owner.active_instance_ids,
-                    )[0]
-                    silence_done.set()
-                    terminal_done.set()
-            elif ending != "low_capacity" or deferred_update:
-                status_at_clean_silence = _read_agent_status(
-                    store,
-                    requested_handle=str(event.data["child_instance_id"]),
-                    running_handles=loop._background_owner.active_instance_ids,
-                )[0]
-                silence_done.set()
+            rest(str(event.data["child_instance_id"]))
         if (
             event.type is StreamEventType.TOOL_EXECUTION_END
             and event.tool_call

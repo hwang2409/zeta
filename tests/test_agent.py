@@ -18905,8 +18905,9 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
     )
     try:
         await asyncio.wait_for(idle_entries.get(), 10)
-        [ordinary] = parent.agent_notifications(pending_only=False)
-        assert ordinary.data["display_only"] is True
+        # While the owned task runs the child is parked: the parent sees no idle notice.
+        assert child.agent_lifecycle()["state"] == "parked"
+        assert parent.agent_notifications(pending_only=False) == []
         assert wakes == []
         task_running = False
         loop._background_owner.conversation_channel.wake("root:1")
@@ -18916,10 +18917,10 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
             for entry in parent.agent_notifications(pending_only=False)
             if entry.data.get("kind") == "child_idle"
         ]
-        assert len(notices) == 2
-        assert notices[0] == ordinary
-        assert "display_only" not in notices[1].data
-        assert notices[1].data["text"] == _stalled_text("waiting for task")
+        assert len(notices) == 1
+        assert "display_only" not in notices[0].data
+        assert notices[0].data["text"] == _stalled_text("waiting for task")
+        assert child.agent_lifecycle()["state"] == "idle"
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -22215,6 +22216,19 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
 
     # test-contract: seam observes the exact idle transition without a sleep
     monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    lead_parked = asyncio.Event()
+    commit_storage_command = ConversationStore._commit_storage_command
+
+    async def observe_park(child_store: ConversationStore, command):
+        result = await commit_storage_command(child_store, command)
+        lifecycle = child_store.agent_lifecycle() or {}
+        handle = lifecycle.get("handle")
+        if lifecycle.get("state") == "parked" and isinstance(handle, str) and handle.count(":") == 1:
+            lead_parked.set()
+        return result
+
+    # test-contract: seam observes the lead's exact park commit without a sleep
+    monkeypatch.setattr(ConversationStore, "_commit_storage_command", observe_park)
     store = ConversationStore(tmp_path)
     loop = AgentLoop(
         backend,
@@ -22254,6 +22268,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         )
 
         lead_idle.clear()
+        lead_parked.clear()
         sent_after_refusal = await loop.tool_registry.execute(
             ToolCall(
                 "send-after-refusal",
@@ -22268,8 +22283,9 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         await asyncio.wait_for(backend.lead_follow_up_seen.wait(), 10)
         await asyncio.wait_for(lead_idle.wait(), 10)
         assert lead_idle_count >= 2
+        await asyncio.wait_for(lead_parked.wait(), 10)
 
-        # A live explicit-finish consumer stays idle, so no public action closes
+        # A live explicit-finish consumer stays parked, so no public action closes
         # its episode. Recreate the historical mid-run closed row with the
         # non-sealing finish intent (the real child-store mid-run closer): a
         # close does not seal the run, so the next agent_send must still be
@@ -22280,7 +22296,8 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         status = await loop.tool_registry.execute(
             ToolCall("lead-status", "agent_status", {"handle": lead_handle})
         )
-        assert status["structuredContent"]["children"][0]["state"] == "idle"
+        # The lead still owns its running worker, so it stays parked, not ended.
+        assert status["structuredContent"]["children"][0]["state"] == "parked"
         assert any(entry.type == "pending_queue_closed" for entry in branch_entries(lead_store))
 
         backend.lead_follow_up_seen.clear()

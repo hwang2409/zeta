@@ -186,6 +186,10 @@ def test_tui_run_replays_transcript_only_on_initial_start(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            # TUIApp.run subscribes to the owner's watch changes for the whole run.
+            _background_owner = SimpleNamespace(
+                register_watch_change_listener=lambda callback: lambda: None
+            )
 
             async def activate(self) -> None:
                 pass
@@ -284,6 +288,10 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            # TUIApp.run subscribes to the owner's watch changes for the whole run.
+            _background_owner = SimpleNamespace(
+                register_watch_change_listener=lambda callback: lambda: None
+            )
 
             async def activate(self) -> None:
                 pass
@@ -355,6 +363,10 @@ def test_fork_suspend_continues_after_failed_draft_save(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            # TUIApp.run subscribes to the owner's watch changes for the whole run.
+            _background_owner = SimpleNamespace(
+                register_watch_change_listener=lambda callback: lambda: None
+            )
 
             async def activate(self) -> None:
                 pass
