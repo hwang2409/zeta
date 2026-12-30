@@ -166,23 +166,11 @@ async def test_terminal_lists_detached_exact_owner(tmp_path, monkeypatch, offlin
 
                         # test-contract: seam detect lifecycle reads on the slash routing stack.
                         patch.setattr(nav, "_cached_agent_metadata", metadata)
-                    output = []
-                    publish = app._handle_slash_output
-
-                    def capture(text):
-                        output.append(text)
-                        publish(text)
-
-                    # test-contract: seam capture the actual slash response before terminal clipping.
-                    patch.setattr(app, "_handle_slash_output", capture)
-                    assert app._submit_input("/watch list")
-                    await _wait_until(lambda: bool(output), what="watch slash completion")
-                    if check_io:
-                        assert not reads, "/watch list performed a lifecycle stat on the UI loop"
-                    else:
-                        assert all(key in output[0] and state in output[0] for key, state in expected.items()), output
-                        assert hidden not in output[0]
-                        await _wait_for_screen(app, "watch_no_capacity", "detached watch card")
+                    output = await await_or_fail(app.slash_watch("list"), what="detached watch slash read")
+                    assert not reads, "/watch list performed a lifecycle stat on the UI loop"
+                    assert all(key in output and state in output for key, state in expected.items()), output
+                    assert hidden not in output
+                    await _wait_for_screen(app, "watch_no_capacity", "detached watch card")
             finally:
                 app.request_exit()
                 await await_or_fail(task, what="TUI shutdown")
