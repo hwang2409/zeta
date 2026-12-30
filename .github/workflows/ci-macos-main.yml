@@ -7,8 +7,8 @@ name: CI macOS main
 # run leaves no check runs, while a job-level group leaves cancelled
 # `pytest (macos-latest)` checks that read as red. The merge gate takes a
 # commit's macOS result from the nearest later main commit that ran it.
-# The group is per ref, so a manual dispatch on another branch never
-# replaces a pending main run.
+# The group is per ref. Give proof dispatches their own group so a push
+# cannot replace a pending proof before its first shard starts.
 # `pytest (macos-latest)` is not a required check.
 on:
   push:
@@ -21,7 +21,7 @@ on:
         default: false
 
 concurrency:
-  group: ci-macos-main-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.self_hosted && github.ref == 'refs/heads/main' && 'ci-macos-proof' || 'ci-macos-main' }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
