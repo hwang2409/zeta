@@ -430,8 +430,8 @@ class _AttemptUsage:
     # Preserve the ledger's missing/invalid usage outcome on successful turns
     # without letting a bad report erase chargeable usage on failure.
     success_usage_error: Mapping[str, Any] | None = None
-    # The turn-bound reader can observe usage even when its result loses the race.
-    turn_observed: Mapping[str, Any] | None = None
+    # Read-side fallback; the safety-bound reader can observe a losing record.
+    read_observed: Mapping[str, Any] | None = None
 
 
 _ATTEMPT_USAGE: ContextVar[_AttemptUsage | None] = ContextVar("provider_attempt_usage", default=None)
@@ -457,12 +457,13 @@ def report_attempt_usage(usage: Mapping[str, Any], *, terminal: bool = False) ->
 
 _ATTEMPT_END = object()
 _TRANSPORT_SIGNAL = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
-_TRANSPORT_BURST = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
+# Bound the model-expiry fallback even for a huge prequeued wire run.
+_MAX_EXPIRED_WIRE_REPLAYS = 16
 
 
 @dataclass(slots=True)
 class _WireMarker:
-    repeated: bool = False
+    replays: int = 0
 
 
 # how long an attempt close may run before its owner stops it; below the
@@ -486,6 +487,8 @@ class IteratorProviderAttempt:
         self._resume.set()
         self._resume_after_event = False
         self._transport_pending: _WireMarker | None = None
+        self._coalesce_wire = True
+        self._wire_replays = 0
         self._accept_activity = True
         self._producer_error: BaseException | None = None
         self._error_delivered = False
@@ -496,14 +499,16 @@ class IteratorProviderAttempt:
     def _report(self, activity: TransportActivity) -> None:
         if not self._accept_activity:
             return
-        if activity is TransportActivity.TRANSPORT_ONLY:
+        if not self._coalesce_wire:
+            self._queue.put_nowait(AttemptSignal(activity))
+        elif activity is TransportActivity.TRANSPORT_ONLY:
             # One marker for adjacent wire activity. Keep its order relative to
             # model progress and output, and allow another once it is consumed.
             if (pending := self._transport_pending) is None:
                 self._transport_pending = pending = _WireMarker()
                 self._queue.put_nowait(pending)
-            else:
-                pending.repeated = True
+            elif pending.replays < _MAX_EXPIRED_WIRE_REPLAYS:
+                pending.replays += 1
         else:
             self._transport_pending = None
             self._queue.put_nowait(AttemptSignal(activity))
@@ -548,17 +553,13 @@ class IteratorProviderAttempt:
             self._resume.set()
         return self._deliver(await self._queue.get())
 
-    def read_ready_after_wire(self) -> AttemptSignal | None:
-        # No await: the producer cannot extend this ready prefix while we drain it.
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return None
-            if not isinstance(item, _WireMarker):
-                return self._deliver(item)
-            if item is self._transport_pending:
-                self._transport_pending = None
+    async def read_during_model_expiry(self, replays: int) -> AttemptSignal:
+        if replays:
+            return _TRANSPORT_SIGNAL
+        # Wire arriving after this grace starts is not allowed to extend it.
+        # test-contract: seam the expired model timer bounds the grace read
+        item = await self._queue.get()
+        return self._deliver(item)
 
     def _deliver(self, item: AttemptSignal | BaseException | object) -> AttemptSignal:
         if item is _ATTEMPT_END:
@@ -569,7 +570,8 @@ class IteratorProviderAttempt:
         if isinstance(item, _WireMarker):
             if item is self._transport_pending:
                 self._transport_pending = None
-            return _TRANSPORT_BURST if item.repeated else _TRANSPORT_SIGNAL
+            self._wire_replays = item.replays
+            return _TRANSPORT_SIGNAL
         assert isinstance(item, AttemptSignal)
         if item.event is not None:
             self._resume_after_event = True
@@ -897,10 +899,17 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 if (
                     (usage := self._usage) is not None
                     and usage.latest is None
-                    and usage.turn_observed is None
+                    and usage.read_observed is None
                     and usage.success_usage_error is None
                 ):
-                    usage.success_usage_error = {}
+                    event_usage = event.data.get("usage")
+                    if (
+                        isinstance(event_usage, Mapping)
+                        and {"input_tokens", "output_tokens"} <= event_usage.keys()
+                    ):
+                        usage.read_observed = dict(event_usage)
+                    else:
+                        usage.success_usage_error = {}
                 await self._terminate()
             return event
 
@@ -938,6 +947,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 )
                 if isinstance(attempt, IteratorProviderAttempt):
                     attempt._usage = self._usage
+                    attempt._coalesce_wire = self._control.task_deadline is None
                 self._attempt = attempt
         except BaseException as error:
             await self._terminate(error)
@@ -948,23 +958,39 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     async def _read_progress(self, attempt: ProviderAttempt) -> AttemptSignal:
         signal = await self._read_signal(attempt)
         if (
-            signal.activity is not TransportActivity.TRANSPORT_ONLY
+            self._control.task_deadline is not None
+            or signal.activity is not TransportActivity.TRANSPORT_ONLY
             or self._clock.now() < self._model_deadline
         ):
             return signal
-        # The base owner starts a fresh timer/reader race after each marker.
-        # Preserve the extra turn for a queued burst, but never rearm or grow
-        # the grace as more wire arrives without model progress.
+        # The coalesced fast read cannot resolve a model-expiry tie. Replay
+        # the queued wire wakes using the old arbitration, but do not grant
+        # another window for wire arriving during grace.
         if isinstance(attempt, IteratorProviderAttempt):
-            grace = 7 if signal is _TRANSPORT_BURST else 6
-            for turn in range(grace + 1):
-                ready = attempt.read_ready_after_wire()
-                if ready is not None:
+            # Recreate the first reader's deferred handoff. Await a future,
+            # not a bare yield: cancellation must wake the owner at the time
+            # of the request rather than on a previously scheduled turn.
+            loop = asyncio.get_running_loop()
+            wake = loop.create_future()
+            def complete_handoff() -> None:
+                if not wake.done():
+                    wake.set_result(None)
+
+            handoff = loop.call_soon(complete_handoff)
+            try:
+                await wake
+            finally:
+                handoff.cancel()
+            for replays in range(attempt._wire_replays, -1, -1):
+                ready = await self._await_step(
+                    attempt.read_during_model_expiry(replays),
+                    deadline=self._model_deadline,
+                    deadline_error=self._idle_error(),
+                    deadline_wins_tie=False,
+                )
+                if ready.activity is not TransportActivity.TRANSPORT_ONLY:
                     return ready
-                if turn < grace:
-                    # test-contract: seam an already-runnable producer can finish the record
-                    await asyncio.sleep(0)
-        raise ProviderStallError("model progress", self._model_idle)
+        raise self._idle_error()
 
     async def _read_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         if self._transport_deadline is None:
@@ -979,13 +1005,19 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             float("inf") if task_deadline is None else task_deadline,
         )
         with use_logical_call(self._logical_call):
-            if task_deadline is not None and task_deadline == deadline:
-                # This terminal bound has different tie rules from an idle
-                # bound. Keep the proven race when it controls the read.
+            if task_deadline is not None:
+                # A wire wake at model expiry can be followed by a read at
+                # turn expiry. Re-arbitrate every read in that case, preserving
+                # the old task race and queued wire order for the whole turn.
+                turn_wins = task_deadline == deadline
                 return await self._await_step(
                     self._read_turn_signal(attempt) if self._usage is not None else anext(attempt),
                     deadline=deadline,
-                    deadline_error=TaskDeadlineExceeded("finish-gate task safety bound expired"),
+                    deadline_error=(
+                        TaskDeadlineExceeded("finish-gate task safety bound expired")
+                        if turn_wins else self._idle_error()
+                    ),
+                    deadline_wins_tie=turn_wins,
                 )
             loop = asyncio.get_running_loop()
             timeout = asyncio.timeout_at(None)
@@ -1024,9 +1056,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         # to run before selecting the cleanup outcome.
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+        raise self._idle_error()
+
+    def _idle_error(self) -> ProviderStallError:
         if self._model_deadline < self._transport_deadline:
-            raise ProviderStallError("model progress", self._model_idle)
-        raise ProviderStallError("transport", self._transport_idle)
+            return ProviderStallError("model progress", self._model_idle)
+        return ProviderStallError("transport", self._transport_idle)
 
     async def _read_turn_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         observation = self._usage
@@ -1037,9 +1072,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if (event := signal.event) is not None:
             usage = event.data.get("usage")
             if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
-                observation.turn_observed = dict(usage)
-            elif is_completion_sentinel(event) and observation.turn_observed is None:
-                observation.turn_observed = {}
+                observation.read_observed = dict(usage)
+            elif is_completion_sentinel(event) and observation.read_observed is None:
+                observation.read_observed = {}
         return signal
 
     def _observe(self, event: StreamEvent) -> None:
@@ -1276,6 +1311,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         deadline: float | None,
         deadline_error: BaseException,
         abort: AbortSignal | None = None,
+        deadline_wins_tie: bool = True,
     ) -> Any:
         if deadline is None and abort is None:
             # test-contract: seam caller cancellation directly owns this step
@@ -1294,7 +1330,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         try:
             # test-contract: seam timer or abort bounds the owned step tasks
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if timer_task is not None and timer_task in done:
+            if timer_task is not None and timer_task in done and (
+                deadline_wins_tie or step_task not in done
+            ):
                 raise deadline_error
             if abort_task is not None and abort_task in done:
                 raise asyncio.CancelledError
@@ -1435,7 +1473,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     if usage is not None:
                         settled_usage = usage.latest
                         if settled_usage is None:
-                            settled_usage = usage.turn_observed
+                            settled_usage = usage.read_observed
                         if primary is None and usage.success_usage_error is not None:
                             settled_usage = usage.success_usage_error
                     await lease.settle(settled_usage)

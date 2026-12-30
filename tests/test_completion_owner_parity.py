@@ -5,8 +5,7 @@ import itertools
 from collections.abc import AsyncIterator, Mapping
 from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, NamedTuple, cast
 
 import pytest
 
@@ -15,7 +14,13 @@ from tests.support.completion import ManualDeadlineClock
 from tests.support.owned import await_or_fail, hang_guard
 from zeta.core.abort import AbortSignal
 from zeta.core.session_tree_budget import AttemptLease, TurnLease, observed_tokens
-from zeta.protocol.types import StreamEvent, StreamEventType
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+)
 from zeta.providers.completion import (
     CompletionControl,
     CompletionRetryBudget,
@@ -56,6 +61,12 @@ class _Script:
     # Publish at the deadline without dispatching the timer first.
     clock_only: bool = False
     progress: bool = False
+    burst: tuple[int, int] | None = None
+    cancel: str | None = None
+    phase: str | None = None
+    # Move the clock across an adjacent turn bound during model-expiry grace.
+    cross_turn: int | None = None
+    event_only_usage: bool = False
 
 
 def _scripts() -> list[_Script]:
@@ -80,10 +91,52 @@ def _scripts() -> list[_Script]:
     ]
 
 
+def _race_scripts() -> list[_Script]:
+    return [
+        _Script("model", action, offset, burst=burst, cross_turn=cross_turn,
+                wires=3 if burst is None and phase != "timeout drain" else 0,
+                cancel=cancel, phase=phase)
+        for burst, offset, action, cross_turn, (cancel, phase) in itertools.product(
+            ((0, 3), (1, 2), (2, 1), (3, 0), None),
+            (-1, 0, 3, 4, 7, 9),
+            ("used", "error", "stall"),
+            (None, 1, 4),
+            ((None, None), *((kind, phase) for kind, phase in itertools.product(
+                ("user", "parent"), ("queue wake", "grace", "timeout drain", "settlement"),
+            ))),
+        )
+        # A timeout drain needs an empty queue; grace needs wire first; a
+        # success settlement needs an event. Keep only applicable subproducts.
+        if (phase != "timeout drain" or (
+            action == "stall" and cross_turn is None and offset >= 0 and burst is None
+        ))
+        and (phase != "grace" or ((burst is None or burst[0]) and offset >= 0))
+        and (phase != "settlement" or (action == "used" and cross_turn is None))
+    ]
+
+
+class _Event(NamedTuple):
+    kind: StreamEventType
+    delta: str | None
+    usage: Any
+    payload: tuple[Any, ...]
+    retry: dict[str, Any]
+
+
+def _error_classes(error: BaseException | None) -> tuple[type[BaseException], ...]:
+    chain = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        chain.append(type(error))
+        error = error.__cause__
+    return tuple(chain)
+
+
 @dataclass
 class _Outcome:
-    events: list[tuple[StreamEventType, Any, Any]]
-    error: type[BaseException] | None
+    events: list[_Event]
+    error: tuple[type[BaseException], ...]
     retries: int
     settlements: list[Mapping[str, Any] | None]
     retirements: int
@@ -98,28 +151,45 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
     stop = asyncio.Event()
     settlements = []
     first_report = None
-    lease = AsyncMock(spec=AttemptLease)
-    turn = AsyncMock(spec=TurnLease)
-    turn.admit_attempt.return_value = lease
-
     async def settle(usage: Mapping[str, Any] | None) -> None:
         settlements.append(usage)
+        if script.phase == "settlement" and not phase_hits:
+            phase_hits.append("settlement")
+            asyncio.get_running_loop().call_soon(cancel_owner)
+            await asyncio.sleep(0)  # cancel the caller while settle is suspended
         if usage is not None:
             observed_tokens(usage)
 
-    lease.settle.side_effect = settle
+    class Lease:
+        async def settle(self, usage: Mapping[str, Any] | None) -> None:
+            await settle(usage)
+
+    class Turn:
+        retirements = 0
+
+        async def admit_attempt(self) -> AttemptLease:
+            return cast(AttemptLease, Lease())
+
+        async def retire(self) -> None:
+            self.retirements += 1
+
+    turn = Turn()
 
     def terminal(tokens: int) -> StreamEvent:
         usage = {"input_tokens": 5, "output_tokens": tokens}
-        report_attempt_usage(usage, terminal=True)
-        return StreamEvent(StreamEventType.MESSAGE_END, data={"usage": usage})
+        if not script.event_only_usage:
+            report_attempt_usage(usage, terminal=True)
+        return StreamEvent(StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT),
+                           data={"usage": usage})
 
     producer_context: list[Context] = []
 
     async def source() -> AsyncIterator[StreamEvent]:
         nonlocal first_report
         if script.visible:
-            yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="partial")
+            yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="partial",
+                              tool_call=ToolCall("call-parity", "lookup", {"key": 7}),
+                              data={"tool_call_delta": True})
         producer_context.append(copy_context())
         started.set()
         await asyncio.wait_for(release.wait(), hang_guard(10))
@@ -130,7 +200,7 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
         elif script.action == "missing":
             yield StreamEvent(StreamEventType.MESSAGE_END)
         elif script.action == "error":
-            raise _ProviderTimeout("provider timed out")
+            raise _ProviderTimeout("provider timed out") from ConnectionResetError()
         else:
             await await_or_fail(stop.wait(), what="close stalled producer")
 
@@ -139,13 +209,54 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
 
     attempt_type = BaseIteratorAttempt if base else IteratorProviderAttempt
 
+    def cancel_owner() -> None:
+        if script.cancel == "user":
+            abort.abort()
+        owner.cancel()
+
+    class Attempt(attempt_type):
+        async def __anext__(self):
+            signal = await super().__anext__()
+            if (
+                self is first_attempt and signal.activity is TransportActivity.TRANSPORT_ONLY
+                and script.phase == "grace" and clock.now() >= 10 and not phase_hits
+            ):
+                phase_hits.append("grace")
+                asyncio.get_running_loop().call_soon(cancel_owner)
+            return signal
+
+    class Queue(asyncio.Queue):
+        async def get(self):
+            try:
+                return await super().get()
+            except asyncio.CancelledError:
+                if script.phase == "timeout drain" and clock.now() == 10 and not phase_hits:
+                    phase_hits.append("timeout drain")
+                    asyncio.get_running_loop().call_soon(cancel_owner)
+                raise
+
+        def put_nowait(self, item: object) -> None:
+            waking = bool(self._getters)
+            super().put_nowait(item)
+            if script.phase == "queue wake" and waking and not phase_hits:
+                phase_hits.append("queue wake")
+                asyncio.get_running_loop().call_soon(cancel_owner)
+
+    phase_hits: list[str] = []
+    first_attempt = None
+
     class Adapter:
         provider = "parity"
         attempts = 0
 
         def create_attempt(self, *_args: object) -> IteratorProviderAttempt:
+            nonlocal first_attempt
             self.attempts += 1
-            return attempt_type(source() if self.attempts == 1 else retry())
+            if self.attempts == 1:
+                first_attempt = Attempt(source())
+                first_attempt._queue = Queue()
+                return first_attempt
+            return attempt_type(retry())
 
     async def no_wait(_delay: float) -> None:
         pass
@@ -158,8 +269,8 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
             abort,
             ResetPolicy.ALLOW_ASSISTANT_RESET if script.reset else ResetPolicy.NO_RESET,
             budget,
-            10.0 if script.bound == "turn" else None,
-            session_tree_turn=turn,
+            10.0 if script.bound == "turn" else 11.0 if script.cross_turn is not None else None,
+            session_tree_turn=cast(TurnLease, turn),
         ),
         clock=clock,
         wait=no_wait,
@@ -168,9 +279,24 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
     )
     events = []
 
+    cancelled = None
+
     async def consume() -> None:
-        async for event in run:
-            events.append((event.type, event.delta, event.data.get("usage")))
+        nonlocal cancelled
+        try:
+            async for event in run:
+                events.append(_Event(
+                    event.type, event.delta, event.data.get("usage"),
+                    tuple(value.to_dict() if value is not None else None for value in (
+                        event.message, event.content, event.tool_call, event.tool_result,
+                    )),
+                    {key: event.data[key] for key in (
+                        "kind", "reason", "is_stall", "retry", "attempt", "limit", "status_code",
+                    ) if key in event.data} if event.type is StreamEventType.RETRY else {},
+                ))
+        except asyncio.CancelledError as error:
+            cancelled = error
+            raise
 
     owner = asyncio.create_task(consume())
     try:
@@ -188,6 +314,22 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
                 producer_context[0].run(report_transport_activity)
         if script.progress:
             producer_context[0].run(report_transport_activity, TransportActivity.MODEL_PROGRESS)
+        if script.burst is not None and script.phase != "timeout drain":
+            before, after = script.burst
+            report = producer_context[0].run
+            for _ in range(before):
+                report(report_transport_activity)
+            report(report_transport_activity, TransportActivity.MODEL_PROGRESS)
+            for _ in range(after):
+                report(report_transport_activity)
+        if script.cross_turn is not None:
+            def cross_turn(turns: int) -> None:
+                if turns == 0:
+                    clock.advance(11.0)
+                else:
+                    asyncio.get_running_loop().call_soon(cross_turn, turns - 1)
+
+            asyncio.get_running_loop().call_soon(cross_turn, script.cross_turn)
         for _ in range(max(0, script.offset)):
             await asyncio.sleep(0)
         if script.action in {"user", "parent"} and not owner.done():
@@ -208,37 +350,38 @@ async def _drive(script: _Script, *, base: bool) -> _Outcome:
         release.set()
         await await_or_fail(asyncio.gather(owner, return_exceptions=True), what="owner teardown")
         await await_or_fail(run.aclose(), what="completion close")
+    if script.phase is not None:
+        assert phase_hits == [script.phase]
     return _Outcome(
-        events, type(result) if result is not None else None,
-        sum(kind is StreamEventType.RETRY for kind, _, _ in events),
-        settlements, turn.retire.await_count, first_report,
+        events, _error_classes(cancelled or result),
+        sum(event.kind is StreamEventType.RETRY for event in events),
+        settlements, turn.retirements, first_report,
     )
 
 
-@pytest.mark.parametrize("script", _scripts())
+@pytest.mark.parametrize("script", [*_scripts(), *_race_scripts()])
 async def test_stream_owner_interleaving_parity(script: _Script) -> None:
     expected = await _drive(script, base=True)
     actual = await _drive(script, base=False)
-    if (
-        script.bound == "model" and script.wires > 1 and script.offset >= 6
-        and script.action == "used" and expected.first_report is not None
-        and not any(kind is StreamEventType.MESSAGE_END and usage == expected.first_report
-                    for kind, _, usage in actual.events)
-    ):
-        # Repeated queued wire markers could prolong the base grace. The new
-        # owner treats this as a model stall, including the same reset policy.
-        assert any(kind is StreamEventType.MESSAGE_END and usage == expected.first_report
-                   for kind, _, usage in expected.events)
-        expected = await _drive(replace(script, action="stall", wires=0), base=True)
     # Base could stop reading before it observed a decoded terminal record.
     # Charge those tokens without changing the deadline/cancellation outcome.
     if (
         actual.first_report is not None
         and expected.settlements[:1] == [None]
-        and not any(kind is StreamEventType.MESSAGE_END and usage == actual.first_report
-                    for kind, _, usage in actual.events)
+        and not any(event.kind is StreamEventType.MESSAGE_END and event.usage == actual.first_report
+                    for event in actual.events)
     ):
         expected = replace(expected, settlements=[actual.first_report, *expected.settlements[1:]])
     assert replace(actual, first_report=None) == replace(expected, first_report=None), (
         script, actual, expected
     )
+
+
+async def test_idle_terminal_settles_usage_without_decoder_report() -> None:
+    script = _Script("model", "used", -1, event_only_usage=True)
+    expected = await _drive(script, base=True)
+    actual = await _drive(script, base=False)
+    assert actual == expected
+    assert actual.error == ()
+    assert actual.settlements == [{"input_tokens": 5, "output_tokens": 7}]
+    assert [event.kind for event in actual.events] == [StreamEventType.MESSAGE_END]
