@@ -260,7 +260,7 @@ def _history_group_body_size(
 
 
 def _project_history_group(
-    rows: list[dict[str, object]],
+    rows: list[dict[str, object]] | tuple[dict[str, object], ...],
     envelope: dict[str, object],
     *,
     codec: FrameCodec | None = None,
@@ -813,6 +813,40 @@ def _annotate_nested_history(row: dict[str, object], projection: HistoryProjecti
     return row
 
 
+RawHistoryGroup = tuple[tuple[dict[str, object], ...], int]
+
+
+def _history_raw_group(
+    projection: HistoryProjection,
+    index: int,
+    *,
+    include_delivery_id: bool,
+    fidelity: bool,
+    content_read: bool,
+    approval_origin: bool,
+    delivery_policy: bool,
+    window_budget: bool,
+    notification_context: bool,
+) -> tuple[dict[str, object], ...]:
+    return tuple(
+        _annotate_nested_history(row, projection)
+        for entry in projection.entry_groups[index]
+        for row in (*_history_entry_rows(
+            entry,
+            projection.approval_calls,
+            projection.approval_origins,
+            include_delivery_id=include_delivery_id,
+            fidelity=fidelity,
+            content_read=content_read,
+            approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
+        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
+              if entry.id in projection.association_owners else []))
+    )
+
+
 def _history_group(
     projection: HistoryProjection,
     index: int,
@@ -831,32 +865,25 @@ def _history_group(
     request_id: str | None = None,
     forward_empty_size: int | None = None,
     backward_empty_size: int | None = None,
+    sized_raw: RawHistoryGroup | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int, tuple[dict[str, object], ...], int]:
-    raw = [
-        _annotate_nested_history(row, projection)
-        for entry in projection.entry_groups[index]
-        for row in (*_history_entry_rows(
-            entry,
-            projection.approval_calls,
-            projection.approval_origins,
-            include_delivery_id=include_delivery_id,
-            fidelity=fidelity,
-            content_read=content_read,
-            approval_origin=approval_origin,
-            delivery_policy=delivery_policy,
-            window_budget=window_budget,
+    if sized_raw is None:
+        raw_group = _history_raw_group(
+            projection, index, include_delivery_id=include_delivery_id,
+            fidelity=fidelity, content_read=content_read, approval_origin=approval_origin,
+            delivery_policy=delivery_policy, window_budget=window_budget,
             notification_context=notification_context,
-        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
-              if entry.id in projection.association_owners else []))
-    ]
+        )
+    else:
+        raw_group, raw_body_size = sized_raw
     if codec is None:
         codec = FrameCodec()
     if request_id is None:
         request_id = "\x00" * MAX_REQUEST_ID_BYTES
-    raw_group = tuple(raw)
-    raw_body_size = _history_group_body_size(codec, raw_group)
+    if sized_raw is None:
+        raw_body_size = _history_group_body_size(codec, raw_group)
     forward, forward_size = _project_history_group(
-        raw,
+        raw_group,
         {"next_offset": end},
         codec=codec,
         request_id=request_id,
@@ -867,7 +894,7 @@ def _history_group(
     if not backward:
         return forward, forward_size, forward, forward_size
     response, response_size = _project_history_group(
-        raw,
+        raw_group,
         {"next_before": end, "history_validator": validator},
         codec=codec,
         request_id=request_id,
@@ -899,6 +926,7 @@ def _history_group_fits(
     window_budget: bool = False,
     notification_context: bool = False,
     empty_page_size: int | None = None,
+    sized_raw: RawHistoryGroup | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
     kwargs = (
@@ -913,28 +941,29 @@ def _history_group_fits(
     if rows:
         return False, group, size
     # Alone on its page, the group must still fit this page's real envelope.
-    raw = [
-        _annotate_nested_history(row, projection)
-        for entry in raw_group
-        for row in _history_entry_rows(
-            entry,
-            projection.approval_calls,
-            projection.approval_origins,
-            include_delivery_id=include_delivery_id,
-            fidelity=fidelity,
-            content_read=content_read,
-            approval_origin=approval_origin,
-            delivery_policy=delivery_policy,
-            window_budget=window_budget,
-            notification_context=notification_context,
-        )
-    ]
+    if sized_raw is None:
+        raw = [
+            _annotate_nested_history(row, projection)
+            for entry in raw_group
+            for row in _history_entry_rows(
+                entry,
+                projection.approval_calls,
+                projection.approval_origins,
+                include_delivery_id=include_delivery_id,
+                fidelity=fidelity,
+                content_read=content_read,
+                approval_origin=approval_origin,
+                delivery_policy=delivery_policy,
+                window_budget=window_budget,
+                notification_context=notification_context,
+            )
+        ]
+        raw, raw_size = tuple(raw), None
+    else:
+        raw, raw_size = sized_raw
     group, size = _project_history_group(
-        raw,
-        kwargs,
-        codec=codec,
-        request_id=request_id,
-        empty_page_size=empty_page_size,
+        raw, kwargs, codec=codec, request_id=request_id,
+        raw_group=raw, raw_body_size=raw_size, empty_page_size=empty_page_size,
     )
     candidate = body_size + int(bool(rows and group)) + size
     return (

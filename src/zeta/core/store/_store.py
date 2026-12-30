@@ -1306,6 +1306,41 @@ class ConversationStore(
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
+    def linear_history_append(
+        self, previous: tuple[int, bytes], previous_head: str,
+        current: tuple[int, bytes], current_head: str,
+    ) -> tuple[ConversationEntry, ...] | None:
+        """Prove a small, contiguous extension of a validated log and branch."""
+        old_offset, digest = previous
+        offset, current_digest = current
+        if not 0 < offset - old_offset <= 2 * 1024 * 1024:
+            return None
+        rows = self._resident_rows
+        refs = []
+        head = current_head
+        while offset > old_offset:
+            ref = rows.row_by_id(head)
+            if (
+                len(refs) == 64 or ref is None or ref.parent_id is None
+                or ref.length <= 0 or ref.offset + ref.length != offset
+            ):
+                return None
+            refs.append(ref)
+            offset, head = ref.offset, ref.parent_id
+        if offset != old_offset or head != previous_head:
+            return None
+        entries = []
+        for ref in reversed(refs):
+            entry = self.entry(ref)
+            encoded = self._encoded_entry_line(entry)
+            if len(encoded) != ref.length or (entry.id, entry.parent_id) != (ref.id, ref.parent_id):
+                return None
+            digest = self._next_entry_prefix_digest(digest, encoded)
+            entries.append(entry)
+        # Reuse the store's rolling prefix digest: a rewritten prefix or any
+        # physical row outside the proven ancestry cannot reach this digest.
+        return tuple(entries) if digest == current_digest else None
+
     def unresolved_notification_evidence(
         self, pending: frozenset[tuple[str, str]],
     ) -> tuple[tuple[NotificationEvidence, ...], tuple[tuple[str, str, str], ...]]:

@@ -854,3 +854,31 @@ def test_legacy_join_key_mismatch_fits_full_prefix(monkeypatch, small_history_fr
     assert result == _legacy_join(store, **{**options, "legacy_caller": None})
     if change in {"child", "unknown"}:
         assert _legacy_join(store) is warm
+
+
+def test_changed_generation_join_reads_only_appended_payloads(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    store = ConversationStore(tmp_path)
+    try:
+        for _ in range(100):
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("history")]), MessageOrigin.USER
+            ))
+        _legacy_join(store)
+        for role in (MessageRole.USER, MessageRole.ASSISTANT):
+            store.append_message(with_message_origin(Message(role, [TextContent("new")]), MessageOrigin.USER))
+        reads = 0
+        entry = store.entry
+
+        def count(ref):
+            nonlocal reads
+            reads += 1
+            return entry(ref)
+
+        # test-contract: complexity count payload reads through a real join
+        monkeypatch.setattr(store, "entry", count)
+        result = _legacy_join(store)
+        assert len(result[0]["messages"]) == 102
+        assert reads == 2, "changed-generation join must read only the two appended payloads"
+    finally:
+        store.close()
