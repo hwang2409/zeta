@@ -770,20 +770,6 @@ class TranscriptVirtualMixin:
         lines = ansi_lines(ansi) if ansi else [[]]
         return base_offset, lines
 
-    @staticmethod
-    def _stream_ink_above(value: StreamingText, width: int, base: int) -> bool:
-        """Prove the stream has ink in a row above ``base``, from its text alone."""
-
-        plain = value.plain
-        lead = len(plain) - len(plain.lstrip())
-        if lead == len(plain) or not plain[lead].isprintable():
-            return False
-        if lead == 0:
-            return base > 0  # Rich starts the first word on row 0.
-        # Leading spaces join the first Rich word, which starts on row 0;
-        # allow one row for a fold before its first ink.
-        return plain[:lead] == " " * lead and lead < width and base > 1
-
     def _assembled_projection(self, width: int) -> PaintProjection:
         """Apply the same trims and line limits to fragments and painted rows."""
 
@@ -802,48 +788,51 @@ class TranscriptVirtualMixin:
         )
         return [line for line, _ in rows], [location for _, location in rows]
 
-    def _tail_lines(self, width: int, height: int) -> PaintProjection | None:
-        """Return a complete follow-tail window, or leave the frame to full paint."""
+    def _tail_lines(
+        self, width: int, height: int, *, settled_only: bool = False
+    ) -> PaintProjection | None:
+        """Render only enough newest units to fill a follow-tail viewport.
+
+        The paint is the bounded live-stream route; rows only address what it
+        paints. ``settled_only`` serves active-card redraws that would otherwise
+        format the whole transcript: it returns ``None`` (full paint) at a live
+        stream or at a blank top row the full projection might trim.
+        """
 
         lines: list[list[tuple[str, str]]] = []
         rows: list[tuple[Any | None, int]] = []
         trimming_trailing_blanks = True
+        reached_start = True
         for unit in reversed(self._units):
-            base, stream_rows = 0, False
+            base_offset = 0
             if unit is None:
                 unit_lines = [[]]
-            elif isinstance(unit.value, StreamingText) and unit not in self._user_unit_set:
-                base, unit_lines = self._streaming_tail_lines(unit.value, width, height)
-                stream_rows = True
+            elif isinstance(unit.value, StreamingText):
+                if settled_only:
+                    return None
+                base_offset, unit_lines = self._streaming_tail_lines(
+                    unit.value, width, height
+                )
             else:
                 unit_lines = self._unit_parsed_lines(unit, width)
-            end = len(unit_lines)
             if trimming_trailing_blanks:
-                while end and not unit_lines[end - 1]:
-                    end -= 1
-                trimming_trailing_blanks = not end
-            remaining = height - len(lines)
-            if base and end < remaining:
-                return None  # The viewport needs rows above the formatted suffix.
-            start = max(0, end - remaining)
-            lines[:0] = unit_lines[start:end]
-            rows[:0] = [(unit, base + local) for local in range(start, end)]
-            if len(lines) == height:
-                # A blank is safe only if earlier ink rules out the eager
-                # projection's leading trim reaching this row.
-                if (
-                    any(text for _, text in lines[0])
-                    or stream_rows and (
-                        any(text for row in unit_lines[:start] for _, text in row)
-                        or self._stream_ink_above(unit.value, width, base)
-                    )
-                ):
-                    return lines, rows
-                return None
-        while lines and not any(text for _, text in lines[0]):
-            lines.pop(0)
-            rows.pop(0)
-        return (lines, rows) if lines else ([[]], [(None, 0)])
+                unit_lines = list(unit_lines)
+                while unit_lines and not unit_lines[-1]:
+                    unit_lines.pop()
+                trimming_trailing_blanks = not unit_lines
+            if unit_lines:
+                lines[:0] = unit_lines
+                rows[:0] = [(unit, base_offset + i) for i in range(len(unit_lines))]
+            if len(lines) >= height and not trimming_trailing_blanks:
+                reached_start = False
+                break
+        if reached_start:
+            while lines and not "".join(fragment[1] for fragment in lines[0]):
+                lines.pop(0)
+                rows.pop(0)
+        elif settled_only and not "".join(fragment[1] for fragment in lines[-height]):
+            return None
+        return lines[-height:] or [[]], rows[-height:] or [(None, 0)]
 
     @staticmethod
     def _plain_lines(rendered: str) -> list[str]:

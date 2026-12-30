@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
 
 MAX_TOOL_TAIL_CHARS = 4_096
+_LAZY_TAIL_MIN_UNITS = 128
 
 _Line = TypeVar("_Line")
 
@@ -1339,26 +1340,38 @@ class TranscriptWidget(
         self._set_viewport_height(height)
         if self._uses_virtual_history():
             return self._virtual_content(width, height)
-        streaming_tail = (
-            bool(
-                self._units
-                and self._units[-1] is not None
-                and isinstance(self._units[-1].value, _StreamingText)
-            )
-            and width not in self._parsed_cache
-        )
-        # Active cards can change on every background flush. Do not format
-        # off-screen cards or resolve source offsets until the user scrolls.
-        # Search and line-limited views still need the full projection.
-        tail_projection = None
-        if (
+        # Line-limited transcripts must apply the omission marker on their first
+        # frame, so they use the normal eager path instead of the raw lazy tail.
+        lazy_tail = (
             self._follow_tail
             and self._max_lines is None
             and not self._search_active
             and self._anchor is None
-            and (streaming_tail or self.has_active_agent)
+            and (
+                len(self._units) >= _LAZY_TAIL_MIN_UNITS
+                or bool(
+                    self._units
+                    and self._units[-1] is not None
+                    and isinstance(self._units[-1].value, _StreamingText)
+                )
+            )
+            and width not in self._parsed_cache
+        )
+        if lazy_tail:
+            tail_projection = self._tail_lines(width, self._viewport_height)
+        elif (
+            self._follow_tail
+            and self._max_lines is None
+            and not self._search_active
+            and self._anchor is None
+            and self.has_active_agent
         ):
-            tail_projection = self._tail_lines(width, height)
+            # Active cards change on every background flush. Do not format
+            # off-screen settled cards or resolve source offsets until the
+            # user scrolls; anything unproven gets the full projection.
+            tail_projection = self._tail_lines(width, height, settled_only=True)
+        else:
+            tail_projection = None
         lazy_tail = tail_projection is not None
         if tail_projection is None:
             lines, paint_rows = self._parsed_projection(width)

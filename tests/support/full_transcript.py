@@ -6,7 +6,7 @@ from zeta.tui.transcript.transcript_virtual import PaintProjection
 
 
 class FullTranscript(TranscriptWidget):
-    def _tail_lines(self, width: int, height: int) -> None:
+    def _tail_lines(self, width: int, height: int, *, settled_only: bool = False) -> None:
         return None
 
     def _parsed_projection(self, width: int) -> PaintProjection:
