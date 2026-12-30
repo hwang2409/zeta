@@ -83,6 +83,17 @@ export function deliveries(refresh) {
         if (frame.status === "dropped") dropRemembered(value, frame.delivery_id);
         else if (frame.status === "delivered") value.steers.delete(frame.delivery_id);
       }
+      if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event) && !value.pending && value.notice === "Message accepted.") {
+        value.notice = "";
+        refresh();
+      }
+    },
+    turnEnded(id) {
+      const value = drafts.get(id);
+      if (value && !value.pending && value.notice === "Message accepted.") {
+        value.notice = "";
+        refresh();
+      }
     },
     reconcile(id, messages, {checkPending = false, idle = false} = {}) {
       const value = drafts.get(id);

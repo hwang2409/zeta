@@ -3,9 +3,20 @@ const entryLimit = 256;
 const textLimit = 12000;
 const clipped = (text) => text.length > textLimit ? `${text.slice(0, textLimit)}\n… preview truncated` : text;
 const plain = (value) => clipped(typeof value === "string" ? value : JSON.stringify(value ?? "", null, 2));
+const contentText = (content) => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => {
+    if (typeof block === "string") return block;
+    if (block?.type === "text" && typeof block.text === "string") return block.text;
+    if (block?.type === "image") return "[Image attachment]";
+    return "";
+  }).filter(Boolean).join("\n");
+};
 
 export function projection() {
   const entries = new Map();
+  const settledWithoutResult = new Set();
   let lastKey = 0;
   let partial;
   let trimmed = false;
@@ -16,42 +27,105 @@ export function projection() {
       trimmed = true;
     }
   }
-  function text(kind, value, key = ++lastKey) {
-    if (value) put(key, {kind, text: clipped(value)});
+  function text(kind, value, key = ++lastKey, extra) {
+    if (value) put(key, {kind, text: clipped(value), ...extra});
   }
-  function tool(call, result, output) {
+  function tool(call, result, output, forcedState) {
     const id = call?.id ?? result?.tool_call_id;
     if (!id) return;
     const key = `tool:${id}`;
     const previous = entries.get(key);
+    if (result) settledWithoutResult.delete(id);
+    const state = result ? (result.is_canceled ? "Stopped" : result.is_error ? "Error" : "Done") :
+      forcedState ? (forcedState === "Waiting for approval" && previous && ["Done", "Error", "Stopped"].includes(previous.state) ?
+        previous.state : forcedState) :
+      previous?.state ?? "Running";
     put(key, {
       kind: "tool", name: call?.name ?? previous?.name ?? "Tool",
       args: call?.arguments === undefined ? previous?.args : plain(call.arguments),
-      state: result ? (result.is_error ? "Error" : "Done") : previous?.state ?? "Running",
+      state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
     });
   }
-  function message(row) {
-    if (!row || row.agent_instance_id) return;
+  function markDropped(deliveryId, droppedText) {
+    const expected = droppedText ? clipped(droppedText) : "";
+    for (const [key, row] of [...entries.entries()].reverse()) {
+      if (row.kind !== "user" || row.dropped) continue;
+      if ((deliveryId && row.deliveryId === deliveryId) || (!deliveryId && expected && row.text === expected)) {
+        put(key, {...row, dropped: true});
+        return;
+      }
+    }
+  }
+  function message(row, replaceKey) {
+    if (!row || row.agent_instance_id) return false;
+    let replaced = false;
     if (row.tool_result) tool(null, row.tool_result);
     if (row.role === "assistant" || row.role === "user") {
+      const extra = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
       for (const block of Array.isArray(row.content) ? row.content : []) {
-        if (block.type === "text") text(row.role, block.text);
-        else if (block.type === "tool_use") tool(block.tool_call);
-        else if (block.type === "image") text(row.role, "[Image attachment]");
+        if (block.type === "text") {
+          const key = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text ? replaceKey : undefined;
+          if (key !== undefined) replaced = true;
+          text(row.role, block.text, key, extra);
+        } else if (block.type === "tool_use") tool(block.tool_call);
+        else if (block.type === "image") text(row.role, "[Image attachment]", undefined, extra);
       }
     } else if (row.event === "delivery_status" && row.status === "dropped") {
-      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${row.content ? `\n${plain(row.content)}` : ""}`);
+      const droppedText = contentText(row.content);
+      markDropped(row.delivery_id, droppedText);
+      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`);
     }
+    return replaced;
   }
   function resetPartial() {
     if (partial !== undefined) entries.delete(partial);
     partial = undefined;
   }
+  function settlePartial(stopped = false) {
+    if (partial === undefined) return false;
+    const key = partial;
+    partial = undefined;
+    if (stopped && entries.has(key)) {
+      text("notice", "Stopped");
+      return true;
+    }
+    return false;
+  }
+  function settleTools() {
+    let changed = false;
+    for (const [key, row] of entries) {
+      if (row.kind === "tool" && (row.state === "Running" || row.state === "Waiting for approval")) {
+        put(key, {...row, state: "Stopped"});
+        settledWithoutResult.add(key.slice(5));
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  function settleTurn(stopped = false) {
+    const partialChanged = settlePartial(stopped);
+    const toolsChanged = settleTools();
+    return partialChanged || toolsChanged;
+  }
+  function reconcileTools(messages) {
+    if (!settledWithoutResult.size || !Array.isArray(messages)) return false;
+    let changed = false;
+    for (const row of messages) {
+      const result = row?.tool_result;
+      if (result && settledWithoutResult.has(result.tool_call_id)) {
+        tool(null, result);
+        changed = true;
+      }
+    }
+    return changed;
+  }
   function event(frame) {
     if (frame.agent_instance_id || frame.delegated) return;
     switch (frame.event) {
-      case "user_message": text("user", frame.text); break;
+      case "user_message":
+        text("user", frame.text, undefined, typeof frame.delivery_id === "string" ? {deliveryId: frame.delivery_id} : undefined);
+        break;
       case "assistant_delta": {
         if (frame.kind !== "assistant" || typeof frame.delta !== "string") break;
         partial ??= ++lastKey;
@@ -60,15 +134,45 @@ export function projection() {
         break;
       }
       case "assistant_reset": resetPartial(); break;
-      case "assistant_message": resetPartial(); message(frame.message); break;
-      case "tool_start":
+      case "assistant_message": {
+        const replaceKey = partial;
+        partial = undefined;
+        if (!message(frame.message, replaceKey) && replaceKey !== undefined) entries.delete(replaceKey);
+        if (frame.data?.truncated === true) text("notice", "Stopped");
+        break;
+      }
+      case "approval_request":
+        if (frame.tool_call) tool(frame.tool_call, null, null, "Waiting for approval");
+        break;
+      case "approval_end": {
+        const id = frame.tool_call?.id;
+        const existing = id ? entries.get(`tool:${id}`) : null;
+        if (existing?.state === "Waiting for approval") {
+          const decision = frame.data?.decision;
+          const reason = frame.reason ?? frame.data?.reason;
+          if (decision === "approve") tool(frame.tool_call, null, null, "Running");
+          else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled") {
+            tool(frame.tool_call, null, null, "Stopped");
+            settledWithoutResult.add(id);
+          }
+        }
+        break;
+      }
+      case "tool_start": tool(frame.tool_call, frame.tool_result, frame.output, "Running"); break;
       case "tool_output":
       case "tool_end": tool(frame.tool_call, frame.tool_result, frame.output); break;
+      case "turn_aborted": settleTurn(true); break;
+      case "served_turn_end":
+      case "agent_end": settleTurn(frame.data?.reason === "aborted"); break;
       case "delivery_status": message(frame); break;
       case "error": text("notice", frame.error?.message ?? "The turn failed."); break;
     }
   }
-  return {entries, message, event, get trimmed() { return trimmed; }};
+  return {
+    entries, message, event, settleTurn, settleTools, reconcileTools,
+    get hasUnreconciledTools() { return settledWithoutResult.size > 0; },
+    get trimmed() { return trimmed; },
+  };
 }
 
 // The join baseline and tail are scoped to the exact root and opaque stream.
@@ -123,6 +227,11 @@ export function replay(session, invalidate, updated) {
       for (const request of page.status.pending_approvals ?? []) approval(request);
       for (const row of page.messages) if (row.event === "approval_request") approval(row);
       for (const row of page.messages) if (row.event === "approval_end") approval(row);
+      for (const request of approvals.values()) {
+        if (!request.agent_instance_id && !request.delegated && request.tool_call) {
+          session.model.event({event: "approval_request", ...request});
+        }
+      }
       const buffered = waiting;
       waiting = null;
       if (overflow) {

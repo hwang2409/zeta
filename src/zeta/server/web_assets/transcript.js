@@ -33,7 +33,14 @@ function render(li, row) {
     summary.lastChild.textContent = row.state;
     body.children[1].textContent = row.args || "Not available";
     body.children[3].textContent = row.text || "No output";
-  } else li.lastChild.textContent = row.text;
+  } else {
+    if (row.kind === "user") {
+      li.firstChild.textContent = row.dropped ? "You · dropped" : "You";
+      if (row.dropped) li.dataset.dropped = "true";
+      else delete li.dataset.dropped;
+    }
+    li.lastChild.textContent = row.text;
+  }
 }
 
 export function transcriptView() {
@@ -46,6 +53,7 @@ export function transcriptView() {
   let scheduled = false;
   let model;
   let follow = true;
+  let pendingAnchor = null;
   const bottom = () => { scroll.scrollTop = scroll.scrollHeight; };
   scroll.addEventListener("scroll", () => {
     if (scroll.offsetHeight) follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
@@ -74,7 +82,19 @@ export function transcriptView() {
       nodes.set(key, {row, li});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
-    if (follow) bottom();
+    if (pendingAnchor && nodes.size) {
+      const target = nodes.get(pendingAnchor.key)?.li;
+      if (target) {
+        const scrollRect = scroll.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
+        scroll.scrollTop += (rect.top - scrollRect.top) + pendingAnchor.offset;
+        follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+      } else {
+        follow = true;
+        bottom();
+      }
+      pendingAnchor = null;
+    } else if (follow) bottom();
   }
   return {
     show(session) {
@@ -89,8 +109,32 @@ export function transcriptView() {
       layout.dataset.pane = "catalog";
       (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
     },
-    update(next, empty, reset = false) {
-      if (reset) follow = true;
+    captureAnchor() {
+      if (!nodes.size || !scroll.offsetHeight) return null;
+      if (follow) return {follow: true, anchor: null};
+      const scrollRect = scroll.getBoundingClientRect();
+      let chosen = null;
+      for (const [key, {li}] of nodes) {
+        const rect = li.getBoundingClientRect();
+        if (rect.bottom > scrollRect.top) {
+          chosen = {key, offset: scrollRect.top - rect.top};
+          break;
+        }
+      }
+      if (!chosen) {
+        const last = [...nodes.entries()].at(-1);
+        if (last) chosen = {key: last[0], offset: scrollRect.top - last[1].li.getBoundingClientRect().top};
+      }
+      return {follow: false, anchor: chosen};
+    },
+    update(next, empty, reset = false, anchor = null) {
+      if (anchor) {
+        pendingAnchor = anchor;
+        follow = false;
+      } else if (reset) {
+        pendingAnchor = null;
+        follow = true;
+      }
       model = next;
       $("transcript-empty").textContent = empty;
       if (!scheduled) {
@@ -98,6 +142,6 @@ export function transcriptView() {
         requestAnimationFrame(flush);
       }
     },
-    latest() { follow = true; bottom(); },
+    latest() { pendingAnchor = null; follow = true; bottom(); },
   };
 }
