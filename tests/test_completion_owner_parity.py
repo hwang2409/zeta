@@ -1,7 +1,7 @@
 """Script the same loop turns against the stream owner and its base oracle."""
 
 import asyncio
-import random
+import itertools
 from collections.abc import AsyncIterator, Mapping
 from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
@@ -59,7 +59,6 @@ class _Script:
 
 
 def _scripts() -> list[_Script]:
-    rng = random.Random(2623)
     return [
         _Script("model", "used", 0, wires=1),
         _Script("model", "used", 1, wires=1),
@@ -68,15 +67,15 @@ def _scripts() -> list[_Script]:
         _Script("model", "used", 0, wires=3, progress=True),
         _Script("model", "used", 6, wires=12, visible=True, reset=True),
         *[
-            _Script(
-                bound=rng.choice(("transport", "model", "turn")),
-                action=rng.choice(("used", "missing", "stall", "error", "user", "parent")),
-                offset=rng.choice((-1, 0, 1, 2, 5, 6)),
-                wires=rng.choice((0, 1, 3, 12)),
-                visible=rng.choice((False, True)),
-                reset=rng.choice((False, True)),
+            _Script(bound, action, offset, wires=wires, visible=visible, reset=reset)
+            for bound, action, offset, wires, visible, reset in itertools.product(
+                ("transport", "model", "turn"),
+                ("used", "missing", "stall", "error", "user", "parent"),
+                (-1, 0, 1, 2, 5, 6),
+                (0, 1, 3, 12),
+                (False, True),
+                (False, True),
             )
-            for _ in range(384)
         ],
     ]
 

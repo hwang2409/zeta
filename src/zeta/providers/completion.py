@@ -430,6 +430,8 @@ class _AttemptUsage:
     # Preserve the ledger's missing/invalid usage outcome on successful turns
     # without letting a bad report erase chargeable usage on failure.
     success_usage_error: Mapping[str, Any] | None = None
+    # The turn-bound reader can observe usage even when its result loses the race.
+    turn_observed: Mapping[str, Any] | None = None
 
 
 _ATTEMPT_USAGE: ContextVar[_AttemptUsage | None] = ContextVar("provider_attempt_usage", default=None)
@@ -455,6 +457,12 @@ def report_attempt_usage(usage: Mapping[str, Any], *, terminal: bool = False) ->
 
 _ATTEMPT_END = object()
 _TRANSPORT_SIGNAL = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
+_TRANSPORT_BURST = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
+
+
+@dataclass(slots=True)
+class _WireMarker:
+    repeated: bool = False
 
 
 # how long an attempt close may run before its owner stops it; below the
@@ -477,7 +485,7 @@ class IteratorProviderAttempt:
         self._resume = asyncio.Event()
         self._resume.set()
         self._resume_after_event = False
-        self._transport_pending = False
+        self._transport_pending: _WireMarker | None = None
         self._accept_activity = True
         self._producer_error: BaseException | None = None
         self._error_delivered = False
@@ -491,11 +499,13 @@ class IteratorProviderAttempt:
         if activity is TransportActivity.TRANSPORT_ONLY:
             # One marker for adjacent wire activity. Keep its order relative to
             # model progress and output, and allow another once it is consumed.
-            if not self._transport_pending:
-                self._transport_pending = True
-                self._queue.put_nowait(_TRANSPORT_SIGNAL)
+            if (pending := self._transport_pending) is None:
+                self._transport_pending = pending = _WireMarker()
+                self._queue.put_nowait(pending)
+            else:
+                pending.repeated = True
         else:
-            self._transport_pending = False
+            self._transport_pending = None
             self._queue.put_nowait(AttemptSignal(activity))
 
     async def _produce(self) -> None:
@@ -505,7 +515,7 @@ class IteratorProviderAttempt:
                 await self._resume.wait()
                 self._resume.clear()
                 event = await self._source.__anext__()
-                self._transport_pending = False
+                self._transport_pending = None
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
@@ -544,10 +554,11 @@ class IteratorProviderAttempt:
             try:
                 item = self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                self._transport_pending = False
                 return None
-            if item is not _TRANSPORT_SIGNAL:
+            if not isinstance(item, _WireMarker):
                 return self._deliver(item)
+            if item is self._transport_pending:
+                self._transport_pending = None
 
     def _deliver(self, item: AttemptSignal | BaseException | object) -> AttemptSignal:
         if item is _ATTEMPT_END:
@@ -555,9 +566,11 @@ class IteratorProviderAttempt:
         if isinstance(item, BaseException):
             self._error_delivered = True
             raise item
+        if isinstance(item, _WireMarker):
+            if item is self._transport_pending:
+                self._transport_pending = None
+            return _TRANSPORT_BURST if item.repeated else _TRANSPORT_SIGNAL
         assert isinstance(item, AttemptSignal)
-        if item is _TRANSPORT_SIGNAL and self._queue.empty():
-            self._transport_pending = False
         if item.event is not None:
             self._resume_after_event = True
         return item
@@ -884,6 +897,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 if (
                     (usage := self._usage) is not None
                     and usage.latest is None
+                    and usage.turn_observed is None
                     and usage.success_usage_error is None
                 ):
                     usage.success_usage_error = {}
@@ -938,15 +952,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             or self._clock.now() < self._model_deadline
         ):
             return signal
-        # Wire cannot renew model progress. The old read raced an already-due
-        # timer: give the producer those loop turns, but do not rearm a wait
-        # or let a stream of wire markers extend the grace.
+        # The base owner starts a fresh timer/reader race after each marker.
+        # Preserve the extra turn for a queued burst, but never rearm or grow
+        # the grace as more wire arrives without model progress.
         if isinstance(attempt, IteratorProviderAttempt):
-            for turn in range(7):
+            grace = 7 if signal is _TRANSPORT_BURST else 6
+            for turn in range(grace + 1):
                 ready = attempt.read_ready_after_wire()
                 if ready is not None:
                     return ready
-                if turn < 6:
+                if turn < grace:
                     # test-contract: seam an already-runnable producer can finish the record
                     await asyncio.sleep(0)
         raise ProviderStallError("model progress", self._model_idle)
@@ -968,7 +983,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 # This terminal bound has different tie rules from an idle
                 # bound. Keep the proven race when it controls the read.
                 return await self._await_step(
-                    attempt.__anext__(),
+                    self._read_turn_signal(attempt) if self._usage is not None else anext(attempt),
                     deadline=deadline,
                     deadline_error=TaskDeadlineExceeded("finish-gate task safety bound expired"),
                 )
@@ -1012,6 +1027,20 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._model_deadline < self._transport_deadline:
             raise ProviderStallError("model progress", self._model_idle)
         raise ProviderStallError("transport", self._transport_idle)
+
+    async def _read_turn_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
+        observation = self._usage
+        assert observation is not None
+        signal = await anext(attempt)
+        # Match the old step task: observe the consumed record before the
+        # timer can discard the step's result. This is not a decoder report.
+        if (event := signal.event) is not None:
+            usage = event.data.get("usage")
+            if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
+                observation.turn_observed = dict(usage)
+            elif is_completion_sentinel(event) and observation.turn_observed is None:
+                observation.turn_observed = {}
+        return signal
 
     def _observe(self, event: StreamEvent) -> None:
         public_output = (
@@ -1405,6 +1434,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     settled_usage = None
                     if usage is not None:
                         settled_usage = usage.latest
+                        if settled_usage is None:
+                            settled_usage = usage.turn_observed
                         if primary is None and usage.success_usage_error is not None:
                             settled_usage = usage.success_usage_error
                     await lease.settle(settled_usage)
