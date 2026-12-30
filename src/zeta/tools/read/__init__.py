@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import codecs
 import hashlib
 import os
 from collections import deque
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ...core.abort import AbortSignal
+from ...core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ...media.image_normalization import prepare_image
 from ...media.images import detect_image_media_type
 from ...protocol.types import StructuredToolResult
 from .._shared.file_arguments import MAX_FILES, PATH, file_subject
+from .._shared.file_io import open_off_loop
 from .._shared.sandbox import open_target
 from ..code import output_budget
 from ..registry import (
@@ -22,7 +27,6 @@ from ..registry import (
     ToolRegistry,
     _BoundedText,
     _success_result,
-    _yield_for_abort,
 )
 
 
@@ -32,7 +36,7 @@ class _Digest(Protocol):
     def hexdigest(self) -> str: ...
 
 
-async def _read_handle(
+def _read_handle(
     handle: BinaryIO,
     path: Path,
     offset: int,
@@ -100,11 +104,11 @@ async def _read_handle(
             if index + 1 < len(parts):
                 append_newline()
 
-    await _yield_for_abort(abort_signal)
     while True:
+        if abort_signal.is_set():
+            raise asyncio.CancelledError
         chunk = handle.read(64 * 1024)
         if not chunk:
-            await _yield_for_abort(abort_signal)
             break
         if remaining_input is not None:
             remaining_input -= len(chunk)
@@ -114,14 +118,15 @@ async def _read_handle(
         line_count += chunk.count(b"\n")
         last_byte = chunk[-1]
         append_chunk(decoder.decode(chunk, final=False))
-        await _yield_for_abort(abort_signal)
     append_chunk(decoder.decode(b"", final=True))
     if pending_carriage_return:
         pending_carriage_return = False
         append_newline()
     if line_has_data and selected() and not line_started:
         begin_line()
-    if last_byte is not None and last_byte != ord("\n"):
+    if remaining_input is not None:
+        line_count = line_index + int(line_has_data)
+    elif last_byte is not None and last_byte != ord("\n"):
         line_count += 1
     return _success_result(
         output.render(),
@@ -131,6 +136,16 @@ async def _read_handle(
             "line_count": line_count,
         },
     )
+
+
+@contextmanager
+def _open_read(registry, raw_path, execution_context):
+    with (
+        open_target(registry, raw_path, flags=os.O_RDONLY | os.O_CLOEXEC,
+                    execution_context=execution_context) as (fd, path),
+        os.fdopen(fd, "rb", closefd=False) as handle,
+    ):
+        yield handle, path, os.fstat(fd).st_size, detect_image_media_type(os.pread(fd, 12, 0))
 
 
 async def _read_single(
@@ -146,38 +161,25 @@ async def _read_single(
     output = _BoundedText(output_budget(registry, execution_context))
     digest = hashlib.sha256()
     try:
-        with (
-            open_target(
-                registry,
-                raw_path,
-                flags=os.O_RDONLY | os.O_CLOEXEC,
-                execution_context=execution_context,
-            ) as (file_descriptor, resolved_path),
-            os.fdopen(file_descriptor, "rb", closefd=False) as handle,
+        async with open_off_loop(_open_read(registry, raw_path, execution_context)) as (
+            handle, resolved_path, file_size, sniffed_type,
         ):
-            file_size = os.fstat(file_descriptor).st_size
-            sniffed_type = detect_image_media_type(os.pread(file_descriptor, 12, 0))
             if sniffed_type is not None:
                 if "offset" in arguments or "limit" in arguments:
                     raise ValueError(
                         "offset and limit are not supported for image reads"
                     )
                 normalized = await prepare_image(
-                    os.dup(file_descriptor),
+                    os.dup(handle.fileno()),
                     file_size=file_size,
                     policy=registry.image_policy,
                 )
                 if normalized.utf8_text:
-                    handle.seek(0)
-                    return await _read_handle(
-                        handle,
-                        resolved_path,
-                        offset,
-                        limit,
-                        output,
-                        digest,
-                        abort_signal,
-                    )
+                    def read_fallback():
+                        handle.seek(0)
+                        return _read_handle(handle, resolved_path, offset, limit, output, digest, abort_signal)
+
+                    return await run_must_complete_thread_call(read_fallback)
                 if normalized.error is not None:
                     raise ValueError(normalized.error)
                 prepared = normalized.image
@@ -238,15 +240,9 @@ async def _read_single(
                         "original_unchanged": True,
                     },
                 }
-            return await _read_handle(
-                handle,
-                resolved_path,
-                offset,
-                limit,
-                output,
-                digest,
-                abort_signal,
-            )
+            return await run_must_complete_thread_call(partial(
+                _read_handle, handle, resolved_path, offset, limit, output, digest, abort_signal,
+            ))
     except OSError as exc:
         raise ValueError(f"could not read file: {exc}") from exc
 
@@ -269,22 +265,24 @@ async def _read(
     for file in files:
         if any(start > end for start, end in file.get("ranges", [])):
             raise ValueError("range start must not exceed range end")
+    return await run_owned_thread_call(partial(_read_files, registry, files, arguments.get("numbered", True), abort_signal, execution_context))
+
+
+def _read_files(registry, files, numbered, abort_signal, execution_context):
     output = _BoundedText(output_budget(registry, execution_context))
     receipts = []
     remaining_input = 32 * 1024 * 1024
     for file in files:
-        with (
-            open_target(registry, file["path"], flags=os.O_RDONLY | os.O_CLOEXEC,
-                        execution_context=execution_context) as (fd, path),
-            os.fdopen(fd, "rb", closefd=False) as handle,
-        ):
-            if detect_image_media_type(os.pread(fd, 12, 0)) is not None:
+        if abort_signal.is_set():
+            raise asyncio.CancelledError
+        with _open_read(registry, file["path"], execution_context) as (handle, path, _, sniffed_type):
+            if sniffed_type is not None:
                 raise ValueError("batch read accepts text only; read images with path")
             output.begin_line()
             output.append(f"==> {path} <==")
-            result = await _read_handle(
+            result = _read_handle(
                 handle, path, 0, None, output, hashlib.sha256(), abort_signal,
-                ranges=file.get("ranges"), numbered=arguments.get("numbered", True),
+                ranges=file.get("ranges"), numbered=numbered,
                 remaining_input=remaining_input,
             )
             remaining_input -= handle.tell()

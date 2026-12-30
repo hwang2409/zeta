@@ -8,13 +8,14 @@ import json
 import os
 import shutil
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
 from ...core.process.shell import create_tool_subprocess_exec
 from ...runtime.cleanup import DeferredCancellation
 from .._shared.file_arguments import MAX_FILES, PATH, distinct_paths
+from .._shared.file_io import open_off_loop
 from .._shared.sandbox import open_search_root
 from ..code import output_budget
 from ..registry import (
@@ -108,33 +109,44 @@ async def _scan(
             raise asyncio.CancelledError
 
 
+@contextmanager
+def _open_roots(registry, arguments, execution_context, abort_signal):
+    rg = shutil.which("rg")
+    if rg is None:
+        raise ValueError("search requires ripgrep (rg) on the host PATH")
+    with ExitStack() as stack:
+        roots = []
+        for raw in _roots(arguments):
+            if abort_signal.is_set():
+                raise asyncio.CancelledError
+            roots.append(stack.enter_context(open_search_root(
+                registry, raw, execution_context=execution_context,
+            )))
+        yield os.path.abspath(rg), roots
+
+
 async def _search(
     registry: ToolRegistry, arguments: dict[str, Any], abort_signal: AbortSignal,
     *, execution_context: ToolExecutionContext,
 ):
-    rg = shutil.which("rg")
-    if rg is None:
-        raise ValueError("search requires ripgrep (rg) on the host PATH")
     maximum = arguments.get("max", 200)
     context = arguments.get("context", 0)
-    argv = [os.path.abspath(rg), "--no-config", "--no-follow", "--no-ignore-global",
+    options = ["--no-config", "--no-follow", "--no-ignore-global",
             "--json", "--threads", "2", "--context", str(context),
             "-e", arguments["pattern"], "--"]
     output = _BoundedText(max(1, output_budget(registry, execution_context) - 100))
     count = 0
     stopped = None
-    with ExitStack() as stack:
-        roots = tuple(stack.enter_context(open_search_root(
-            registry, raw, execution_context=execution_context,
-        )) for raw in _roots(arguments))
-        try:
-            async with asyncio.timeout(_TIMEOUT):
-                for fd, path, is_dir in roots:
-                    count, stopped = await _scan(argv, fd, path, is_dir, count, maximum, output, abort_signal, context)
-                    if stopped is not None:
-                        break
-        except TimeoutError:
-            raise ValueError(f"search exceeded {_TIMEOUT}s; narrow the roots or pattern") from None
+    try:
+        async with asyncio.timeout(_TIMEOUT), open_off_loop(
+            _open_roots(registry, arguments, execution_context, abort_signal),
+        ) as (rg, roots):
+            for fd, path, is_dir in roots:
+                count, stopped = await _scan([rg, *options], fd, path, is_dir, count, maximum, output, abort_signal, context)
+                if stopped is not None:
+                    break
+    except TimeoutError:
+        raise ValueError(f"search exceeded {_TIMEOUT}s; narrow the roots or pattern") from None
     block = output.render()
     headline = f"{count} {'match' if count == 1 else 'matches'}"
     if stopped:

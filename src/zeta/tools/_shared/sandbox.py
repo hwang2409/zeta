@@ -647,6 +647,8 @@ def open_search_root(
             fd = os.open(resolved.absolute, flags)
         stack.callback(os.close, fd)
         state = os.fstat(fd)
+        if binding is not None and binding.target_identity != (state.st_dev, state.st_ino):
+            raise ValueError("approved search root identity changed")
         path = Path(_path_from_fd(fd))
         if not stat.S_ISDIR(state.st_mode) and not stat.S_ISREG(state.st_mode):
             raise ValueError(f"search root must be a regular file or directory: {path}")
@@ -655,4 +657,9 @@ def open_search_root(
             stack.callback(os.close, cwd_fd)
             if not path.is_relative_to(_path_from_fd(cwd_fd)):
                 raise _escape_error(registry.policy)
-        yield fd, path, stat.S_ISDIR(state.st_mode)
+        recursive = stat.S_ISDIR(state.st_mode)
+        if registry.approval_policy is not None and registry.approval_policy.search_root_refused(
+            str(path), recursive, registry.bash_cwd,
+        ):
+            raise ValueError("search root overlaps a restricted path; choose narrower explicit roots")
+        yield fd, path, recursive

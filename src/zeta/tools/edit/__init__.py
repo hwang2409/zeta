@@ -23,12 +23,15 @@ from ...telemetry.effects import (
 )
 from ...telemetry.final_body import begin_current_effect, current_effect_link
 from .._atomic_replace import (
+    BatchRollbackError,
     ConcurrentFileChangeError,
     FilePublicationOutcomeUnknownError,
     FilePublishedWithoutDurabilityError,
     PublicationGuard,
     atomic_replace,
+    file_version,
     publish_replacements,
+    release_file_resource,
     run_file_worker,
     stage_replacement,
 )
@@ -244,6 +247,7 @@ def _edit_files(
     registry: ToolRegistry, files: list[dict], execution_context: ToolExecutionContext,
     check_cancel: Callable[[], None],
 ) -> StructuredToolResult:
+    warnings: list[str] = []
     with _EDIT_LOCK, ExitStack() as stack:
         prepared = []
         receipts = []
@@ -256,10 +260,11 @@ def _edit_files(
             for old, new in replacements:
                 old.encode("utf-8")
                 new.encode("utf-8")
-            fd, resolved = stack.enter_context(open_target(
-                registry, raw_path, flags=os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                execution_context=execution_context,
-            ))
+            opener = open_target(registry, raw_path, flags=os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 execution_context=execution_context)
+            fd, resolved = opener.__enter__()
+            stack.callback(release_file_resource, lambda opener=opener: opener.__exit__(None, None, None),
+                           warnings, raw_path)
             state = os.fstat(fd)
             identity = state.st_dev, state.st_ino
             if identity in identities:
@@ -267,6 +272,8 @@ def _edit_files(
             identities.add(identity)
             with os.fdopen(fd, "rb", closefd=False) as handle:
                 before = handle.read(remaining + 1)
+            if file_version(os.fstat(fd)) != file_version(state):
+                raise ConcurrentFileChangeError(f"target changed while reading: {resolved}")
             remaining -= len(before)
             if remaining < 0:
                 raise ValueError("batch edit exceeds its 32 MiB input/output budget")
@@ -281,7 +288,7 @@ def _edit_files(
             if remaining < 0:
                 raise ValueError("batch edit exceeds its 32 MiB input/output budget")
             path = str(resolved)
-            prepared.append((fd, path, before, after))
+            prepared.append((path, state, before, after, warnings))
             receipts.append({"path": path, "bytes_before": len(before), "bytes_after": len(after),
                              "sha256_after": hashlib.sha256(after).hexdigest()})
 
@@ -289,9 +296,21 @@ def _edit_files(
         for entry in prepared:
             check_cancel()
             staged.append(stack.enter_context(stage_replacement(*entry)))
-        publish_replacements(staged, check_cancel)
-        return _success_result(text_block(f"edited {len(receipts)} files"),
-                               structured_content={"files": receipts})
+        try:
+            publish_replacements(staged, check_cancel)
+        except BatchRollbackError as exc:
+            result = _error_result(str(exc), hint="inspect the affected paths before retrying")
+            assert result["structuredContent"] is not None
+            result["structuredContent"]["outcome"] = "partial"
+            result["structuredContent"]["uncertain_paths"] = exc.unrestored
+            result["structuredContent"]["backup_paths"] = exc.backups
+            return result
+    message = f"edited {len(receipts)} files"
+    if warnings:
+        message += f"; committed with {len(warnings)} cleanup warning(s)"
+    return _success_result(text_block(message), structured_content={
+        "files": receipts, "outcome": "committed", "cleanup_warnings": warnings,
+    })
 
 
 async def _run_batch(registry, files, execution_context, abort_signal):
@@ -413,7 +432,7 @@ def register(registry: ToolRegistry) -> None:
             "type": "object", "additionalProperties": False,
             "properties": {
                 "path": PATH,
-                "old_string": {"type": "string", "minLength": 1},
+                "old_string": {"type": "string"},
                 "new_string": {"type": "string"},
                 "edits": _EDITS,
                 "files": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {

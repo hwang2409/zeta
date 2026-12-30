@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -298,17 +299,41 @@ def atomic_replace(
         os.close(parent_fd)
 
 
+class BatchRollbackError(RuntimeError):
+    def __init__(self, failure: BaseException, unrestored: list[str]) -> None:
+        self.unrestored = unrestored
+        super().__init__(f"edit had a partial outcome; rollback incomplete ({failure}); check: {', '.join(unrestored)}")
+
+
+def file_version(state: os.stat_result) -> tuple[int, ...]:
+    """Compare observable file state except access time (our reads can change it)."""
+    return (
+        state.st_dev, state.st_ino, state.st_mode, state.st_nlink,
+        state.st_uid, state.st_gid, state.st_size, state.st_mtime_ns,
+        getattr(state, "st_flags", 0), state.st_ctime_ns,
+    )
+
+
+def release_file_resource(action: Callable[[], None], warnings: list[str], label: str) -> None:
+    try:
+        action()
+    except OSError as exc:
+        warnings.append(f"{label}: {exc}")
+
+
 @contextmanager
-def stage_replacement(file_descriptor: int, path: str, original: bytes, updated: bytes):
+def stage_replacement(
+    path: str, state: os.stat_result, original: bytes, updated: bytes, warnings: list[str],
+):
     """Stage both versions on the target filesystem without replacing the target."""
     target = Path(path)
-    state = os.fstat(file_descriptor)
     if state.st_nlink != 1 or not stat.S_ISREG(state.st_mode):
         raise ValueError(f"not a singly linked regular file: {path}")
     parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     names = []
+    entry = None
     try:
-        identities = []
+        versions = []
         for content in (original, updated):
             name = _temporary_name("zeta-edit")
             names.append(name)
@@ -316,24 +341,26 @@ def stage_replacement(file_descriptor: int, path: str, original: bytes, updated:
             try:
                 os.fchmod(fd, stat.S_IMODE(state.st_mode))
                 os.fsync(fd)
-                staged = os.fstat(fd)
-                identities.append((staged.st_dev, staged.st_ino))
+                versions.append(file_version(os.fstat(fd)))
             finally:
-                os.close(fd)
-        yield _StagedReplacement(
+                release_file_resource(partial(os.close, fd), warnings, path)
+        entry = _StagedReplacement(
             path, parent, target.name, names[0], names[1],
-            (state.st_dev, state.st_ino), identities[1],
+            file_version(state), versions[1],
             hashlib.sha256(original).digest(), hashlib.sha256(updated).digest(),
         )
+        yield entry
     finally:
-        try:
-            for name in names:
-                try:
-                    os.unlink(name, dir_fd=parent)
-                except FileNotFoundError:
-                    pass
-        finally:
-            os.close(parent)
+        def unlink(name: str) -> None:
+            try:
+                os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+
+        for name in names:
+            if entry is None or not (entry.keep_backup and name == entry.backup):
+                release_file_resource(partial(unlink, name), warnings, str(target.parent / name))
+        release_file_resource(lambda: os.close(parent), warnings, str(target.parent))
 
 
 @dataclass(slots=True)
@@ -343,30 +370,42 @@ class _StagedReplacement:
     name: str
     backup: str
     replacement: str
-    original_identity: tuple[int, int]
-    replacement_identity: tuple[int, int]
+    original_version: tuple[int, ...]
+    replacement_version: tuple[int, ...]
     original_digest: bytes
     replacement_digest: bytes
+    published_version: tuple[int, ...] | None = None
+    keep_backup: bool = False
 
     def verify(self, *, rollback: bool = False) -> None:
+        expected = self.published_version if rollback else self.original_version
+        digest = self.replacement_digest if rollback else self.original_digest
         fd = _open_current(self.parent, self.name)
         try:
-            _verify_current(
-                fd,
-                self.replacement_identity if rollback else self.original_identity,
-                self.replacement_digest if rollback else self.original_digest,
-            )
-        except ConcurrentFileChangeError as exc:
-            raise ConcurrentFileChangeError(f"target changed: {self.path}") from exc
+            if file_version(os.fstat(fd)) != expected:
+                raise ConcurrentFileChangeError(f"target changed: {self.path}")
+            _verify_current(fd, expected[:2], digest)
+            # Recheck the name (not only the still-open inode) after hashing.
+            state = os.stat(self.name, dir_fd=self.parent, follow_symlinks=False)
+            if file_version(state) != expected:
+                raise ConcurrentFileChangeError(f"target changed: {self.path}")
         finally:
             os.close(fd)
 
     def replace(self, name: str) -> None:
         os.replace(name, self.name, src_dir_fd=self.parent, dst_dir_fd=self.parent)
 
+    def record_publication(self) -> None:
+        state = os.stat(self.name, dir_fd=self.parent, follow_symlinks=False)
+        version = file_version(state)
+        # Renaming changes ctime. All other fields must still match the stage.
+        if version[:-1] != self.replacement_version[:-1]:
+            raise ConcurrentFileChangeError(f"published target changed: {self.path}")
+        self.published_version = version
+
 
 def publish_replacements(staged: list[_StagedReplacement], check_cancel: Callable[[], None]) -> None:
-    """Publish in order; on an exception, restore published paths in reverse order."""
+    """Publish in order; on failure restore unchanged publications in reverse."""
     published = []
     try:
         for entry in staged:
@@ -377,17 +416,26 @@ def publish_replacements(staged: list[_StagedReplacement], check_cancel: Callabl
             entry.verify()
             entry.replace(entry.replacement)
             published.append(entry)
+            entry.record_publication()
             os.fsync(entry.parent)
         check_cancel()
     except BaseException as exc:
         failed = []
+        backups = []
         for entry in reversed(published):
+            restored = False
             try:
                 entry.verify(rollback=True)
                 entry.replace(entry.backup)
+                restored = True
                 os.fsync(entry.parent)
-            except (OSError, ValueError) as rollback_error:
-                failed.append(f"{entry.path}: {rollback_error}")
+            except (OSError, ValueError):
+                failed.append(entry.path)
+                if not restored:
+                    entry.keep_backup = True
+                    backups.append(str(Path(entry.path).with_name(entry.backup)))
         if failed:
-            raise RuntimeError(f"edit failed ({exc}); rollback incomplete: {'; '.join(failed)}") from exc
+            error = BatchRollbackError(exc, failed)
+            error.backups = backups
+            raise error from exc
         raise

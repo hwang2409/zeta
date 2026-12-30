@@ -31,6 +31,7 @@ from ._path import (
     _bind_approved_path,
     _canonical_path,
     _match_path_pattern,
+    restrictive_search_overlap,
 )
 from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
@@ -512,6 +513,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return self._observed_decision(trigger, value, binding=binding, scoped=rule.pattern is not None)
         return self._observed_decision("default_policy", self.default, binding=binding)
 
+    def search_root_refused(self, target: str, recursive: bool, rule_cwd: str) -> bool:
+        """Refuse scopes that could disclose a separately restricted path."""
+        for rule in self._always_deny | self._always_ask:
+            if rule.tool not in {"search", "read"} or rule.action is not None:
+                continue
+            if rule.pattern is None:
+                # Search's own tool-wide rules are handled by the approval gate.
+                if rule.tool == "read":
+                    return True
+                continue
+            if recursive and restrictive_search_overlap(rule.pattern, target, rule_cwd):
+                # A restriction matching exactly the root is handled by search's
+                # own gate; it does not cover descendants unless it is a glob.
+                if (rule.tool == "search" and not any(c in rule.pattern for c in "*?[")
+                        and _match_path_pattern(rule.pattern, target, rule_cwd, None, True) is True):
+                    continue
+                return True
+            if not recursive and rule.tool == "read" and _match_path_pattern(
+                rule.pattern, target, rule_cwd, None, True,
+            ) is not False:
+                return True
+        return False
+
     async def explicit_deny(
         self, capability: ApprovalCapability, *,
         delegated_cwd: tuple[str, Callable[[], str]] | None = None,
@@ -569,11 +593,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if force_ask and decision is ApprovalDecision.ALLOW:
                 decision = ApprovalDecision.ASK
             if decision is ApprovalDecision.ASK or (
-                decision is ApprovalDecision.ALLOW and any(scoped for _, _, _, scoped in paths)
+                decision is ApprovalDecision.ALLOW and (
+                    capability.tool == "search" or any(scoped for _, _, _, scoped in paths)
+                )
             ):
                 bindings = []
                 for raw, _, target, _ in paths:
-                    binding = _bind_approved_path(target) if target is not None else None
+                    binding = (_bind_approved_path(target, pin_target=True) if capability.tool == "search"
+                               else _bind_approved_path(target)) if target is not None else None
                     if binding is None or not isinstance(raw, str):
                         return Authorization(ApprovalDecision.DENY, reason="path cannot be resolved")
                     bindings.append((raw, binding))

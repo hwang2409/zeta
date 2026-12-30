@@ -122,6 +122,9 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
+    def search_root_refused(self, target: str, recursive: bool, rule_cwd: str) -> bool:
+        return self.root.search_root_refused(target, recursive, self.rule_cwd)
+
     async def explicit_deny(self, capability: ApprovalCapability) -> Authorization | None:
         return await self.root.explicit_deny(
             capability, delegated_cwd=(self.rule_cwd, lambda: os.fspath(
