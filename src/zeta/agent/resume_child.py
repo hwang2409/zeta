@@ -74,9 +74,9 @@ def _resolve_backend(parent: AgentLoop | SourceRecovery, saved: dict[str, Any], 
 
 async def repair_interrupted_child(root: ConversationStore, store: ConversationStore, run_id: str) -> None:
     # Refuse to repair the interruption while an unproven tool process may still be running.
-    notes = await asyncio.to_thread(tool_process_record.check_interrupted_tool_processes, store)
+    notes = await await_joined_offload(tool_process_record.check_interrupted_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
-    await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
+    await await_joined_offload(tool_process_record.sweep, store.session_dir)
     await _close_child_approval_history(root, store, run_id)
 
 

@@ -529,10 +529,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return self._read(session_id, directory_fd=directory_fd)
 
     def open(
-        self,
-        session_id: str,
-        *,
-        _read_only: bool = False,
+        self, session_id: str, *, _read_only: bool = False,
         _execution_lease: SessionExecutionLease | None = None,
         _reference_authority: SessionReferenceAuthority | None = None,
     ) -> OpenedSession:
@@ -564,9 +561,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return OpenedSession(metadata, store)
 
         with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
-            return self._open_with_authority(
-                session_id, attempt.reference(self.home, session_id), execution=_execution_lease,
-            )
+            return self._open_with_authority(session_id, attempt.reference(self.home, session_id), execution=_execution_lease)
 
     def _open_with_authority(self, session_id, authority, *, execution=None):
         with pin_directory(self, session_id) as fd:
@@ -577,8 +572,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return opened
 
     def _open_published(
-        self, session_id: str, fd: int, authority: SessionReferenceAuthority,
-        generation: SessionGeneration,
+        self, session_id: str, fd: int, authority: SessionReferenceAuthority, generation: SessionGeneration,
         *, execution: SessionExecutionLease | None = None,
     ) -> tuple[OpenedSession, SessionGeneration]:
         artifact = prove(self, session_id, fd, generation)
@@ -589,16 +583,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if artifact.state == "pending":
                 replace(artifact, state="complete").encode()
         existing_metadata = self._read(session_id, directory_fd=fd)
-        if execution is None:
-            execution_lease = SessionExecutionLease.acquire(
-                fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
-            )
-        else:
-            info = os.fstat(fd)
-            execution.assert_owned()
-            if execution._owned.identity != (info.st_dev, info.st_ino):
-                raise SessionError("execution authority does not own this root")
-            execution_lease = execution.retain()
+        execution_lease = SessionExecutionLease.acquire_or_retain(
+            fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home, execution=execution,
+        )
         opened_metadata: SessionMetadata | None = None
 
         def initialize(store: ConversationStore) -> None:

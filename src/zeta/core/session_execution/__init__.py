@@ -17,7 +17,7 @@ from ...locking import execution_lock
 from ...storage_format import RegistryLock, WriterLease, drain_releases
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
-from ..session_files import SessionInUseError, open_session_file
+from ..session_files import SessionError, SessionInUseError, open_session_file
 from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
@@ -332,6 +332,24 @@ class SessionExecutionLease:
 
         memo[id(self)] = self
         return self
+
+    @classmethod
+    def acquire_or_retain(
+        cls,
+        directory_fd: int,
+        *,
+        session_id: str,
+        owner: OwnerHint,
+        home: Path | None = None,
+        execution: SessionExecutionLease | None = None,
+    ) -> SessionExecutionLease:
+        if execution is None:
+            return cls.acquire(directory_fd, session_id=session_id, owner=owner, home=home)
+        info = os.fstat(directory_fd)
+        execution.assert_owned()
+        if execution._owned.identity != (info.st_dev, info.st_ino):
+            raise SessionError("execution authority does not own this root")
+        return execution.retain()
 
     def retain(self) -> SessionExecutionLease:
         """Return another capability retaining this exact kernel lock and epoch."""

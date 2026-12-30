@@ -8,6 +8,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 from ...agent import recovery_lease
 from ...core.checkpoints.mutation import ConversationDedupeConflict
@@ -43,6 +44,7 @@ from ...storage_format import (
     open_writer,
     storage_upgrade,
 )
+from ..offload import JoinedLifetime, await_joined_offload, join_offload
 
 logger = logging.getLogger(__name__)
 # Seconds before each re-drain of a window outbox that a drain could not deliver; the last repeats.
@@ -70,6 +72,11 @@ def _resident_status(snapshot: BudgetSnapshot | BudgetWindowSnapshot | None) -> 
 
 class SessionStartupMixin:
     _budget_window_redrain: asyncio.Task[None] | None = None
+    _child_recovery_sources: tuple[Any, ...] = ()
+    _role_opened: Any = None
+    _role_activation: asyncio.Task[None] | None = None
+    _role_close: asyncio.Task[None] | None = None
+    _recovery_source: Any = None
 
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
         return await self.configure_session_tree_budget()
@@ -369,14 +376,26 @@ class SessionStartupMixin:
             await self._role_activation
 
     async def _activate_role(self) -> None:
-        from ..offload import join_offload
-
         for prepare in self._role_opened.sources:
             source, cancelled = await join_offload(prepare)
             self._child_recovery_sources += (source,)
             if cancelled is not None:
                 raise cancelled
         await self._activate_session()
+
+    async def _close_role_producers(self, lifetime: JoinedLifetime, background_task_cause: str) -> None:
+        # Role teardown must still quiesce root producers if an earlier component failed.
+        await lifetime.step("role project recovery close", self._close_project_context_recovery())
+        if self.memory_reconciler is not None:
+            await lifetime.step("role memory close", self.memory_reconciler.close())
+        self._background_owner.set_wake_callback(None)
+        self._notification_hold.close()
+        await lifetime.step("role relay close", self._close_relay())
+        await lifetime.step("role transcript refresh close", self._drain_transcript_refreshes())
+        self.tool_registry.background_tasks.begin_shutdown(background_task_cause)
+        await lifetime.step(
+            "role root child close", self._background_owner.close_children(join_registrations=True),
+        )
 
     async def _activate_session(self) -> None:
         if self._activated:
@@ -402,7 +421,7 @@ class SessionStartupMixin:
                 on_inbox_visible=self.notify_project_inbox_publication,
             ).recover()
 
-        await asyncio.to_thread(recover_attention)
+        await await_joined_offload(recover_attention)
         await self._ensure_step_delivery()
         # a session restored on a held account arms its release before any wake
         self._notification_hold.refresh(self)

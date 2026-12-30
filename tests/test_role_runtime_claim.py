@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
@@ -13,16 +14,18 @@ import pytest
 import zeta.durable_roles as role_store
 from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate
 from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
 from zeta.agent import run_consumer, runner
+from zeta.attention_replies import AttentionReplies
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import RUNTIME_LEASE_NAME, SessionOwnedError
 from zeta.durable_roles import RoleBusy, RoleRef, claim_role
+from zeta.project_inbox_sent import SentMessageTracker
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.role_resume import RoleResume, RoleSwitch
 from zeta.server.server import ZetaServer
@@ -229,3 +232,194 @@ async def test_frontend_role_claim(tmp_path, monkeypatch, surface, outcome):
             assert await asyncio.to_thread(read) == committed
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+@pytest.mark.parametrize("stage", ["attention-recovery", "inbox-scanner"])
+async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, monkeypatch, surface, stage):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    initialize_storage_home(home)
+    account = AccountId("codex", "fixture")
+    await asyncio.to_thread(build_account_home, home, [account], defaults=[account], available=[account])
+    manager = await asyncio.to_thread(SessionManager, home)
+    registry = await asyncio.to_thread(lambda: manager.project_registry)
+    project = (await asyncio.to_thread(registry.create_project, "role fixture", "runtime", tmp_path)).project_id
+    # test-contract: seam no network provider; keep the real activation and claim lifecycle.
+    monkeypatch.setattr("zeta.tui.app.build_backend", backend)
+
+    opened = await asyncio.to_thread(
+        manager.create, provider="codex", model=MODEL, cwd=tmp_path, project_id=project,
+    )
+    root = opened.metadata.session_id
+    opened.store.close()
+    if stage == "attention-recovery":
+        (home / "sessions" / root / "attention").mkdir(mode=0o700)
+
+    def permit(root_id, item):
+        return root_id == root and item is None
+
+    def read():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.read()
+
+    def adopt():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+
+    committed = await asyncio.to_thread(adopt)
+    binding = RoleResume(project, ROLE, root, permit)
+
+    async def exclude():
+        with pytest.raises(RoleBusy):
+            await asyncio.to_thread(read)
+        with ExitStack() as stores, pytest.raises(SessionOwnedError):
+            stores.enter_context((await asyncio.to_thread(manager.open, root)).store)
+
+    event_loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release_writer = threading.Event()
+    writer_exited = threading.Event()
+    writer_saw_busy = False
+    armed = True
+
+    if stage == "attention-recovery":
+        orig_recover = AttentionReplies.recover
+
+        def gated_recover(self):
+            nonlocal armed, writer_saw_busy
+            if armed and self.source_session_id == root:
+                armed = False
+                event_loop.call_soon_threadsafe(entered.set)
+                try:
+                    assert release_writer.wait(hang_guard(20)), "attention recovery barrier timed out"
+                    try:
+                        read()
+                    except RoleBusy:
+                        writer_saw_busy = True
+                    return orig_recover(self)
+                finally:
+                    writer_exited.set()
+            return orig_recover(self)
+
+        # test-contract: seam pause the real attention recovery offload during activation.
+        monkeypatch.setattr(AttentionReplies, "recover", gated_recover)
+    else:
+        orig_reconcile = SentMessageTracker.reconcile
+
+        def gated_reconcile(self, receipts):
+            nonlocal armed, writer_saw_busy
+            if armed and self.session_id == root:
+                armed = False
+                event_loop.call_soon_threadsafe(entered.set)
+                try:
+                    assert release_writer.wait(hang_guard(20)), "inbox scanner reconcile barrier timed out"
+                    try:
+                        read()
+                    except RoleBusy:
+                        writer_saw_busy = True
+                    return orig_reconcile(self, receipts)
+                finally:
+                    writer_exited.set()
+            return orig_reconcile(self, receipts)
+
+        # test-contract: seam pause the real inbox scanner bootstrap offload during activation.
+        monkeypatch.setattr(SentMessageTracker, "reconcile", gated_reconcile)
+
+    async def wait_cancelled(activation):
+        async with asyncio.timeout(hang_guard(10)):
+            while not (activation.cancelling() or activation.done()):
+                await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    try:
+        if surface == "tui":
+            args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            async with owned_app(app) as owner:
+                owner.release_with(release_writer.set)
+                run_task = owner.task(asyncio.create_task(app.run()))
+                await await_or_fail(entered.wait(), what=f"TUI enters {stage}")
+                # test-contract: seam observe the role activation task receiving cancel.
+                activation = app.loop._role_activation
+                assert activation is not None
+                run_task.cancel()
+                close_task = owner.task(asyncio.create_task(app.close()))
+                await await_or_fail(wait_cancelled(activation), what="cancel reaches TUI activation")
+                assert not writer_exited.is_set()
+                assert not activation.done()
+                assert not close_task.done()
+                await exclude()
+                release_writer.set()
+                await await_or_fail(asyncio.gather(run_task, return_exceptions=True), what="TUI run stops")
+                await await_or_fail(close_task, what="TUI close finishes after writer exit")
+                assert run_task.cancelled()
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+        else:
+            server = await asyncio.to_thread(
+                ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
+                backend_factory=backend, role_resume=binding,
+            )
+            await server.start()
+            client = await connect_replay(server, "unix")
+            resume_task: asyncio.Task[object] | None = None
+            try:
+                await negotiate(client)
+                resume_task = asyncio.create_task(client.request(2, "resume", {"session_id": root}))
+                await await_or_fail(entered.wait(), what=f"serve enters {stage}")
+                # test-contract: seam observe the role activation task receiving cancel.
+                activation = next(
+                    rec.runtime.state.loop._role_activation
+                    for rec in server.controllers.records()
+                    if rec.runtime.state is not None
+                )
+                assert activation is not None
+                close_task = asyncio.create_task(server.close())
+                await await_or_fail(wait_cancelled(activation), what="cancel reaches serve activation")
+                assert not writer_exited.is_set()
+                assert not activation.done()
+                assert not close_task.done()
+                await exclude()
+                release_writer.set()
+                await await_or_fail(close_task, what="serve close finishes after writer exit")
+                await await_or_fail(asyncio.gather(resume_task, return_exceptions=True), what="serve resume settles")
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+            finally:
+                release_writer.set()
+                await client.close()
+                await await_or_fail(server.close(), what="serve cleanup")
+                if resume_task is not None:
+                    if not resume_task.done():
+                        resume_task.cancel()
+                    await await_or_fail(asyncio.gather(resume_task, return_exceptions=True), what="drain resume task")
+
+        assert await asyncio.to_thread(read) == committed
+        # Cold retry on the same frontend must succeed cleanly after release.
+        async with AsyncExitStack() as frontend:
+            if surface == "tui":
+                args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                await frontend.enter_async_context(owned_app(app))
+                activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+                await await_or_fail(activation, what="TUI cold retry activation")
+                await exclude()
+            else:
+                server = await asyncio.to_thread(
+                    ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
+                    backend_factory=backend, role_resume=binding,
+                )
+                frontend.push_async_callback(server.close)
+                await server.start()
+                client = await connect_replay(server, "unix")
+                frontend.push_async_callback(client.close)
+                await negotiate(client)
+                result = await client.request(2, "resume", {"session_id": root})
+                assert "error" not in result, result
+                await exclude()
+        assert await asyncio.to_thread(read) == committed
+    finally:
+        release_writer.set()
