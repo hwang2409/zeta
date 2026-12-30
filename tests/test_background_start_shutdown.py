@@ -226,14 +226,80 @@ async def test_terminal_notice_follows_durable_record(
     assert registry.snapshot()[0].running
     assert notices == []
     monkeypatch.setattr(registry, "_persist", original_persist)
-    await registry.close()
+    assert await registry.close() == ()
     assert not registry.snapshot()[0].running
-    assert [notice.phase for notice in notices] == [
-        "session_shutdown",
-        "session_shutdown",
-    ]
+    assert registry.terminal_metadata(task_id) == ("run_background", "task_kill")
+    assert [notice.phase for notice in notices] == ["task_kill"]
 
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("command", "limits", "phase", "exit_code", "note"),
+    [
+        pytest.param("exit 7", {}, "natural_exit", 7, None, id="natural-exit"),
+        pytest.param(
+            "exec sleep 30", {"timeout": 1}, "task_timeout", -signal.SIGTERM,
+            "timed out after 1s", id="timeout",
+        ),
+    ],
+)
+async def test_close_retries_terminal_commit_without_reattributing_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    command: str, limits: dict[str, int], phase: str, exit_code: int, note: str | None,
+) -> None:
+    notices = []
+    exits: list[TaskExitInput] = []
+
+    async def notify_exit(item: TaskExitInput) -> None:
+        exits.append(item)
+
+    registry = BackgroundTaskRegistry(
+        term_grace=0.03, notice_sink=notices.append, notification_sink=notify_exit,
+    )
+    original_persist = registry._persist
+    terminal_attempts: list[dict[str, object]] = []
+
+    def fault_persist(rows: tuple[dict[str, object], ...]) -> None:
+        (row,) = rows
+        if not row["running"] and row["receipt_pending"]:
+            terminal_attempts.append(row)
+            if len(terminal_attempts) <= 3:
+                raise OSError("terminal commit failed")
+        # The timeout already won even if its stop intent never reached disk.
+        if row["running"] and row["terminal_phase"] == "task_timeout":
+            raise OSError("timeout intent commit failed")
+        original_persist(rows)
+
+    # test-contract: durability inject failures before any terminal row can be published
+    monkeypatch.setattr(registry, "_persist", fault_persist)
+    try:
+        task_id, _ = await registry.start(command, tmp_path, **limits)
+        with pytest.raises(OSError, match="terminal commit failed"):
+            await await_or_fail(registry.wait(task_id), what="terminal commit retries exhausted")
+
+        assert len(terminal_attempts) == 3
+        assert registry.snapshot()[0].running
+        assert registry.terminal_metadata(task_id) is None
+        assert [notice.phase for notice in notices] == ["started"]
+        assert exits == []
+
+        killed = await await_or_fail(registry.close(), what="shutdown retries terminal publication")
+        assert registry.terminal_metadata(task_id) == ("run_background", phase)
+        assert killed == ()
+        assert not registry.snapshot()[0].running
+        # test-contract: durability retry the same row, including its original end time
+        assert terminal_attempts == [terminal_attempts[0]] * 4
+        assert [notice.phase for notice in notices] == ["started", phase]
+        assert [(item.task_id, item.phase, item.exit_code, item.note) for item in exits] == [
+            (task_id, phase, exit_code, note),
+        ]
+    finally:
+        # test-contract: durability allow the final cleanup to persist
+        monkeypatch.setattr(registry, "_persist", original_persist)
+        await await_or_fail(registry.close(), what="registry closed")
 
 
 @pytest.mark.parametrize("interruption", [None, "spawn", "cleanup", "cleanup_failure"])

@@ -88,7 +88,7 @@ class _BackgroundTaskOwner:
         self._close_drain_timeout: float | None = None
         self._output_cut_off = False
         self._archive_error: Exception | None = None
-        self._failed_terminal: tuple[int | None, list[str]] | None = None
+        self._failed_terminal: _BackgroundRecord | None = None
         self._finish_output_drain = asyncio.Event()
         self._output_done = asyncio.Event()
         self.terminal_durable = asyncio.Event()
@@ -229,7 +229,7 @@ class _BackgroundTaskOwner:
                     self._archive_error = error
                     diagnostics.append("background output archive failed; recovery will retry the retained log")
                     logger.exception("failed to archive background task output for %s", self.record.task_id)
-            await self._finish_terminal(process.returncode, diagnostics)
+            await self._finish_terminal(self._terminal_candidate(process.returncode, diagnostics))
             if errors:
                 raise errors[0]
             if self._archive_error is not None:
@@ -270,39 +270,38 @@ class _BackgroundTaskOwner:
         self.log_handle = None
         self.log_fd = None
 
-    def _record_terminal_notes(self, record: _BackgroundRecord, diagnostics: list[str]) -> None:
+    def _terminal_candidate(self, exit_code: int | None, diagnostics: list[str]) -> _BackgroundRecord:
+        candidate = replace(
+            self.record,
+            running=False,
+            exit_code=exit_code,
+            ended_at=time.monotonic(),
+            process=None,
+            receipt_pending=self.record.receipt_pending or self.record.notify_on_exit,
+            terminal_phase=self.record.terminal_phase or "natural_exit",
+        )
         if self._claim is not None:
-            _set_terminal_note(record, self._claim.cause, _NOTE_PRIORITY_CAUSE)
+            candidate.terminal_phase = self._claim.phase
+            candidate.tui_presented = self._claim.tui_presented
+            _set_terminal_note(candidate, self._claim.cause, _NOTE_PRIORITY_CAUSE)
         for note in diagnostics:
-            _set_terminal_note(record, note, _NOTE_PRIORITY_ARCHIVE)
+            _set_terminal_note(candidate, note, _NOTE_PRIORITY_ARCHIVE)
+        return candidate
 
-    async def _finish_terminal(self, exit_code: int | None, diagnostics: list[str]) -> None:
+    async def _finish_terminal(self, candidate: _BackgroundRecord) -> None:
         try:
-            await self._commit_terminal(exit_code, diagnostics)
+            await self._commit_terminal(candidate)
             if self.record.notify_on_exit and not self.registry._closing:
                 await self.registry._notify_terminal_exit(self.record)
             self.state = _OwnerState.TERMINAL
         finally:
             self.registry._end_exit_delivery(self.record.task_id)
 
-    async def _commit_terminal(self, exit_code: int | None, diagnostics: list[str]) -> None:
+    async def _commit_terminal(self, candidate: _BackgroundRecord) -> None:
         async with self.registry._transition_lock:
             if not self.record.running:
                 return
             self.state = _OwnerState.PERSISTING_TERMINAL
-            candidate = replace(
-                self.record,
-                running=False,
-                exit_code=exit_code,
-                ended_at=time.monotonic(),
-                process=None,
-                receipt_pending=self.record.receipt_pending or self.record.notify_on_exit,
-                terminal_phase=self.record.terminal_phase or "natural_exit",
-            )
-            if self._claim is not None:
-                candidate.terminal_phase = self._claim.phase
-                candidate.tui_presented = self._claim.tui_presented
-            self._record_terminal_notes(candidate, diagnostics)
             rows = self._rows_with(candidate)
             attempts = 0
             while not self.terminal_durable.is_set():
@@ -320,7 +319,7 @@ class _BackgroundTaskOwner:
                     )
                     await self.registry._commit_transition(
                         rows,
-                        lambda: self._publish_terminal(candidate, diagnostics),
+                        lambda: self._publish_terminal(candidate),
                         notice,
                     )
                 except asyncio.CancelledError:
@@ -329,7 +328,7 @@ class _BackgroundTaskOwner:
                     attempts += 1
                     if attempts >= 3:
                         if self.record.running:
-                            self._failed_terminal = (exit_code, diagnostics)
+                            self._failed_terminal = candidate
                         raise
                     # Keep the same terminal candidate. A failed write must not
                     # end the owner while the live record still says running.
@@ -339,7 +338,7 @@ class _BackgroundTaskOwner:
                 self.state = _OwnerState.DURABLE_TERMINAL
                 self.terminal_durable.set()
 
-    def _publish_terminal(self, candidate: _BackgroundRecord, diagnostics: list[str]) -> None:
+    def _publish_terminal(self, candidate: _BackgroundRecord) -> None:
         if candidate.receipt_pending:
             # same step as running=False, so an observer never sees neither
             self.registry._begin_exit_delivery(candidate.task_id)
@@ -349,7 +348,8 @@ class _BackgroundTaskOwner:
         self.record.process = candidate.process
         self.record.receipt_pending = candidate.receipt_pending
         self.record.terminal_phase = candidate.terminal_phase
-        self._record_terminal_notes(self.record, diagnostics)
+        self.record.note = candidate.note
+        self.record.note_priority = candidate.note_priority
         self.record.tui_presented = candidate.tui_presented
         self.process = None
 
@@ -375,14 +375,11 @@ class _BackgroundTaskOwner:
     def claim_close(self, cause: str, phase: StopPhase, drain_timeout: float) -> None:
         lifecycle = self.lifecycle
         if self._failed_terminal is not None and lifecycle is not None and lifecycle.done():
-            # Reap and archive already finished. Resume only publication; a
-            # stop intent that never reached disk does not bind shutdown.
+            # Reap and archive already finished. Close retries publication of
+            # the original outcome, even if the stop intent never reached disk.
             if not lifecycle.cancelled():
                 lifecycle.exception()
-            if self.record.terminal_phase is None:
-                self._claim = _StopClaim(cause, phase, False)
-                self.close_won = True
-            self.lifecycle = asyncio.create_task(self._finish_terminal(*self._failed_terminal))
+            self.lifecycle = asyncio.create_task(self._finish_terminal(self._failed_terminal))
         elif self.claim_stop(cause, phase, False):
             self.close_won = True
             self._close_drain_timeout = drain_timeout
