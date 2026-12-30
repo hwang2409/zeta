@@ -5804,10 +5804,10 @@ finished, agent type, description, and one bounded line (at most 160
 characters) from its latest update, finish result, or reason. Live children
 are listed first (at most 50); only the ten newest finished children are
 listed. It reads lifecycle records, owner leases, and the parent's indexed
-child updates; it never opens a child store or reads a transcript. A child
-with no owner process whose recovery is still possible shows
-`reason: no owner process; recovery state unknown`. Arguments are refused with
-`usage: /brief`.
+child updates; it never opens a child store or reads a transcript. A live
+child with no owner process whose recovery is still possible shows
+`owner: none; recovery state unknown (last written state shown)` above its
+last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With

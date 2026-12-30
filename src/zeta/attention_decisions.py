@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from .attention_records import (
     AttentionStore,
     Broken,
     Loaded,
+    state_attention_generation,
     state_attention_slots,
 )
 from .core.session import SessionMetadata, read_session_metadata
@@ -360,11 +362,50 @@ def open_decisions(
     return tuple(sorted((*items, *elsewhere), key=_decision_sort_key))
 
 
+@dataclass(frozen=True, slots=True)
+class _QueueFacts:
+    """What counting needs from one queue: its broken records and the
+    (project, session, requires_action) of each record whose status is open."""
+
+    broken: int
+    open: tuple[tuple[str | None, str, bool], ...]
+
+
+_QUEUE_FACTS: dict[Path, tuple[object, _QueueFacts]] = {}
+_QUEUE_FACTS_LOCK = threading.Lock()
+
+
+def _queue_facts(session_dir: Path, epoch: int) -> _QueueFacts:
+    """Read one queue's facts, reusing the last read while no record file changed.
+
+    Records are replaced by rename, so the per-file stamps (inode, size, times)
+    change with every write; an unchanged queue costs stats, not record parses.
+    """
+    generation = state_attention_generation(session_dir)
+    with _QUEUE_FACTS_LOCK:
+        cached = _QUEUE_FACTS.get(session_dir)
+    if cached is not None and cached[0] == generation:
+        return cached[1]
+    broken = 0
+    open_records = []
+    for record in AttentionStore(session_dir, writer_epoch=epoch).records():
+        if isinstance(record, Broken):
+            broken += 1
+        elif record.status == "open":
+            open_records.append((record.project_id, record.session_id, record.requires_action))
+    facts = _QueueFacts(broken, tuple(open_records))
+    with _QUEUE_FACTS_LOCK:
+        _QUEUE_FACTS[session_dir] = (generation, facts)
+    return facts
+
+
 def open_attention_counts(home: Path, session_id: str) -> tuple[int, int, int, int]:
-    """Count what `open_decisions` lists, in one walk and with no item list or sort.
+    """Count what `open_decisions` lists, in one walk, with no item list or sort.
 
     Returns the viewed queue's open action, FYI, and broken counts, and the open
-    items that need action in other projects' queues.
+    items that need action in other projects' queues. Each queue's record facts
+    are reused until one of its record files changes, so repeated polls do not
+    re-read closed history.
     """
     home = Path(home)
     try:
@@ -378,18 +419,17 @@ def open_attention_counts(home: Path, session_id: str) -> tuple[int, int, int, i
             project_id is not None or metadata.session_id == session_id
         )
         try:
-            records = AttentionStore(session_dir, writer_epoch=epoch).list()
+            facts = _queue_facts(session_dir, epoch)
         except (OSError, ValueError):
             continue
-        for record in records:
-            if isinstance(record, Broken):
-                broken += own
-            elif not _is_open_for_owner(record, metadata):
+        broken += facts.broken if own else 0
+        for record_project, record_session, requires_action in facts.open:
+            if record_project != metadata.project_id or record_session != metadata.session_id:
                 continue
-            elif own:
-                action += record.requires_action
-                fyi += not record.requires_action
-            elif record.requires_action and record.project_id not in (None, project_id):
+            if own:
+                action += requires_action
+                fyi += not requires_action
+            elif requires_action and record_project not in (None, project_id):
                 elsewhere += 1
     return action, fyi, broken, elsewhere
 

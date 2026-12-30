@@ -37,7 +37,6 @@ from .core.store import ConversationStore
 LINE_MAX = 160
 LIVE_SHOWN = 50
 FINISHED_SHOWN = 10
-UNKNOWN_RECOVERY = "no owner process; recovery state unknown"
 
 type DetailKind = Literal["update", "reason", "result", "step"]
 
@@ -57,11 +56,17 @@ class AttentionCounts:
 
 @dataclass(frozen=True, slots=True)
 class ChildBrief:
-    """One direct child. Text fields are one line, without controls, at most ``LINE_MAX``."""
+    """One direct child. Text fields are one line, without controls, at most ``LINE_MAX``.
+
+    ``live`` means the durable state is not terminal. ``recovery_unknown`` means
+    no process owns that live child and restart recovery may still resume it:
+    its state and update are the last ones it wrote, not current activity.
+    """
 
     handle: str
     state: str
     live: bool
+    recovery_unknown: bool
     report_status: str | None
     agent_type: str
     description: str
@@ -122,6 +127,7 @@ def _child_brief(child: Mapping[str, Any]) -> ChildBrief:
         handle=str(child["handle"]),
         state=str(child["state"]),
         live=live,
+        recovery_unknown=child.get("recovery_unknown") is True,
         report_status=report if type(report) is str else None,
         agent_type=_one_line(str(child.get("agent_type") or "")),
         description=_one_line(str(child.get("description") or "")),
@@ -215,7 +221,7 @@ def _read_children(store: ConversationStore, running_handles: frozenset[str]) ->
             and owners.get(handle, "owned") in {None, "recovery"}
             and child["state"] in NONTERMINAL_AGENT_STATES - {"suspended"}
         ):
-            child["reason"] = UNKNOWN_RECOVERY
+            child["recovery_unknown"] = True
     return children
 
 
@@ -279,6 +285,8 @@ def render_brief(
         )
         state = f"{child.state}/{child.report_status}" if child.report_status and not child.live else child.state
         lines.append(f"  {child.handle}  {state}  {age}  [{child.agent_type}] {child.description}")
+        if child.recovery_unknown:
+            lines.append("    owner: none; recovery state unknown (last written state shown)")
         if child.detail is not None:
             lines.append(f"    {child.detail_kind}: {child.detail}")
     if brief.live_omitted:

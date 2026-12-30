@@ -83,6 +83,15 @@ def _register(store: ConversationStore, handle: str, index: int, **marker: objec
     )
 
 
+def _idle(store: ConversationStore, handle: str, index: int, text: str) -> None:
+    with store._append_lock():
+        store._append_row_unlocked("notification", {
+            "origin": "notification", "kind": "child_idle", "child_instance_id": handle,
+            "child_session_path": str(store.session_dir / "agents" / str(index)),
+            "description": handle, "status": "child_idle", "text": text,
+        })
+
+
 async def _seed_children(store: ConversationStore) -> tuple[str, str]:
     """One live child with a blocker note and one finished child with a report.
 
@@ -93,13 +102,7 @@ async def _seed_children(store: ConversationStore) -> tuple[str, str]:
     for index, (handle, finished) in enumerate(((live, False), (done, True)), start=1):
         _register(store, handle, index)
         await asyncio.to_thread(_child_store, store.session_dir, handle, index, finished)
-    blocker = child_note_prefix(live, "blocker") + "needs a \x1b[2Jcredential\nsecond line"
-    with store._append_lock():
-        store._append_row_unlocked("notification", {
-            "origin": "notification", "kind": "child_idle", "child_instance_id": live,
-            "child_session_path": str(store.session_dir / "agents" / "1"),
-            "description": live, "status": "child_idle", "text": blocker,
-        })
+    _idle(store, live, 1, child_note_prefix(live, "blocker") + "needs a \x1b[2Jcredential\nsecond line")
     _completion(store, done, {"status": "done", "summary": "merged"})
     return live, done
 
@@ -277,6 +280,7 @@ async def test_serve_brief_runs_while_busy_without_a_provider_call(
             orphan = f"{store.session_id}:3"
             _register(store, orphan, 3, resume=_resume(tmp_path, orphan), accepts_follow_ups=True)
             await asyncio.to_thread(_child_store, store.session_dir, orphan, 3, False)
+            _idle(store, orphan, 3, "stale blocker from before the crash")
             await asyncio.to_thread(_seed_attention, store, runtime.opened.metadata.project_id)
             opened_stores: list[Path] = []
             real_init = ConversationStore.__init__
@@ -299,7 +303,8 @@ async def test_serve_brief_runs_while_busy_without_a_provider_call(
             assert "reason: lost: owner process exited" in text
             orphan_row = text.split(orphan, 1)[1].splitlines()
             assert orphan_row[0].startswith("  running"), text
-            assert orphan_row[1] == "    reason: no owner process; recovery state unknown", text
+            assert orphan_row[1] == "    owner: none; recovery state unknown (last written state shown)", text
+            assert orphan_row[2] == "    update: stale blocker from before the crash", text
             again = (await _request(reader, writer, "brief-2", "slash_run", {"session_id": sid, "text": "/brief"}))[-1]
             assert again["result"]["text"].splitlines()[:2] == text.splitlines()[:2]
             assert opened_stores == []
@@ -375,3 +380,87 @@ def _check_counts(home: Path, sessions: dict) -> None:
         assert open_attention_counts(home, sid) == expected, name
     assert open_attention_counts(home, sessions["own"].metadata.session_id) == (2, 4, 1, 1)
     assert open_attention_counts(home, sessions["loose"].metadata.session_id) == (1, 2, 0, 3)
+
+
+def test_overlapping_owner_probes_do_not_impersonate_an_owner(tmp_path: Path) -> None:
+    """Another observer's probe lock is not an owner; only an owner's exclusive lock is."""
+    import fcntl
+    import os
+
+    from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+    from zeta.core.session_files import child_directory
+    from zeta.fleet_brief import read_fleet_brief
+
+    store = SessionManager(tmp_path / "home").create(
+        provider="codex", model="fake", cwd=tmp_path, project_id=None, auto_project=False,
+    ).store
+    try:
+        orphan = f"{store.session_id}:1"
+        _register(store, orphan, 1, resume=_resume(tmp_path, orphan), accepts_follow_ups=True)
+        _child_store(store.session_dir, orphan, 1, False)
+        with child_directory(store.directory_fd, "agents") as agents_fd, child_directory(agents_fd, "1") as fd:
+            # The child ran once: its lease file stays after release.
+            SessionExecutionLease.acquire(fd, session_id="1", owner=OwnerHint("headless")).close()
+        lease = os.open(store.session_dir / "agents" / "1" / "runtime.lease", os.O_RDWR)
+
+        def child() -> object:
+            [row] = read_fleet_brief(
+                store, running_handles=frozenset(), home=None, root_session_id=store.session_id,
+            ).children
+            return row
+
+        try:
+            assert child().recovery_unknown
+            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)  # an overlapping observer's probe
+            assert child().recovery_unknown
+            fcntl.flock(lease, fcntl.LOCK_UN)
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a runtime in another process
+            row = child()
+            assert (row.state, row.recovery_unknown) == ("running", False)
+        finally:
+            os.close(lease)
+    finally:
+        store.close()
+
+
+def test_attention_counts_reuse_unchanged_queues_with_closed_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from zeta.attention_decisions import open_attention_counts
+    from zeta.attention_records import AttentionStore as Store
+
+    opened = SessionManager(tmp_path / "home").create(
+        provider="codex", model="fake", cwd=tmp_path, project_id="p1", auto_project=False,
+    )
+    try:
+        store = Store(opened.store.session_dir, writer_epoch=WRITER_EPOCH)
+        for index in range(60):
+            record = store.request(
+                session_id=opened.store.session_id, project_id="p1", entry_id=None, entry_seq=None,
+                title=f"closed {index}", why="history",
+            )
+            store.replace(replace(record, status="resolved", resolved_at=record.created_at))
+        _seed_attention(opened.store, "p1")
+        parsed: list[str] = []
+        real = Store.record_state
+
+        def counted(self, attention_id):
+            parsed.append(attention_id)
+            return real(self, attention_id)
+
+        # test-contract: seam count record parses across polls
+        monkeypatch.setattr(Store, "record_state", counted)
+        sid = opened.store.session_id
+        assert open_attention_counts(tmp_path / "home", sid) == (1, 2, 0, 0)
+        assert len(parsed) == 63
+        parsed.clear()
+        assert open_attention_counts(tmp_path / "home", sid) == (1, 2, 0, 0)
+        assert parsed == []
+        store.request(
+            session_id=sid, project_id="p1", entry_id=None, entry_seq=None, title="new", why="new",
+        )
+        assert open_attention_counts(tmp_path / "home", sid) == (2, 2, 0, 0)
+    finally:
+        opened.store.close()
