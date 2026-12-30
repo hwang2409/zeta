@@ -92,7 +92,7 @@ from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
-from .theme import RICH_THEME
+from .theme import RICH_THEME, prompt_style_with_background
 from .todo import TodoWidget
 from .transcript import (
     TranscriptPresenter,
@@ -148,19 +148,6 @@ def _status_card_lines(
         overlay.rule(),
         overlay.hint("↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"),
     ]
-
-def _prompt_style_with_background(
-    foreground: str, background: str, *, background_first: bool = False
-) -> str:
-    """Build a prompt-toolkit style without emitting an empty ``bg:`` token."""
-
-    background_style = f"bg:{background}" if background else ""
-    parts = (
-        (background_style, foreground)
-        if background_first
-        else (foreground, background_style)
-    )
-    return " ".join(part for part in parts if part)
 
 class TUIApp(
     SubmissionMixin,
@@ -529,36 +516,36 @@ class TUIApp(
                         if focused
                         else f"fg:{theme.COMPOSER_BORDER}"
                     ),
-                    "text-area": _prompt_style_with_background(
+                    "text-area": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.COMPOSER_FILL
                     ),
-                    "text-area.prompt": _prompt_style_with_background(
+                    "text-area.prompt": prompt_style_with_background(
                         f"fg:{theme.ACCENT} bold", theme.COMPOSER_FILL
                     ),
                     # Prompt-toolkit's gray default is unreadable on a dark terminal.
                     # Rows use the highlight background; the current row takes
                     # the accent so the pick is unmistakable.
-                    "completion-menu": _prompt_style_with_background(
+                    "completion-menu": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion": _prompt_style_with_background(
+                    "completion-menu.completion": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion.current": _prompt_style_with_background(
+                    "completion-menu.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT} bold",
                         theme.ACCENT,
                         background_first=True,
                     ),
-                    "completion-menu.meta.completion": _prompt_style_with_background(
+                    "completion-menu.meta.completion": prompt_style_with_background(
                         f"fg:{theme.DIM}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.meta.completion.current": _prompt_style_with_background(
+                    "completion-menu.meta.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT}", theme.ACCENT, background_first=True
                     ),
-                    "scrollbar.background": _prompt_style_with_background(
+                    "scrollbar.background": prompt_style_with_background(
                         "", theme.MENU_BG
                     ),
-                    "scrollbar.button": _prompt_style_with_background("", theme.DIM),
+                    "scrollbar.button": prompt_style_with_background("", theme.DIM),
                     **agent_navigation_style_rules(),
                 }
             )

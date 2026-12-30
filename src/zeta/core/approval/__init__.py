@@ -35,6 +35,7 @@ from ._path import (
 )
 from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
+from ._serve_control import ServeApprovalControl
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
@@ -202,29 +203,6 @@ class ApprovalAbortPolicy(Protocol):
     ) -> ApprovalDecision | None: ...
 
 
-class _ServeApprovalControl(Protocol):
-    def request_approval_abort_gate(
-        self,
-        request_id: str,
-        *,
-        child_instance_id: str | None = None,
-        reason: str = "turn_canceled",
-    ) -> Awaitable[dict[str, str] | None]: ...
-
-    def register_delegated(
-        self,
-        request: ApprovalRequest,
-        store: ConversationStore,
-        child_instance_id: str,
-    ) -> None: ...
-
-    def cleanup_delegated(
-        self, child_instance_id: str
-    ) -> Awaitable[object] | None: ...
-
-    def request_rule_allow(self, request_id: str) -> Awaitable[dict[str, str] | None]: ...
-
-
 class ApprovalPolicy(ApprovalAbortPolicy):
     """Choose, persist, and resolve decisions for tool calls."""
 
@@ -260,7 +238,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._ephemeral: dict[str, tuple[ApprovalRequest, str | None]] = {}
         self._label_resolver: Callable[[ToolCall], Awaitable[str | None]] | None = None
         self._capability_resolver: Callable[[ToolCall], ApprovalCapability] | None = None
-        self._serve_control: _ServeApprovalControl | None = None
+        self._serve_control: ServeApprovalControl | None = None
         self._approval_slots = asyncio.Semaphore(PENDING_APPROVAL_LIMIT)
         self._pending: dict[ApprovalKey, tuple[ToolCall, asyncio.Future[Authorization]]] = {}
         self._authorizing: dict[ApprovalKey, ToolCall] = {}
@@ -292,7 +270,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 isinstance(key, tuple) and child_instance_in_subtree(key[0], child)):
                 self.discard_authorization(key)
 
-    def bind_serve_control(self, control: _ServeApprovalControl) -> None:
+    def bind_serve_control(self, control: ServeApprovalControl) -> None:
         """Permanently route this serve policy's delegated lifetime to control."""
         if self._serve_control is not None and self._serve_control is not control:
             raise RuntimeError("approval policy is already bound to serve control")

@@ -92,6 +92,7 @@ from ._results import (
 )
 from ._shared.cwd_state import (
     SessionCwdRemoved,
+    open_directory_fd,
     open_session_cwd,
     open_verified_directory,
 )
@@ -211,22 +212,6 @@ def _copy_definition(
     return replace(
         definition, parameters=copy.deepcopy(definition.parameters), handler=handler
     )
-def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
-    """Open a directory descriptor for a session cwd, rejecting symlinks."""
-    cwd_fd = -1
-    try:
-        cwd_fd = os.open(
-            path,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        )
-        cwd_stat = os.fstat(cwd_fd)
-    except OSError as exc:
-        if cwd_fd >= 0:
-            os.close(cwd_fd)
-        raise ValueError(
-            f"tool cwd is not a directory or is a symlink: {path}"
-        ) from exc
-    return cwd_fd, (cwd_stat.st_dev, cwd_stat.st_ino)
 
 
 class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegistryMixin):
@@ -292,7 +277,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.inbox_enabled = inbox_enabled
         self.code_mode_enabled = code_mode_enabled
         self.inbox_target_ids: frozenset[str] | None = None
-        cwd_fd, self._cwd_identity = _open_directory_fd(self.cwd)
+        cwd_fd, self._cwd_identity = open_directory_fd(self.cwd)
         self._cwd_fd = cwd_fd
         self._cwd_finalizer = weakref.finalize(self, os.close, cwd_fd)
         if type(max_output_chars) is not int or max_output_chars < 1:
@@ -705,7 +690,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if cwd is not None:
             # Re-anchor file tools and sandbox resolution to the child's cwd.
             resolved = Path(os.path.abspath(os.fspath(Path(cwd).expanduser())))
-            new_fd, clone._cwd_identity = _open_directory_fd(resolved)
+            new_fd, clone._cwd_identity = open_directory_fd(resolved)
             clone.cwd = resolved
             clone._cwd_fd = new_fd
             clone._cwd_finalizer = weakref.finalize(clone, os.close, new_fd)
