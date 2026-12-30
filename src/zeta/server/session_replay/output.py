@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import event_contract
 from ..handlers import validation
-from ..handlers.history import replay_history
+from ..handlers.history import LegacyJoinCaller, replay_history
 from ..protocol import (
     Access,
     ErrorDescriptor,
@@ -629,10 +629,14 @@ class ReplayOutput:
         """Read the newest history page and its stable frontier row off-loop."""
         store = validation.active(controller.runtime, {"session_id": session_id})
         pinned = SimpleNamespace(opened=SimpleNamespace(store=store))
-        features = history_features(self._connections[connection].features)
+        state = self._connections[connection]
+        caller = LegacyJoinCaller(state.protocol_version, state.role, session_id, state.features)
+        features = history_features(state.features)
+
         def read() -> tuple[dict[str, object], int, str | None]:
             history, frontier_seq, frontier_row_id = replay_history(
                 pinned,
+                legacy_caller=caller,
                 include_delivery_id={
                     "delivery_id", "user_message_event", "user_message_delivery_id"
                 } <= features,
