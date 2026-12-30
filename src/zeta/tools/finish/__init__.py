@@ -9,6 +9,8 @@ from ..registry import AbortSignal, ToolExecutionContext, ToolRegistry, text_blo
 
 _STATUSES = {"done", "blocked", "failed"}
 _VERDICTS = {"pass", "fail", "inconclusive"}
+_MAX_SUMMARY_CHARS = 8_000
+_SUMMARY_TRUNCATION_PREFIX = "[summary truncated]\n\n"
 # Refusals that end the run; no retry follows, so no draft is kept.
 _ENDING_REFUSALS = {"child is canceled", "child is finishing"}
 
@@ -80,14 +82,15 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
         binding="loop",
         description=(
             "Call finish to end this run and report the contract result with status "
-            "and summary; include verdict and head_sha when they apply. After a "
-            "refused finish, an empty summary resends the refused report."
+            "and summary; include verdict and head_sha when they apply. Summaries over "
+            f"{_MAX_SUMMARY_CHARS} characters are trimmed. After a refused finish, "
+            "an empty summary resends the refused report."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "status": {"enum": sorted(_STATUSES)},
-                "summary": {"type": "string", "maxLength": 8_000},
+                "summary": {"type": "string"},
                 "head_sha": {"type": "string", "pattern": "^[0-9a-f]{7,64}$"},
                 "verdict": {"enum": sorted(_VERDICTS)},
             },
@@ -121,8 +124,15 @@ def validated_report(status: object, fields: dict[str, Any]) -> dict[str, object
     if status not in _STATUSES:
         return "status must be done, blocked, or failed"
     summary = fields.get("summary")
-    if type(summary) is not str or not summary.strip() or len(summary) > 8_000:
-        return "summary must be a nonempty string of at most 8000 characters"
+    if type(summary) is not str:
+        return "summary must be a nonempty string"
+    summary = summary.strip()
+    if not summary:
+        return "summary must be a nonempty string"
+    if len(summary) > _MAX_SUMMARY_CHARS:
+        # Keep the notice visible even when a card or receipt previews the report.
+        end = _MAX_SUMMARY_CHARS - len(_SUMMARY_TRUNCATION_PREFIX)
+        summary = _SUMMARY_TRUNCATION_PREFIX + summary[:end].rstrip()
     head_sha = fields.get("head_sha")
     if head_sha is not None and (
         type(head_sha) is not str
@@ -133,7 +143,7 @@ def validated_report(status: object, fields: dict[str, Any]) -> dict[str, object
     verdict = fields.get("verdict")
     if verdict is not None and verdict not in _VERDICTS:
         return "verdict must be pass, fail, or inconclusive"
-    report: dict[str, object] = {"status": status, "summary": summary.strip()}
+    report: dict[str, object] = {"status": status, "summary": summary}
     if head_sha is not None:
         report["head_sha"] = head_sha
     if verdict is not None:
