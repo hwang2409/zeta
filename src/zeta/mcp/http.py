@@ -97,7 +97,7 @@ class _ActiveRequest:
     task: asyncio.Task[dict[str, object]] | None = None
     response: httpx.Response | None = None
     forms: FormConnection | None = None
-    form_retired: bool = False
+    session_retired: bool = False
 
 
 class _Sealed(MCPHTTPError):
@@ -120,7 +120,7 @@ class StreamableHTTPMCPClient(MCPClient):
     ) -> None:
         self.config = config
         self._form_enabled = form_enabled
-        self._forms = FormConnection(False, self._retire_form_generation)
+        self._forms = self._new_form_connection(False)
         self._client = client or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
         self._owns_client = client is None
         self._session_id: str | None = None
@@ -142,7 +142,6 @@ class StreamableHTTPMCPClient(MCPClient):
         self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._owns_spill_store = spill_store is None
         self._token_lock = asyncio.Lock()
-        self._session_generation = 0
         self._session_needs_initialize = False
         self._session_recovery_task: asyncio.Task[None] | None = None
         self._credential_store = MCPCredentialStore(home=home)
@@ -158,7 +157,6 @@ class StreamableHTTPMCPClient(MCPClient):
             raise MCPHTTPError(0, "MCP HTTP client is closed")
         await self._initialize_session()
         self._session_needs_initialize = False
-        self._session_generation += 1
         self._notification_task = asyncio.create_task(self._listen_notifications())
 
     async def _initialize_session(self) -> None:
@@ -602,11 +600,10 @@ class StreamableHTTPMCPClient(MCPClient):
         if recover_session:
             await self._await_session_ready()
         carried_session_id = self._session_id
-        carried_generation = self._session_generation
         forms = state.forms = self._forms
         operation = FORM_OPERATION.get() if payload["method"] == "tools/call" else None
         complete = False
-        retry = False
+        recovery = None
         forms.sent(request_id, operation)
         try:
             async with self._checked_stream(
@@ -618,13 +615,14 @@ class StreamableHTTPMCPClient(MCPClient):
                 json=dict(payload),
                 timeout=self._request_timeout(str(payload["method"])),
             ) as response:
+                if state.session_retired:
+                    raise MCPProtocolError("MCP HTTP session was retired")
                 state.response = response
                 session_id = response.headers.get("mcp-session-id")
                 if forms is self._forms and session_id is not None and session_id != carried_session_id:
                     if payload["method"] != "initialize":
                         forms.close()
-                        self._forms = FormConnection(forms.enabled, self._retire_form_generation)
-                        self._session_generation += 1
+                        self._forms = self._new_form_connection(forms.enabled)
                     self._session_id = session_id
                     self._notification_event_id = None
                 if "text/event-stream" in response.headers.get("content-type", ""):
@@ -632,8 +630,8 @@ class StreamableHTTPMCPClient(MCPClient):
 
                     def dispatch(event: _SSEEvent) -> bool:
                         handled = forms.dispatch(event.value, send, parent=request_id, wire_bytes=event.wire_bytes)
-                        if state.form_retired:
-                            raise MCPProtocolError("MCP form request lane was retired")
+                        if state.session_retired:
+                            raise MCPProtocolError("MCP HTTP session was retired")
                         return handled
 
                     def mark_complete() -> bool:
@@ -652,23 +650,26 @@ class StreamableHTTPMCPClient(MCPClient):
                 complete = type(value) is dict and "method" not in value
                 return parse_rpc_response(value, request_id, private=operation is not None and operation.contaminated)
         except asyncio.CancelledError:
-            if state.form_retired:
-                raise MCPProtocolError("MCP form request lane was retired") from None
+            if state.session_retired:
+                raise MCPProtocolError("MCP HTTP session was retired") from None
             raise
         except MCPHTTPError as exc:
-            if exc.status_code == 404 and carried_session_id is not None:
-                if forms is self._forms:
-                    forms.close()
-                retry = recover_session and state.response is None and not (operation and operation.contaminated)
+            if state.session_retired:
+                raise MCPProtocolError("MCP HTTP session was retired") from None
+            if exc.status_code != 404 or carried_session_id is None or payload["method"] == "initialize":
+                raise
+            retry = recover_session and state.response is None and not (operation and operation.contaminated)
+            recovery = self._retire_session(forms, triggering_post=state, restart=retry)
             if not retry:
                 raise
         finally:
             forms.ended(request_id, delivered_result=complete)
             state.response = None
             state.forms = None
-        recovery = self._start_session_recovery(carried_generation, carried_session_id)
         if recovery is not None:
             await asyncio.shield(recovery)
+        if self._sealed or self._closed:
+            raise _Sealed()
         return await self._send(payload, request_id, state, oauth_token, recover_session=False)
 
     async def _send_form_response(
@@ -694,42 +695,46 @@ class StreamableHTTPMCPClient(MCPClient):
             if response.status_code != 202:
                 raise MCPProtocolError("MCP form response was not acknowledged")
 
+    def _new_form_connection(self, enabled: bool) -> FormConnection:
+        forms = FormConnection(enabled, lambda: self._retire_session(forms))
+        return forms
+
     async def _await_session_ready(self) -> None:
         recovery = self._session_recovery_task
-        if self._session_needs_initialize and (
-            recovery is None or recovery.done()
-        ):
-            recovery = self._start_session_recovery(
-                self._session_generation, self._session_id
-            )
+        if self._session_needs_initialize and (recovery is None or recovery.done()):
+            recovery = self._retire_session(self._forms)
         if recovery is not None:
             await asyncio.shield(recovery)
 
-    def _retire_form_generation(self) -> None:
-        # Drop all POST streams carried on the retired generation, not only the
-        # stream that hit the bound. Recovery owns replacement of the GET lane.
+    def _retire_session(
+        self, forms: FormConnection, *, triggering_post: _ActiveRequest | None = None,
+        restart: bool = True,
+    ) -> asyncio.Task[None] | None:
+        """Retire all lanes of this exact generation before starting recovery."""
+        recovery = self._session_recovery_task
+        if forms is not self._forms:
+            return recovery  # a late 404 may join recovery, but cannot start it
+        if self._closed or self._sealed:
+            return None
+        forms.close()
         current = asyncio.current_task()
         for state in self._active_requests.values():
-            if state.forms is self._forms and state.task is not None:
-                state.form_retired = True
+            if state is not triggering_post and state.forms is forms and state.task is not None:
+                state.session_retired = True
                 if state.task is not current:
                     state.task.cancel()
-        if not self._closed and not self._sealed:
-            self._start_session_recovery(self._session_generation, self._session_id)
-
-    def _start_session_recovery(
-        self, generation: int, session_id: str | None
-    ) -> asyncio.Task[None] | None:
-        if (
-            generation != self._session_generation
-            or session_id != self._session_id
-        ):
-            return self._session_recovery_task
-        recovery = self._session_recovery_task
+        self._session_needs_initialize = True
         if recovery is not None and not recovery.done():
             return recovery
-        self._session_needs_initialize = True
-        self._forms.close()
+        if not restart:
+            # A failed retry retires the generation but does not start a loop.
+            # The next caller can open a fresh generation.
+            if self._notification_task is not None:
+                self._notification_task.cancel()
+            return None
+        if current is self._notification_task:
+            # The GET that reported 404 will exit; recovery must not join itself.
+            self._notification_task = None
         recovery = asyncio.create_task(self._recover_session())
         recovery.add_done_callback(_consume_task_exception)
         self._session_recovery_task = recovery
@@ -744,33 +749,34 @@ class StreamableHTTPMCPClient(MCPClient):
                 self._notification_task = None
         self._session_id = None
         self._notification_event_id = None
-        self._forms = FormConnection(False, self._retire_form_generation)
+        self._forms = self._new_form_connection(False)
         await self._initialize_session()
         if self._closed:
             return
         self._session_needs_initialize = False
-        self._session_generation += 1
         self._notification_task = asyncio.create_task(self._listen_notifications())
         if self._notification_sink is not None:
             self._notification_sink("notifications/tools/list_changed")
 
     async def _listen_notifications(self) -> None:
         delay = NOTIFICATION_RECONNECT_INITIAL_SECONDS
-        while not (self._closed or self._sealed):
-            session_id = None
-            generation = self._session_generation
+        while not (self._closed or self._sealed or self._session_needs_initialize):
+            owner = None
+
+            async def listen(token: MCPOAuthToken | None) -> bool:
+                nonlocal owner
+                owner = self._forms if self._session_id is not None else None
+                return await self._listen_notification_stream(token)
+
             try:
-                await self._await_session_ready()
-                session_id = self._session_id
-                generation = self._session_generation
-                healthy = await self._with_auth(self._listen_notification_stream)
+                healthy = await self._with_auth(listen)
             except asyncio.CancelledError:
                 raise
             except MCPHTTPError as exc:
-                if exc.status_code == 404 and session_id is not None:
-                    if asyncio.current_task() is self._notification_task:
-                        self._notification_task = None
-                    recovery = self._start_session_recovery(generation, session_id)
+                if exc.status_code == 404 and owner is not None:
+                    if owner is not self._forms:
+                        continue
+                    recovery = self._retire_session(owner)
                     if recovery is not None:
                         await asyncio.shield(recovery)
                     return
