@@ -929,7 +929,10 @@ async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path)
         **_live_skill_kwargs(home, project),
     )
     events: list[StreamEvent] = []
-    loop.set_background_event_sink(events.append)
+    # each turn end also sends a live operator notification; this test reads the other rows
+    loop.set_background_event_sink(
+        lambda event: None if event.type is StreamEventType.OPERATOR_NOTIFICATION else events.append(event)
+    )
 
     async def turn(text: str) -> None:
         async for _ in loop.run_turn(text, origin=MessageOrigin.USER):
@@ -964,9 +967,7 @@ async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path)
             "[zeta] skill refresh: pending: skills changed: updated alpha · "
             "agent profiles changed: added specialist · run /refresh to apply"
         )]
-        # each turn end also sends a live operator notification; only the notice row matters here
-        assert [(event.type, event.data["text"]) for event in events
-                if event.type is not StreamEventType.OPERATOR_NOTIFICATION] == [(
+        assert [(event.type, event.data["text"]) for event in events] == [(
             StreamEventType.AGENT_NOTIFICATION, _skill_refresh_notices(store)[0]
         )], "the pending notice did not reach the live surfaces"
 
