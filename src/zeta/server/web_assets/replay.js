@@ -72,7 +72,7 @@ export function projection() {
 }
 
 // The join baseline and tail are scoped to the exact root and opaque stream.
-// Pending approvals stay keyed by request id for a future approval surface.
+// Status owns the pending baseline; history rows describe the past, not live authority.
 export function replay(session, invalidate, updated) {
   const sessionId = session.session_id;
   let stream;
@@ -83,9 +83,9 @@ export function replay(session, invalidate, updated) {
   const approvals = new Map();
   function approval(row) {
     const id = row.request_id;
-    if (typeof id !== "string") return;
+    if (typeof id !== "string" || !id) return;
     if (row.event === "approval_end") approvals.delete(id);
-    else if ((row.event === undefined || row.event === "approval_request") && approvals.size < 64) approvals.set(id, row);
+    else if ((row.event === undefined || row.event === "approval_request") && (approvals.has(id) || approvals.size < 64)) approvals.set(id, row);
   }
   function receive(frame) {
     if (frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
@@ -121,8 +121,6 @@ export function replay(session, invalidate, updated) {
       stream = page.replay.stream_id;
       seq = page.replay.history_seq;
       for (const request of page.status.pending_approvals ?? []) approval(request);
-      for (const row of page.messages) if (row.event === "approval_request") approval(row);
-      for (const row of page.messages) if (row.event === "approval_end") approval(row);
       const buffered = waiting;
       waiting = null;
       if (overflow) {
@@ -130,6 +128,6 @@ export function replay(session, invalidate, updated) {
         invalidate();
       } else for (const frame of buffered) receive(frame);
     },
-    get approvalCount() { return approvals.size; },
+    pendingApprovals: approvals,
   };
 }

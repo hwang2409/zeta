@@ -1,17 +1,19 @@
 import {openSocket} from "./rpc.js";
 import {workspace, workFeatures} from "./workspace.js";
+import {inboxView, inboxFeatures} from "./inbox.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", ...workFeatures];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", ...workFeatures, ...inboxFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 let current;
+const inbox = inboxView();
 const work = workspace((reload) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
   }
   if (reload && current) void loadSessions(current, [0]);
-});
+}, inbox.access);
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -61,6 +63,7 @@ function offline(message = "", focus = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
+  inbox.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
@@ -191,6 +194,7 @@ function startConnection() {
     const rpc = openSocket(token, () => {
       if (current !== state || state.rpc !== rpc || !state.connected) return;
       state.connected = false;
+      inbox.attach(null);
       setConnection("Reconnecting…", "pending");
       $("refresh").disabled = true;
       try {
@@ -234,6 +238,7 @@ async function negotiate(state, role, restoring = false) {
     }
     state.connected = true;
     work.attach(state);
+    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features});
     setConnection("Connected", "online");
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;

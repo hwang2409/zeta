@@ -20,6 +20,8 @@ _ASSETS = {
     "/web/workspace.js": ("workspace.js", "text/javascript"),
     "/web/replay.js": ("replay.js", "text/javascript"),
     "/web/transcript.js": ("transcript.js", "text/javascript"),
+    "/web/approvals.js": ("approvals.js", "text/javascript"),
+    "/web/inbox.js": ("inbox.js", "text/javascript"),
     "/web/delivery.js": ("delivery.js", "text/javascript"),
 }
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"

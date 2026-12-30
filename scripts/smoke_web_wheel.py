@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import time
@@ -37,7 +38,7 @@ def offline_model():
             pass
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            data = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == "/api/show":
                 body = b'{"model_info": {}, "capabilities": ["completion", "tools"]}'
                 self.send_response(200)
@@ -51,6 +52,13 @@ def offline_model():
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
+            messages = json.loads(data)["messages"]
+            latest = next((row for row in reversed(messages) if row.get("role") == "tool" or
+                           "Fixture approval" in row.get("content", "")), {})
+            if latest.get("role") == "user":
+                call = {"function": {"name": "bash", "arguments": {"command": "printf '%s' '<b>literal approval</b>'"}}}
+                self.wfile.write(json.dumps({"message": {"tool_calls": [call]}, "done": True, "done_reason": "tool_calls"}).encode() + b"\n")
+                return
             try:
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
@@ -215,6 +223,8 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
+        attention["check_attention"](browser, base, tokens, home, artifacts)
 
 
 def main(artifacts: Path) -> None:
@@ -224,6 +234,8 @@ def main(artifacts: Path) -> None:
     artifacts.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
         home = Path(raw_home)
+        (home / "zeta").mkdir(mode=0o700)
+        (home / "zeta/settings.toml").write_text("enforce_approvals = true\n")
         server_path = Path(sys.executable).with_name("zeta")
         env = {
             "HOME": str(home), "ZETA_HOME": str(home / "zeta"),
@@ -233,7 +245,7 @@ def main(artifacts: Path) -> None:
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
-            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home)],
+            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash"],
             cwd=home, env=env, stdout=log, stderr=log,
         ) as server:
             try:

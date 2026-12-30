@@ -1,6 +1,7 @@
 import {projection, replay} from "./replay.js";
 import {$, transcriptView} from "./transcript.js";
 import {deliveries} from "./delivery.js";
+import {approvalView} from "./approvals.js";
 
 export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
   "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
@@ -21,7 +22,7 @@ const failed = (error) => ({
   [-32009]: "The transcript changed during the read. Reload the transcript to start again.",
 }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 
-export function workspace(catalogChanged) {
+export function workspace(catalogChanged, accessChanged) {
   const view = transcriptView();
   const delivery = deliveries(paint);
   let catalog;
@@ -43,14 +44,26 @@ export function workspace(catalogChanged) {
     if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
     return null;
   }
+  const approvals = approvalView((root, source) => {
+    if (selected === root && link === source && root.live && root.authority) {
+      return lock(root, () => {
+        root.live = false;
+        return join(root, source, root.authority);
+      });
+    }
+  });
   function paint(reset = false) {
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
     $("new-session").disabled = busy;
     const s = selected;
+    const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
+    accessChanged(write && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
+      link, idle: s.turn === "idle"} : null);
+    approvals({root: s, link, writable: write, pending: s?.live ? s.pendingApprovals : null,
+      truncated: s?.live && s.approvalsTruncated});
     if (!s) return;
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
-    const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));
     const canDeliver = write && has(link, "send", "delivery_id", "delivery_session_guard");
     const running = ["running", "tool"].includes(s.turn);
     const canSubmit = Boolean(canDeliver && value?.text.trim() && !value.pending);
@@ -137,8 +150,8 @@ export function workspace(catalogChanged) {
     const feed = replay(s, (reason) => {
       invalid = reason ?? "gap";
       if (installed) invalidate(s, target, kind, invalid);
-    }, (frame, approvals) => {
-      s.approvals = approvals;
+    }, (frame) => {
+      if (s.pendingApprovals === feed.pendingApprovals) s.approvals = feed.pendingApprovals.size;
       s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.delegated) {
         if (["agent_start", "turn_start"].includes(frame.event)) s.turn = "running";
@@ -168,7 +181,9 @@ export function workspace(catalogChanged) {
     }
     installed = true;
     s.live = true;
-    s.approvals = feed.approvalCount;
+    s.pendingApprovals = feed.pendingApprovals;
+    s.approvals = s.pendingApprovals.size;
+    s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
     paint(true);
   }
