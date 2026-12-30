@@ -512,7 +512,9 @@ def compose_runtime(
                 credential_generation=(
                     functools.partial(
                         credential_fingerprint,
-                        AccountHome(account_context.store).credentials(memory_provider, memory_account),
+                        AccountHome(account_context.store).static_credentials(memory_account)
+                        if memory_provider == "openai"
+                        else AccountHome(account_context.store).credentials(memory_provider, memory_account),
                     )
                     if memory_account is not None and account_context is not None
                     else lambda: None

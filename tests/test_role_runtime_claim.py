@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import zeta.durable_roles as role_store
@@ -18,7 +19,8 @@ from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate
 from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import initialize_storage_home
-from zeta.accounts import AccountId
+from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.static import StaticCredentials
 from zeta.agent import run_consumer, runner
 from zeta.attention_replies import AttentionReplies
 from zeta.cli.main import build_parser
@@ -28,11 +30,19 @@ from zeta.durable_roles import RoleBusy, RoleRef, claim_role
 from zeta.memory.auto import AutoMemoryConfig
 from zeta.memory.reconciliation_state import ReconciliationState
 from zeta.project_inbox_sent import SentMessageTracker
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.role_resume import RoleResume, RoleSwitch
 from zeta.server.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.storage_format import open_writer
+from zeta.tui.bootstrap import build_backend as real_tui_build_backend
 from zeta.tui.bootstrap import create_app
 from zeta.tui.loop_errors import start_prompt_during_activation
 
@@ -477,6 +487,232 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
                 server = await asyncio.to_thread(
                     ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
                     backend_factory=backend, role_resume=binding,
+                )
+                frontend.push_async_callback(server.close)
+                await server.start()
+                client = await connect_replay(server, "unix")
+                frontend.push_async_callback(client.close)
+                await negotiate(client)
+                result = await client.request(2, "resume", {"session_id": root})
+                assert "error" not in result, result
+                await exclude()
+        assert await asyncio.to_thread(read) == committed
+    finally:
+        release_writer.set()
+        if not armed:
+            assert await asyncio.to_thread(writer_exited.wait, hang_guard(10)), "writer did not exit during cleanup"
+
+
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+async def test_keyed_memory_provider_rejection_joins_before_claim_release(
+    tmp_path, monkeypatch, surface,
+):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER", raising=False)
+    monkeypatch.chdir(tmp_path)
+    initialize_storage_home(home)
+    mem_model = "openai:fixture/vendor/model"
+    mem_account = AccountId("openai", "mem")
+    (home / "settings.toml").write_text(
+        f'[memory]\nmodel = "{mem_model}"\n\n'
+        '[openai.endpoints.fixture]\n'
+        'base_url = "https://fixture.invalid/v1"\n'
+        'auth = "key"\n'
+        'account = "mem"\n'
+    )
+    codex_account = AccountId("codex", "fixture")
+    await asyncio.to_thread(
+        build_account_home, home, [codex_account], defaults=[codex_account], available=[codex_account],
+    )
+    await asyncio.to_thread(
+        StaticCredentials(AccountStore(home), mem_account).save, "fixture-memory-key",
+    )
+    manager = await asyncio.to_thread(SessionManager, home)
+    registry = await asyncio.to_thread(lambda: manager.project_registry)
+    project = (
+        await asyncio.to_thread(
+            registry.create_project, "role fixture", "runtime", tmp_path, memory_profile="zeta",
+        )
+    ).project_id
+
+    real_client = httpx.AsyncClient
+
+    def mock_http(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "fixture.invalid" and request.url.path == "/v1/chat/completions":
+            return httpx.Response(401, json={"error": {"message": "unauthorized"}})
+        return httpx.Response(404)
+
+    # test-contract: seam keep real OpenAI-compat memory and codex backends over mock HTTP.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(mock_http)}),
+    )
+    monkeypatch.setattr("zeta.tui.app.build_backend", real_tui_build_backend)
+    monkeypatch.setattr(
+        "zeta.runtime.composition.AutoMemoryConfig",
+        lambda **kw: AutoMemoryConfig(**kw, shutdown_grace_seconds=0.05),
+    )
+
+    opened = await asyncio.to_thread(
+        manager.create, provider="codex", model=MODEL, cwd=tmp_path, project_id=project,
+    )
+    root = opened.metadata.session_id
+    with opened.store:
+        await asyncio.to_thread(
+            opened.store.append_message,
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("remember this role memory note")]),
+                MessageOrigin.USER,
+            ),
+        )
+        await asyncio.to_thread(
+            opened.store.append_message,
+            Message(MessageRole.ASSISTANT, [TextContent("noted for project memory")]),
+        )
+
+    def permit(root_id, item):
+        return root_id == root and item is None
+
+    def read():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.read()
+
+    def adopt():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+
+    committed = await asyncio.to_thread(adopt)
+    binding = RoleResume(project, ROLE, root, permit)
+
+    async def exclude():
+        with pytest.raises(RoleBusy):
+            await asyncio.to_thread(read)
+        with ExitStack() as stores, pytest.raises(SessionOwnedError):
+            stores.enter_context((await asyncio.to_thread(manager.open, root)).store)
+
+    event_loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release_writer = threading.Event()
+    writer_exited = threading.Event()
+    writer_saw_busy = False
+    armed = True
+    orig_reject = StaticCredentials.reject
+
+    # test-contract: seam hold the real local rejection write on the keyed memory account.
+    def gated_reject(self, key):
+        nonlocal armed, writer_saw_busy
+        if armed and self.account == mem_account:
+            armed = False
+            event_loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release_writer.wait(hang_guard(30)), "provider rejection barrier timed out"
+                try:
+                    read()
+                except RoleBusy:
+                    writer_saw_busy = True
+                return orig_reject(self, key)
+            finally:
+                writer_exited.set()
+        return orig_reject(self, key)
+
+    monkeypatch.setattr(StaticCredentials, "reject", gated_reject)
+
+    async def wait_cancelled(task):
+        async with asyncio.timeout(hang_guard(10)):
+            while not (task.cancelling() or task.done()):
+                await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def assert_shutdown_excludes(memory, close_task):
+        assert memory is not None
+        worker = memory._worker_task
+        assert worker is not None
+        # Observe actual cancellation at the end of memory grace, not start of close.
+        await await_or_fail(wait_cancelled(worker), what="memory grace expires")
+        await asyncio.wait({close_task}, timeout=1.0)
+        assert not writer_exited.is_set()
+        try:
+            await asyncio.to_thread(read)
+        except RoleBusy:
+            pass
+        else:
+            pytest.fail(
+                "competing role claim succeeded while the keyed memory provider rejection was held past grace"
+            )
+        assert not close_task.done()
+        await exclude()
+
+    try:
+        if surface == "tui":
+            args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            async with owned_app(app) as owner:
+                owner.release_with(release_writer.set)
+                activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+                await await_or_fail(activation, what="TUI role activation")
+                await await_or_fail(entered.wait(), what="TUI keyed memory enters 401 rejection")
+                close_task = owner.task(asyncio.create_task(app.close()))
+                await assert_shutdown_excludes(app.loop.memory_reconciler, close_task)
+                release_writer.set()
+                await await_or_fail(close_task, what="TUI close finishes after provider rejection")
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+        else:
+            server = await asyncio.to_thread(
+                ZetaServer,
+                home=home,
+                cwd=tmp_path,
+                socket_path=short_socket_path(home),
+                role_resume=binding,
+            )
+            await server.start()
+            client = await connect_replay(server, "unix")
+            close_task = None
+            try:
+                await negotiate(client)
+                result = await client.request(2, "resume", {"session_id": root})
+                assert "error" not in result, result
+                await await_or_fail(entered.wait(), what="serve keyed memory enters 401 rejection")
+                memory = next(
+                    rec.runtime.state.loop.memory_reconciler
+                    for rec in server.controllers.records()
+                    if rec.runtime.state is not None
+                )
+                close_task = asyncio.create_task(server.close())
+                await assert_shutdown_excludes(memory, close_task)
+                release_writer.set()
+                await await_or_fail(close_task, what="serve close finishes after provider rejection")
+                assert writer_exited.is_set()
+                assert writer_saw_busy
+            finally:
+                release_writer.set()
+                await client.close()
+                await await_or_fail(
+                    server.close() if close_task is None else close_task, what="serve cleanup",
+                )
+
+        assert await asyncio.to_thread(read) == committed
+        assert await asyncio.to_thread(StaticCredentials(AccountStore(home), mem_account).read) is None
+        # Cold reopen on the same frontend must succeed cleanly after release.
+        async with AsyncExitStack() as frontend:
+            if surface == "tui":
+                args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
+                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                await frontend.enter_async_context(owned_app(app))
+                activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+                await await_or_fail(activation, what="TUI cold reopen activation")
+                await exclude()
+            else:
+                server = await asyncio.to_thread(
+                    ZetaServer,
+                    home=home,
+                    cwd=tmp_path,
+                    socket_path=short_socket_path(home),
+                    role_resume=binding,
                 )
                 frontend.push_async_callback(server.close)
                 await server.start()

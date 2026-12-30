@@ -20,6 +20,9 @@ from zeta.protocol.types import (
 from zeta.providers.anthropic_errors import AnthropicStreamError
 from zeta.providers.completion import retryable_provider_error
 from zeta.providers.transport import (
+    HTTPClientLease,
+    LocalEffectClosedError,
+    ProviderLocalEffects,
     build_response_error,
     cleanup_transport,
     close_transport_resources,
@@ -541,3 +544,286 @@ def test_retry_precedence_for_4xx_statuses(
     error.code = code
 
     assert retryable_provider_error(error) is (status_code != 400)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "error",
+        "caller-cancelled-twice",
+        "caller-cancelled-then-error",
+        "close-joins-and-seals",
+        "close-caller-cancelled",
+        "close-joins-failing-write",
+    ],
+)
+@pytest.mark.asyncio
+async def test_provider_local_effects_lifecycle(case: str) -> None:
+    owner = ProviderLocalEffects("fixture local write")
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def held_write(*, fail: bool = False) -> str:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(10), "local effect barrier timed out"
+            if fail:
+                raise OSError("disk full")
+            return "committed"
+        finally:
+            exited.set()
+
+    try:
+        if case == "success":
+            assert await asyncio.wait_for(owner.run(lambda: "ok"), 10) == "ok"
+            assert owner.active_count == 0
+            await asyncio.wait_for(owner.close(), 10)
+            assert owner.sealed
+            return
+
+        if case == "error":
+            def boom() -> None:
+                raise OSError("disk full")
+
+            with pytest.raises(OSError, match="disk full"):
+                await asyncio.wait_for(owner.run(boom), 10)
+            assert owner.active_count == 0
+            return
+
+        fail = case in {"caller-cancelled-then-error", "close-joins-failing-write"}
+        run_task = asyncio.create_task(owner.run(held_write, fail=fail))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert owner.active_count == 1
+
+        if case in {"caller-cancelled-twice", "caller-cancelled-then-error"}:
+            run_task.cancel()
+            await asyncio.sleep(0)
+            run_task.cancel()
+            await asyncio.sleep(0)
+            assert not run_task.done()
+            assert not exited.is_set()
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as raised:
+                await asyncio.wait_for(run_task, 10)
+            assert exited.is_set()
+            assert owner.active_count == 0
+            if case == "caller-cancelled-then-error":
+                notes = getattr(raised.value, "__notes__", ())
+                assert any("disk full" in note for note in notes)
+            return
+
+        close_first = asyncio.create_task(owner.close())
+        close_second = asyncio.create_task(owner.close())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert owner.sealed
+        assert not close_first.done()
+        assert not close_second.done()
+
+        if case == "close-joins-and-seals":
+            invoked = False
+
+            def late() -> None:
+                nonlocal invoked
+                invoked = True
+
+            with pytest.raises(LocalEffectClosedError):
+                await owner.run(late)
+            assert not invoked
+            release.set()
+            await asyncio.wait_for(asyncio.gather(close_first, close_second), 10)
+            assert exited.is_set()
+            assert await asyncio.wait_for(run_task, 10) == "committed"
+            await asyncio.wait_for(owner.close(), 10)
+            return
+
+        if case == "close-caller-cancelled":
+            close_first.cancel()
+            await asyncio.sleep(0)
+            close_first.cancel()
+            await asyncio.sleep(0)
+            assert not close_first.done()
+            assert not exited.is_set()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(close_first, 10)
+            assert exited.is_set()
+            await asyncio.wait_for(close_second, 10)
+            assert await asyncio.wait_for(run_task, 10) == "committed"
+            return
+
+        # close-joins-failing-write
+        release.set()
+        await asyncio.wait_for(asyncio.gather(close_first, close_second), 10)
+        assert exited.is_set()
+        with pytest.raises(OSError, match="disk full"):
+            await asyncio.wait_for(run_task, 10)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "past-attempt-bound-joined-by-backend-close",
+        "sealed-close-preserves-401-without-writing",
+        "reject-oserror-preserves-401",
+    ],
+)
+@pytest.mark.asyncio
+async def test_openai_compat_401_local_rejection_lifecycle(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.completion import ManualDeadlineClock
+    from zeta.accounts.registry import AccountError
+    from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.providers import completion as completion_module
+    from zeta.providers import must_complete_close
+    from zeta.providers.openai_compat import OpenAICompatBackend
+    from zeta.providers.openai_errors import OpenAICompatError
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    reject_calls: list[str] = []
+
+    class _FakeStaticCredential:
+        async def access_token(self) -> str:
+            return "fixture-key"
+
+        def login_required_error(self) -> AccountError:
+            return AccountError("account openai:mem is unavailable; sign in again")
+
+        def reject(self, key: str) -> None:
+            reject_calls.append(key)
+            if case == "reject-oserror-preserves-401":
+                raise OSError("disk full")
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release.wait(10), "rejection barrier timed out"
+            finally:
+                exited.set()
+
+    clock = ManualDeadlineClock()
+    monkeypatch.setattr(must_complete_close, "CLOSE_CLOCK", clock)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(401, json={"error": {"message": "bad key"}})
+        )
+    ) as client:
+        service = OpenAICompatBackend(
+            model="openai:fixture/vendor/model",
+            base_url="https://fixture.invalid/v1",
+            capabilities=OpenAIModelMetadata(),
+            client=client,
+            credential=_FakeStaticCredential(),  # type: ignore[arg-type]
+        )
+        try:
+            if case == "sealed-close-preserves-401-without-writing":
+                await service._lease.close_local_effects()
+                attempt = service.create_attempt([], [])
+                try:
+                    with pytest.raises(OpenAICompatError, match="unavailable") as raised:
+                        await asyncio.wait_for(attempt.__anext__(), 10)
+                    assert raised.value.code == "auth_error"
+                    assert raised.value.status_code == 401
+                    assert reject_calls == []
+                finally:
+                    await asyncio.wait_for(attempt.aclose(), 10)
+                return
+
+            if case == "reject-oserror-preserves-401":
+                attempt = service.create_attempt([], [])
+                try:
+                    with pytest.raises(OpenAICompatError, match="unavailable") as raised:
+                        await asyncio.wait_for(attempt.__anext__(), 10)
+                    assert raised.value.code == "auth_error"
+                    assert raised.value.status_code == 401
+                    assert reject_calls == ["fixture-key"]
+                finally:
+                    await asyncio.wait_for(attempt.aclose(), 10)
+                return
+
+            # past-attempt-bound-joined-by-backend-close
+            attempt = service.create_attempt([], [])
+            reader = asyncio.create_task(attempt.__anext__())
+            try:
+                await asyncio.wait_for(entered.wait(), 10)
+                # HTTP borrow was released before the local rejection write began.
+                assert service._lease._active_borrows == 0
+                attempt_close = asyncio.create_task(attempt.aclose())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert not attempt_close.done()
+                # Attempt close still respects its own 20 s bound without extending grace.
+                clock.advance(clock.now() + completion_module.ATTEMPT_CLOSE_BOUND)
+                with pytest.raises(RuntimeError, match="did not finish within 20 s"):
+                    await asyncio.wait_for(attempt_close, 10)
+                assert not exited.is_set()
+                # Backend close must still hold until the started local write exits.
+                backend_close = asyncio.create_task(service.aclose())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert not backend_close.done()
+                assert not exited.is_set()
+                release.set()
+                outcome = await asyncio.wait_for(backend_close, 10)
+                assert outcome.failures == ()
+                assert exited.is_set()
+                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+                assert reject_calls == ["fixture-key"]
+            finally:
+                release.set()
+                if not reader.done():
+                    reader.cancel()
+                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+        finally:
+            release.set()
+            await asyncio.wait_for(service.aclose(), 10)
+
+
+@pytest.mark.asyncio
+async def test_http_client_lease_aclose_owner_joins_local_effect_when_cancelled() -> None:
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def held() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(10), "lease local effect barrier timed out"
+        finally:
+            exited.set()
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200))
+    ) as client:
+        lease = HTTPClientLease(client)
+        effect = asyncio.create_task(lease.run_local_effect(held))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            closing = asyncio.create_task(lease.aclose_owner())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not closing.done()
+            closing.cancel()
+            await asyncio.sleep(0)
+            closing.cancel()
+            await asyncio.sleep(0)
+            assert not closing.done()
+            assert not exited.is_set()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 10)
+            assert exited.is_set()
+            await asyncio.wait_for(effect, 10)
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(effect, return_exceptions=True), 10)
+            await asyncio.wait_for(lease.aclose_owner(), 10)

@@ -21,7 +21,7 @@ from ..codex import CODEX_API_URL
 from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
-    CloseOutcome,  # noqa: F401 - preserve the provider transport import
+    CloseOutcome,
     close_transport_resources,
     is_control_exception,
     merge_exception,
@@ -35,6 +35,7 @@ from ..runtime._async_close import (
 from ..runtime._async_close import (
     retain_background_closes as _retain_background_closes,
 )
+from ..runtime.offload import JoinedLifetime
 from ..telemetry.attempt_output import (
     AttemptOutput,
     bind_transport_output,
@@ -204,6 +205,63 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         return event, payload
 
 
+class LocalEffectClosedError(RuntimeError):
+    """Refuse to start a new provider-local write after close sealed admission."""
+
+
+class ProviderLocalEffects:
+    """Own started provider-local writes through cancellation and close.
+
+    New writes are refused once close seals admission; any write already
+    started is joined through waiter cancellation and again on close so it
+    cannot outlive the owning backend or role claim.
+    """
+
+    __slots__ = ("_close_task", "_effects", "_name", "_sealed")
+
+    def __init__(self, name: str = "provider local effect") -> None:
+        self._name = name
+        self._effects: set[asyncio.Task[Any]] = set()
+        self._sealed = False
+        self._close_task: asyncio.Task[None] | None = None
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def active_count(self) -> int:
+        return len(self._effects)
+
+    async def run[**P, R](
+        self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        if self._sealed:
+            raise LocalEffectClosedError(f"{self._name} owner is closed")
+        task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
+        self._effects.add(task)
+        task.add_done_callback(self._effects.discard)
+        lifetime = JoinedLifetime()
+        await lifetime.join(self._name, task)
+        lifetime.finish()
+        return task.result()
+
+    async def close(self) -> None:
+        self._sealed = True
+        if not self._effects and self._close_task is None:
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._drain(tuple(self._effects)))
+        lifetime = JoinedLifetime()
+        await lifetime.join(f"{self._name} close", self._close_task)
+        lifetime.finish()
+
+    @staticmethod
+    async def _drain(pending: tuple[asyncio.Task[Any], ...]) -> None:
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 class HTTPClientLease:
     """Own one completion client and drain active borrows before closing it."""
 
@@ -212,6 +270,7 @@ class HTTPClientLease:
         "_borrowers",
         "_close",
         "_drained",
+        "_local_effects",
         "_retired",
         "client",
         "connection_setup_count",
@@ -231,6 +290,7 @@ class HTTPClientLease:
         )
         self._drained = asyncio.Event()
         self._drained.set()
+        self._local_effects = ProviderLocalEffects("provider local effect")
         self._retired = False
 
     @property
@@ -272,6 +332,16 @@ class HTTPClientLease:
         self.retire()
         self._close.start(self._close_owned)
 
+    async def run_local_effect[**P, R](
+        self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        """Run one provider-local persistent write owned through cancellation and close."""
+        return await self._local_effects.run(call, *args, **kwargs)
+
+    async def close_local_effects(self) -> None:
+        """Seal local-write admission and join every already-started write."""
+        await self._local_effects.close()
+
     async def aclose(
         self, report_failure: CloseFailureReporter | None = None
     ) -> None:
@@ -284,12 +354,29 @@ class HTTPClientLease:
                 self._background_reporter_registered = True
                 _retain_background_closes((self._close.task,), report_failure)
             raise
+        finally:
+            await self._local_effects.close()
+
+    async def aclose_owner(
+        self, *, report_failure: CloseFailureReporter | None = None
+    ) -> CloseOutcome:
+        """Close the transport lease, then seal and join started local writes."""
+        self.start_close()
+        try:
+            return await close_transport_resources(
+                self.aclose(report_failure), report_failure=report_failure
+            )
+        finally:
+            await self._local_effects.close()
 
     async def close_after_network(self) -> None:
         """Close transport after the caller drains network, not logical publication."""
         self.start_close()
         self._close.abort()
-        await self._close.wait()
+        try:
+            await self._close.wait()
+        finally:
+            await self._local_effects.close()
 
     async def refresh(
         self, refresh_token: Callable[[httpx.AsyncClient], Awaitable[str]]

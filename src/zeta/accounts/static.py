@@ -79,6 +79,7 @@ class StaticCredentials:
             raise ValueError("static credentials require an openai account")
         self.store = store
         self.account = account
+        self.path = store.credential_path(account)
 
     def read(self, *, lock_timeout: float | None = None) -> str | None:
         from .store import _open_account_directory, credential_wait_timeout_seconds

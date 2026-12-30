@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
@@ -42,9 +41,9 @@ from .openai_errors import OpenAICompatError, response_error, upstream_error
 from .openai_payload import REASONING_FIELDS, chat_payload, reasoning_metadata
 from .transport import (
     HTTPClientLease,
+    LocalEffectClosedError,
     SSEEventAccumulator,
     cleanup_transport,
-    close_transport_resources,
     sse_lines,
 )
 
@@ -246,8 +245,7 @@ class OpenAICompatBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(self._lease.aclose(report_failure), report_failure=report_failure)
+        return await self._lease.aclose_owner(report_failure=report_failure)
 
     def complete(
         self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema], *, control: CompletionControl,
@@ -275,6 +273,7 @@ class OpenAICompatBackend(CompletionBackend):
                 key = await self.token_store.access_token()
             except (AccountError, OSError):
                 raise OpenAICompatError(str(self.token_store.login_required_error()), code="auth_error") from None
+        reject_401 = False
         async with self._lease.borrow("openai completion") as client:
             context = client.stream(
                 "POST", self.url, json=payload, timeout=self._timeout, follow_redirects=False,
@@ -296,15 +295,11 @@ class OpenAICompatBackend(CompletionBackend):
                         yield event
             except OpenAICompatError as exc:
                 primary = exc
-                if exc.status_code == 401 and self.token_store is not None and key is not None:
-                    try:
-                        await asyncio.to_thread(self.token_store.reject, key)
-                    except (AccountError, OSError, ValueError):
-                        # Preserve the terminal auth error even when its local status cannot be saved.
-                        pass
-                    primary = OpenAICompatError(
-                        str(self.token_store.login_required_error()), code="auth_error", status_code=401,
-                    )
+                reject_401 = (
+                    exc.status_code == 401
+                    and self.token_store is not None
+                    and key is not None
+                )
             except httpx.TimeoutException:
                 primary = OpenAICompatError("OpenAI-compatible request timed out", code="timeout", retryable=True)
             except httpx.HTTPError:
@@ -316,8 +311,18 @@ class OpenAICompatBackend(CompletionBackend):
                     stream_context=context, entered=entered, client=client, owns_client=False,
                     primary_exception=primary, http_error_type=OpenAICompatError, provider=self.provider,
                 )
-                if primary is not None:
+                if primary is not None and not (reject_401 and isinstance(primary, OpenAICompatError)):
                     raise primary from None
+        if reject_401:
+            assert self.token_store is not None and key is not None
+            try:
+                await self._lease.run_local_effect(self.token_store.reject, key)
+            except (AccountError, LocalEffectClosedError, OSError, ValueError):
+                # Preserve the terminal auth error even when its local status cannot be saved.
+                pass
+            raise OpenAICompatError(
+                str(self.token_store.login_required_error()), code="auth_error", status_code=401,
+            ) from None
         if turn.started and turn.finish_reason:
             for event in turn.end():
                 yield event
