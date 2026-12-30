@@ -2103,6 +2103,11 @@ async def test_child_mcp_discover_hides_excluded_server_on_every_action(
             else:
                 assert "bound__" not in text
                 assert not re.search(r"\bbound\b", text)
+                if action in {"resources", "read_resource"}:
+                    missing = await child.execute(
+                        ToolCall("missing", "mcp_discover", {**arguments, "server": "missing"})
+                    )
+                    assert missing == result
             assert "bound__read" not in child.registered_names
     finally:
         await child.close()
@@ -2117,7 +2122,6 @@ async def test_tool_search_includes_native_and_inactive_mcp(
 ) -> None:
     from zeta.core.delivery_tool_policy import (
         CausalToolPolicyOwner,
-        DeliveryPolicyBinding,
         PolicyRequest,
         PolicyRevision,
     )
@@ -2286,7 +2290,7 @@ async def test_tool_search_includes_native_and_inactive_mcp(
             overlay=overlay,
             policy_request_digest=req.digest(),
         )
-        binding = DeliveryPolicyBinding((CausalToolPolicyOwner(revision),))
+        binding = CausalToolPolicyOwner(revision)
         with registry.delivery_turn(binding):
             narrowed = await registry.execute(
                 ToolCall("s-del", "mcp_discover", {"query": ""})

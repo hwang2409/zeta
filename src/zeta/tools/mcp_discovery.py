@@ -227,13 +227,14 @@ async def _discover(
     server = arguments.get("server")
     if type(server) is not str or not server:
         return _text("server is required for resource actions")
+    # Do not project lookup or upstream error details into tool results.
     if action == "resources":
         try:
             resources = await mount.list_resources(
                 server, limit=MAX_RESOURCE_RESULTS, abort_signal=abort
             )
-        except (MCPResourceError, ValueError) as exc:
-            return _text(f"MCP resources unavailable: {exc}")
+        except (MCPResourceError, ValueError):
+            return _text("MCP resources unavailable.")
         if not resources:
             return _text(f"{server}: no resources")
         return _text(
@@ -246,8 +247,8 @@ async def _discover(
         return _text("uri is required")
     try:
         attachment = await mount.read_resource(server, uri, abort_signal=abort)
-    except (MCPResourceError, ValueError) as exc:
-        return _text(f"MCP resource unavailable: {exc}")
+    except (MCPResourceError, ValueError):
+        return _text("MCP resource unavailable.")
     return _text(attachment.labeled_text)
 
 
