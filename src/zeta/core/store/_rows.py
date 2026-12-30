@@ -548,12 +548,6 @@ class ResidentRows:
         raw_rows: Sequence[tuple[object, ...]],
         payload_entries: Sequence[ConversationEntry],
     ) -> ResidentRows:
-        # The warm index checks payload digests, not the separately stored facts.
-        marker_facts = {
-            entry.id: row_facts(entry)
-            for entry in payload_entries
-            if entry.type == "compaction"
-        }
         rows = cls()
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
@@ -566,7 +560,7 @@ class ResidentRows:
                     type=str(entry_type),
                     offset=int(offset),
                     length=int(length),
-                    facts=marker_facts[entry_id] if entry_type == "compaction" else decode_row_facts(facts),
+                    facts=decode_row_facts(facts),
                 )
             )
         rows._rows_by_id = {row.id: row for row in rows.rows}

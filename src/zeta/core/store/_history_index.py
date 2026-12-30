@@ -334,15 +334,6 @@ class HistoryIndex:
                     digest = hashlib.sha256(digest + encoded_line).digest()
                 if digest != expected_digest:
                     return None
-                rows = connection.execute(
-                    "SELECT e.seq,e.id,e.parent_id,e.lane,e.type,w.byte_offset,"
-                    "w.byte_length,w.facts FROM entries e JOIN warm_rows w USING(seq) "
-                    "ORDER BY e.seq"
-                ).fetchall()
-                if len(rows) != facts.get("last_seq") or any(
-                    row[4] not in {"message", "compaction"} for row in rows
-                ):
-                    return None
                 unsupported_message = connection.execute(
                     "SELECT 1 FROM entries WHERE type='message' AND ("
                     "COALESCE(json_array_length(json_extract(data,'$.message.content')),0) != 1 "
@@ -352,12 +343,24 @@ class HistoryIndex:
                 ).fetchone()
                 if unsupported_message is not None:
                     return None
-                # Rebuild all marker facts from payloads, including markers on
-                # inactive branches that could be selected by a later append.
-                # Only active messages are needed by the delivery fold.
+                # Project the compaction row_facts fields from digest-checked data.
+                # Keep facts for future forks without hydrating inactive marker views.
+                rows = connection.execute(
+                    "SELECT e.seq,e.id,e.parent_id,e.lane,e.type,w.byte_offset,w.byte_length,"
+                    "CASE WHEN e.type='compaction' THEN json_remove(json_array("
+                    "e.data->'$.source_seq_start',e.data->'$.source_seq_end',"
+                    "e.data->'$.replaces',e.data->'$.kind',e.data->'$.view_base'),"
+                    "CASE WHEN json_type(e.data,'$.view_base') IS NULL THEN '$[4]' ELSE '$[5]' END) "
+                    "ELSE w.facts END FROM entries e JOIN warm_rows w USING(seq) ORDER BY e.seq"
+                ).fetchall()
+                if len(rows) != facts.get("last_seq") or any(
+                    row[4] not in {"message", "compaction"} for row in rows
+                ):
+                    return None
+                # Restore the active marker payloads and recent active messages as before.
                 payload_rows = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE type='compaction' OR (tui_group IS NOT NULL AND seq>?) "
+                    "WHERE tui_group IS NOT NULL AND (type='compaction' OR seq>?) "
                     "ORDER BY seq",
                     (max(0, len(rows) - 1024),),
                 ).fetchall()

@@ -4419,17 +4419,26 @@ def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
         long = store.append_message(text(MessageRole.USER, "page café 🙂\n" * 3000))
         uncovered = store.append_compaction_marker("uncovered", long.seq, long.seq)
         covered = store.append_compaction_marker("covered", root.seq, root.seq)
-        obsolete = store.append_compaction_marker("obsolete cover", uncovered.seq, uncovered.seq)
+        fourth = store.append_compaction_marker("fourth summary", root.seq, root.seq)
+        stale = store.append_compaction_marker("stale cover", fourth.seq, fourth.seq)
+        obsolete = store.append_compaction_marker(
+            "obsolete cover", uncovered.seq, uncovered.seq, replaces=[stale.id],
+        )
         latest = store.append_compaction_marker(
             "live cover", covered.seq, covered.seq, replaces=[covered.id, obsolete.id],
         )
         tail = store.append_message(text(MessageRole.USER, "visible tail"))
         branch = tuple(store.stream_rows(store.branch_refs()))
+        # latest replaces obsolete, but obsolete's replacement of stale still counts.
+        assert recall_history(
+            store, seq_start=fourth.seq, seq_end=fourth.seq,
+        ) == eviction_module.RECALL_NO_RANGE_MATCH
         for case, start, end, offset, max_chars in (
             ("visible", tail.seq, tail.seq, 0, 8000),
             ("compacted original", root.seq, root.seq, 0, 8000),
             ("covered, replaced marker", covered.seq, covered.seq, 0, 8000),
             ("superseded cover", uncovered.seq, uncovered.seq, 0, 8000),
+            ("chained supersession", fourth.seq, fourth.seq, 0, 8000),
             ("uncovered marker", latest.seq, latest.seq, 0, 8000),
             ("inactive cover", shared_marker.seq, shared_marker.seq, 0, 8000),
             ("branch gap", inactive.seq, inactive.seq, 0, 8000),
