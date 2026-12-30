@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
@@ -59,44 +60,52 @@ SPAWN_SIGNATURE: Final = (
 )
 
 
-def authority_snapshot(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> Mapping[str, ToolDefinition]:
-    # Code-only tools are never in the top-level schemas; their authority is the registry's own policy.
-    names = [schema["name"] for schema in schemas] + sorted(
-        name for name in registry.registered_names
+def authority_snapshot(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+    ceiling: Mapping[str, ToolDefinition] | None = None,
+) -> Mapping[str, ToolDefinition]:
+    # Code-only built-ins are never in top-level schemas. No MCP definition
+    # gets this exception; an entry in discovery is not executable authority.
+    names = {schema["name"] for schema in schemas}
+    names.update(
+        name for name in CODE_MODE_ALLOWED_NAMES
         if (definition := registry.definition_reference(name)) is not None and definition.code_only
     )
     return MappingProxyType({
         name: definition
         for name in names
         if (definition := registry.definition_reference(name)) is not None
-        and definition.origin is ToolOrigin.PACKAGED_BUILTIN
+        and (ceiling is None or ceiling.get(name) is definition)
+        and registry.code_definition_is_live(name, definition)
+        and (
+            definition.origin is ToolOrigin.MCP
+            or (definition.origin is ToolOrigin.PACKAGED_BUILTIN and name in CODE_MODE_ALLOWED_NAMES
+                and not (name == "agent" and headless))
+        )
     })
 
 
-def exposed_names(
-    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
-) -> frozenset[str]:
-    # A headless run refuses every nested spawn, so the script is not told about `agent`.
-    exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
-    return exposed - {"agent"} if headless else exposed
-
-
 def describe_code(
-    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], authority: Mapping[str, ToolDefinition],
 ) -> list[ToolSchema]:
-    """Return the schemas with the `code` description built from what the script can call."""
+    """Describe the exact catalog that will be supplied to the guest."""
     code = next((schema for schema in schemas if registry.is_code_mode_call(schema["name"])), None)
     if code is None:
         return list(schemas)
-    exposed = exposed_names(registry, schemas, headless=headless)
-    names = ", ".join(
+    exposed = authority.keys()
+    builtins = ", ".join(
         f"{name} ({'/'.join(actions)} only)" if (actions := CODE_MODE_ALLOWED_ACTIONS.get(name)) else name
-        for name in sorted(exposed)
-    ) or "none"
+        for name in sorted(exposed) if authority[name].origin is ToolOrigin.PACKAGED_BUILTIN
+    )
+    mcp = ", ".join(
+        f"`await tools[{json.dumps(name)}](args)`"
+        for name in sorted(exposed) if authority[name].origin is ToolOrigin.MCP
+    )
+    calls = "; ".join(filter(None, (f"`await tools.<name>(args)` with {builtins}" if builtins else "", mcp)))
     description = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
-        f"Use `await tools.<name>(args)` with {names}; call `output(value)`."
+        + (f"Use {calls}; call `output(value)`." if calls else "No nested tools are available; call `output(value)`.")
         + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
         + (WAIT_SIGNATURE if "wait" in exposed else "")
         + (SPAWN_SIGNATURE if "agent" in exposed else "")
@@ -115,7 +124,8 @@ def _clamp_wait(call: ToolCall, wall_left: float) -> ToolCall:
 class LoopNestedToolExecutor:
     def __init__(self, loop: AgentLoop, outer: ToolCall, abort: AbortSignal,
                  publish: Callable[[StreamEvent], None], environment: Mapping[str, str] | None,
-                 *, coordinator: ToolDispatchCoordinator) -> None:
+                 *, coordinator: ToolDispatchCoordinator,
+                 authority: Mapping[str, ToolDefinition]) -> None:
         self.loop = loop
         self.outer = outer
         self.abort = abort
@@ -123,8 +133,8 @@ class LoopNestedToolExecutor:
         self.environment = environment
         registry = loop.tool_registry
         schemas = loop._active_tool_schemas()
-        self.authority = authority_snapshot(registry, schemas)
-        self.exposed_names = exposed_names(registry, schemas, headless=getattr(loop, "one_shot", False))
+        self.authority = authority_snapshot(registry, schemas, headless=loop.one_shot, ceiling=authority)
+        self.exposed_names = frozenset(self.authority)
         self._seen: set[str] = set()
         self._spawns = 0
         self._coordinator = coordinator
@@ -142,10 +152,9 @@ class LoopNestedToolExecutor:
             definition = self.loop.tool_registry.definition_reference(call.name)
             refusal = f"tool {call.name!r} is not exposed to code mode"
             if (call.name in CODE_MODE_ALLOWED_NAMES and definition is not None
-                    and definition.origin is not ToolOrigin.PACKAGED_BUILTIN):
+                    and definition.origin is not ToolOrigin.PACKAGED_BUILTIN and expected is None):
                 return ToolResult(call.id, f"{refusal}: active definition is not a packaged built-in", True)
-            if (call.name not in CODE_MODE_ALLOWED_NAMES or definition is None
-                    or self.authority.get(call.name) is not definition):
+            if expected is None or not self._in_scope(call):
                 return ToolResult(call.id, refusal, True)
             actions = CODE_MODE_ALLOWED_ACTIONS.get(call.name)
             if actions is not None and call.arguments.get("action") not in actions:
@@ -155,6 +164,19 @@ class LoopNestedToolExecutor:
             if call.name == "wait" and parent.wall_left is not None:
                 call = _clamp_wait(call, parent.wall_left())
             return await self._run(call, parent)
+
+    def _in_scope(self, call: ToolCall) -> bool:
+        # Reapply the live schema and action scope; never admit a definition
+        # that was absent at the provider step or at guest startup.
+        loop = self.loop
+        expected = self.authority.get(call.name)
+        if expected is None or not loop.tool_registry.code_definition_is_live(call.name, expected):
+            return False
+        if loop._provided_tool_schemas and not expected.code_only and not any(
+            schema["name"] == call.name for schema in loop.tool_schemas
+        ):
+            return False
+        return loop.plan_mode_allows(call)
 
     def _admit_spawn(self, call: ToolCall) -> str | None:
         # A script cannot hold the turn on a child, and a headless run would turn background into foreground.
@@ -211,6 +233,7 @@ class LoopNestedToolExecutor:
             result = await execute_owned_tool(
                 loop, call, validated_tool_result, abort_signal=self.abort, _scope_signal=self.abort,
                 _host_environment=self.environment, _expected_definition=self.authority[call.name],
+                _code_scope=lambda: self._in_scope(call),
                 _stream_sink=publish, _lifecycle_sink=lifecycle, _lifecycle_payload_sink=lifecycle,
                 _retain_approval_origin=True, _pending_execution_owner=asyncio.current_task(), _code_frame=True,
             )

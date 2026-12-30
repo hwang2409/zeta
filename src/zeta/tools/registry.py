@@ -115,6 +115,7 @@ from .code import inner_text_limit
 from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
+    from ..mcp.client import MCPToolAnnotations
     from ..runtime.project_registry_state import ProjectRegistryState
     from ..skills.agent_catalog import AgentCatalog
     from ..telemetry import SpanHandle
@@ -191,6 +192,7 @@ class ToolDefinition:
     approval_subject_resolver: Callable[[Mapping[str, object]], str | tuple[str, ...] | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
+    mcp_annotations: MCPToolAnnotations | None = None
     code_only: bool = False  # callable only inside `code`; never in the top-level tool list
     def schema(self) -> ToolSchema:
         return {
@@ -637,16 +639,25 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         *,
         owner: object,
         generation: int,
+        annotations: MCPToolAnnotations | None = None,
         **kwargs: Any,
     ) -> bool:
         """Register one actor-owned MCP definition without replacing collisions."""
         if not self.tool_is_allowed(name) or name in self._tools:
             return False
         self.register(name, handler, binding="shared", **kwargs)
-        self._tools[name] = replace(self._tools[name], origin=ToolOrigin.MCP)
+        self._tools[name] = replace(self._tools[name], origin=ToolOrigin.MCP, mcp_annotations=annotations)
         self._mcp_hidden.discard(name)
         self._mcp_owned[name] = (owner, generation)
         return True
+
+    def code_definition_is_live(self, name: str, definition: ToolDefinition) -> bool:
+        return (
+            self._tools.get(name) is definition
+            and name not in self._mcp_hidden
+            and (definition.origin is not ToolOrigin.MCP or name in self._mcp_owned)
+            and self.tool_is_allowed(name)
+        )
 
     @property
     def agent_runner(self) -> Callable[..., Awaitable[ToolHandlerResult]] | None:
@@ -1117,7 +1128,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             result = await self._run_tool_handler(
                 call, definition, arguments, abort_signal, binding,
                 _host_environment=host_environment, _capture_output=True,
-                start_check=still_authorized if check is not None else None,
+                before_start=lambda: None if still_authorized() else self._delivery_execution_denied(),
             )
             return await self._finalize_result(call, result)
 
@@ -1141,6 +1152,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         _skip_approval: bool = False,
         _host_environment: Mapping[str, str] | None = None,
         _expected_definition: ToolDefinition | None = None,
+        _code_scope: Callable[[], bool] | None = None,
         _nested_tool_executor: NestedToolExecutor | None = None,
         _code_frame: bool = False,
         _pending_execution_claimed: bool = False,
@@ -1149,18 +1161,24 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
     ) -> StructuredToolResult:
         signal_state = abort_signal or self.abort_signal
 
-        def check_expected() -> None:
-            if (_expected_definition is not None
-                    and self.definition_reference(tool_call.name) is not _expected_definition):
-                raise ValueError(f"tool {tool_call.name!r} is not exposed to code mode: definition changed")
+        expected = _expected_definition
 
-        check_expected()
+        def execution_scope_changed() -> bool:
+            return expected is not None and (
+                not self.code_definition_is_live(tool_call.name, expected)
+                or (_code_scope is not None and not _code_scope())
+            )
+
+        def execution_scope_denied() -> StructuredToolResult:
+            return _error_result("tool definition or scope changed; request a new call", kind="denied")
 
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
             return await self._finalize_result(
                 tool_call, result, nested=_nested_tool_executor is not None, code_frame=_code_frame,
             )
 
+        if execution_scope_changed():
+            return await finalize(execution_scope_denied())
         if self._execution_guard is not None:
             rejection = self._execution_guard(tool_call.name)
             if rejection is not None:
@@ -1195,13 +1213,16 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             await self.abort_approval(tool_call)
             return await finalize(current)
         definition, capability, arguments = current
+        if definition.origin is ToolOrigin.MCP:
+            expected = expected or definition
         if _signal_is_set(signal_state):
             signal_state, abort_result = await self._arbitrate_abort(
                 tool_call, signal_state, _scope_signal
             )
             if abort_result is not None:
                 return await finalize(abort_result)
-        check_expected()
+        if execution_scope_changed():
+            return await finalize(execution_scope_denied())
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
@@ -1239,6 +1260,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 ),
                 persist_request=_persist_approval,
                 capability=capability,
+                warning=definition.mcp_annotations.warning if definition.mcp_annotations is not None else None,
                 span=_span, floor=floor, check=check,
             )
             gate_result = gate_outcome.result
@@ -1256,7 +1278,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 cleanup_binding(execution_token)
         if check is not None and not check():
             return await finalize(self._delivery_execution_denied())
-        check_expected()
+        if execution_scope_changed():
+            return await finalize(execution_scope_denied())
         claim_error = self.approval_execution_error(
             tool_call,
             prepared=_pending_execution_claimed,
@@ -1289,10 +1312,15 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             _lifecycle_payload_sink("execution_start", payload)
         elif _lifecycle_sink is not None:
             _lifecycle_sink("execution_start")
+        def start_rejection() -> StructuredToolResult | None:
+            if execution_scope_changed():
+                return execution_scope_denied()
+            return self._delivery_execution_denied() if check is not None and not check() else None
+
         result = await self._run_tool_handler(
             tool_call, definition, arguments, execution_signal, approved_execution,
             _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
-            _log_path, _background, _capture_output, _code_frame, start_check=check,
+            _log_path, _background, _capture_output, _code_frame, before_start=start_rejection,
         )
         return await finalize(result)
 
@@ -1333,7 +1361,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         _background: bool = False,
         _capture_output: bool = False,
         _code_frame: bool = False,
-        start_check: Callable[[], bool] | None = None,
+        before_start: Callable[[], StructuredToolResult | None] | None = None,
     ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
@@ -1364,8 +1392,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             execution_signal,
             stream_publisher,
             tool_call.id,
-            before_start=(lambda: None if start_check() else self._delivery_execution_denied())
-            if start_check is not None else None,
+            before_start=before_start,
         )
         if (
             isinstance(approved_execution, (ApprovedPathExecution, ApprovedPathsExecution))

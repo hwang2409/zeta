@@ -92,9 +92,10 @@ class _RegistryPolicyMixin:
 
         schemas = describe_bash(cast("ToolRegistry", self), schemas)
         if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
+            from ..runtime.loop.nested_tools import authority_snapshot, describe_code
 
-            schemas = describe_code(cast("ToolRegistry", self), schemas)
+            registry = cast("ToolRegistry", self)
+            schemas = describe_code(registry, schemas, authority_snapshot(registry, schemas))
         return schemas
 
     @property
@@ -108,7 +109,7 @@ class _RegistryPolicyMixin:
         allowed: list[ToolSchema] = []
         for schema in schemas:
             name = schema.get("name")
-            if not isinstance(name, str) or not self.tool_is_allowed(name):
+            if not isinstance(name, str) or name in self._mcp_hidden or not self.tool_is_allowed(name):
                 continue
             definition = self._tools.get(name)
             if definition is not None and definition.actions is not None:

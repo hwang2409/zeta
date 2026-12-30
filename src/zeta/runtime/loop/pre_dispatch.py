@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -16,8 +16,10 @@ from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
 from ._completion import ensure_context_reduced
+from .nested_tools import authority_snapshot
 
 if TYPE_CHECKING:
+    from ...tools.registry import ToolDefinition
     from .agent import AgentLoop
 
 PRE_DISPATCH_TIMEOUT_SECONDS = 15 * 60
@@ -92,7 +94,7 @@ async def prepare_delivery(
     scope: ExitStack,
     foreground: DeliveryPolicyBinding | None,
     options: DeliveryPreparation,
-) -> AsyncIterator[StreamEvent | PreparedRequest]:
+) -> AsyncIterator[StreamEvent | tuple[PreparedRequest, Mapping[str, ToolDefinition]]]:
     """Bind registry work to one exact claim, including any context rebuilds."""
     assembler = loop.context_assembler
     if (owner := getattr(loop, "_child_run_owner", None)) is not None:
@@ -113,6 +115,7 @@ async def prepare_delivery(
             scope.enter_context(loop.tool_registry.delivery_turn(claim.binding))
         loop._viewed_delivery_binding = claim.binding
         schemas = loop._active_tool_schemas()
+        code_authority = authority_snapshot(loop.tool_registry, schemas, headless=loop.one_shot)
         reserve = await flow.reserved_claim_tokens(claim, schemas)
         try:
             should_compact = await watchdog.wait(
@@ -155,7 +158,7 @@ async def prepare_delivery(
         finally:
             assembler.discard_prepared_context()
         if prepared.overflow_message is None:
-            yield prepared
+            yield prepared, code_authority
             return
         fallback = flow.defer_claim(claim, foreground)
         if fallback is None:
