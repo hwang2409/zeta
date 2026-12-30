@@ -137,19 +137,24 @@ def discover_markdown[Item](
     notices: list[str] | None = None,
     document_name: str | None = None,
     capture: Callable[[Item, MarkdownDocument], None] | None = None,
+    watch: Callable[[Path], None] | None = None,
 ) -> list[Item]:
     """Discover one tier of flat markdown or named directory documents."""
 
+    if watch is not None:
+        watch(directory)
     if not directory.is_dir():
         return []
     try:
         root = directory.resolve()
         flat = list(directory.glob("*.md"))
-        directories = (
-            [path for path in directory.iterdir() if path.is_dir()]
-            if document_name is not None
-            else []
-        )
+        directories = []
+        if document_name is not None:
+            for path in directory.iterdir():
+                if path.is_dir():
+                    directories.append(path)
+                elif watch is not None and path.is_symlink():
+                    watch(path)  # Its target could later become a directory.
         paths = sorted(flat + directories, key=lambda path: path.name)
     except (OSError, RuntimeError, UnicodeError) as exc:
         notice = warn_discovery(directory, exc, kind)
@@ -160,11 +165,15 @@ def discover_markdown[Item](
     discovered: list[Item] = []
     paths_by_name: dict[str, Path] = {}
     for entry_path in paths:
+        if watch is not None:
+            watch(entry_path)
         document_path = (
             entry_path / document_name
             if document_name is not None and entry_path.is_dir()
             else entry_path
         )
+        if watch is not None and document_path != entry_path:
+            watch(document_path)
         try:
             resolved_path = contained_path(document_path, root, kind)
             if entry_path.is_dir() and not resolved_path.is_file():

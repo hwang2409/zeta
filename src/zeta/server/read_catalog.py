@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import stat
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ from .. import storage_format
 from ..core.slash import home_slash_registry
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from ..skills.agent_catalog import discover_session_agents
-from ..skills.catalog import _PACKAGED_SKILLS_DIR, discover_session_skills
+from ..skills.catalog import discover_session_skills
 from .handlers import project_state
 from .page_snapshot import Dependencies, PageSnapshots, Snapshot, SortedRows
 from .protocol import ErrorDescriptor, ProtocolError
@@ -22,21 +22,21 @@ _DIRECTORIES = {"profiles": "agents", "skills": "skills", "commands": "commands"
 _MAX_ITEMS = 1_000
 
 
-def _owner_rows(home: Path, kind: str) -> list[dict[str, str]]:
+def _owner_rows(home: Path, kind: str, watch: Callable[[Path], None] | None = None) -> list[dict[str, str]]:
     def row(name: str, description: str, source: str) -> dict[str, str]:
         return {"name": name, "description": description, "source": source}
 
     if kind == "profiles":
         return [
             row(item.name, item.selection_guidance, "home" if item.source == "home" else "built_in")
-            for item in discover_session_agents(home=home).agents
+            for item in discover_session_agents(home=home, watch=watch).agents
         ]
     if kind == "skills":
         return [
             row(item.name, item.description, "home" if item.source == "home" else "built_in")
-            for item in discover_session_skills(home=home).skills
+            for item in discover_session_skills(home=home, watch=watch).skills
         ]
-    registry = home_slash_registry(home)
+    registry = home_slash_registry(home, watch=watch)
     return [
         row(name, description, source or "built_in")
         for name, description, source in registry.completion_entries
@@ -77,25 +77,35 @@ def _stable_snapshot[T](generation: Callable[[], object], read: Callable[[], T])
     )
 
 
+@contextmanager
+def _state_reader(home: Path, kind: str):
+    try:
+        with storage_format.open_reader(home) as epoch:
+            yield epoch
+    except storage_format.MissingManifest:
+        raise ProtocolError(
+            ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True}
+        ) from None
+    except storage_format.StorageFormatError:
+        raise ProtocolError(
+            ErrorDescriptor.CORRUPT_STATE, "stored state is invalid", {"resource": "storage-format.json"}
+        ) from None
+    except ValueError:
+        raise ProtocolError(
+            ErrorDescriptor.CORRUPT_STATE, "stored state is invalid", {"resource": kind}
+        ) from None
+    except OSError:
+        raise ProtocolError(
+            ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True}
+        ) from None
+
+
 def validated_state_read[T](
     home: Path, kind: str, generation: Callable[[], object], owner_read: Callable[[int], T],
 ) -> T:
     def read() -> T:
-        try:
-            with storage_format.open_reader(home) as epoch:
-                return owner_read(epoch)
-        except storage_format.MissingManifest:
-            raise ProtocolError(
-                ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True}
-            ) from None
-        except storage_format.StorageFormatError:
-            raise ProtocolError(
-                ErrorDescriptor.CORRUPT_STATE, "stored state is invalid", {"resource": "storage-format.json"}
-            ) from None
-        except ValueError:
-            raise ProtocolError(
-                ErrorDescriptor.CORRUPT_STATE, "stored state is invalid", {"resource": kind}
-            ) from None
+        with _state_reader(home, kind) as epoch:
+            return owner_read(epoch)
 
     try:
         return _stable_snapshot(generation, read)
@@ -103,34 +113,6 @@ def validated_state_read[T](
         raise ProtocolError(
             ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True}
         ) from None
-
-
-def _dependencies(home: Path, kind: str) -> Dependencies:
-    deps = Dependencies()
-    deps.watch(home)
-    deps.watch(home / "storage-format.json")
-    roots = [home / _DIRECTORIES[kind]]
-    if kind == "skills":
-        roots.append(_PACKAGED_SKILLS_DIR)
-    try:
-        for root in roots:
-            deps.watch(root)
-            for path in root.glob("*.md"):
-                deps.watch(path)
-            if kind == "skills" and root.is_dir():
-                for entry in root.iterdir():
-                    if entry.is_dir() or entry.is_symlink():
-                        deps.watch(entry)
-                        deps.watch(entry / "SKILL.md")
-    except OSError:
-        deps.versions = None
-    # Discovery resolves links and checks containment. Use its normal read path
-    # for these homes rather than caching an incomplete symlink dependency graph.
-    if deps.versions is not None and any(
-        version is not None and stat.S_ISLNK(version[2]) for version in deps.versions.values()
-    ):
-        deps.versions = None
-    return deps
 
 
 def _position(row: dict[str, str]) -> tuple[str, str]:
@@ -168,13 +150,16 @@ class ReadCatalog:
 
         def snapshot() -> SortedRows:
             cached = self.snapshots.get(key) if start.position is not None else None
-            if cached is not None and cached.dependencies.unchanged():
-                # Dependencies include the home and the previously validated manifest.
-                return cached.rows
+            if cached is not None:
+                with _state_reader(home, kind):
+                    if cached.dependencies.unchanged():
+                        return cached.rows
 
             def read(_epoch: int) -> Snapshot:
-                deps = _dependencies(home, kind)
-                rows = SortedRows(_owner_rows(home, kind), _position, cap=_MAX_ITEMS)
+                deps = Dependencies()
+                deps.watch(home)
+                deps.watch(home / "storage-format.json")
+                rows = SortedRows(_owner_rows(home, kind, deps.watch), _position, cap=_MAX_ITEMS)
                 return Snapshot(rows, None, deps)
 
             fresh = validated_state_read(home, kind, lambda: _generation(home, kind), read)
@@ -182,10 +167,8 @@ class ReadCatalog:
                 self.snapshots.put(key, fresh)
             return fresh.rows
 
-        rows = await self._share(key, snapshot)
-
         def page() -> dict[str, Any]:
-            after, more = rows.after(start.position, room)
+            after, more = snapshot().after(start.position, room)
             return page_result(
                 after, lambda index: _position(after[index]), start,
                 more=more, total=_MAX_ITEMS, fits=fits,

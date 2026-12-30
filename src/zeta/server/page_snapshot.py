@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import stat
+import struct
 import sys
 import threading
 import time
@@ -15,6 +17,8 @@ _MAX_BYTES = 32 * 1024 * 1024
 _MAX_ENTRIES = 16
 _MAX_AGE = 60.0
 _MAX_DEPENDENCIES = 100_000
+_RACY_NS = 2_000_000_000
+_VERSION = struct.Struct("=QQIqqQ")
 
 
 def _size(value):
@@ -26,18 +30,27 @@ def _size(value):
     return size
 
 
-def _file_version(path):
+def _capture_cutoff_ns():
+    return time.time_ns() - _RACY_NS
+
+
+def _file_version(path, cutoff_ns):
     try:
         info = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+    if (max(info.st_ctime_ns, info.st_mtime_ns) >= cutoff_ns or stat.S_ISLNK(info.st_mode)):
+        # A write in the same filesystem tick can leave every stat field equal.
+        # Never admit or reuse a capture with such a source (or follow links).
+        raise ValueError("unstable page dependency")
+    return _VERSION.pack(info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
 
 
 class Dependencies:
-    """Record identities before reading, including absent files and directory entries."""
+    """Watch sources before reading; admit only captures outside the racy window."""
 
     def __init__(self):
+        self._cutoff_ns = _capture_cutoff_ns()
         self.versions = {}
 
     def watch(self, path):
@@ -50,26 +63,28 @@ class Dependencies:
             self.versions = None
             return
         try:
-            self.versions[path] = _file_version(path)
-        except OSError:
+            self.versions[path] = _file_version(path, self._cutoff_ns)
+        except (OSError, ValueError, struct.error):
             # A probe must not change the owner's handling of unreadable state.
             self.versions = None
 
     def unchanged(self):
         try:
             return self.versions is not None and all(
-                _file_version(path) == version for path, version in self.versions.items()
+                _file_version(path, self._cutoff_ns) == version for path, version in self.versions.items()
             )
-        except OSError:
+        except (OSError, ValueError, struct.error):
             return False
 
 
 class SortedRows:
     def __init__(self, rows, position, *, descending=False, cap=None):
         self.descending = descending
-        self.rows = sorted(rows, key=position, reverse=descending)[:cap]
+        ordered = sorted(rows, key=position, reverse=descending)[:cap]
+        self.fields = tuple(ordered[0]) if ordered else ()
+        self.rows = [tuple(row[name] for name in self.fields) for row in ordered]
         # Store ascending keys even for descending scans so the bisection is strict.
-        self.keys = [position(row) for row in (reversed(self.rows) if descending else self.rows)]
+        self.keys = [position(row) for row in (reversed(ordered) if descending else ordered)]
 
     def after(self, position, limit):
         if position is None:
@@ -78,14 +93,14 @@ class SortedRows:
             offset = len(self.keys) - bisect_left(self.keys, position)
         else:
             offset = bisect_right(self.keys, position)
-        return self.rows[offset:offset + limit], offset + limit < len(self.rows)
+        return [dict(zip(self.fields, row)) for row in self.rows[offset:offset + limit]], offset + limit < len(self.rows)
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     rows: SortedRows
     generation: Any
-    dependencies: Dependencies | None = None
+    dependencies: Dependencies
 
 
 class PageSnapshots:
@@ -119,7 +134,7 @@ class PageSnapshots:
     def put(self, key, snapshot):
         deps = snapshot.dependencies
         size = 512 + _size(key) + _size(snapshot.rows.rows) + _size(snapshot.rows.keys)
-        size += _size(snapshot.generation) + (_size(deps.versions) if deps is not None else 0)
+        size += _size(snapshot.generation) + _size(deps.versions) + _size(snapshot.rows.fields)
         if size > _MAX_BYTES:
             return
         with self._lock:

@@ -16,6 +16,7 @@ import pytest
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
+from tests.test_server_agent_catalog import _child
 from tests.test_server_session_park import _until
 from tests.test_server_session_read import Harness, out_of_scope
 from zeta.core.session_execution import execution_owner_state
@@ -378,6 +379,35 @@ async def test_projectless_launch_scope_moves_once_only_to_the_exact_launch_root
             in_root = await asyncio.to_thread(harness.session, exact, 1)
             assert outcome(await call(sibling, "state_session", in_root, "exact")) == "allow"
             assert (await call(controller, "state_session", stored, "ancestor")).get("error") == out_of_scope(stored, exact)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.platform
+async def test_warm_agent_cursor_rechecks_by_id_scope(tmp_path, monkeypatch):
+    from time import time_ns
+
+    from zeta.server import page_snapshot
+
+    # test-contract: seam age only the capture clock, keeping the production scope resolver live.
+    monkeypatch.setattr(page_snapshot, "_capture_cutoff_ns", lambda: time_ns() + 2_000_000_000, raising=False)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False)
+    home = harness.server.home
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    sid = await asyncio.to_thread(harness.session, None, cwd=elsewhere)
+    _child(home / "sessions", f"{sid}:1")
+    _child(home / "sessions", f"{sid}:2")
+    try:
+        await harness.server.start()
+        client = await connect(harness)
+        first = await client.request("first", "state_agents", {"session_id": sid, "limit": 1})
+        cursor = first["result"]["next_cursor"]
+        assert cursor is not None
+        registry = ProjectRegistry(home / "projects")
+        project = await asyncio.to_thread(registry.create_project, "exact", "repo", str(tmp_path / "launch"))
+        reply = await client.request("next", "state_agents", {"session_id": sid, "cursor": cursor})
+        assert reply.get("error") == out_of_scope(sid, project.project_id)
     finally:
         await close_serve(harness.server, *harness.writers)
 

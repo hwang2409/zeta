@@ -245,6 +245,7 @@ def discover_skills(
     source: str = "",
     notices: list[str] | None = None,
     capture: Callable[[SkillMeta, MarkdownDocument], None] | None = None,
+    watch: Callable[[Path], None] | None = None,
     skills_dir: Path | None = None,
 ) -> list[SkillMeta]:
     """Discover one tier of flat and Claude-Code-style skills."""
@@ -255,6 +256,7 @@ def discover_skills(
         build=lambda document: build_skill(document, source),
         notices=notices,
         capture=capture,
+        watch=watch,
         document_name="SKILL.md",
     )
 
@@ -262,6 +264,7 @@ def discover_skills(
 def discover_session_skills(
     *, home: str | Path | None = None, project_dir: str | Path | None = None,
     capture: Callable[[SkillMeta, MarkdownDocument], None] | None = None,
+    watch: Callable[[Path], None] | None = None,
 ) -> SkillCatalog:
     """Discover packaged, home, and project skills for one session."""
 
@@ -274,9 +277,10 @@ def discover_session_skills(
             notices=notices,
             skills_dir=_PACKAGED_SKILLS_DIR,
             capture=capture,
+            watch=watch,
         ),
         discover=lambda root, source, notices: discover_skills(
-            root, source=source, notices=notices, capture=capture
+            root, source=source, notices=notices, capture=capture, watch=watch
         ),
     )
     return SkillCatalog(skills, notices)
