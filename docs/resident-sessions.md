@@ -43,6 +43,24 @@ Recoverable relay or provider credential/network faults do not terminate
 `resident run`; the process stays live in `degraded` state and recovers when
 conditions clear.
 
+## Storage epoch policy
+
+On `main`, advance `WRITER_EPOCH` only if an older reader or writer would
+damage persisted data, for example by dropping or overwriting it. Keep the
+epoch for additive fields that older readers can safely ignore and older
+writers preserve on rewrite.
+
+Check the first-parent history of `main` before advancing. Land at most one
+advance in any rolling seven-day window. Combine necessary incompatible
+changes in one advance rather than advancing for each feature.
+
+In the PR, name the old revision and use the
+[stored-format predecessor probe](../scripts/storage_format_compatibility.py)
+to show how its reader and writer handle candidate data. For an advance, show
+that the old build refuses the advanced home without writing, and cover
+restoring the entire pre-advance home backup (see **Whole-home refusal and
+rollback** under [feature-branch development epoch safety](#feature-branch-development-epoch-safety)).
+
 ## Feature-branch development epoch safety
 
 On the feature branch (`feature/node-session`), resident assignment budgets add
