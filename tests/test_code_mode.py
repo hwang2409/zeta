@@ -1925,6 +1925,7 @@ async def test_code_bash_timeout_through_connected_serve_and_tui_replay(tmp_path
 async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, monkeypatch, exit_code):
     from tests.support.serve_close import close_serve
     from tests.test_server import _connect, _frames_until_event, _named_events, _request
+    from zeta.core.process import shell as tool_spawn
     from zeta.server import ZetaServer
     from zeta.tools import bash
     from zeta.tools._shared.tool_process_record import ToolProcessRecord
@@ -1947,6 +1948,17 @@ async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, 
 
     # test-contract: seam observe owned pids and record paths before the real launch.
     monkeypatch.setattr(ToolProcessRecord, "set_pgid", record_owner)
+    spawned = {}
+    posix_spawn = tool_spawn._posix_spawn
+
+    def capture_streams(*args, **kwargs):
+        owner = posix_spawn(*args, **kwargs)
+        if kwargs["report_exec_error"]:
+            spawned[owner.pid] = {"ready": owner.ready, "stdout": owner.stdout, "stderr": owner.stderr}
+        return owner
+
+    # test-contract: seam keep the real Bash parent's streams alive to check explicit cleanup.
+    monkeypatch.setattr(tool_spawn, "_posix_spawn", capture_streams)
     (tmp_path / "settings.toml").write_text("yolo = true\n[code_mode]\nenabled = true\n")
     script = "await tools.bash({command: 'printf should-not-run'}); output('unexpected success');"
     backend = FakeBackend([
@@ -1974,7 +1986,6 @@ async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, 
 
         # test-contract: seam tap the live TUI events without bypassing serve forwarding.
         monkeypatch.setattr(controller.control, "_event", observe)
-        before = len(os.listdir("/dev/fd"))
         frames = await _request(reader, writer, 3, "send", {"text": "run bash in code"})
         assert frames[-1]["result"]["accepted"]
         if not _named_events(frames, "turn_end"):
@@ -2016,9 +2027,17 @@ async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, 
         with pytest.raises(ChildProcessError):
             os.waitpid(pgid, os.WNOHANG)  # noqa: ASYNC222 - nonblocking reap probe
         assert not record_path.exists()
-        assert len(os.listdir("/dev/fd")) == before, "Bash exec failure leaked a descriptor"
+        assert spawned.keys() == {pgid}
+        for name, stream in spawned[pgid].items():
+            assert stream is not None and stream.closed, f"Bash exec failure left its {name} stream open"
     finally:
-        await close_serve(server, writer)
+        try:
+            await close_serve(server, writer)
+        finally:
+            for streams in spawned.values():
+                for stream in streams.values():
+                    if stream is not None:
+                        stream.close()
 
 
 @pytest.mark.parametrize("approved_audit", [True, False], ids=["approved-audit", "projection-replay"])
