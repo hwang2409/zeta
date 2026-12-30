@@ -27,7 +27,7 @@ _POLL_SECONDS = 0.1
 # No site packages, startup customization, or new host imports in the waiter.
 _ENTRY = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
-    "from zeta.cli.upgrade._waiter import _main; _main()"
+    "from zeta.upgrade._waiter import _main; _main()"
 )
 
 
@@ -85,7 +85,7 @@ def exec_waiter(*, home: Path, handoff: Handoff, command: tuple[str, ...], deadl
     if (not handoff.is_current() or not command or not os.path.isabs(command[0])
             or not math.isfinite(deadline) or time.monotonic() >= deadline):
         raise RecoveryRequired("cannot enter upgrade waiter")
-    package_root = str(Path(__file__).parents[3])
+    package_root = str(Path(__file__).parents[2])
     with _handoff_pipe(handoff) as fd:
         os.execve(sys.executable, (
             sys.executable, "-I", "-S", "-B", "-c", _ENTRY,

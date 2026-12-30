@@ -19,7 +19,7 @@ import pytest
 
 from tests.support.owned import hang_guard
 from tests.support.processes import wait_for_path_command
-from zeta.cli.upgrade import lifecycle as life
+from zeta.upgrade import lifecycle as life
 
 pytestmark = pytest.mark.platform
 
@@ -281,10 +281,10 @@ def make_builds(tmp_path):
     # A deliberately tiny source fixture, not a checkout of the product repo.
     package = tmp_path.resolve() / "src" / "zeta"
     package.mkdir(parents=True)
-    source = Path(life.__file__).resolve().parents[2]
-    for name in ("__init__.py", "_unix_permissions.py", "cli/__init__.py", "session_incarnation/__init__.py",
-                 "subscription_proxy/status.py", "cli/upgrade/__init__.py", "cli/upgrade/_receipt.py",
-                 "cli/upgrade/_provenance.py", "cli/upgrade/lifecycle.py", "cli/upgrade/_waiter.py"):
+    source = Path(life.__file__).resolve().parents[1]
+    for name in ("__init__.py", "_unix_permissions.py", "session_incarnation/__init__.py",
+                 "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
+                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
@@ -311,7 +311,7 @@ def test_process_provenance_is_source_verified_and_launch_pinned(tmp_path):
     script = """
 import os, subprocess, sys
 from pathlib import Path
-from zeta.cli.upgrade import lifecycle as life
+from zeta.upgrade import lifecycle as life
 
 root, old, target = sys.argv[1:]
 assert life.verify_build().sha == old
@@ -326,7 +326,7 @@ assert life._actual_build().sha == old != os.environ['ZETA_BUILD_SHA']
                    cwd=tmp_path, check=True, timeout=hang_guard(20))
     (package / "overlay.py").write_text("untracked = True\n", encoding="utf-8")
     subprocess.run([sys.executable, "-B", "-c",
-                    "from zeta.cli.upgrade import lifecycle as life; assert not life._capture_launch()"],
+                    "from zeta.upgrade import lifecycle as life; assert not life._capture_launch()"],
                    cwd=tmp_path, env=env, check=True, timeout=hang_guard(20))
 
 
@@ -339,7 +339,7 @@ def test_parked_waiter_exec_preserves_identity_and_checks_outcome(tmp_path, upgr
 import asyncio, fcntl, json, os, sys, time
 from dataclasses import asdict, replace
 from pathlib import Path
-from zeta.cli.upgrade import lifecycle as life, _waiter
+from zeta.upgrade import lifecycle as life, _waiter
 
 home = Path('home').resolve()
 root = life.Root('lead', '1' * 32)
