@@ -48,7 +48,7 @@ def _project_owner(
             if status is not None:
                 return {"watch_id": row.watch_id, "state": status, "spec": row.spec}
             value = watch_status(row, accepted=row.watch_id in accepted)
-            if row.spec["selector"] != "child" and row.result is not None:
+            if effects is not None and row.spec["selector"] != "child" and row.result is not None:
                 value["result"] = row.result
             return value
 
