@@ -30,6 +30,7 @@ from tests.test_server_delivery import (
     _socket_path,
 )
 from tests.test_tui import wait_until
+from zeta.core.login_flow import AuthorizationCode, CallbackContract, validate_callback
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import MessageRole, TextContent
@@ -62,8 +63,24 @@ def _safe(value: str | bytes, code: str, surface: str):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["tui", "serve"])
-async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, surface):
+@pytest.mark.parametrize("syntax", ["plain", "bare_punctuation", "quoted_punctuation"])
+async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, surface, syntax):
     text, code = callback.text, callback.code
+    expected = "pasted [OAuth callback redacted] after"
+    if syntax != "plain":
+        contract = CallbackContract("localhost", 1455, "/auth/callback", code)
+        query = (
+            f"scope=\"'`<>&code={code}&state={code}" if syntax == "bare_punctuation"
+            else f'code=prefix"{code}&state={code}'
+        )
+        url = f"{contract.redirect_uri}?{query}"
+        if not isinstance(validate_callback(contract, url), AuthorizationCode):
+            pytest.fail("synthetic callback must pass the login validator", pytrace=False)
+        if syntax == "quoted_punctuation":
+            text = f'pasted "{url}", after'
+            expected = 'pasted "[OAuth callback redacted]", after'
+        else:
+            text = f"pasted {url} after"
     if surface == "tui":
         store = ConversationStore(tmp_path / "sessions")
         app = TUIApp(
@@ -90,8 +107,10 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
                     )
 
                 _safe(draft, code, "composer draft")
+                if draft != expected:
+                    pytest.fail("composer draft changed surrounding prose", pytrace=False)
                 _safe(repr(branch_messages(store)), code, "TUI transcript")
-                await wait_until(lambda: "[OAuth callback redacted]" in screen_text())
+                await wait_until(lambda: expected in screen_text())
                 _safe(screen_text(), code, "TUI screen")
     else:
         backend = BlockingBackend()
@@ -118,7 +137,8 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
                 frame["params"]["text"] for frame in frames
                 if frame.get("params", {}).get("event") == "user_message"
             ]
-            assert echoes == ["pasted [OAuth callback redacted] after"]
+            if echoes != [expected]:
+                pytest.fail("serve echo changed surrounding prose", pytrace=False)
         finally:
             backend.release.set()
             await close_serve(server, writer)
