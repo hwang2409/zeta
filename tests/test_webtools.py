@@ -2254,7 +2254,7 @@ async def test_websearch_ddg_http_failure_does_not_switch_to_lite(
 async def test_websearch_tool_surface_includes_both_ddg_route_causes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    challenge = '<a href="https://duckduckgo.com/">synthetic-private-html</a>'
+    challenge = '<body class="body--home">synthetic-private-html</body>'
     calls = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
