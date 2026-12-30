@@ -15,13 +15,11 @@ from ...accounts import AccountId
 from ...accounts.home import AccountHome
 from ...codex import (
     DEFAULT_CODEX_MODEL,
-    CodexBackendError,
-    CodexHTTPError,
     CodexStreamError,
 )
 from ...core.abort import AbortSignal
 from .. import _codex_side_call
-from .._codex_side_call import CodexAccounts, CodexSideCallError
+from .._codex_side_call import CodexAccounts
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -32,6 +30,10 @@ CODEX_SEARCH_MAX_ANSWER_BYTES = 16_384
 CODEX_SEARCH_MAX_SOURCES = 20
 # Keep deduplication memory bounded while processing an untrusted stream.
 CODEX_SEARCH_MAX_SEEN_SOURCES = 512
+
+
+class SearchStreamError(CodexStreamError):
+    """Invalid search stream, with a static diagnostic (never upstream text)."""
 
 
 @dataclass(frozen=True)
@@ -97,27 +99,27 @@ class _SearchAccumulator:
             if isinstance(citation, dict):
                 self.add_source(citation)
         elif event_type in {"error", "response.failed", "response.incomplete"}:
-            raise CodexStreamError("Codex search stream failed")
+            raise SearchStreamError("Codex search stream failed")
         for source in _source_values(event):
             self.add_source(source)
         if event_type in {"response.completed", "response.done"}:
             status = event.get("response", event).get("status", "completed")
             if status not in {"completed", "succeeded"}:
-                raise CodexStreamError(
+                raise SearchStreamError(
                     "Codex search stream did not complete successfully"
                 )
             self.completed += 1
             if self.completed > 1:
-                raise CodexStreamError(
+                raise SearchStreamError(
                     "Codex search returned multiple completion events"
                 )
 
     def result(self) -> CodexSearchResult:
         if self.completed != 1:
-            raise CodexStreamError("Codex search stream ended before completion")
+            raise SearchStreamError("Codex search stream ended before completion")
         answer = "".join(self.answer_parts).strip()
         if not answer:
-            raise CodexStreamError("Codex search returned no answer")
+            raise SearchStreamError("Codex search returned no answer")
         return CodexSearchResult(
             answer=answer,
             sources=self.sources,
@@ -141,7 +143,7 @@ async def _events(
         try:
             event = json.loads(value)
         except json.JSONDecodeError as exc:
-            raise CodexStreamError("Codex search returned invalid SSE data") from exc
+            raise SearchStreamError("Codex search returned invalid SSE data") from exc
         if isinstance(event, dict):
             yield event
 
@@ -225,16 +227,6 @@ async def search(
             adapter="codex-websearch",
             model=CODEX_SEARCH_MODEL,
         )
-    except CodexSideCallError as exc:
-        if exc.reason == "timeout":
-            raise CodexBackendError("Codex search timed out") from exc
-        if exc.reason == "transport":
-            raise CodexBackendError("Codex search request failed") from exc
-        if exc.reason == "limited":
-            raise CodexBackendError(str(exc)) from exc
-        raise CodexHTTPError(
-            f"Codex search failed with HTTP {exc.status}", status_code=exc.status
-        ) from exc
     finally:
         if owns_web_clients:
             await web_clients.close()

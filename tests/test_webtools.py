@@ -2216,26 +2216,64 @@ async def test_websearch_parser_failure_error_carries_status_and_body_preview(
 
 
 @pytest.mark.asyncio
-async def test_websearch_tool_surface_includes_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    body = "<html><body>captcha challenge please solve</body></html>"
+@pytest.mark.parametrize("status", [403, 429, 503])
+async def test_websearch_ddg_http_failure_does_not_switch_to_lite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+):
+    calls = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    from zeta.codex import CodexLoginRequiredError
+
+    async def no_login(query, signal, **_kwargs):
+        raise CodexLoginRequiredError("synthetic-private-login")
+
+    def handler(request):
+        calls.append(request.headers["host"])
         return httpx.Response(
-            200,
-            headers={"content-type": "text/html"},
-            text=body,
-            request=request,
+            status,
+            content=b"synthetic-private-body",
+            extensions={"reason_phrase": b"synthetic-private-reason"},
         )
 
     _mock_client(monkeypatch, handler)
-    result = await ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty()).execute(
-        ToolCall("search-1", "websearch", {"query": "zeta"})
-    )
+    monkeypatch.setattr(websearch.codex, "search", no_login)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(ToolCall("search-1", "websearch", {"query": "zeta"}))
+    finally:
+        await registry.close()
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "sign in to use hosted search" in text
+    assert f"DuckDuckGo HTML: HTTP {status}" in text
+    assert "synthetic-private" not in text
+    assert calls == ["html.duckduckgo.com"]
+
+
+@pytest.mark.asyncio
+async def test_websearch_tool_surface_includes_both_ddg_route_causes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    challenge = '<a href="https://duckduckgo.com/">synthetic-private-html</a>'
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers["host"]
+        calls.append(host)
+        if host == "html.duckduckgo.com":
+            return httpx.Response(200, text=challenge)
+        return httpx.Response(503, text="synthetic-private-lite")
+
+    _mock_client(monkeypatch, handler)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(ToolCall("search-1", "websearch", {"query": "zeta"}))
+    finally:
+        await registry.close()
 
     assert result["isError"] is True
     text = result["content"][0]["text"]
-    assert "search backend failed" in text
-    assert "HTTP 200" in text
-    assert "captcha challenge" in text
+    assert "DuckDuckGo HTML: provider challenge" in text
+    assert "DuckDuckGo Lite: HTTP 503" in text
+    assert "synthetic-private" not in text
+    assert calls == ["html.duckduckgo.com", "lite.duckduckgo.com"]
