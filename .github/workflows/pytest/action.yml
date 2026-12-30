@@ -49,6 +49,14 @@ runs:
         key: uv-${{ runner.os }}-${{ inputs.python-version != '' && format('py{0}-', inputs.python-version) || '' }}${{ hashFiles('uv.lock') }}
         restore-keys: uv-${{ runner.os }}-${{ inputs.python-version != '' && format('py{0}-', inputs.python-version) || '' }}
 
+    - name: Ensure ripgrep is available
+      shell: bash
+      run: |
+        if ! command -v rg >/dev/null; then
+          if [[ "$RUNNER_OS" == macOS ]]; then brew install ripgrep; else sudo apt-get install -y ripgrep; fi
+        fi
+        rg --version
+
     # --frozen pins the resolution to uv.lock so a transitive bump cannot
     # turn main red without a lockfile change in the diff.
     # Bound worker count on both runners and rebalance uneven test durations.

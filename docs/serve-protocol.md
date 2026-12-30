@@ -3229,12 +3229,21 @@ Workspace tools use these same events. A batch `read` has
 inclusive pair. Its text has file headers and numbered lines by default;
 `structured_content.files` has one receipt per file. A batch `edit` has
 `arguments.files: [{path, edits}]` and returns one receipt per file only
-on success. On an exact-match miss, `structured_content.error.message`
+on success. A committed batch reports `outcome: "committed"`; cleanup
+errors after commit are `cleanup_warnings`, not a retryable failure. If
+rollback cannot restore every file or confirm directory durability, the
+error reports `outcome: "partial"`, `uncertain_paths`, and any retained
+`backup_paths`. Inspect these before retrying. Each rename is atomic, but
+the batch is not isolated from external writers or crash-atomic. The
+filesystem does not offer compare-and-rename: an external writer can still
+change a path between the final check and rename. On an exact-match miss, `structured_content.error.message`
 contains the diagnostic and `structured_content.current_excerpt` contains
 `{start_line, text}` (up to 800 characters) for a retry. The ordinary result
 also shows the excerpt in a separate text block. `search` has `pattern`,
-optional `paths`, `context`, and `max`;
-its structured result gives `match_count` (matching lines, not context
+optional `paths`, `context`, and `max`. A search opens all roots before
+scanning, pins approved root identities, and refuses recursive roots that
+may overlap restrictive search or read rules. Name narrower roots to avoid
+those paths. Its structured result gives `match_count` (matching lines, not context
 lines) and `stopped` (null if no limit stopped it). No new event types are
 required. Single-path read and edit rows keep their existing shapes.
 

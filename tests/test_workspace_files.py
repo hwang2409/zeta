@@ -2,24 +2,42 @@
 
 import asyncio
 import errno
+import os
 import shutil
-from contextlib import asynccontextmanager
+import stat
+import sys
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from io import StringIO
+from pathlib import Path
 
 import pytest
 from rich.console import Console
 
-from tests.support.owned import await_or_fail
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import receipt_tool_result
+from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
+from zeta.protocol.types import (
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
+from zeta.runtime.loop.agent import AgentLoop
 from zeta.server.event_contract import tool_end
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools import _atomic_replace as publication
+from zeta.tools import read as read_tool
+from zeta.tools import search as search_tool
 from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
+from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
 
 
 @asynccontextmanager
@@ -181,3 +199,243 @@ async def test_every_batch_target_is_authorized(tmp_path):
         assert all((tmp_path / name).read_text() == "new\n" for name in ("first", "second"))
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("fault", ["stage", "later_rename", "fsync", "rollback", "cleanup", "close", "stale_mode", "external_rollback"])
+async def test_batch_publication_observable_outcomes(tmp_path, monkeypatch, fault):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for path in (a, b):
+        path.write_text("old")
+        path.chmod(0o640)
+    replace, fsync, unlink, close = os.replace, os.fsync, os.unlink, os.close
+    stage = publication._write_temporary
+    published = False
+    staged = 0
+    cleanup_failed = False
+
+    def write(*args):
+        nonlocal staged
+        staged += 1
+        if staged == 3:
+            if fault == "stage":
+                raise OSError(errno.EIO, "stage failure")
+            if fault == "stale_mode":
+                a.chmod(0o600)
+        return stage(*args)
+
+    def rename(source, dest, **kwargs):
+        nonlocal published
+        if str(source).startswith(".zeta-edit."):
+            if dest == "b" and fault in {"later_rename", "rollback", "external_rollback"}:
+                if fault == "external_rollback":
+                    a.write_text("external")
+                    a.chmod(0o600)
+                raise OSError(errno.EIO, "rename failure")
+            if dest == "a" and published and fault == "rollback":
+                raise OSError(errno.EIO, "rollback failure")
+        replace(source, dest, **kwargs)
+        if dest == "a":
+            published = True
+
+    def sync(fd):
+        nonlocal cleanup_failed
+        if fault == "fsync" and published and not cleanup_failed:
+            cleanup_failed = True
+            raise OSError(errno.EIO, "directory fsync failure")
+        fsync(fd)
+
+    def cleanup(path, **kwargs):
+        nonlocal cleanup_failed
+        if fault == "cleanup" and published and not cleanup_failed and str(path).startswith(".zeta-edit."):
+            cleanup_failed = True
+            raise OSError(errno.EIO, "backup unlink failure")
+        unlink(path, **kwargs)
+
+    def close_fd(fd):
+        nonlocal cleanup_failed
+        directory = fault == "close" and published and not cleanup_failed and stat.S_ISDIR(os.fstat(fd).st_mode)
+        close(fd)
+        if directory:
+            cleanup_failed = True
+            raise OSError(errno.EIO, "parent close failure")
+
+    async with registry_at(tmp_path) as registry:
+        with monkeypatch.context() as patch:
+            patch.setattr(publication, "_write_temporary", write)  # test-contract: seam inject a staging write failure
+            patch.setattr(os, "replace", rename)
+            patch.setattr(os, "fsync", sync)
+            patch.setattr(os, "unlink", cleanup)
+            patch.setattr(os, "close", close_fd)
+            result = await registry.execute(ToolCall("fault", "edit", {"files": [edit("a", "old", "new"), edit("b", "old", "new")]}))
+    info = result["structuredContent"]
+    if fault in {"cleanup", "close"}:
+        assert not result["isError"] and info["outcome"] == "committed", result
+        assert info["cleanup_warnings"]
+        assert (a.read_text(), b.read_text()) == ("new", "new")
+    elif fault in {"rollback", "external_rollback"}:
+        assert result["isError"] and info["outcome"] == "partial", result
+        assert info["uncertain_paths"] == [str(a.resolve())]
+        assert Path(info["backup_paths"][0]).read_text() == "old"
+        assert (a.read_text(), b.read_text()) == ("new" if fault == "rollback" else "external", "old")
+    else:
+        assert result["isError"], result
+        assert (a.read_text(), b.read_text()) == ("old", "old")
+    assert stat.S_IMODE(a.stat().st_mode) == (0o600 if fault in {"stale_mode", "external_rollback"} else 0o640)
+    assert stat.S_IMODE(b.stat().st_mode) == 0o640
+
+
+@pytest.mark.asyncio
+async def test_batch_counts_crlf_across_chunks_and_legacy_receipts(tmp_path):
+    (tmp_path / "mixed").write_bytes(b"x" * 65535 + b"\r\nsecond\rthird")
+    (tmp_path / "empty").touch()
+    async with registry_at(tmp_path) as registry:
+        batch = await registry.execute(ToolCall("mixed", "read", {"files": [{"path": "mixed", "ranges": [[2, 3]]}]}))
+        legacy = await registry.execute(ToolCall("old-count", "read", {"path": "mixed", "offset": 1}))
+        change = await registry.execute(ToolCall("fill", "edit", {"path": "empty", "old_string": "", "new_string": "filled"}))
+    assert batch["structuredContent"]["files"][0]["line_count"] == 3
+    assert "2\tsecond\n3\tthird" in batch["content"][0]["text"]
+    assert legacy["structuredContent"]["line_count"] == 2
+    assert not change["isError"], change
+    assert (tmp_path / "empty").read_text() == "filled"
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["read", "search"])
+async def test_file_open_does_not_block_unrelated_progress(tmp_path, monkeypatch, tool):
+    (tmp_path / "blocked").write_text("match")
+    (tmp_path / "ready").write_text("other")
+    module, attr = (read_tool, "open_target") if tool == "read" else (search_tool, "open_search_root")
+    original = getattr(module, attr)
+    gate = threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    @contextmanager
+    def open_blocked(registry, path, **kwargs):
+        if path == "blocked":
+            loop.call_soon_threadsafe(entered.set)
+            assert gate.wait(hang_guard()), "blocked open was not released"
+        with original(registry, path, **kwargs) as item:
+            yield item
+
+    monkeypatch.setattr(module, attr, open_blocked)
+    args = {"files": [{"path": "blocked"}]} if tool == "read" else {"paths": ["blocked"], "pattern": "match"}
+    async with registry_at(tmp_path) as registry:
+        task = asyncio.create_task(registry.execute(ToolCall("blocked", tool, args)))
+        try:
+            await await_or_fail(entered.wait(), what="controlled file open entered")
+            other = await await_or_fail(registry.execute(ToolCall("independent", "read", {"path": "ready"})), what="independent read")
+            assert other["content"][0]["text"] == "other"
+            assert not task.done()
+        finally:
+            gate.set()
+            result = await await_or_fail(task, what="released file open")
+        assert not result["isError"], result
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["deny", "ask", "read"])
+async def test_recursive_search_refuses_restricted_descendants(tmp_path, restriction):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "secret").write_text("needle secret")
+    (tmp_path / "plain").write_text("needle public")
+    rules = {"always_ask" if restriction == "ask" else "always_deny": (
+        "read(sub/secret)" if restriction == "read" else "search(sub/secret)",
+    )}
+    policy = ApprovalPolicy(always_allow=("search(sub)", "search(plain)"), default="deny", **rules)
+    async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True,
+                           approval_store=ConversationStore(tmp_path / "sessions", cwd=tmp_path)) as registry:
+        mixed = await registry.execute(ToolCall("mixed", "search", {"paths": ["plain", "sub"], "pattern": "needle"}))
+        plain = await registry.execute(ToolCall("plain", "search", {"paths": ["plain"], "pattern": "needle"}))
+    assert mixed["isError"] and "restricted path" in mixed["content"][0]["text"]
+    assert "needle public" not in mixed["content"][0]["text"]
+    assert plain["structuredContent"]["match_count"] == 1
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_search_refuses_substituted_approved_root(tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    original = search_tool.open_search_root
+
+    def swap(*args, **kwargs):
+        sub.rename(tmp_path / "original")
+        sub.mkdir()
+        (sub / "file").write_text("needle")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(search_tool, "open_search_root", swap)
+    policy = ApprovalPolicy(always_allow=("search(sub)",), default="deny")
+    async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True,
+                           approval_store=ConversationStore(tmp_path / "sessions", cwd=tmp_path)) as registry:
+        result = await registry.execute(ToolCall("swap", "search", {"paths": ["sub"], "pattern": "needle"}))
+    assert result["isError"] and "identity changed" in result["content"][0]["text"], result
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_search_cancels_and_reaps_silent_process(tmp_path, monkeypatch):
+    executable = tmp_path / "rg"
+    pid_file = tmp_path / "pid"
+    executable.write_text(f"#!{sys.executable}\nimport os, signal\nwith open({str(pid_file)!r}, 'w') as f:\n    f.write(str(os.getpid()))\nsignal.pause()\n")
+    executable.chmod(0o700)
+    monkeypatch.setattr(search_tool.shutil, "which", lambda _: str(executable))
+    abort = AbortSignal()
+    async with registry_at(tmp_path, abort_signal=abort) as registry:
+        task = asyncio.create_task(registry.execute(ToolCall("silent", "search", {"pattern": "x"})))
+        try:
+            pid = await read_pid_file(pid_file)
+        finally:
+            abort.abort()
+            result = await await_or_fail(task, what="silent search aborted and reaped")
+    assert result["isError"] and "canceled" in result["content"][0]["text"]
+    await wait_pid_exited(pid)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_search_oversized_record_and_output_cap(tmp_path):
+    (tmp_path / "huge").write_text("needle" * 50000)
+    (tmp_path / "wide").write_text("needle" * 100)
+    async with registry_at(tmp_path, max_output_chars=256) as registry:
+        huge = await registry.execute(ToolCall("huge", "search", {"paths": ["huge"], "pattern": "needle"}))
+        wide = await registry.execute(ToolCall("wide", "search", {"paths": ["wide"], "pattern": "needle"}))
+    assert huge["structuredContent"]["stopped"] == "ripgrep emitted an oversized record"
+    assert wide["structuredContent"]["stopped"] == "output cap"
+    assert len(wide["content"][0]["text"]) <= 256
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path):
+    (tmp_path / "input").write_text("first\nother\nneedle old\nneedle extra\n")
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("r", "read", {"files": [{"path": "input", "ranges": [[3, 3]]}]})]),
+        ScriptedTurn(tool_calls=[ToolCall("s", "search", {"paths": ["input"], "pattern": "needle", "max": 1})]),
+        ScriptedTurn(tool_calls=[ToolCall("e", "edit", {"files": [edit("input", "needle old", "edited line")]})]),
+        ScriptedTurn(tool_calls=[ToolCall("m", "edit", {"files": [edit("input", "needle old", "retry")]})]),
+        ScriptedTurn([TextContent("done")]),
+    ])
+    loop = AgentLoop(backend, ConversationStore(tmp_path / "sessions", cwd=tmp_path), skill_catalog=SkillCatalog.empty())
+    widget = TranscriptWidget()
+    presenter = TranscriptPresenter(widget, Console(file=StringIO(), width=120), lambda: True, widget.append)
+
+    async def run_turn():
+        async for event in loop.run_turn("workspace tools", origin=MessageOrigin.USER):
+            if event.type in {StreamEventType.TOOL_EXECUTION_START, StreamEventType.TOOL_EXECUTION_END}:
+                presenter.handle_tool_event(event, aborted=False)
+
+    try:
+        await await_or_fail(run_turn(), what="workspace tool turn")
+        widget.toggle_all_folds()
+        screen = widget.render(120)
+        assert "needle old" in screen and "match cap" in screen
+        assert "+edited line" in screen and "current excerpt" in screen
+    finally:
+        await loop.close()
