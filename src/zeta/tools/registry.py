@@ -103,6 +103,7 @@ from ._spill import SpillByteBudget, SpillStore
 from ._validation import (
     MAX_STRUCTURED_CONTENT_DEPTH,  # noqa: F401 - preserve the registry import
     _coerce_arguments,
+    _eviction_placeholder_error,
     _normalize_schema,
     _validate_arguments,
     validate_tool_result,
@@ -954,7 +955,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             await self.abort_approval(tool_call)
             return None
         definition = self._tools.get(tool_call.name)
-        if definition is None or definition.code_only:
+        if definition is None or definition.code_only or _eviction_placeholder_error(tool_call.arguments) is not None:
             await self.abort_approval(tool_call)
             return None
         try:
@@ -994,6 +995,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             return _error_result(f"unknown tool: {tool_call.name}", kind="unknown_tool")
         if definition.code_only and not code_frame:
             return _error_result(f"{tool_call.name} runs only inside code", kind="code_only_tool")
+        if (placeholder := _eviction_placeholder_error(tool_call.arguments)) is not None:
+            return _error_result(placeholder[0], kind="invalid_arguments", hint=placeholder[1])
         try:
             capability = self.resolve_call(tool_call.name, tool_call.arguments)
         except UnknownToolAction as exc:
@@ -1205,7 +1208,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 )
             )
         try:
-            tool_call = await self.prepare_tool_call(tool_call)
+            tool_call = await self.prepare_tool_call(tool_call, code_frame=_code_frame)
         except (KeyError, TypeError, ValueError) as exc:
             await self.abort_approval(tool_call)
             return await finalize(_error_result(str(exc), kind="invalid_arguments"))

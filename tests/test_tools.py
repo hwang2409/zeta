@@ -275,11 +275,23 @@ async def test_registry_rejects_a_copied_context_placeholder_before_schema_check
         result = await registry.execute(
             ToolCall("copied", "open", {"eviction_receipt": {"source_seq": 649}})
         )
-        assert result["content"][0]["text"] == (
-            "invalid arguments: you copied a context placeholder; send the real arguments"
-        )
+        text = result["content"][0]["text"]
+        assert 'recall_history {"seq_start": 649, "seq_end": 649}' in text
+        assert "not verified" in text
         assert result["isError"] is True
+        assert result["structuredContent"]["error"]["kind"] == "invalid_arguments"
         assert not called
+
+        # Objects with additional fields alongside `eviction_receipt` are not placeholders.
+        passthrough = await registry.execute(
+            ToolCall(
+                "extra-field",
+                "open",
+                {"eviction_receipt": {"source_seq": 649}, "note": "real payload"},
+            )
+        )
+        assert passthrough["isError"] is False
+        assert called
     finally:
         await registry.close()
 
@@ -3195,17 +3207,21 @@ async def test_top_level_wait_reports_code_only_before_schema(tmp_path: Path) ->
     )
     try:
         invalid_args = {"timeout": "bad", "extra": True}
+        valid_args = {"task_ids": ["t1"]}
         top_call = ToolCall("top-wait-invalid", "wait", invalid_args)
-        assert await registry.prepare_approval(ToolCall("top-wait-valid", "wait", {"task_ids": ["t1"]})) is None
+        valid_call = ToolCall("top-wait-valid", "wait", valid_args)
+        assert await registry.prepare_approval(valid_call) is None
 
+        for call in (top_call, valid_call):
+            top_result = await registry.execute(call)
+            assert top_result["isError"] is True
+            error = top_result["structuredContent"]["error"]
+            assert error["tool"] == "wait"
+            assert error["kind"] == "code_only_tool"
+            assert error["message"] == "wait runs only inside code"
+            assert error["hint"]
+            assert top_result["content"][0]["text"] == "wait runs only inside code"
         top_result = await registry.execute(top_call)
-        assert top_result["isError"] is True
-        error = top_result["structuredContent"]["error"]
-        assert error["tool"] == "wait"
-        assert error["kind"] == "code_only_tool"
-        assert error["message"] == "wait runs only inside code"
-        assert error["hint"]
-        assert top_result["content"][0]["text"] == "wait runs only inside code"
 
         # Nested calls inside `code` still run schema validation as before.
         nested_result = await registry.execute(
@@ -3241,3 +3257,142 @@ async def test_top_level_wait_reports_code_only_before_schema(tmp_path: Path) ->
     assert projected_result["structured_content"]["error"]["tool"] == "wait"
     assert projected_result["structured_content"]["error"]["message"] == "wait runs only inside code"
     assert projected_result["structured_content"]["error"]["hint"]
+
+
+@pytest.mark.asyncio
+async def test_eviction_placeholder_preflight_blocks_preparer_action_and_renders_surfaces(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from zeta.agent.tool_results import validated_tool_result
+    from zeta.context_eviction.receipt_constructors import _tool_call_receipt
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.protocol.types import (
+        Message,
+        MessageRole,
+        StreamEvent,
+        StreamEventType,
+        ToolUseContent,
+    )
+    from zeta.server.event_contract import tool_end
+    from zeta.tools.registry import ToolAction
+    from zeta.tui.transcript.transcript import TranscriptWidget
+    from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
+
+    preparer_called = False
+    handler_called = False
+
+    async def preparer(tool_call: ToolCall) -> ToolCall:
+        nonlocal preparer_called
+        preparer_called = True
+        return tool_call
+
+    def handler(arguments: dict[str, object]) -> str:
+        nonlocal handler_called
+        handler_called = True
+        return "ran"
+
+    registry = ToolRegistry(
+        tmp_path,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+        approval_policy=ApprovalPolicy(),
+        enforce_approvals=True,
+    )
+    registry.register(
+        "acted",
+        handler,
+        actions={
+            "ping": ToolAction(
+                required_fields=frozenset(),
+                allowed_fields=frozenset({"action"}),
+                requires_approval=True,
+                capability_class="write",
+            )
+        },
+        parameters={
+            "type": "object",
+            "properties": {"action": {"type": "string", "enum": ["ping"]}},
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        requires_approval=True,
+        call_preparer=preparer,
+    )
+    try:
+        compacted = _tool_call_receipt(
+            Message(
+                MessageRole.ASSISTANT,
+                [ToolUseContent(ToolCall("orig-1", "acted", {"action": "ping"}))],
+            ),
+            seq=649,
+        )
+        placeholder_call = compacted.content[0].tool_call
+        assert await registry.prepare_tool_call(placeholder_call) == placeholder_call
+        assert await registry.prepare_approval(placeholder_call) is None
+
+        valid_result = await registry.execute(placeholder_call)
+        assert valid_result["isError"] is True
+        error = valid_result["structuredContent"]["error"]
+        assert error["tool"] == "acted"
+        assert error["kind"] == "invalid_arguments"
+        assert 'recall_history {"seq_start": 649, "seq_end": 649}' in error["message"]
+        assert "not verified" in error["message"]
+        assert 'recall_history {"seq_start": 649, "seq_end": 649}' in error["hint"]
+        assert not preparer_called
+        assert not handler_called
+
+        malformed_payloads = [
+            {"eviction_receipt": "SECRET_RAW_PAYLOAD"},
+            {"eviction_receipt": {"source_seq": 0}},
+            {"eviction_receipt": {"source_seq": -5}},
+            {"eviction_receipt": {"source_seq": True}},
+            {"eviction_receipt": {"source_seq": "649"}},
+            {"eviction_receipt": {"source_seq": 649, "extra": "SECRET_EXTRA"}},
+            {"eviction_receipt": None},
+        ]
+        for idx, payload in enumerate(malformed_payloads):
+            call = ToolCall(f"malformed-{idx}", "acted", payload)
+            assert await registry.prepare_approval(call) is None
+            malformed_result = await registry.execute(call)
+            assert malformed_result["isError"] is True
+            m_err = malformed_result["structuredContent"]["error"]
+            assert m_err["kind"] == "invalid_arguments"
+            assert "recall_history" in m_err["message"]
+            assert "seq_start" not in m_err["message"]
+            assert "SECRET_RAW_PAYLOAD" not in m_err["message"]
+            assert "SECRET_EXTRA" not in m_err["message"]
+            assert "SECRET_RAW_PAYLOAD" not in m_err["hint"]
+            assert "SECRET_EXTRA" not in m_err["hint"]
+        assert not preparer_called
+        assert not handler_called
+    finally:
+        await registry.close()
+
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=placeholder_call,
+        tool_result=validated_tool_result(valid_result, placeholder_call.id),
+    )
+
+    # Real TUI render path.
+    console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+    presenter = TranscriptPresenter(TranscriptWidget(), console, lambda: False, console.print)
+    presenter.handle_tool_event(event, aborted=False)
+    presenter.commit_tool_region()
+    rendered = console.file.getvalue()
+    assert "acted" in rendered and "· error" in rendered, rendered
+    assert 'recall_history {"seq_start": 649, "seq_end": 649}' in rendered, rendered
+
+    # Real `zeta serve` event projection.
+    projected = tool_end(event, fidelity=True)
+    assert projected["tool_call"]["name"] == "acted"
+    projected_result = projected["tool_result"]
+    assert projected_result["is_error"] is True
+    assert 'recall_history {"seq_start": 649, "seq_end": 649}' in projected_result["content"]
+    assert projected_result["structured_content"]["error"]["kind"] == "invalid_arguments"
+    assert projected_result["structured_content"]["error"]["tool"] == "acted"
+    assert 'recall_history {"seq_start": 649, "seq_end": 649}' in projected_result["structured_content"]["error"]["hint"]
