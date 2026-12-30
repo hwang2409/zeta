@@ -329,18 +329,21 @@ async def consume_run(
     async def park_until_input(flow: StepDeliveryFlow) -> None:
         # The channel has been registered since activation. Its event is latched;
         # never clear it between the source snapshot and the durable park commit.
+        # Park lasts only while owned work runs: once the last source is gone
+        # without input, return so the ordinary no-work idle path runs.
         channel = child_loop._background_owner.conversation_channel
         instance_id = child_loop.agent_instance_id
         while not flow.has_pending_edge:
-            count = len(owned_work_descriptions(child_loop))
+            count = len(owned_work_descriptions(child_loop, wake_sources_only=True))
             state = child_store.agent_lifecycle() or {}
-            if count:
-                if state.get("state") != "parked" or state.get("parked_count") != count:
-                    await child_store._commit_storage_command(
-                        _ChildActivityCommand(state="parked", parked_count=count)
-                    )
-            elif state.get("state") == "parked":
-                await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
+            if not count:
+                if state.get("state") == "parked":
+                    await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
+                return
+            if state.get("state") != "parked" or state.get("parked_count") != count:
+                await child_store._commit_storage_command(
+                    _ChildActivityCommand(state="parked", parked_count=count)
+                )
             if any(task.running for task in child_loop.tool_registry.background_tasks.snapshot()):
                 start_task_deadline()
             if not flow.has_pending_edge:
@@ -405,9 +408,8 @@ async def consume_run(
             flow = await child_loop._ensure_step_delivery()
             if (child_store.agent_lifecycle() or {}).get("state") == "parked":
                 await park_until_input(flow)
-            else:
-                while not flow.has_pending_edge:
-                    await child_loop._background_owner.conversation_channel.wait(child_loop.agent_instance_id)
+            while not flow.has_pending_edge:
+                await child_loop._background_owner.conversation_channel.wait(child_loop.agent_instance_id)
             await _transition_running(child_loop, child_store)
             result = await consume_child(
                 child_loop, "", origin=MessageOrigin.NOTIFICATION, notification_turn=True, **kwargs,
@@ -496,8 +498,8 @@ async def consume_run(
                 continue
             if (
                 idle and settled is None and child_store.child_park_enabled
-                and owner is not None and not owner.quiescing and not owner.pending_questions()
-                and owned_work_descriptions(child_loop)
+                and owner is not None and owned_work_descriptions(child_loop, wake_sources_only=True)
+                and not owner.quiescing and not owner.pending_questions()
             ):
                 await park_until_input(flow)
                 continue

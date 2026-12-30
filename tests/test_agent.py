@@ -24131,7 +24131,7 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
     )
     dispatch_admitted_request = assembler.dispatch_admitted_request
 
-    async def capture_dispatch(backend, request, *, control, purpose):
+    async def capture_dispatch(backend, request, *, control, purpose, commit_input=None):
         admitted_requests.append(request)
         request_texts = _user_texts(request.messages)
         steering = store.pending_client_steering()
@@ -24141,7 +24141,9 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
                 for text in _user_texts(steering)
                 if text.startswith("steer-") and text in request_texts
             )
-        return await dispatch_admitted_request(backend, request, control=control, purpose=purpose)
+        return await dispatch_admitted_request(
+            backend, request, control=control, purpose=purpose, commit_input=commit_input
+        )
 
     assembler.dispatch_admitted_request = capture_dispatch
 
