@@ -24,8 +24,10 @@ on stdin:
 `MACOS_RUNNER` selects it; unset or `hosted`, every macOS job runs on `macos-latest`. A crontab
 entry of that admin runs `supervise.sh` every minute with the admin's `gh` login: `self-hosted`
 while the repository variable `MACOS_RUNNER_ENABLED` is exactly `1`, the runner is running and
-idle, and `/` has at least 25 GiB free, `hosted` otherwise, so a run waits for the runner only in
-the minute before the supervisor notices.
+idle, `/` has at least 25 GiB free, and the 5-minute load average is below 1.5 times the CPU
+count, `hosted` otherwise, so a run waits for the runner only in the minute before the supervisor
+notices, and a busy host sends jobs to hosted runners instead of running them starved. The guard
+acts only when a job starts; load that rises during a job can still slow it.
 
 Bring-up (a new or reinstalled runner takes no PR or main job until a proof run passes):
 
@@ -38,9 +40,10 @@ off: gh variable set MACOS_RUNNER_ENABLED --body 0      (supervise.sh publishes 
 ```
 
 The proof run never falls back to hosted: `fallback.py` skips manual dispatches, so shard 2 waits
-for shard 1 on the one runner. The proof run joins main's macOS concurrency group, so main macOS
-push runs stay pending until it ends (one time). Outside the proof run, shard 2 and every rerun (attempt 2 or later)
-always run hosted.
+for shard 1 on the one runner. The proof run has a separate concurrency group so a push to main
+cannot replace a pending proof. Keep scheduling disabled until both shards pass on the mini in
+attempt 1. To repeat a proof, dispatch a new run: every rerun (attempt 2 or later) uses hosted
+runners. Outside a proof, shard 2 always runs hosted.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
 | --- | --- | --- |
