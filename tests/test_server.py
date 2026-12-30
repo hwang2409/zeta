@@ -14215,11 +14215,21 @@ async def test_orphaned_notice_field_in_live_event_and_history(
 @pytest.mark.platform
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fidelity", [False, True], ids=["legacy-wire", "fidelity-wire"])
-async def test_workspace_files_send_live_and_history(tmp_path, fidelity):
+async def test_workspace_files_send_live_and_history(tmp_path, fidelity, monkeypatch):
     if shutil.which("rg") is None:
         pytest.skip("ripgrep is not installed")
     target = tmp_path / "workspace.txt"
     target.write_text("outside selection\nneedle old\nneedle second\n")
+    unlink = os.unlink
+
+    def fail_backup_cleanup(path, **kwargs):
+        if str(path).startswith(".zeta-edit."):
+            # Let a missing staged name raise FileNotFoundError as it normally would.
+            os.stat(path, dir_fd=kwargs.get("dir_fd"))
+            raise OSError("backup cleanup failure")
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_backup_cleanup)
     path = str(target)
     calls = [
         ToolCall("legacy-read", "read", {"path": path, "offset": 1, "limit": 1}),
@@ -14255,9 +14265,15 @@ async def test_workspace_files_send_live_and_history(tmp_path, fidelity):
         assert "2\tneedle old" in replay["ranges"]["content"]
         assert "needle second" not in replay["limited"]["content"]
         assert "match cap" in replay["limited"]["content"]
+        assert not live["change"]["tool_result"]["is_error"]
         assert not replay["change"]["is_error"]
+        assert "committed with 1 cleanup warning" in replay["change"]["content"]
         assert replay["miss"]["is_error"] and "current excerpt" in replay["miss"]["content"]
         if fidelity:
+            committed = replay["change"]["structured_content"]
+            assert committed["outcome"] == "committed"
+            assert "backup cleanup failure" in committed["cleanup_warnings"][0]
+            assert committed == live["change"]["tool_result"]["structured_content"]
             conflict = replay["miss"]["structured_content"]
             assert conflict["error"]["message"].startswith("edits 1: old_string not found")
             assert "changed" in conflict["current_excerpt"]["text"]

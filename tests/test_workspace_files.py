@@ -413,12 +413,74 @@ async def test_search_oversized_record_and_output_cap(tmp_path):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path):
-    (tmp_path / "input").write_text("first\nother\nneedle old\nneedle extra\n")
+async def test_regular_file_search_launch_does_not_use_ambient_cwd(tmp_path, monkeypatch):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    workspace, ambient = tmp_path / "workspace", tmp_path / "ambient"
+    workspace.mkdir()
+    ambient.mkdir()
+    # Use an outside file so the only workspace open for search is the launch cwd.
+    target = tmp_path / "source"
+    target.write_text("needle")
+    loop = asyncio.get_running_loop()
+    gate = threading.Event()
+    entered = asyncio.Event()
+    async with registry_at(workspace) as registry:
+        original = registry._open_cwd
+
+        def open_cwd():
+            if not gate.is_set() and threading.current_thread() is not threading.main_thread():
+                loop.call_soon_threadsafe(entered.set)
+                assert gate.wait(hang_guard()), "launch cwd open was not released"
+            return original()
+
+        monkeypatch.setattr(registry, "_open_cwd", open_cwd)  # test-contract: seam block opening the launch cwd
+        saved_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.chdir(str(ambient.resolve()))
+            ambient.rmdir()
+            task = asyncio.create_task(registry.execute(ToolCall("search-file", "search", {
+                "pattern": "needle", "paths": [str(target)],
+            })))
+            try:
+                # No workspace-open barrier is used for the independent outside read.
+                await await_or_fail(entered.wait(), what="regular-file search opening launch cwd")
+                other = await await_or_fail(registry.execute(ToolCall("other", "read", {
+                    "path": str(target),
+                })), what="read progresses during launch cwd open")
+                assert other["content"][0]["text"] == "needle"
+                assert not task.done()
+            finally:
+                gate.set()
+                result = await await_or_fail(task, what="search with no ambient cwd")
+            assert not result["isError"], result
+            assert result["structuredContent"]["match_count"] == 1
+        finally:
+            os.fchdir(saved_fd)
+            os.close(saved_fd)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypatch):
+    old = "needle old\n" + "\n".join(f"old line {i}" for i in range(5))
+    new = "edited line\n" + "\n".join(f"new line {i}" for i in range(5))
+    target = tmp_path / "input"
+    target.write_text(f"first\nother\n{old}\nneedle extra\n")
+    unlink = os.unlink
+
+    def fail_backup_cleanup(path, **kwargs):
+        if str(path).startswith(".zeta-edit."):
+            # Let a missing staged name raise FileNotFoundError as it normally would.
+            os.stat(path, dir_fd=kwargs.get("dir_fd"))
+            raise OSError(errno.EIO, "backup cleanup failure")
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_backup_cleanup)
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("r", "read", {"files": [{"path": "input", "ranges": [[3, 3]]}]})]),
         ScriptedTurn(tool_calls=[ToolCall("s", "search", {"paths": ["input"], "pattern": "needle", "max": 1})]),
-        ScriptedTurn(tool_calls=[ToolCall("e", "edit", {"files": [edit("input", "needle old", "edited line")]})]),
+        ScriptedTurn(tool_calls=[ToolCall("e", "edit", {"files": [edit("input", old, new)]})]),
         ScriptedTurn(tool_calls=[ToolCall("m", "edit", {"files": [edit("input", "needle old", "retry")]})]),
         ScriptedTurn([TextContent("done")]),
     ])
@@ -434,8 +496,14 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path):
 
     try:
         await await_or_fail(run_turn(), what="workspace tool turn")
-        widget.toggle_all_folds()
+        warning = "committed with 1 cleanup warning"
+        folded = widget.render(120)
+        assert warning in folded
+        assert "+new line 4" not in folded
+        assert widget.toggle_all_folds()
         screen = widget.render(120)
+        assert warning in screen and "+new line 4" in screen
+        assert target.read_text() == f"first\nother\n{new}\nneedle extra\n"
         assert "needle old" in screen and "match cap" in screen
         assert "+edited line" in screen and "current excerpt" in screen
     finally:

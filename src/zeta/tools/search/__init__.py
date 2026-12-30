@@ -51,12 +51,12 @@ async def _read_stderr(reader: asyncio.StreamReader) -> str:
 
 
 async def _scan(
-    argv: list[str], fd: int, path: Path, is_dir: bool, count: int, maximum: int,
+    argv: list[str], fd: int, cwd_fd: int, path: Path, is_dir: bool, count: int, maximum: int,
     output: _BoundedText, abort_signal: AbortSignal, context: int,
 ) -> tuple[int, str | None]:
     executable = await create_tool_subprocess_exec(
         [*argv, "." if is_dir else "-"],
-        cwd_fd=fd if is_dir else None, env={"LC_ALL": "C"}, limit=_RECORD_LIMIT,
+        cwd_fd=cwd_fd, env={"LC_ALL": "C"}, limit=_RECORD_LIMIT,
         stdin=asyncio.subprocess.DEVNULL if is_dir else fd,
     )
     assert executable.stdout is not None and executable.stderr is not None
@@ -116,12 +116,20 @@ def _open_roots(registry, arguments, execution_context, abort_signal):
         raise ValueError("search requires ripgrep (rg) on the host PATH")
     with ExitStack() as stack:
         roots = []
+        session_cwd_fd = None
         for raw in _roots(arguments):
             if abort_signal.is_set():
                 raise asyncio.CancelledError
-            roots.append(stack.enter_context(open_search_root(
+            fd, path, is_dir = stack.enter_context(open_search_root(
                 registry, raw, execution_context=execution_context,
-            )))
+            ))
+            if not is_dir and session_cwd_fd is None:
+                # The child reads a file from stdin but still needs a cwd.
+                session_cwd_fd = registry._open_cwd()
+                stack.callback(os.close, session_cwd_fd)
+            cwd_fd = fd if is_dir else session_cwd_fd
+            assert cwd_fd is not None
+            roots.append((fd, cwd_fd, path, is_dir))
         yield os.path.abspath(rg), roots
 
 
@@ -141,8 +149,8 @@ async def _search(
         async with asyncio.timeout(_TIMEOUT), open_off_loop(
             _open_roots(registry, arguments, execution_context, abort_signal),
         ) as (rg, roots):
-            for fd, path, is_dir in roots:
-                count, stopped = await _scan([rg, *options], fd, path, is_dir, count, maximum, output, abort_signal, context)
+            for fd, cwd_fd, path, is_dir in roots:
+                count, stopped = await _scan([rg, *options], fd, cwd_fd, path, is_dir, count, maximum, output, abort_signal, context)
                 if stopped is not None:
                     break
     except TimeoutError:

@@ -170,7 +170,8 @@ NO_RUN_SECONDS = 20 * 60  # a main commit's workflow with no run, or no jobs, th
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most
 # Files that shape the macOS test run itself: a main change to one needs a fresh macOS run (fnmatch: * spans /).
 MACOS_ENV_FILES = (".github/*", "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "*/conftest.py",
-                   "tests/support/*", "scripts/smoke_old_home.py", "scripts/storage_format_compatibility.py")
+                   "tests/support/*", "scripts/ci_runner/dependencies.sh",
+                   "scripts/smoke_old_home.py", "scripts/storage_format_compatibility.py")
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
 MAX_CANCELLED_RERUNS = 2
