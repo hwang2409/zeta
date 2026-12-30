@@ -35,6 +35,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..tools.code._guest import missing_runtime_notice
+from ..upgrade.hooks import serve_startup
 from . import (
     accounts,
     login,
@@ -466,6 +467,7 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
+        await serve_startup(self)
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(

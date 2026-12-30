@@ -13,7 +13,11 @@ from markdown_it import MarkdownIt
 
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
-from ..protocol.terminal_error import provider_terminal_error
+from ..protocol.terminal_error import (
+    MODEL_NOT_FOUND,
+    catalog_error_from_message,
+    provider_terminal_error,
+)
 from ..protocol.types import (
     ErrorInfo,
     Message,
@@ -157,6 +161,7 @@ def child_failure_result(
     error: ErrorInfo | None,
     *,
     pending_edge: bool,
+    catalog_terminal_error_enabled: bool,
 ) -> dict[str, object]:
     """Assemble a receipt for recoverable, empty, or terminal child failures."""
     text = f"agent error: {failure_message}"
@@ -172,6 +177,13 @@ def child_failure_result(
         if error.code == "empty_turn":
             return clean_no_output(text)
         if error.provider_error and not error.local_connection_failure:
+            if error.code == MODEL_NOT_FOUND:
+                catalog_error = catalog_error_from_message(error.message)
+                if catalog_error is not None:
+                    return terminal_result(
+                        state="failed", text=f"agent error: {catalog_error['message']}",
+                        terminal_error=catalog_error if catalog_terminal_error_enabled else None,
+                    )
             terminal_error = provider_terminal_error(error.code, retryable=error.retryable)
             return terminal_result(
                 state="failed", text=f"agent error: {terminal_error['message']}",
@@ -764,6 +776,13 @@ def has_agent_receipt_suffix(value: str) -> bool:
     """Return whether a string ends with the canonical receipt suffix."""
 
     return _SUFFIX_RE.search(value) is not None
+
+
+def catalog_failure_receipt_message(value: object) -> str | None:
+    if not isinstance(value, str) or not value.startswith("agent error: "):
+        return None
+    error = catalog_error_from_message(_without_agent_receipt_suffix(value).removeprefix("agent error: "))
+    return error["message"] if error is not None else None
 
 
 def _without_agent_receipt_suffix(value: str) -> str:
