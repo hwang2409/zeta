@@ -818,6 +818,10 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
 
     monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
     with claim_role(registry, project, ROLE) as claim:
+        fsyncs_before_deny = len(dir_fsyncs)
+        with pytest.raises(RoleError, match="mutation unavailable"):
+            claim.mutate_lane(**dict(reserve, permit=lambda *_: False))
+        assert len(dir_fsyncs) == fsyncs_before_deny
         if failure_mode == "fsync-failure":
             with pytest.raises(OSError, match="directory fsync failed"):
                 claim.mutate_lane(**reserve)
@@ -855,6 +859,11 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
 
     monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
     with claim_role(registry, project, ROLE) as claim:
+        bound_child = RoleRef("child", SOURCE, binding.run_id)
+        fsyncs_before_deny = len(dir_fsyncs)
+        with pytest.raises(RoleError, match="mutation unavailable"):
+            claim.mutate_lane(**dict(finish, permit=lambda _role, _lane, _command, _root, ref: ref != bound_child))
+        assert len(dir_fsyncs) == fsyncs_before_deny
         if failure_mode == "fsync-failure":
             with pytest.raises(OSError, match="directory fsync failed"):
                 claim.mutate_lane(**finish)
@@ -870,3 +879,63 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
         expected_fsyncs = 2 if failure_mode == "lost-reply" else 3
         assert len(dir_fsyncs) == expected_fsyncs
         assert all((project, "durable-roles", True) in locks for locks in dir_fsyncs)
+
+
+def test_revoked_switch_retry_refusal_is_identical_before_and_after_lane_mutation(authority, monkeypatch):
+    registry, project, _ = authority
+    project_stat = os.stat(registry.root / project)
+    project_identity = (project_stat.st_dev, project_stat.st_ino)
+    real_fsync = os.fsync
+    real_publish = role_module.atomic_publish_file
+    dir_fsyncs = 0
+
+    def tracked_fsync(fd):
+        nonlocal dir_fsyncs
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == project_identity:
+            dir_fsyncs += 1
+        return real_fsync(fd)
+
+    def unexpected_publish(*_args, **_kwargs):
+        pytest.fail("revoked switch retry must not publish")
+
+    with claim_role(registry, project, ROLE) as claim:
+        _adopt(claim)
+        adopted = claim.read()
+        switch_args = {
+            "expected": adopted, "switch_id": REPLACE,
+            "new_root": TARGET, "refs": (), "permit": allow,
+        }
+        switch_ack = claim.switch(**switch_args)
+        switched = claim.read()
+        assert switch_ack == _switch_ack(switched)
+
+        revoked_args = {**switch_args, "permit": lambda root, _ref: root != TARGET}
+        monkeypatch.setattr(os, "fsync", tracked_fsync)
+        monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
+
+        with pytest.raises(RoleError) as before_exc:
+            claim.switch(**revoked_args)
+        assert type(before_exc.value) is RoleError
+        assert dir_fsyncs == 0
+        assert claim.switch(**switch_args) == switch_ack
+        assert dir_fsyncs == 1
+
+        monkeypatch.setattr(role_module, "atomic_publish_file", real_publish)
+        claim.mutate_lane(**_mutation(switched, CreateLane(_lane())))
+        mutated = claim.read()
+        assert mutated.revision == switched.revision + 1
+        assert mutated.handoff == switched.handoff
+
+        dir_fsyncs = 0
+        monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
+        with pytest.raises(RoleError) as after_exc:
+            claim.switch(**revoked_args)
+        assert type(after_exc.value) is type(before_exc.value) is RoleError
+        assert str(after_exc.value) == str(before_exc.value)
+        assert dir_fsyncs == 0
+
+        with pytest.raises(RoleConflict, match="CAS conflict"):
+            claim.switch(**switch_args)
+        assert dir_fsyncs == 0
+        assert claim.read() == mutated

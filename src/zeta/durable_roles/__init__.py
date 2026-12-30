@@ -229,14 +229,7 @@ class _RoleClaim:
         with self._document(exclusive=False) as (_, roles):
             return roles.get(self._role_id)
 
-    def _confirm_replay(
-        self,
-        expected: RoleRecord,
-        anchors: tuple[str, ...],
-        canonical: tuple[RoleRef, ...],
-        permit: Permit,
-    ) -> SwitchAck:
-        authorize_roots(anchors, canonical, permit)
+    def _confirm_replay(self, expected: RoleRecord) -> SwitchAck:
         with self._document(exclusive=True) as (fd, roles):
             if roles.get(self._role_id) != expected:
                 raise RoleConflict("role CAS conflict")
@@ -273,11 +266,15 @@ class _RoleClaim:
             lanes=expected.lanes if expected else (),
         )
         anchors = (previous, new_root) if previous is not None else (new_root,)
+        self._check_active()
+        # Authorize the request before reading stored state so denied retries
+        # cannot distinguish private role mutations from a current replay.
+        authorize_roots(anchors, canonical, permit)
         current = self.read()
         if current is not None and current.handoff.switch_id == switch_id:
             if current != next_record:
                 raise RoleConflict("role CAS conflict")
-            return self._confirm_replay(next_record, anchors, canonical, permit)
+            return self._confirm_replay(next_record)
         if current != expected:
             raise RoleConflict("role CAS conflict")
 
