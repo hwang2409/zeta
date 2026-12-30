@@ -2298,7 +2298,8 @@ async def test_tool_search_includes_native_and_inactive_mcp(
         narrowed_by_name = {
             item["name"]: item for item in narrowed["structuredContent"]["matches"]
         }
-        assert set(narrowed_by_name) == {"mcp_discover", "inbox", "catalog__read_inactive"}
+        # A bare mcp_discover grant does not admit its action enum into completion schemas.
+        assert set(narrowed_by_name) == {"inbox", "catalog__read_inactive"}
         assert narrowed_by_name["inbox"]["actions"] == ["list"]
         assert narrowed_by_name["catalog__read_inactive"]["availability"] == "activatable"
 
