@@ -143,6 +143,15 @@ def enter_group():
 
 
 def main(argv):
+    if argv[:1] == ["--slot-command"] and GATE in os.environ:
+        enter_group()
+        os.environ.pop(GATE)
+        try:
+            os.execvp(argv[1], argv[1:])
+        except (FileNotFoundError, PermissionError) as exc:
+            print(f"test-slot: {argv[1]}: {exc.strerror}", file=sys.stderr)
+            return 127 if isinstance(exc, FileNotFoundError) else 126
+
     from test_pr_owner import relay
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -157,7 +166,7 @@ def main(argv):
         command = args.command[1:] if args.command[0] == "--" else args.command
         if not command:
             parser.error("missing command")
-        return relay(Path(__file__).with_name("test_pr_owner.py"), ["--slot-command", *command], pool=pool)
+        return relay(Path(__file__), ["--slot-command", *command], pool=pool)
     except (OSError, ValueError) as exc:
         print(f"test-slot: refusing: {exc}", file=sys.stderr)
         return 2

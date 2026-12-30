@@ -12,7 +12,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from test_slot import GATE, Pool, enter_group
+from test_slot import GATE, Pool
 
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
 MAX_XDIST_WORKERS = 4
@@ -400,7 +400,10 @@ def relay(entry, argv, *, env=None, pool=None):
                         wait()
             finally:
                 if slot is not None:
-                    pool.release(slot, owner.pid)
+                    try:
+                        pool.release(slot, owner.pid)
+                    except OSError as exc:
+                        print(f"test-slot: could not release {slot}: {exc}", file=sys.stderr)
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
         signal.signal(sig, signal.SIG_DFL)
@@ -409,16 +412,6 @@ def relay(entry, argv, *, env=None, pool=None):
 
 
 def main(argv):
-    if argv[:1] == ["--slot-command"] and GATE in os.environ:
-        enter_group()
-        owner = Owner()
-        try:
-            rc, _ = owner.run(argv[1:])
-        except Interrupted:
-            rc = 1
-        owner.finish_signal()
-        return rc
-
     local = os.environ.get("GITHUB_ACTIONS") != "true"
     try:
         return relay(
