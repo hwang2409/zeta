@@ -12,8 +12,8 @@ import pytest
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import read_pty_until, reap_process
+from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeContract
-from tests.support.server_client import close_serve
 from tests.support.server_client import request as rpc_request
 from tests.support.sockets import short_socket_path
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
