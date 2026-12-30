@@ -435,6 +435,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    RESUME_CANDIDATES_V1 = "resume_candidates_v1"
     USAGE_READ_V1 = "usage_read_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:

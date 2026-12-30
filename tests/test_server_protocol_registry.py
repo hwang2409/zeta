@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.login import isolated_logins
+from tests.support.owned import hang_guard
 from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
@@ -122,7 +124,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health usage_read_v1:usage_query
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -301,6 +303,7 @@ _OWNER_FAILURE_CASES = {
     "session_compact": (
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
+    "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
     "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
 }
 
@@ -327,7 +330,9 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
         features=frozenset(),
-        connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
+        connections=SimpleNamespace(
+            run_blocking=run_blocking, run_read=run_read, peer_gone=lambda _client: asyncio.sleep(hang_guard()),
+        ),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(

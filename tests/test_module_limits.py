@@ -12,7 +12,8 @@ ROOT = Path(__file__).parents[1] / "src" / "zeta"
 # server/approval_lifecycle.py (_publish_end extracted from _finish_record and
 # the _settlement_for_end helper that gives the runtime routes one owner).
 # Bumped to 1508 for the bounded-payload row index and derived history sidecar.
-MAX_FILE_LINES = 1508
+# 1510 for the peer-lost signal in server/connections.py (ZETA-619 resume_candidates).
+MAX_FILE_LINES = 1510
 # Built-in todo state and tool modules keep their layer-specific boundaries.
 # Bumped on 2026-08-27 for the dedicated TUI agent-card seam and again on
 # 2026-09-06 for the ZETA-77 external tool discovery seam.
@@ -26,8 +27,8 @@ MAX_FILE_LINES = 1508
 # server/session_visibility.py owner (one rule for session reads and resume).
 # The ZETA-111 schema generator lives in its own server/protocol_schema/ package.
 # 26 for server/handlers/resources/: one module per negotiated feature family, and
-# openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602); 27 for
-# usage_read_v1 (ZETA-618), which is its own negotiated family.
+# openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602).
+# 27 for resume_candidates_v1 (ZETA-619): the first-screen resume choice in serve.
 MAX_FILES_PER_DIRECTORY = 27
 
 

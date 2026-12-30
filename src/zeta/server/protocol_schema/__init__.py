@@ -273,6 +273,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`session_interaction_join`'
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
+    FeatureDescriptor.RESUME_CANDIDATES_V1: (
+        'enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions '
+        'the TUI first screen offers to resume'
+    ),
     FeatureDescriptor.LOGIN_CALLBACK_SUBMIT_V1: (
         'enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) '
         'resource family'
