@@ -426,21 +426,38 @@ def register(registry: ToolRegistry) -> None:
         "edit", _edit, binding="shared",
         approval_subject="path", approval_subject_resolver=file_subject,
         description=(
-            "Replace unique, non-overlapping exact UTF-8 strings in files; all matches "
-            "are checked against the originals before publication. A handled failure "
-            "rolls back published files where possible. Relative paths use the bash session cwd."
+            "Atomically replace unique, non-overlapping exact UTF-8 strings in one file "
+            "(`path` with `old_string`/`new_string` or `edits`) or multiple files (`files`). "
+            "All matches are checked against the originals before publication; a handled "
+            "failure rolls back published files where possible. Relative paths resolve from the session cwd."
         ),
         parameters={
             "type": "object", "additionalProperties": False,
             "properties": {
-                "path": PATH,
-                "old_string": {"type": "string"},
-                "new_string": {"type": "string"},
-                "edits": _EDITS,
-                "files": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {
-                    "type": "object", "required": ["path", "edits"], "additionalProperties": False,
-                    "properties": {"path": PATH, "edits": _EDITS},
-                }},
+                "path": {
+                    **PATH,
+                    "description": "Single target file path; pair with old_string/new_string or edits (cannot combine with files).",
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Exact unique text to replace (single-file mode only; cannot combine with edits or files).",
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text for old_string.",
+                },
+                "edits": {
+                    **_EDITS,
+                    "description": "Non-overlapping exact replacements for path (cannot combine with old_string/new_string or files).",
+                },
+                "files": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_FILES,
+                    "description": "Multi-file batch of {path, edits} entries checked and staged together (cannot combine with path).",
+                    "items": {
+                        "type": "object", "required": ["path", "edits"], "additionalProperties": False,
+                        "properties": {"path": PATH, "edits": _EDITS},
+                    },
+                },
             },
         },
     )

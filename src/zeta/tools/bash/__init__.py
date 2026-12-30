@@ -11,6 +11,7 @@ import shlex
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, TypedDict
 
@@ -18,7 +19,7 @@ from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...core.delivery_tool_policy import current_policy_bounds
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
-from ...protocol.types import StructuredToolResult
+from ...protocol.types import StructuredToolResult, ToolSchema
 from ...telemetry.effects import (
     ProcessCancelled,
     ProcessEffectSpec,
@@ -41,6 +42,7 @@ from .._shared.shell_cwd import bind_shell_cwd_async
 from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
+    ToolOrigin,
     ToolRegistry,
     ToolStream,
     ToolStreamPublisher,
@@ -635,20 +637,76 @@ def _process_exit_facts(returncode: int | None) -> tuple[int | None, int | None]
     return (None, -returncode) if returncode is not None and returncode < 0 else (returncode, None)
 
 
+_BASE_DESCRIPTION = (
+    "Run a shell command. Session cwd persists after cd. "
+    "Paths outside the session cwd are allowed. "
+    "Timeouts are in seconds, up to 3600 seconds. Commands that create "
+    "their own session can outlive the timeout."
+)
+
+_NATIVE_FILE_OPTIONS = (
+    ("read", "read for known files/ranges"),
+    ("search", "search for workspace content"),
+    ("edit", "edit for targeted replacements"),
+    ("write", "write for file creates/overwrites"),
+)
+
+
+def _join_options(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+
+def describe_bash(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema]
+) -> list[ToolSchema]:
+    """Return schemas with the built-in `bash` description naming only available native tools."""
+    bash_def = registry.definition_reference("bash")
+    if bash_def is None or bash_def.origin is not ToolOrigin.PACKAGED_BUILTIN:
+        return list(schemas)
+    if not any(schema.get("name") == "bash" for schema in schemas):
+        return list(schemas)
+
+    available = frozenset(
+        name
+        for schema in schemas
+        if isinstance(name := schema.get("name"), str)
+        and (definition := registry.definition_reference(name)) is not None
+        and definition.origin is ToolOrigin.PACKAGED_BUILTIN
+    )
+    parts = [_BASE_DESCRIPTION]
+    file_options = [label for name, label in _NATIVE_FILE_OPTIONS if name in available]
+    if file_options:
+        pronoun = "it fits" if len(file_options) == 1 else "they fit"
+        parts.append(f"Prefer {_join_options(file_options)} when {pronoun}.")
+    if "run_background" in available:
+        parts.append("For a long-running command, use run_background instead.")
+    wait_targets = [
+        label
+        for name, label in (("run_background", "background tasks"), ("agent", "child agents"))
+        if name in available
+    ]
+    if wait_targets:
+        parts.append(
+            f"Do not use sleep to wait for {' or '.join(wait_targets)}; their completion wakes you."
+        )
+    description = " ".join(parts)
+    return [
+        {**schema, "description": description} if schema.get("name") == "bash" else schema
+        for schema in schemas
+    ]
+
+
 def register(registry: ToolRegistry) -> None:
     registry.register_session_tool(
         "bash",
         _bash,
         binding="shared",
         approval_subject="command",
-        description=(
-            "Run a shell command. Session cwd persists after cd. "
-            "Paths outside the session cwd are allowed. "
-            "Timeouts are in seconds, up to 3600 seconds. Commands that create "
-            "their own session can outlive the timeout. For a long-running "
-            "command, use run_background instead. Do not use sleep to wait for "
-            "background tasks or child agents; their completion wakes you."
-        ),
+        description=_BASE_DESCRIPTION,
         parameters={
             "type": "object",
             "properties": {

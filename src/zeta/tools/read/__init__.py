@@ -297,29 +297,62 @@ def register(registry: ToolRegistry) -> None:
         approval_subject="path",
         approval_subject_resolver=file_subject,
         description=(
-            "Read UTF-8 files with 1-based inclusive ranges and numbered lines (default). "
-            "Use a single path for PNG, JPEG, GIF, or WebP images or legacy line paging. "
-            "Image reads return the image bytes. Relative paths use the bash session cwd, "
-            "which follows cd; "
-            "~ and absolute paths outside the cwd are allowed."
+            "Read UTF-8 files via `files` with optional 1-based inclusive line `ranges` and "
+            "numbered lines (default), or read one text or image file (PNG, JPEG, GIF, WebP) "
+            "via `path`. Image reads return the image bytes. Relative paths resolve from the "
+            "session cwd; ~ and absolute paths outside the cwd are allowed."
         ),
         parallel_safe=True,
         parameters={
             "type": "object",
             "properties": {
-                "path": PATH,
-                "files": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {
-                    "type": "object", "required": ["path"], "additionalProperties": False,
-                    "properties": {"path": PATH, "ranges": {
-                        "type": "array", "minItems": 1, "maxItems": 32, "items": {
-                            "type": "array", "minItems": 2, "maxItems": 2,
-                            "items": {"type": "integer", "minimum": 1},
+                "path": {
+                    **PATH,
+                    "description": "Single text or image file path; cannot combine with files or numbered.",
+                },
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_FILES,
+                    "description": (
+                        "UTF-8 text files to read (up to 16); omit ranges for a whole file. "
+                        "Cannot combine with path, offset, or limit."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "required": ["path"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "path": PATH,
+                            "ranges": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 32,
+                                "description": "1-based inclusive [start, end] line ranges, e.g. [[1, 40]].",
+                                "items": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                    "items": {"type": "integer", "minimum": 1},
+                                },
+                            },
                         },
-                    }},
-                }},
-                "numbered": {"type": "boolean"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1},
+                    },
+                },
+                "numbered": {
+                    "type": "boolean",
+                    "description": "Prefix lines with 1-based line numbers (files mode only; default true).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based starting line index for path text reads (default 0).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of lines for path text reads.",
+                },
             },
             "additionalProperties": False,
         },

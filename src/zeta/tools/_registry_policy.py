@@ -88,6 +88,9 @@ class _RegistryPolicyMixin:
                 schema = filtered
             if (filtered := self._filter_delivery_schema(schema)) is not None:
                 schemas.append(filtered)
+        from .bash import describe_bash
+
+        schemas = describe_bash(cast("ToolRegistry", self), schemas)
         if self.is_code_mode_call():
             from ..runtime.loop.nested_tools import describe_code
 
@@ -114,4 +117,6 @@ class _RegistryPolicyMixin:
                 filtered = copy.deepcopy(schema)
             if filtered is not None and (filtered := self._filter_delivery_schema(filtered)) is not None:
                 allowed.append(filtered)
-        return allowed
+        from .bash import describe_bash
+
+        return describe_bash(cast("ToolRegistry", self), allowed)
