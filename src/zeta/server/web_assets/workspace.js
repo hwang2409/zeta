@@ -31,9 +31,21 @@ export function workspace(catalogChanged, accessChanged) {
   let receiver;
   let busy = false;
   let generation = 0;
+  let reclaimTimer;
+  let participantTimer;
+  const reclaimMaxTries = 6;
+  const cancelReclaim = () => {
+    clearTimeout(reclaimTimer);
+    reclaimTimer = undefined;
+  };
+  const cancelParticipantCheck = () => {
+    clearTimeout(participantTimer);
+    participantTimer = undefined;
+  };
   const active = (s) => selected === s;
   const controller = () => catalog?.role === "controller";
   const close = () => {
+    cancelParticipantCheck();
     const prior = link;
     link = receiver = undefined;
     prior?.rpc.close();
@@ -66,7 +78,8 @@ export function workspace(catalogChanged, accessChanged) {
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
     const canDeliver = write && has(link, "send", "delivery_id", "delivery_session_guard");
     const running = ["running", "tool"].includes(s.turn);
-    const canSubmit = Boolean(canDeliver && value?.text.trim() && !value.pending);
+    const blocked = Boolean(value?.pending && (s.authority === "owner" || value.pending.state !== "uncertain"));
+    const canSubmit = Boolean(canDeliver && value?.text.trim() && !blocked);
     $("access").textContent = s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
       s.interrupted ? "Interrupted" : s.mode === "stored" ? "Stored · read-only" : "No live access";
     $("acquire").hidden = !next;
@@ -86,15 +99,16 @@ export function workspace(catalogChanged, accessChanged) {
     $("steer").disabled = !canSubmit || !running || !has(link, "steer");
     $("stop").disabled = !write || !running || !has(link, "abort") || s.stopping;
     $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
-      !["uncertain", "queued"].includes(value?.pending?.state);
+      value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
     view.update(s.older ?? s.model, s.model ? "No messages on this page." : s.note || "No transcript loaded.", reset);
   }
   function initialize(row, note) {
+    cancelReclaim();
     close();
     generation++;
     receiver = undefined;
-    selected = {row, ...row, note, cursors: []};
+    selected = {row, ...row, note, cursors: [], eventRevision: 0};
     view.show(selected);
     catalogChanged();
     paint(true);
@@ -143,6 +157,77 @@ export function workspace(catalogChanged, accessChanged) {
         action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
     paint(true);
   }
+  async function reconcileIdlePages(s, target, record, revision, epoch, firstPage, maxPages = 3) {
+    const id = s.session_id;
+    const stillValid = () => epoch === generation && active(s) && link === target && s.live &&
+      s.authority !== "owner" && s.draft?.pending === record && record.state === "uncertain" &&
+      s.eventRevision === revision && s.turn === "idle";
+    delivery.reconcile(id, firstPage.messages, {checkPending: true, idle: false});
+    if (!stillValid()) return;
+    let cursor = firstPage.next_before;
+    const validator = firstPage.history_validator;
+    for (let checked = 1; checked < maxPages && cursor != null; checked++) {
+      if (!has(target, "session_history")) break;
+      let olderPage;
+      try {
+        olderPage = await target.rpc.call("session_history", {
+          session_id: id, before: cursor, history_validator: validator,
+        });
+      } catch { return; }
+      if (!stillValid() || !Array.isArray(olderPage?.messages)) return;
+      delivery.reconcile(id, olderPage.messages, {checkPending: true, idle: false});
+      if (!stillValid()) return;
+      cursor = olderPage.next_before;
+    }
+    if (stillValid()) delivery.conclude(id, record);
+  }
+  function scheduleParticipantCheck(s, target, delay = 0, attempt = 0) {
+    cancelParticipantCheck();
+    const epoch = generation;
+    const record = s.draft?.pending;
+    if (!record || record.state !== "uncertain" || s.authority !== "participant") return;
+    const revision = s.eventRevision;
+    participantTimer = setTimeout(() => {
+      participantTimer = undefined;
+      void verifyParticipantDelivery(s, target, record, revision, epoch, attempt);
+    }, delay);
+  }
+  async function verifyParticipantDelivery(s, target, record, revision, epoch, attempt) {
+    const currentRecord = () => epoch === generation && active(s) && link === target && s.live &&
+      s.authority === "participant" && s.draft?.pending === record && record.state === "uncertain" &&
+      s.eventRevision === revision;
+    if (!currentRecord() || (attempt === 0 && s.turn !== "idle")) return;
+    if (has(target, "status")) {
+      let status;
+      try { status = await target.rpc.call("status", {session_id: s.session_id}); }
+      catch { return; }
+      if (!currentRecord()) return;
+      if (["running", "tool"].includes(status?.state)) {
+        s.turn = status.state;
+        paint();
+        if (attempt < 5) scheduleParticipantCheck(s, target, 150, attempt + 1);
+        return;
+      }
+      if (status?.state !== "idle") return;
+      if (s.turn !== "idle") {
+        s.turn = "idle";
+        paint();
+      }
+    } else if (attempt === 0) {
+      scheduleParticipantCheck(s, target, 150, 1);
+      return;
+    }
+    if (!has(target, "session_history")) return;
+    let page;
+    try { page = await target.rpc.call("session_history", {session_id: s.session_id, before: null}); }
+    catch { return; }
+    if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
+    if (!s.older) {
+      Object.assign(s, setPage(s, page, "live"), {newest: page.next_before});
+      paint();
+    }
+    await reconcileIdlePages(s, target, record, revision, epoch, page);
+  }
   async function join(s, target, kind, retry = true) {
     const id = s.session_id;
     let invalid;
@@ -154,12 +239,22 @@ export function workspace(catalogChanged, accessChanged) {
       if (s.pendingApprovals === feed.pendingApprovals) s.approvals = feed.pendingApprovals.size;
       s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.delegated) {
-        if (["agent_start", "turn_start"].includes(frame.event)) s.turn = "running";
+        if (["agent_start", "turn_start"].includes(frame.event)) { s.turn = "running"; cancelParticipantCheck(); }
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) s.turn = "idle";
-        if (frame.event === "tool_start") s.turn = "tool";
+        if (frame.event === "tool_start") { s.turn = "tool"; cancelParticipantCheck(); }
         if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
-        if (frame.event === "user_message" && frame.mode === "send") s.turn = "running";
+        if (frame.event === "user_message" && frame.mode === "send") { s.turn = "running"; cancelParticipantCheck(); }
         delivery.event(id, frame);
+        if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
+          if (s.authority === "owner" && has(target, "delivery_status", "delivery_id")) {
+            void delivery.check({rpc: target.rpc, id}, s.draft);
+          } else if (s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+            scheduleParticipantCheck(s, target);
+          }
+        }
+        if (installed && frame.event === "turn_aborted" && s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+          scheduleParticipantCheck(s, target);
+        }
       }
       paint();
     });
@@ -186,6 +281,20 @@ export function workspace(catalogChanged, accessChanged) {
     s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
     paint(true);
+    const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
+    if (canCheck) {
+      delivery.reconcile(id, page.messages, {checkPending: false, idle: false});
+      if (active(s) && link === target) {
+        await delivery.check({rpc: target.rpc, id}, s.draft);
+      }
+    } else {
+      const record = s.draft?.pending;
+      if (s.turn === "idle" && record?.state === "uncertain") {
+        await reconcileIdlePages(s, target, record, s.eventRevision, generation, page);
+      } else {
+        delivery.reconcile(id, page.messages, {checkPending: true, idle: false});
+      }
+    }
   }
   function invalidate(s, target, kind, reason) {
     if (!active(s) || link !== target) return;
@@ -210,7 +319,14 @@ export function workspace(catalogChanged, accessChanged) {
       if (link === source && active(s)) receiver?.(frame);
     }, reclaim?.id);
     link = target;
-    await target.ready;
+    let upgraded = false;
+    const upgrade = target.rpc.ready.then(() => { upgraded = true; }, () => {});
+    try { await target.ready; }
+    catch (error) {
+      await upgrade;
+      if (!upgraded) throw Object.assign(error instanceof Error ? error : new Error("Upgrade failed"), {upgrade: true});
+      throw error;
+    }
     if (!active(s) || link !== target) return;
     if (!canReplay(target) || (kind !== "reader" && !reclaimable(target)) ||
         (reclaim && target.instance !== reclaim.instance)) throw new Error("Server or capabilities changed");
@@ -226,9 +342,29 @@ export function workspace(catalogChanged, accessChanged) {
       catalogChanged(true);
     }
     await join(s, target, kind);
-    if (active(s) && link === target && kind === "owner" && has(target, "delivery_status", "delivery_id")) {
-      await delivery.check({rpc: target.rpc, id: s.session_id}, s.draft);
-    }
+  }
+  function scheduleReclaim(s, instance, attempt = 0) {
+    cancelReclaim();
+    const epoch = generation;
+    const delay = Math.min(5000, 300 * 2 ** attempt);
+    reclaimTimer = setTimeout(() => {
+      reclaimTimer = undefined;
+      if (epoch !== generation || !active(s) || link || !catalog || !s.interrupted || busy) return;
+      void lock(s, async () => {
+        s.note = "Reconnecting to the resident session…";
+        paint();
+        try { await connect(s, "owner", null, {id: s.session_id, instance}); }
+        catch (error) {
+          close();
+          if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
+            s.note = "Reconnecting to the resident session…";
+            scheduleReclaim(s, instance, attempt + 1);
+          } else {
+            s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
+          }
+        }
+      });
+    }, delay);
   }
   function lost(s, target, kind) {
     if (!active(s) || target !== link) return;
@@ -244,21 +380,11 @@ export function workspace(catalogChanged, accessChanged) {
     s.authority = null;
     if (!reclaimable(target) || !catalog) { paint(); return; }
     // A close rejects in-flight requests first; let their handlers mark uncertainty.
-    setTimeout(() => {
-      if (!active(s) || link || !catalog || !s.interrupted || busy) return;
-      void lock(s, async () => {
-        s.note = "Reconnecting to the resident session…";
-        paint();
-        try { await connect(s, "owner", null, {id: s.session_id, instance: target.instance}); }
-        catch {
-          close();
-          s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
-        }
-      });
-    }, 300);
+    scheduleReclaim(s, target.instance, 0);
     paint();
   }
   function acquire(s, kind, method) {
+    cancelReclaim();
     void lock(s, async () => {
       s.note = method === "new_session" ? "Opening a new session…" : "Acquiring the selected session…";
       paint();
@@ -283,6 +409,9 @@ export function workspace(catalogChanged, accessChanged) {
     s.cursors.push(cursor); // Keep cursors, not previous pages.
     s.older = page.model;
     s.next = page.next;
+    if (s.mode === "live" && s.authority !== "owner" && s.draft?.pending?.state === "uncertain") {
+      delivery.reconcile(s.session_id, response.messages, {checkPending: true, idle: false});
+    }
     paint(true);
   }
   $("older").onclick = () => { const s = selected; void lock(s, () => older(s)); };
@@ -316,7 +445,7 @@ export function workspace(catalogChanged, accessChanged) {
     const next = action(s);
     if (next) acquire(s, next[1], next[1] === "owner" ? "resume" : null);
   };
-  const targetDelivery = () => ({id: selected.session_id, rpc: link.rpc});
+  const targetDelivery = () => ({id: selected.session_id, rpc: link.rpc, owner: selected.authority === "owner"});
   $("draft").oninput = () => {
     const value = selected?.draft;
     if (!value) return;
@@ -338,6 +467,9 @@ export function workspace(catalogChanged, accessChanged) {
         if (active(s) && link === source && s.live && s.eventRevision === revision && ["idle", "tool", "running"].includes(status?.state)) {
           s.turn = status.state;
           paint();
+          if (s.turn === "idle" && s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+            scheduleParticipantCheck(s, source);
+          }
         }
       } catch { /* The live stream or a fresh join remains authoritative. */ }
     });
@@ -378,6 +510,7 @@ export function workspace(catalogChanged, accessChanged) {
     attach(state) { catalog = state; paint(); },
     offline() {
       catalog = undefined;
+      cancelReclaim();
       generation++;
       busy = false;
       close();

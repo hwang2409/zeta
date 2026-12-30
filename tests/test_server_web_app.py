@@ -10,11 +10,14 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
+from scripts import smoke_web_wheel
 from tests.support.owned import hang_guard
 from tests.test_server_websocket import _read_http_headers, close_serve
 from zeta.cli.main import build_parser
+from zeta.core.session import list_session_metadata_read_only
 from zeta.server import ZetaServer
 from zeta.server.web import validate_web_origin
+from zeta.storage_format import StorageFormatError, open_writer
 
 _PROXY = "https://machine.tail123.ts.net"
 _FEATURES = ["multi_controller", "serve_observers", "list_sessions_paging", "session_in_scope"]
@@ -152,3 +155,19 @@ async def test_web_upgrade_keeps_legacy_origins_and_roles_separate(tmp_path: Pat
             assert denied["error"]["code"] == -32008
     finally:
         await close_serve(server)
+
+
+async def test_smoke_seed_runs_off_running_event_loop(tmp_path: Path) -> None:
+    zeta_home = tmp_path / "zeta"
+    with pytest.raises(StorageFormatError, match="stored-format lock acquisition must run off the event loop"):
+        open_writer(zeta_home)
+
+    smoke_web_wheel.seed(zeta_home, tmp_path)
+    sessions = list_session_metadata_read_only(zeta_home / "sessions")
+    assert len(sessions) == 21
+    assert {item.name for item in sessions} >= {"Catalog fixture 01", "Catalog fixture 21"}
+
+    not_a_dir = tmp_path / "not-a-dir"
+    not_a_dir.write_text("blocked")
+    with pytest.raises((OSError, ValueError)):
+        smoke_web_wheel.seed(not_a_dir, tmp_path)
