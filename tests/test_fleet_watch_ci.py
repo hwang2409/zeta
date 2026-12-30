@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -119,6 +120,14 @@ def _check_run(run_id: int, name: str, status: str, conclusion: str | None = Non
 
 def _status_item(status_id: int, context: str, state: str) -> dict[str, object]:
     return {"id": status_id, "context": context, "state": state}
+
+
+def _query_page(endpoint: str) -> int:
+    values = parse_qs(urlsplit(endpoint).query).get("page")
+    if not values:
+        return 1
+    assert len(values) == 1
+    return int(values[0])
 
 
 def test_watch_ci_reserves_before_fetch_maps_checks_and_legacy_statuses_and_paginates(
@@ -371,15 +380,17 @@ def test_watch_ci_fails_honestly_on_truncated_or_partial_snapshots_without_publi
     home = _make_home(tmp_path)
     scope = CiScope("root", "root:1", REPO, PR, HEAD_A)
     clock = FakeClock()
+    seen_check_run_pages: list[int] = []
 
     def handler(endpoint: str, _call: int) -> GitHubResponse:
         if endpoint.endswith(f"/pulls/{PR}"):
             return _ok(_pr_body(HEAD_A))
         if "/check-runs" in endpoint:
+            page_num = _query_page(endpoint)
+            seen_check_run_pages.append(page_num)
             if case == "truncated_check_runs_count":
                 return _ok({"total_count": 2, "check_runs": [_check_run(1, "ruff", "completed", "success")]})
             if case == "truncated_page_cap":
-                page_num = int(endpoint.split("page=")[1]) if "page=" in endpoint else 1
                 return _ok(
                     {"total_count": MAX_PAGES + 5, "check_runs": [_check_run(page_num, f"job-{page_num}", "completed", "success")]},
                     headers={"link": f'<https://api.github.com/next?page={page_num + 1}>; rel="next"'},
@@ -387,7 +398,6 @@ def test_watch_ci_fails_honestly_on_truncated_or_partial_snapshots_without_publi
             if case == "unknown_conclusion":
                 return _ok({"total_count": 1, "check_runs": [_check_run(1, "ruff", "completed", "bogus")]})
             if case == "too_many_checks":
-                page_num = int(endpoint.split("page=")[1]) if "page=" in endpoint else 1
                 start = (page_num - 1) * 100
                 total = MAX_CI_CHECKS + 1
                 end = min(start + 100, total)
@@ -415,6 +425,13 @@ def test_watch_ci_fails_honestly_on_truncated_or_partial_snapshots_without_publi
     assert result.outcome is WatchOutcome.INCOMPLETE
     assert result.exit_code == EXIT_INCOMPLETE
     assert result.reason is not None
+    if case == "truncated_page_cap":
+        assert seen_check_run_pages == list(range(1, MAX_PAGES + 1))
+        assert f"{MAX_PAGES}-page limit" in result.reason
+    elif case == "too_many_checks":
+        expected_pages = (MAX_CI_CHECKS + 1 + 99) // 100
+        assert seen_check_run_pages == list(range(1, expected_pages + 1))
+        assert f"exceeds limit ({MAX_CI_CHECKS + 1}>{MAX_CI_CHECKS})" in result.reason
     assert read_ci(home, scope) is None
 
 
