@@ -255,6 +255,172 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         assert steer_unlocked
 
 
+def check_approval_reclaim_and_rejoin(browser, base, tokens):
+    from playwright.sync_api import expect
+
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
+        page = context.new_page()
+        approves = []
+        state = {
+            "drop_on_approve": False,
+            "hold_steer": False,
+            "hold_delivery_status": False,
+            "held_delivery_status": None,
+            "fail_next_join": False,
+            "hold_approve_for_rejoin": False,
+            "held_approve": None,
+            "hold_next_join": False,
+            "held_join": None,
+        }
+
+        def route(client):
+            upstream = client.connect_to_server()
+            steer_id = None
+            delivery_status_id = None
+            join_id = None
+
+            def request(raw):
+                nonlocal steer_id, delivery_status_id, join_id
+                frame = json.loads(raw)
+                method = frame["method"]
+                if method == "steer" and state["hold_steer"]:
+                    steer_id = frame["id"]
+                    upstream.send(raw)
+                    return
+                if method == "approve":
+                    approves.append(frame["params"])
+                    if state["drop_on_approve"]:
+                        state["drop_on_approve"] = False
+                        state["hold_steer"] = False
+                        state["hold_delivery_status"] = True
+                        upstream.close()
+                        client.close()
+                        return
+                    if state["hold_approve_for_rejoin"]:
+                        state["hold_approve_for_rejoin"] = False
+                        state["held_approve"] = (client, frame["id"])
+                        return
+                if method == "delivery_status" and state["hold_delivery_status"]:
+                    delivery_status_id = frame["id"]
+                if method == "session_history_and_subscribe":
+                    if state["fail_next_join"]:
+                        state["fail_next_join"] = False
+                        client.send(json.dumps({
+                            "jsonrpc": "2.0", "id": frame["id"],
+                            "error": {"code": -32005, "message": "injected join failure"},
+                        }))
+                        return
+                    if state["hold_next_join"]:
+                        join_id = frame["id"]
+                upstream.send(raw)
+
+            def response(raw):
+                nonlocal delivery_status_id, join_id
+                frame = json.loads(raw)
+                if steer_id is not None and state["hold_steer"] and (
+                    frame.get("id") == steer_id or (
+                        frame.get("method") == "event" and frame["params"]["event"] == "user_message"
+                    )
+                ):
+                    return
+                if delivery_status_id is not None and frame.get("id") == delivery_status_id:
+                    delivery_status_id = None
+                    state["hold_delivery_status"] = False
+                    state["held_delivery_status"] = (client, raw)
+                    return
+                if join_id is not None and frame.get("id") == join_id:
+                    join_id = None
+                    state["hold_next_join"] = False
+                    state["held_join"] = (client, raw)
+                    if state["held_approve"] is not None:
+                        approve_client, approve_id = state["held_approve"]
+                        state["held_approve"] = None
+                        approve_client.send(json.dumps({
+                            "jsonrpc": "2.0", "id": approve_id,
+                            "error": {"code": -32006, "message": "already resolved"},
+                        }))
+                    return
+                client.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(response)
+
+        page.route_web_socket("**/web/socket", route)
+        page.goto(base)
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Fixture approval")
+        draft.press("Control+Enter")
+        cards = page.locator("#approval-cards > li")
+        expect(cards).to_have_count(1, timeout=15000)
+
+        # Scenario A: socket drop mid-steer + mid-approve triggers reclaim; approval
+        # card must stay disabled (and not labeled read-only) while reclaim holds
+        # the lock, and stale "Recording decision…" must not survive the new socket.
+        state["hold_steer"] = True
+        state["drop_on_approve"] = True
+        draft.fill("Steer during approval")
+        page.get_by_role("button", name="Steer").click()
+        approve_btn = cards.get_by_role("button", name="Approve once")
+        approve_btn.click()
+
+        expect(cards).to_have_count(1, timeout=15000)
+        expect(approve_btn).to_be_disabled()
+        expect(page.locator("#approval-help")).not_to_contain_text("Read-only")
+        expect(page.locator("#approval-status")).to_have_text("")
+        before = len(approves)
+        approve_btn.evaluate("button => button.onclick()")
+        assert len(approves) == before
+        assert state["held_delivery_status"] is not None
+        held_client, held_raw = state["held_delivery_status"]
+        state["held_delivery_status"] = None
+        held_client.send(held_raw)
+        expect(approve_btn).to_be_enabled(timeout=15000)
+        expect(page.locator("#approval-status")).to_have_text("")
+        expect(page.locator("#delivery-status")).to_have_text("Steer accepted.", timeout=15000)
+
+        # Scenario B: a failed Reload transcript rejoin must not leave a stale
+        # approval card actionable on a broken replay stream.
+        state["fail_next_join"] = True
+        page.get_by_role("button", name="Reload transcript").click()
+        expect(cards).to_have_count(0, timeout=15000)
+        expect(page.locator("#access")).not_to_have_text("Live · owner")
+        page.get_by_role("button", name="Reload transcript").click()
+        expect(cards).to_have_count(1, timeout=15000)
+        expect(approve_btn).to_be_enabled(timeout=15000)
+
+        # Scenario C: an approval reconcile triggered while a rejoin holds the lock
+        # must wait for the rejoin instead of returning early on stale state.
+        state["hold_approve_for_rejoin"] = True
+        state["hold_next_join"] = True
+        approve_btn.click()
+        page.get_by_role("button", name="Reload transcript").click()
+        expect(page.locator("#approval-status")).to_contain_text(
+            "Request already resolved or expired", timeout=15000
+        )
+        expect(page.locator("#approval-status")).to_have_text(
+            "Request already resolved or expired. Checking live state…"
+        )
+        assert state["held_join"] is not None
+        join_client, join_raw = state["held_join"]
+        state["held_join"] = None
+        join_client.send(join_raw)
+        expect(page.locator("#approval-status")).to_have_text(
+            "Request already resolved or expired.", timeout=15000
+        )
+        expect(approve_btn).to_be_enabled(timeout=15000)
+
+        approve_btn.click()
+        expect(page.locator("#approval-status")).to_have_text("Approval recorded.", timeout=15000)
+        expect(cards).to_have_count(0, timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -344,6 +510,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        check_approval_reclaim_and_rejoin(browser, base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
 

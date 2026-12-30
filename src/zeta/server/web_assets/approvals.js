@@ -38,14 +38,14 @@ export function approvalView(reconcile) {
         status.textContent = notice = error.code === -32006 ? "Request already resolved or expired." :
           "Decision not confirmed. Check the current requests before trying again.";
         // Do not re-enable an uncertain request from the old snapshot.
-        if (pending.get(id) === row) buttons(card);
+        if (scope.pending?.get(id) === row) buttons(card);
       }
     }
   }
   function buttons(card) {
     const {writable, link} = scope;
     for (const [i, method] of methods.entries()) {
-      card.controls[i].disabled = !writable || !link.requests.includes(method) || card.waiting || Boolean(card.row.resolution_pending);
+      card.controls[i].disabled = !writable || !link?.requests.includes(method) || card.waiting || Boolean(card.row.resolution_pending);
     }
     card.state.textContent = card.row.resolution_pending ? "Serve is recording a decision." : "";
   }
@@ -75,8 +75,7 @@ export function approvalView(reconcile) {
     return card;
   }
   return (next) => {
-    const rootChanged = scope?.root !== next.root;
-    if (rootChanged) notice = "";
+    if (scope?.root !== next.root || scope?.link !== next.link) notice = "";
     scope = next;
     const {pending, writable} = next;
     for (const [id, card] of cards) {
@@ -96,7 +95,7 @@ export function approvalView(reconcile) {
     status.textContent = notice;
     $("approval-panel").hidden = !cards.size && !notice && !next.truncated;
     $("approval-help").textContent = [
-      cards.size && !writable ? "Read-only. Join live work or resume this session to decide." : "",
+      cards.size && !writable ? (next.readOnly ? "Read-only. Join live work or resume this session to decide." : "Updating live state…") : "",
       next.truncated ? "Serve limited this list. Reload the transcript to check for more requests." : "",
     ].filter(Boolean).join(" ");
   };

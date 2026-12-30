@@ -30,7 +30,9 @@ export function workspace(catalogChanged, accessChanged) {
   let link;
   let receiver;
   let busy = false;
+  let lockDone;
   let generation = 0;
+  let joinSeq = 0;
   let reclaimTimer;
   let participantTimer;
   const reclaimMaxTries = 6;
@@ -56,23 +58,23 @@ export function workspace(catalogChanged, accessChanged) {
     if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
     return null;
   }
-  const approvals = approvalView((root, source) => {
-    if (selected === root && link === source && root.live && root.authority) {
-      return lock(root, () => {
-        root.live = false;
-        return join(root, source, root.authority);
-      });
-    }
+  const approvals = approvalView(async (root, source) => {
+    const seen = joinSeq;
+    while (busy && lockDone && selected === root && link === source) await lockDone;
+    if (selected !== root || link !== source || !root.authority) return;
+    if (joinSeq !== seen && root.live) return;
+    await lock(root, () => join(root, source, root.authority));
   });
   function paint(reset = false) {
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
     $("new-session").disabled = busy;
     const s = selected;
     const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
-    accessChanged(write && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
+    const actionable = write && !s?.stopping;
+    accessChanged(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
       link, idle: s.turn === "idle"} : null);
-    approvals({root: s, link, writable: write, pending: s?.live ? s.pendingApprovals : null,
-      truncated: s?.live && s.approvalsTruncated});
+    approvals({root: s, link, writable: actionable, readOnly: Boolean(s?.live && !s.authority),
+      pending: s?.live ? s.pendingApprovals : null, truncated: s?.live && s.approvalsTruncated});
     if (!s) return;
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
@@ -115,19 +117,24 @@ export function workspace(catalogChanged, accessChanged) {
     $("session-title").focus();
     return selected;
   }
-  async function lock(s, work) {
-    if (busy || !active(s)) return;
+  function lock(s, work) {
+    if (busy || !active(s)) return Promise.resolve();
     busy = true;
     paint();
     const epoch = generation;
-    try { await work(); }
-    catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
-    finally {
-      if (epoch === generation) {
-        busy = false;
-        paint();
+    const run = (async () => {
+      try { await work(); }
+      catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
+      finally {
+        if (lockDone === run) lockDone = undefined;
+        if (epoch === generation) {
+          busy = false;
+          paint();
+        }
       }
-    }
+    })();
+    lockDone = run;
+    return run;
   }
   function setPage(s, response, mode) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
@@ -232,6 +239,8 @@ export function workspace(catalogChanged, accessChanged) {
     const id = s.session_id;
     let invalid;
     let installed = false;
+    s.live = false;
+    receiver = undefined;
     const feed = replay(s, (reason) => {
       invalid = reason ?? "gap";
       if (installed) invalidate(s, target, kind, invalid);
@@ -262,20 +271,29 @@ export function workspace(catalogChanged, accessChanged) {
     let page;
     try { page = await target.rpc.call(kind === "participant" ? sharedMethod : joinMethod, {session_id: id}); }
     catch (error) {
+      if (receiver === feed.receive) receiver = undefined;
       if (retry && error.code === -32009 && active(s) && link === target) return join(s, target, kind, false);
       throw error;
     }
-    if (!active(s) || link !== target) return;
-    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) throw new Error("Invalid interaction");
+    if (!active(s) || link !== target) {
+      if (receiver === feed.receive) receiver = undefined;
+      return;
+    }
+    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) {
+      if (receiver === feed.receive) receiver = undefined;
+      throw new Error("Invalid interaction");
+    }
     Object.assign(s, setPage(s, page, "live"), {turn: page.status.state, mode: "live", newest: page.next_before,
       older: null, cursors: [], note: "", interrupted: false});
     feed.install(page);
     if (invalid) {
+      if (receiver === feed.receive) receiver = undefined;
       if (retry) return join(s, target, kind, false);
       throw new Error("Lost replay baseline");
     }
     installed = true;
     s.live = true;
+    joinSeq++;
     s.pendingApprovals = feed.pendingApprovals;
     s.approvals = s.pendingApprovals.size;
     s.approvalsTruncated = page.status.pending_approvals_truncated === true;
@@ -355,7 +373,7 @@ export function workspace(catalogChanged, accessChanged) {
         paint();
         try { await connect(s, "owner", null, {id: s.session_id, instance}); }
         catch (error) {
-          close();
+          if (epoch === generation && active(s)) { close(); s.live = false; }
           if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
             s.note = "Reconnecting to the resident session…";
             scheduleReclaim(s, instance, attempt + 1);
@@ -390,7 +408,8 @@ export function workspace(catalogChanged, accessChanged) {
       paint();
       try { await connect(s, kind, method); }
       catch (error) {
-        close();
+        if (active(s)) close();
+        s.live = false;
         s.interrupted ||= s.authority === "owner";
         s.authority = null;
         throw error;
@@ -513,6 +532,7 @@ export function workspace(catalogChanged, accessChanged) {
       cancelReclaim();
       generation++;
       busy = false;
+      lockDone = undefined;
       close();
       if (selected) {
         selected.interrupted ||= selected.authority === "owner";
