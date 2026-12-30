@@ -534,6 +534,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
+    StreamEventType.OPERATOR_NOTIFICATION: EventDescriptor.OPERATOR_NOTIFICATION,
 }
 
 WIRE_EVENT_NAMES = frozenset(event.value for event in EventDescriptor)

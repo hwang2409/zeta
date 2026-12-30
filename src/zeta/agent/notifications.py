@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
+from ..core.operator_notify import OperatorNotifyKind, turn_end_kind
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
 from ..protocol.types import (
@@ -326,6 +327,7 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        operator_notified = False
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -403,6 +405,10 @@ class AgentNotificationMixin:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
+                            # one signal per root turn; the operator's own interrupt needs none
+                            if not operator_notified and self.agent_depth == 0 and not self._abort_admitted:
+                                operator_notified = True
+                                self._notify_operator(turn_end_kind(outcome))
                         yield event
                 finally:
                     try:
@@ -434,6 +440,15 @@ class AgentNotificationMixin:
                 outcome = "turn_limit"
             settle(agent_span, outcome)
             close_turn(outcome)
+
+    def _notify_operator(self, kind: OperatorNotifyKind) -> None:
+        """Signal one live root event: the frontends get a live-only event, hooks get ``notification``."""
+
+        if self.hooks is not None:
+            self.hooks.notification(kind)
+        self._publish_background_event(
+            StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": kind})
+        )
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,

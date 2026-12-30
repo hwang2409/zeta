@@ -580,6 +580,8 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
     StreamEventType.ASSISTANT_RESET,
     StreamEventType.TURN_END,
     StreamEventType.AGENT_END,
+    # the terminal bell and OSC 9 desktop notice, never a scrollback row
+    StreamEventType.OPERATOR_NOTIFICATION,
 })
 STREAM_EVENTS_HIDDEN = frozenset()
 

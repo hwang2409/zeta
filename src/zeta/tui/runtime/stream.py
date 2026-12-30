@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 
 from prompt_toolkit.application import get_app
 from rich.text import Text
 
+from ...core.operator_notify import OPERATOR_NOTIFY_TEXT, terminal_signal
 from ...protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -108,8 +110,27 @@ class StreamEventMixin:
             background_notice(self, notice)
 
     def _handle_background_event(self, event: StreamEvent) -> None:
+        if event.type is StreamEventType.OPERATOR_NOTIFICATION:
+            self._signal_terminal(event)
+            return
         if not self._defer_startup_runtime_event(event):
             self._handle_background_event_now(event)
+
+    def _signal_terminal(self, event: StreamEvent) -> None:
+        """Ring the terminal for a live operator event; the escape text is fixed, never event text."""
+
+        kind = event.data.get("kind")
+        session = self._active_session or self._session
+        if kind not in OPERATOR_NOTIFY_TEXT or session is None:
+            return
+        output = session.app.output
+        try:
+            if not os.isatty(output.fileno()):
+                return
+        except (OSError, NotImplementedError, ValueError):
+            return
+        output.write_raw(terminal_signal(kind))
+        output.flush()
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries.

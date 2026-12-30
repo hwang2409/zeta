@@ -310,6 +310,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.OPERATOR_NOTIFICATION_V1: (
+        'adds the live-only `operator_notification` event: a root turn finished or failed, or an approval '
+        'waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature)'
+    ),
 }
 
 
