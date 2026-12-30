@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +73,7 @@ class _OwnedLease:
     active_runtimes: int = 0
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
+    after_unlock: list[Callable[[], None]] = field(default_factory=list)
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -372,8 +373,8 @@ class SessionExecutionLease:
             finally:
                 self.activate_runtime()
 
-    def close(self) -> None:
-        """Release this capability and close the lock after its last retained owner."""
+    def close(self, *, after_unlock: Callable[[], None] | None = None) -> None:
+        """Release this capability; signal after the last retained owner unlocks."""
 
         with _REGISTRY_LOCK:
             if self._closed:
@@ -383,6 +384,8 @@ class SessionExecutionLease:
             if self._runtime_active:
                 owned.active_runtimes -= 1
                 self._runtime_active = False
+            if after_unlock is not None:
+                owned.after_unlock.append(after_unlock)
             owned.refs -= 1
             if owned.refs:
                 return
@@ -396,7 +399,10 @@ class SessionExecutionLease:
             if _REGISTRY.get(owned.identity) is owned:
                 del _REGISTRY[owned.identity]
             owned.fd = -1
+            callbacks, owned.after_unlock = owned.after_unlock, []
         os.close(fd)
+        for callback in callbacks:
+            callback()
 
 
 class StoreRuntimeLeaseMixin:

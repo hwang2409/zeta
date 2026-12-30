@@ -19,12 +19,13 @@ class StoreLifecycleMixin:
         if getattr(self, "_history_index_owner", False):
             settle_history_rebuild(self)
         if self._drain_durable_writes_for_close():
+            after_unlock = None
             if getattr(self, "_history_index_owner", False):
                 self._catch_up_history_index_at_close()
-                self._history_index.close()
+                after_unlock = self._history_index.close()
             unregister_conversation_target(self)
             if self._runtime_lease is not None:
-                self._runtime_lease.close()
+                self._runtime_lease.close(after_unlock=after_unlock)
             self.directory_fd = -1
             release_now(self._release_lease)
 

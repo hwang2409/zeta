@@ -299,3 +299,108 @@ async def test_restart_recovers_finished_lead_history_without_opening_runtime(
         assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in originals} == originals
     finally:
         await asyncio.to_thread(reopened.store.close)
+
+
+@pytest.mark.parametrize('retain_lease', [False, True], ids=['last-owner', 'retained-owner'])
+async def test_board_recovers_finished_lead_after_runtime_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retain_lease: bool,
+) -> None:
+    entered, advance_now, worker_idle, current = (threading.Event() for _ in range(4))
+    closing, unlock_now, busy = (threading.Event() for _ in range(3))
+    recover = _projection.recover_closed_history
+    advance, run = _maintenance.advance_board, _maintenance.BoardMaintenance._run
+
+    # test-contract: seam park the worker before any projection, then wait for it
+    # to consume every pre-unlock signal and go idle before allowing release.
+    def gated_advance(path, identity):
+        entered.set()
+        assert advance_now.wait(hang_guard())
+        outcome = advance(path, identity)
+        if outcome is True:
+            current.set()
+        return outcome
+
+    def observe_run(board):
+        try:
+            run(board)
+        finally:
+            worker_idle.set()
+
+    def observe_recovery(path, fd):
+        outcome = recover(path, fd)
+        if outcome is None:
+            busy.set()
+        return outcome
+
+    monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
+    # test-contract: seam observe worker exhaustion before runtime unlock.
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    lead_path = _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    lead = retained = close_task = None
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+        history = lead_path / 'history-index.sqlite3'
+        history.unlink()
+        journal = lead_path / 'conversation.jsonl'
+        original = journal.read_bytes(), journal.stat().st_mtime_ns
+        await asyncio.to_thread(store.append_many, (('notification', {
+            'origin': 'notification', 'kind': 'agent_completion', 'status': 'completed',
+            'child_instance_id': lead_id, 'child_session_path': str(lead_path),
+            'description': 'offline', 'text': 'finished',
+        }),))
+
+        lease = lead.execution_lease
+        retained = lease.retain() if retain_lease else None
+        close = type(lease).close
+
+        # test-contract: seam force the recovery attempt before the closing
+        # owner's actual flock release, not just before store.close returns.
+        def gated_close(owner, *args, **kwargs):
+            if owner is lease and not closing.is_set():
+                closing.set()
+                assert unlock_now.wait(hang_guard())
+            return close(owner, *args, **kwargs)
+
+        monkeypatch.setattr(type(lease), 'close', gated_close)
+        close_task = asyncio.create_task(asyncio.to_thread(lead.close))
+        assert await asyncio.to_thread(closing.wait, hang_guard())
+        with (lead_path / '.lock').open('r+b') as append_lock:
+            fcntl.flock(append_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            advance_now.set()
+            assert await asyncio.to_thread(worker_idle.wait, hang_guard())
+            page = await asyncio.to_thread(read_board, root)
+            assert busy.is_set() and page.status is BoardStatus.PARTIAL and not history.exists()
+        unlock_now.set()
+        await asyncio.wait_for(asyncio.shield(close_task), hang_guard())
+        if retained is not None:
+            # Closing the store did not unlock the retained runtime lease.
+            with (lead_path / 'runtime.lease').open('r+b') as probe, pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await asyncio.to_thread(retained.close)
+        assert await asyncio.to_thread(current.wait, hang_guard()), 'board did not recover after runtime unlock'
+        page = await asyncio.to_thread(read_board, root)
+        assert page.status is BoardStatus.CURRENT
+        assert {entry.child_instance_id for entry in page.children} == {lead_id, child}
+        assert (journal.read_bytes(), journal.stat().st_mtime_ns) == original
+    finally:
+        advance_now.set()
+        unlock_now.set()
+        if close_task is not None:
+            await asyncio.wait_for(asyncio.shield(close_task), hang_guard())
+        if retained is not None:
+            await asyncio.to_thread(retained.close)
+        if lead is not None:
+            await asyncio.to_thread(lead.close)
+        await asyncio.to_thread(store.close)

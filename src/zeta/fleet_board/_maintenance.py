@@ -115,15 +115,16 @@ class BoardSource:
         if board is not None:
             board.request(catch_up=catch_up, transcript=self.transcript)
 
-    def close(self) -> None:
+    def close(self) -> Callable[[], None] | None:
         with _REGISTRY_LOCK:
             sources = _SOURCES.get(self._root, {})
             if sources.get(self.transcript) is self:
                 del sources[self.transcript]
                 if not sources:
                     del _SOURCES[self._root]
-        # The store caught its index up at close; fold that last suffix.
-        self.request()
+        # The final fold may need closed-history recovery, which probes the
+        # runtime lease without waiting. Signal only after actual unlock.
+        return self.request if self.lead else None
 
 
 def board_source(

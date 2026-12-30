@@ -20,7 +20,7 @@ from ..core.store._history_rebuild import recover_closed_history
 from ._ci import child_components
 
 _NAME = 'fleet-board-v1.sqlite3'
-PROJECTION_VERSION = 4
+PROJECTION_VERSION = 5
 ROOT_TRANSCRIPT = ''
 SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
@@ -101,7 +101,7 @@ def _prepare(db: sqlite3.Connection) -> None:
     db.execute('CREATE TABLE IF NOT EXISTS source (transcript TEXT PRIMARY KEY, '
                'watermark TEXT, through INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0, revision TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS child (child_id TEXT PRIMARY KEY, '
-               'lifecycle TEXT, hold TEXT, issue TEXT, terminal INTEGER NOT NULL DEFAULT 0)')
+               'lifecycle TEXT, hold TEXT, issue TEXT, terminal_rank INTEGER)')
     db.execute('CREATE TABLE IF NOT EXISTS question (child_id TEXT NOT NULL, question_id TEXT NOT NULL, '
                'row_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, depth INTEGER NOT NULL, '
                'acknowledged INTEGER NOT NULL, withdrawn INTEGER NOT NULL, '
@@ -144,6 +144,34 @@ def _latest(db: sqlite3.Connection, child: str, column: str, depth: int, value: 
                (json.dumps((depth, value)), child, depth))
 
 
+def _merge_completion(
+    db: sqlite3.Connection, child: str, depth: int, source: tuple[int, str], data: dict,
+) -> None:
+    status = {'error': 'failed', 'completed': 'completed', 'canceled': 'canceled'}.get(data.get('status'))
+    raw_category = data.get('child_category')
+    category = raw_category if type(raw_category) is str and raw_category in _COMPLETION_CATEGORIES else None
+    reported = data.get('report_status')
+    if reported not in ('done', 'blocked', 'failed'):
+        reported = None
+    state = (status or 'completed') if category == 'blocked' else (category or status)
+    if state is None:
+        return
+    blocked = category == 'blocked' or (category is None and reported == 'blocked')
+    # Model-visible receipts outrank display mirrors. Canonical delivery can
+    # only reroute up the validated ancestry: pick the shallowest recipient,
+    # then its first receipt. Compare sequence only within that transcript.
+    rank = int(data.get('display_only') is True)
+    updated = db.execute(
+        "UPDATE child SET terminal_rank=?,lifecycle=?,hold=NULL,issue=? WHERE child_id=? AND ("
+        "terminal_rank IS NULL OR (?,?,?) < (terminal_rank,json_extract(lifecycle,'$[0]'),"
+        "json_extract(lifecycle,'$[1][0]')))",
+        (rank, json.dumps((depth, (*source, state, reported))),
+         json.dumps((depth, (*source, 'blocked'))) if blocked else None, child, rank, depth, source[0]),
+    )
+    if updated.rowcount:
+        db.execute('DELETE FROM question WHERE child_id=?', (child,))
+
+
 def _fold(
     db: sqlite3.Connection, root: str, transcript: str, seq: int, row_id: str, kind: str, data: dict,
     leads: Callable[[str], bool],
@@ -168,7 +196,9 @@ def _fold(
     db.execute('INSERT OR IGNORE INTO child(child_id) VALUES(?)', (child,))
     if notice == 'child_run_started' and leads(child):
         db.execute('INSERT OR IGNORE INTO source(transcript) VALUES(?)', (child,))
-    if db.execute('SELECT terminal FROM child WHERE child_id=?', (child,)).fetchone()[0]:
+    if notice != 'agent_completion' and db.execute(
+        'SELECT terminal_rank IS NOT NULL FROM child WHERE child_id=?', (child,),
+    ).fetchone() == (1,):
         return  # A run ID is never reused or revived after a terminal receipt.
     depth = transcript.count(':')
     source = (seq, row_id)
@@ -181,19 +211,7 @@ def _fold(
                 _latest(db, child, 'hold', depth, None)
                 _latest(db, child, 'issue', depth, None)
         case 'agent_completion':
-            status = {'error': 'failed', 'completed': 'completed', 'canceled': 'canceled'}.get(data.get('status'))
-            raw_category = data.get('child_category')
-            category = raw_category if type(raw_category) is str and raw_category in _COMPLETION_CATEGORIES else None
-            reported = data.get('report_status')
-            if reported not in ('done', 'blocked', 'failed'):
-                reported = None
-            state = (status or 'completed') if category == 'blocked' else (category or status)
-            if state is not None:
-                blocked = category == 'blocked' or (category is None and reported == 'blocked')
-                db.execute('UPDATE child SET terminal=1,lifecycle=?,hold=NULL,issue=? WHERE child_id=?',
-                           (json.dumps((depth, (*source, state, reported))),
-                            json.dumps((depth, (*source, 'blocked'))) if blocked else None, child))
-                db.execute('DELETE FROM question WHERE child_id=?', (child,))
+            _merge_completion(db, child, depth, source, data)
         case 'child_hold':
             reason = data.get('reason')
             switch = data.get('provider_switch')
@@ -274,7 +292,7 @@ def _seal_if_settled(db: sqlite3.Connection, transcript: str) -> None:
     # A terminal lead's store is drained: later facts about its children land at
     # a live ancestor, so its fully indexed transcript needs no further checks.
     if transcript != ROOT_TRANSCRIPT and db.execute(
-        'SELECT terminal FROM child WHERE child_id=?', (transcript,),
+        'SELECT terminal_rank IS NOT NULL FROM child WHERE child_id=?', (transcript,),
     ).fetchone() == (1,):
         db.execute('UPDATE source SET sealed=1 WHERE transcript=?', (transcript,))
 
@@ -290,7 +308,7 @@ def leads(root_fd: int, root: str, child: str) -> bool:
 def unindexed_live_children(db: sqlite3.Connection) -> list[str]:
     """Nonterminal children whose transcript isn't a source yet, at most one over the limit."""
     return [child for (child,) in db.execute(
-        'SELECT child_id FROM child WHERE terminal=0 AND child_id NOT IN (SELECT transcript FROM source) '
+        'SELECT child_id FROM child WHERE terminal_rank IS NULL AND child_id NOT IN (SELECT transcript FROM source) '
         'ORDER BY child_id LIMIT ?', (SOURCE_LIMIT + 1,),
     )]
 
@@ -360,7 +378,7 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
         if outcomes[-1] is True:
             return [transcript for (transcript, _), outcome in zip(selected, outcomes[:-1], strict=True)
                     if outcome is None and db.execute(
-                        'SELECT terminal FROM child WHERE child_id=?', (transcript,),
+                        'SELECT terminal_rank IS NOT NULL FROM child WHERE child_id=?', (transcript,),
                     ).fetchone() == (1,)]
         return None
 

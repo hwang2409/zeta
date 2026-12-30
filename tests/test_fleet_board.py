@@ -367,8 +367,8 @@ def _ask(child: str, question: str) -> tuple[str, dict]:
                              'description': 'question', 'text': 'private message'})
 
 
-def _refreshed(root: Path) -> None:
-    for _ in range(4):  # Root, then each newly found lead transcript.
+def _refreshed(root: Path, *, batches: int = 4) -> None:
+    for _ in range(batches):  # Root, then each newly found lead transcript.
         if refresh_board(root):
             return
     raise AssertionError('board did not reach every transcript tip')
@@ -505,3 +505,70 @@ def test_cursor_rejects_descendant_only_advancement(tmp_path: Path) -> None:
         assert current.next_cursor is not None
         (entry,) = read_board(root, cursor=current.next_cursor).children
         assert [q.question_id for q in entry.questions] == ['new-question']
+
+
+@pytest.mark.parametrize(('delivery', 'target'), [
+    pytest.param(('mirror', 'owner'), 'owner', id='mirror-first'),
+    pytest.param(('owner', 'mirror'), 'owner', id='owner-first'),
+    pytest.param(('owner', 'mirror', 'reroute'), 'reroute', id='owner-rerouted-to-root'),
+])
+def test_terminal_receipt_provenance_survives_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: tuple[str, ...], target: str,
+) -> None:
+    # test-contract: complexity root can fold its mirror before the lead reaches its receipt.
+    monkeypatch.setattr('zeta.fleet_board._projection._BATCH', 1)
+    root = _root(tmp_path)
+    lead_id, child = 'root:1', 'root:1:2'
+    path = _child(root, child)
+    (path / 'agent_lifecycle.json').unlink()
+    completion = {
+        'origin': 'notification',
+        'child_instance_id': child, 'child_session_path': str(path),
+        'description': 'offline', 'text': 'finished',
+    }
+    with (
+        ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store,
+        ConversationStore(root / 'agents', session_id='1', cwd=tmp_path) as lead,
+    ):
+        store.append_child_run_started(lead_id, None, None, 'offline', NOW)
+        lead.append_child_run_started(child, lead_id, None, 'offline', NOW)
+        _refreshed(root)
+        blocked = {'child_category': 'blocked', 'report_status': 'blocked', 'summary': 'blocked on upstream'}
+        rows = {}
+        winner = None
+        for recipient in delivery:
+            owner, facts = {
+                'mirror': (store, {'display_only': True, 'child_category': 'completed'}),
+                'owner': (lead, blocked),
+                # Rerouting keeps the completion payload, but upgrades the root mirror.
+                'reroute': (store, {**blocked, 'orphaned_from': lead_id}),
+            }[recipient]
+            (rows[recipient],) = owner.append_many((('notification', {
+                **completion, **facts, 'kind': 'agent_completion', 'status': 'completed',
+            }),))
+            if winner is None or recipient != 'mirror':
+                winner = recipient
+            _refreshed(root)
+            entry = next(c for c in read_board(root).children if c.child_instance_id == child)
+            assert entry.lifecycle is not None and entry.lifecycle.state == 'completed'
+            assert entry.lifecycle.source == RowSource(rows[winner].seq, rows[winner].id), (
+                'incremental board chose a less authoritative terminal receipt'
+            )
+
+        # A recovery can clear nonterminal issues, but cannot clear this terminal blocker.
+        store.append_many((('notification', {
+            **completion, 'kind': 'child_recovered', 'display_only': True,
+            'episode': 1, 'logical_id': f'child-recovered:{child}:1',
+        }), _ask(child, 'late-question')))
+        expected = RowSource(rows[target].seq, rows[target].id)
+        for phase in ('incremental', 'cold replay'):
+            if phase == 'cold replay':
+                (root / 'fleet-board-v1.sqlite3').unlink()
+            _refreshed(root, batches=8)  # One row per batch, including the late facts.
+            page = read_board(root)
+            assert page.status is BoardStatus.CURRENT
+            entry = next(c for c in page.children if c.child_instance_id == child)
+            assert entry.lifecycle is not None and entry.lifecycle.state == 'completed'
+            assert entry.lifecycle.source == expected, f'{phase} chose a less authoritative terminal receipt'
+            assert entry.issue == Issue('blocked', expected), f'{phase} lost the winning blocker provenance'
+            assert entry.questions == ()

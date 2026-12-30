@@ -1313,11 +1313,12 @@ class HistoryIndex:
         """Stop a running and every later rebuild; its owner store is closing."""
         self._rebuilds_cancelled = True
 
-    def close(self) -> None:
-        if self._board is not None:
-            self._board.close()
+    def close(self) -> Callable[[], None] | None:
+        """Close the index and return any board work to signal after runtime unlock."""
+        after_unlock = self._board.close() if self._board is not None else None
         with self._lock:
             self._closed = True
+        return after_unlock
 
 
 def _tool_call_entry(
