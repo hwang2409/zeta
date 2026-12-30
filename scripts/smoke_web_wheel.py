@@ -62,24 +62,24 @@ def offline_model():
             prompt = next((marker for marker in (
                 "Start child fixture", "First child fixture", "Nested child fixture",
             ) if any(marker in text.splitlines() for text in newest_inputs)), None)
-            tools = {entry["function"]["name"] for entry in request.get("tools", [])}
+            ran_nested = any(
+                call["function"]["arguments"].get("description") == "Nested child fixture"
+                for message in messages for call in message.get("tool_calls", [])
+            )
             try:
                 if prompt in {"Start child fixture", "First child fixture"}:
                     task = "First child fixture" if prompt == "Start child fixture" else "Nested child fixture"
                     self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
                         "prompt": task, "description": task, "background": prompt == "Start child fixture",
-                        "preset": "web-smoke" if prompt == "Start child fixture" else "general",
                     }}}]}, True)
                     return
                 if prompt == "Nested child fixture":
                     self.frame({"content": "Nested child transcript fixture"}, True)
                     return
-                if "finish" in tools:
+                if ran_nested:
                     self.frame({"content": "First child transcript fixture"}, False)
-                    child_release.wait(50)
-                    self.frame({"tool_calls": [{"function": {"name": "finish", "arguments": {
-                        "status": "done", "summary": "Synthetic child finished",
-                    }}}]}, True)
+                    child_release.wait(40)
+                    self.frame({"content": " done"}, True)
                     return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
@@ -351,12 +351,6 @@ def main(artifacts: Path) -> None:
             "PATH": f"{server_path.parent}:/usr/bin:/bin",
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
         }
-        profiles = home / "zeta" / "agents"
-        profiles.mkdir(parents=True)
-        (profiles / "web-smoke.md").write_text(
-            "---\nname: web-smoke\ndescription: synthetic browser child\n"
-            "accepts_follow_ups: true\nexplicit_finish: true\n---\nSynthetic browser child.\n"
-        )
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
