@@ -3171,3 +3171,73 @@ def test_subprocess_env_scrubs_password_names_unless_passed_through(
     leaked = {"DB_PASSWORD", "LDAP_PASSWD", "FOO_APIKEY", "MYSQL_PWD"} & set(env)
     assert not leaked, f"password-style names reached the tool env: {sorted(leaked)}"
     assert env["PGPASSWORD"] == "fake-secret", "env_passthrough still lets a named password through"
+
+
+@pytest.mark.asyncio
+async def test_top_level_wait_reports_code_only_before_schema(tmp_path: Path) -> None:
+    import io
+
+    from rich.console import Console
+
+    from zeta.agent.tool_results import validated_tool_result
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.server.event_contract import tool_end
+    from zeta.tui.transcript.transcript import TranscriptWidget
+    from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
+
+    registry = ToolRegistry(
+        tmp_path,
+        skill_catalog=SkillCatalog.empty(),
+        approval_policy=ApprovalPolicy(),
+        enforce_approvals=True,
+        code_mode_enabled=True,
+    )
+    try:
+        invalid_args = {"timeout": "bad", "extra": True}
+        top_call = ToolCall("top-wait-invalid", "wait", invalid_args)
+        assert await registry.prepare_approval(ToolCall("top-wait-valid", "wait", {"task_ids": ["t1"]})) is None
+
+        top_result = await registry.execute(top_call)
+        assert top_result["isError"] is True
+        error = top_result["structuredContent"]["error"]
+        assert error["tool"] == "wait"
+        assert error["kind"] == "code_only_tool"
+        assert error["message"] == "wait runs only inside code"
+        assert error["hint"]
+        assert top_result["content"][0]["text"] == "wait runs only inside code"
+
+        # Nested calls inside `code` still run schema validation as before.
+        nested_result = await registry.execute(
+            ToolCall("nested-wait-invalid", "wait", invalid_args),
+            _code_frame=True,
+        )
+        assert nested_result["isError"] is True
+        assert nested_result["structuredContent"]["error"]["kind"] == "invalid_arguments"
+    finally:
+        await registry.close()
+
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=top_call,
+        tool_result=validated_tool_result(top_result, top_call.id),
+    )
+
+    # Real TUI render path.
+    console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+    presenter = TranscriptPresenter(TranscriptWidget(), console, lambda: False, console.print)
+    presenter.handle_tool_event(event, aborted=False)
+    presenter.commit_tool_region()
+    rendered = console.file.getvalue()
+    assert "wait" in rendered and "· error" in rendered and "wait runs only inside code" in rendered, rendered
+
+    # Real `zeta serve` event projection.
+    projected = tool_end(event, fidelity=True)
+    assert projected["tool_call"]["name"] == "wait"
+    projected_result = projected["tool_result"]
+    assert projected_result["is_error"] is True
+    assert projected_result["content"] == "wait runs only inside code"
+    assert projected_result["structured_content"]["error"]["kind"] == "code_only_tool"
+    assert projected_result["structured_content"]["error"]["tool"] == "wait"
+    assert projected_result["structured_content"]["error"]["message"] == "wait runs only inside code"
+    assert projected_result["structured_content"]["error"]["hint"]
