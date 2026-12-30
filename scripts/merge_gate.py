@@ -2722,7 +2722,7 @@ def repair_proposed(gate: Gate, intent: dict, _check: dict) -> None:
     if pr.get("state") != "open":
         return repair_set(gate, intent, "closed", f"#{intent['pr']} closed without merging")
     head = pr["head"]["sha"]
-    if not same_repo_branch(pr, intent["branch"]) or gate.git("fetch", "-q", "origin", f"refs/pull/{intent['pr']}/head")[0] \
+    if not same_repo_branch(pr, intent["branch"]) or gate.git("fetch", "-q", "origin", f"refs/heads/{intent['branch']}")[0] \
             or not revert_tree_matches(gate, intent, head):
         return repair_set(gate, intent, "blocked", f"#{intent['pr']} head {head[:12]} is not the exact rollback tree")
     with gate.state.locked():
