@@ -13,7 +13,7 @@ import stat
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from operator import attrgetter
 from pathlib import Path
 
@@ -58,7 +58,16 @@ from .references import (
     resolve_refs,
 )
 
-__all__ = ["RoleBusy", "RoleConflict", "RoleError", "RoleRecord", "RoleRef", "claim_role"]
+__all__ = [
+    "LaneMutationAck",
+    "RoleBusy",
+    "RoleConflict",
+    "RoleError",
+    "RoleRecord",
+    "RoleRef",
+    "SwitchAck",
+    "claim_role",
+]
 
 _NAME = "durable_roles.json"
 _DOMAIN = "durable-roles"
@@ -68,6 +77,48 @@ _local_claims: set[tuple[int, int, str]] = set()
 
 class RoleBusy(RoleError):
     """A fresh claim or switch cannot take exclusive ownership now."""
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchAck:
+    """Minimal acknowledgement for an authorized role switch or exact replay."""
+
+    role_id: str
+    current_root: str
+    generation: int
+    revision: int
+    handoff: Handoff
+
+
+@dataclass(frozen=True, slots=True)
+class LaneMutationAck:
+    """Minimal acknowledgement for an authorized lane mutation or exact replay."""
+
+    role_id: str
+    lane_id: str
+    revision: int
+    operation_id: str
+    intent_hash: str
+
+
+def _switch_ack(record: RoleRecord) -> SwitchAck:
+    return SwitchAck(
+        role_id=record.role_id,
+        current_root=record.current_root,
+        generation=record.generation,
+        revision=record.revision,
+        handoff=record.handoff,
+    )
+
+
+def _lane_ack(record: RoleRecord, lane_id: str, receipt: LaneMutationReceipt) -> LaneMutationAck:
+    return LaneMutationAck(
+        role_id=record.role_id,
+        lane_id=lane_id,
+        revision=record.revision,
+        operation_id=receipt.operation_id,
+        intent_hash=receipt.intent_hash,
+    )
 
 
 def _identity(info: os.stat_result) -> tuple[int, int]:
@@ -184,13 +235,13 @@ class _RoleClaim:
         anchors: tuple[str, ...],
         canonical: tuple[RoleRef, ...],
         permit: Permit,
-    ) -> RoleRecord:
+    ) -> SwitchAck:
         authorize_roots(anchors, canonical, permit)
         with self._document(exclusive=True) as (fd, roles):
             if roles.get(self._role_id) != expected:
                 raise RoleConflict("role CAS conflict")
             os.fsync(fd)
-        return expected
+        return _switch_ack(expected)
 
     def switch(
         self,
@@ -200,7 +251,7 @@ class _RoleClaim:
         new_root: str,
         refs: tuple[RoleRef, ...],
         permit: Permit,
-    ) -> RoleRecord:
+    ) -> SwitchAck:
         """Adopt or replace exactly expected; retry while its resulting revision is current.
 
         The target root must already exist. Replacement contains the full set
@@ -251,7 +302,7 @@ class _RoleClaim:
                 if roles.get(self._role_id) != expected:
                     raise RoleConflict("role CAS conflict")
                 self._publish(fd, roles, next_record)
-            return next_record
+            return _switch_ack(next_record)
 
     def mutate_lane(
         self,
@@ -261,15 +312,16 @@ class _RoleClaim:
         operation_id: str,
         command: LaneCommand,
         permit: LanePermit,
-    ) -> RoleRecord:
+    ) -> LaneMutationAck:
         """Commit one typed lane intent, or acknowledge the latest matching retry.
 
         Use <role-id>:<expected-revision>:<32 lowercase hex nonce> and retain
         the exact request for retries. Every accepted intent consumes a
         revision, even if its state transition is a no-op. Once the role has
         changed again, retrying an older operation conflicts. This returns a
-        snapshot, never permission to replay effects. A transfer atomically
-        updates both roles and returns only the source role snapshot.
+        minimal acknowledgement, never a full role snapshot or permission to
+        replay effects. A transfer atomically updates both roles and
+        acknowledges the source role revision.
 
         The trusted adapter must authorize the exact command, resolve ticket
         IDs, and verify any worktree, spawn or stopped/finish facts at their
@@ -316,7 +368,7 @@ class _RoleClaim:
                     if current.lane_receipt != receipt:
                         raise RoleConflict("lane operation intent mismatch")
                     os.fsync(fd)
-                    return current
+                    return _lane_ack(current, lane_id, receipt)
                 if current.revision != expected_revision or (
                     target is not None and transfer is not None and target.revision != transfer.expected_revision
                 ):
@@ -345,7 +397,7 @@ class _RoleClaim:
                     lanes=tuple(lanes[key] for key in sorted(lanes)), lane_receipt=receipt,
                 )
                 self._publish(fd, roles, next_record)
-                return next_record
+                return _lane_ack(next_record, lane_id, receipt)
 
     def _publish(self, fd: int, roles: dict[str, RoleRecord], record: RoleRecord) -> None:
         roles[self._role_id] = record
