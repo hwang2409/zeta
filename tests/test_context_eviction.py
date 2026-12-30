@@ -4377,6 +4377,99 @@ def test_oversized_recall_range_pages_one_entry_without_losing_content(
     assert '"content":"oversized result ' in expected
 
 
+def _full_scan_recall_range(
+    branch: Sequence[ConversationEntry], start: int, end: int, offset: int, max_chars: int,
+) -> str:
+    # Pre-bounding selection: resolve coverage from decoded entries, not refs.
+    ranges = eviction_module.active_compacted_ranges(branch)
+    selected = [
+        entry for entry in branch
+        if start <= entry.seq <= end and (
+            entry.type == "message"
+            or (
+                entry.type == "compaction"
+                and entry.data.get("kind") != "evict"
+                and any(lo <= entry.seq <= hi for lo, hi in ranges)
+            )
+        )
+    ]
+    if not selected:
+        return eviction_module.RECALL_NO_RANGE_MATCH
+    return eviction_module._render_range(
+        selected, offset=offset, max_chars=min(max_chars, eviction_module.RECALL_HARD_MAX_CHARS),
+        requested_start=start, requested_end=end,
+    )
+
+
+def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        assert recall_history(store, seq_start=1, seq_end=2) == _full_scan_recall_range(
+            (), 1, 2, 0, 8000,
+        )
+        root = store.append_message(text(MessageRole.USER, "root"))
+        branch_point = store.append_compaction_marker("branch point", root.seq, root.seq)
+        inactive = store.append_message(text(MessageRole.ASSISTANT, "inactive"))
+        store.append_compaction_marker("inactive cover", branch_point.seq, branch_point.seq)
+        store.append_message_fork(branch_point.id)
+        long = store.append_message(text(MessageRole.USER, "page café 🙂\n" * 3000))
+        uncovered = store.append_compaction_marker("uncovered", long.seq, long.seq)
+        covered = store.append_compaction_marker("covered", root.seq, root.seq)
+        obsolete = store.append_compaction_marker("obsolete cover", uncovered.seq, uncovered.seq)
+        latest = store.append_compaction_marker(
+            "live cover", covered.seq, covered.seq, replaces=[covered.id, obsolete.id],
+        )
+        tail = store.append_message(text(MessageRole.USER, "visible tail"))
+        branch = tuple(store.stream_rows(store.branch_refs()))
+        for case, start, end, offset, max_chars in (
+            ("visible", tail.seq, tail.seq, 0, 8000),
+            ("compacted original", root.seq, root.seq, 0, 8000),
+            ("covered, replaced marker", covered.seq, covered.seq, 0, 8000),
+            ("superseded cover", uncovered.seq, uncovered.seq, 0, 8000),
+            ("uncovered marker", latest.seq, latest.seq, 0, 8000),
+            ("inactive cover", branch_point.seq, branch_point.seq, 0, 8000),
+            ("branch gap", inactive.seq, inactive.seq, 0, 8000),
+            ("cross fork", root.seq, long.seq, 0, 8000),
+            ("out of range", tail.seq + 1, tail.seq + 10, 0, 8000),
+            ("first page", long.seq, tail.seq, 0, 80),
+            ("next page", long.seq, tail.seq, 80, 80),
+            ("hard cap", long.seq, tail.seq, 0, 100_000),
+            ("past last page", long.seq, tail.seq, 100_000, 80),
+        ):
+            assert recall_history(
+                store, seq_start=start, seq_end=end, offset=offset, max_chars=max_chars,
+            ) == _full_scan_recall_range(branch, start, end, offset, max_chars), case
+    finally:
+        store.close()
+
+
+def test_recall_range_decodes_only_requested_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.core.store._rows import ResidentRows, RowRef
+
+    store = ConversationStore(tmp_path)
+    try:
+        _long_tool_session(store)
+        refs = store.branch_refs()
+        target = refs[1].seq
+        store.append_compaction_marker("summary", refs[0].seq, refs[-2].seq)
+        decoded: list[int] = []
+        decode = ResidentRows._decode
+
+        def counted(self: ResidentRows, fd: int, ref: RowRef) -> ConversationEntry:
+            decoded.append(ref.seq)
+            return decode(self, fd, ref)
+
+        # test-contract: complexity count actual cold payload decodes, not wall time.
+        monkeypatch.setattr(ResidentRows, "_decode", counted)
+        assert recall_history(store, seq_start=target, seq_end=target).startswith(f"seq {target}:")
+        # test-contract: complexity only the requested cold row may be decoded.
+        assert decoded == [target]
+    finally:
+        store.close()
+
+
 def test_recall_query_mode_is_unchanged_by_range_pagination(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     entry = store.append_message(with_message_origin(text(MessageRole.USER, "searchable pagination needle"), MessageOrigin.USER))

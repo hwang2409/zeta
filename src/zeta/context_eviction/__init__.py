@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 from ..core.store import ConversationEntry, ConversationStore
 from ..core.store.eviction_view import eviction_view_items
@@ -636,6 +638,43 @@ def active_compacted_ranges(
     ]
 
 
+def _recall_range(
+    store: ConversationStore, seq_start: int, seq_end: int, offset: int, max_chars: int
+) -> str:
+    refs = store.branch_refs()
+    # Parent chains are in ascending seq order, with gaps at forks.
+    seq = attrgetter("seq")
+    start = bisect_left(refs, seq_start, key=seq)
+    end = bisect_right(refs, seq_end, lo=start, key=seq)
+    window = refs[start:end]
+
+    # Only summaries in the window need a coverage check. A marker anywhere
+    # on the branch can cover one or supersede the marker that covered it.
+    ranges = []
+    if any(ref.type == "compaction" and ref.facts[3] != EVICTION_KIND for ref in window):
+        markers = [(ref.id, ref.facts) for ref in refs if ref.type == "compaction"]
+        superseded = {marker_id for _, facts in markers for marker_id in (facts[2] or ())}
+        ranges = [(facts[0], facts[1]) for marker_id, facts in markers if marker_id not in superseded]
+    # Exact recall includes every message, whether compacted or still visible.
+    selected = tuple(store.stream_rows(
+        ref for ref in window
+        if ref.type == "message" or (
+            ref.type == "compaction"
+            and ref.facts[3] != EVICTION_KIND
+            and _covered(ref.seq, ranges)
+        )
+    ))
+    if not selected:
+        return RECALL_NO_RANGE_MATCH
+    return _render_range(
+        selected,
+        offset=offset,
+        max_chars=max_chars,
+        requested_start=seq_start,
+        requested_end=seq_end,
+    )
+
+
 def recall_history(
     store: ConversationStore,
     *,
@@ -652,6 +691,12 @@ def recall_history(
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a nonnegative integer")
     max_chars = min(max_chars, RECALL_HARD_MAX_CHARS)
+    if seq_start is not None or seq_end is not None:
+        if type(seq_start) is not int or type(seq_end) is not int:
+            raise ValueError("seq_start and seq_end must be provided together")
+        if seq_start < 1 or seq_end < seq_start:
+            raise ValueError("invalid sequence range")
+        return _recall_range(store, seq_start, seq_end, offset, max_chars)
     branch = tuple(store.stream_rows(store.branch_refs()))
     ranges = active_compacted_ranges(branch)
     # A later eviction can receipt a summary marker's record at the marker's
@@ -665,29 +710,6 @@ def recall_history(
         )
         and _covered(entry.seq, ranges)
     ]
-    if seq_start is not None or seq_end is not None:
-        if type(seq_start) is not int or type(seq_end) is not int:
-            raise ValueError("seq_start and seq_end must be provided together")
-        if seq_start < 1 or seq_end < seq_start:
-            raise ValueError("invalid sequence range")
-        # An exact range is a read, not a search: truncation notes name seqs
-        # that are still visible, so every message row on the branch counts.
-        hidden_seqs = {entry.seq for entry in hidden}
-        selected = [
-            entry
-            for entry in branch
-            if seq_start <= entry.seq <= seq_end
-            and (entry.type == "message" or entry.seq in hidden_seqs)
-        ]
-        if not selected:
-            return RECALL_NO_RANGE_MATCH
-        return _render_range(
-            selected,
-            offset=offset,
-            max_chars=max_chars,
-            requested_start=seq_start,
-            requested_end=seq_end,
-        )
     if query is None or not query.strip():
         raise ValueError("provide query or both seq_start and seq_end")
     folded = query.casefold().strip()
