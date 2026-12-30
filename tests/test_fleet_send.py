@@ -24,7 +24,7 @@ from zeta.runtime.loop import fleet_delivery
 from zeta.server import ZetaServer
 from zeta.server.handlers.registry import Resolve, _valid_resolve_policy
 from zeta.server.protocol import Access, served_methods
-from zeta.storage_format import WRITER_EPOCH, advance
+from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 
 pytestmark = pytest.mark.platform
 
@@ -480,12 +480,13 @@ async def test_fleet_send_rejects_scoped_interaction_participant_observer_bearer
     finally:
         await await_or_fail(ws.close(), what="close ws contract", timeout=hang_guard())
 
-    # C. Storage-gated below FLEET_DELIVERY (epoch 27): hello drops fleet_send_v1 and
+    # C. Storage-gated below FLEET_DELIVERY: hello drops fleet_send_v1 and
     #    local TUI /fleet send refuses with the storage upgrade notice.
     old_root = tmp_path / "old"
     old_root.mkdir(parents=True, exist_ok=True)
     old_home = old_root / "home"
-    await asyncio.to_thread(advance, old_home, expected_epoch=0, target_epoch=WRITER_EPOCH - 1)
+    below_delivery = FEATURE_EPOCHS[StorageFeature.FLEET_DELIVERY] - 1
+    await asyncio.to_thread(advance, old_home, expected_epoch=0, target_epoch=below_delivery)
     old = await ServeContract.start(old_root, "unix")
     try:
         fc_old = await old.connect("controller")
@@ -510,7 +511,7 @@ async def test_fleet_send_rejects_scoped_interaction_participant_observer_bearer
         old_home,
         "send " + ("0" * 32) + " hi",
         allow_send=True,
-        home_epoch=WRITER_EPOCH - 1,
+        home_epoch=below_delivery,
     )
     assert "fleet_delivery" in upgrade_msg
     assert "zeta storage-format advance" in upgrade_msg

@@ -2016,6 +2016,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
         StorageFeature.FLEET_DELIVERY,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
@@ -2037,6 +2038,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
         StorageFeature.FLEET_DELIVERY,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
@@ -2047,6 +2049,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert upgrade_25.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
         StorageFeature.FLEET_DELIVERY,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
@@ -2056,10 +2059,17 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     ]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None
-    assert upgrade_26.features == (StorageFeature.FLEET_DELIVERY, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR)
+    assert upgrade_26.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+    )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None
-    assert upgrade_27.features == (StorageFeature.FLEET_DELIVERY,)
+    assert upgrade_27.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["fleet_send_v1"]
-    assert storage_upgrade(28) is None
+    # child notice disposition (epoch 29) changes stored notification rows only, no serve method or field.
+    upgrade_28 = storage_upgrade(28)
+    assert upgrade_28 is not None
+    assert upgrade_28.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
+    assert storage_upgrade(29) is None
