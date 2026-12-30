@@ -129,6 +129,7 @@ class BackgroundTaskRegistry:
         self._transition_lock = asyncio.Lock()
         self._task_start_generation = 0
         self._start_cleanup_error: BackgroundSpawnCleanupError | None = None
+        self._shutdown_owners: tuple[_BackgroundTaskOwner, ...] = ()
         self._shutdown_killed: tuple[str, ...] = ()
         self._shutdown_cause: str | None = None
         self._shutdown_phase: Literal["task_kill", "session_shutdown"] = "session_shutdown"
@@ -622,12 +623,19 @@ class BackgroundTaskRegistry:
             # task could be cancelled by event-loop teardown before its first
             # instruction; inline execution reaches the cancellation-safe
             # shutdown body without that gap. Concurrent callers share `done`.
-            self._closing = True
+            if not self._closing:
+                # Only exits still owned by a live lifecycle transfer to close.
+                # Already-terminal rows (including restart recovery) do not.
+                self._shutdown_owners = tuple(
+                    owner for owner in self._owners.values() if owner.record.running
+                )
+                self._closing = True
             done = asyncio.get_running_loop().create_future()
             self._close_done = done
             try:
-                for owner in self._owners.values():
-                    self._claim_close(owner)
+                for owner in self._shutdown_owners:
+                    if owner.record.running:
+                        self._claim_close(owner)
                 result = await self._shutdown()
             except asyncio.CancelledError:
                 if not done.done():
@@ -713,7 +721,10 @@ class BackgroundTaskRegistry:
 
         if self._pending_starts:
             await finish(asyncio.gather(*self._pending_starts))
-        owners = tuple(self._owners.values())
+        # A start whose initial row failed is joined by start(), not by close.
+        owners = [
+            owner for owner in self._shutdown_owners if owner.record.task_id in self._records
+        ]
 
         async def join_all(awaitables: Sequence[Awaitable[object]]) -> None:
             # All owners/deliveries must settle even when another one failed.
@@ -724,32 +735,31 @@ class BackgroundTaskRegistry:
                 if isinstance(result, BaseException):
                     raise result
 
-        active = [owner for owner in owners if owner.lifecycle is not None]
-        await finish(join_all([owner.wait_until_durable() for owner in active]))
+        await finish(join_all([owner.wait_until_durable() for owner in owners]))
         killed_owners = [owner for owner in owners if owner.close_won and owner.was_killed]
         killed = tuple(owner.record.task_id for owner in killed_owners)
-        if killed:
+        if killed and not self._shutdown_killed:
             self._notice(BackgroundTaskShutdownNotice(
                 "background tasks killed on session exit: " + ", ".join(killed),
                 tasks=tuple((owner.record.task_id, owner.record.owner) for owner in killed_owners),
             ))
-        # A receipt already in flight can fail just as close starts. Settle
-        # it before selecting the durable pending rows for one close attempt.
-        # Its failure is logged by the delivery callback; a failure on the
-        # close attempt below is reported by close and leaves the bit pending.
-        if self._exit_delivery_tasks:
-            await finish(asyncio.wait(tuple(self._exit_delivery_tasks.values())))
-        recovery = tuple(self._pending_recovery.values())
-        recovering = {item.task_id for item in recovery}
-        deliveries = [self._deliver_exit(item) for item in recovery]
-        deliveries.extend(
-            self._notify_terminal_exit(record)
-            for record in self._records.values()
-            if not record.running and record.notify_on_exit and record.receipt_pending
-            and record.task_id not in recovering
-        )
-        await finish(join_all(deliveries))
-        await finish(join_all([owner.wait_for_close() for owner in active]))
+            self._shutdown_killed = killed
+        await finish(join_all([
+            self._notify_terminal_exit(owner.record)
+            for owner in owners if owner.record.receipt_pending
+        ]))
+        await finish(join_all([owner.wait_for_close() for owner in owners]))
+        # Join deliveries already started by another owner without claiming
+        # their pending rows or re-raising their delivery failures from close.
+        while exiting := [
+            task
+            for task in (
+                *(owner.lifecycle for owner in self._owners.values()),
+                *self._exit_delivery_tasks.values(),
+            )
+            if task is not None and not task.done()
+        ]:
+            await finish(asyncio.wait(exiting))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
         self._closing = False
