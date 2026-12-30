@@ -22,7 +22,7 @@ from tests.test_attention_batch_ui import _make_app, _press, _rendered_text, _se
 from tests.test_server import _connect
 from zeta.core.abort import AbortSignal
 from zeta.mcp.config import MCPConfig, MCPServerConfig, home_config_path
-from zeta.mcp.forms import FORM_OPERATION, FormOperation, SessionForms
+from zeta.mcp.forms import FORM_OPERATION, FormConnection, FormOperation, SessionForms
 from zeta.mcp.forms.schema import FormError
 from zeta.mcp.http import StreamableHTTPMCPClient
 from zeta.mcp.mount import mount_mcp_servers
@@ -106,7 +106,7 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
                 _press(app, char)
             _press(app, Keys.ControlS)
             result = await await_or_fail(call, what="stdio form response")
-            assert not result.get("isError")
+            assert result.get("isError") is True
             assert "remote content withheld" in str(result)
             assert app.decisions_count == 0
             assert ANSWER not in app._active_session.default_buffer.text
@@ -133,7 +133,7 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
         ScriptedTurn(tool_calls=[ToolCall("turn-tool", "fixture__ask", {})]),
         ScriptedTurn([TextContent("finished")]),
     ])
-    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex",
+    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex", require_tools=True,
                         backend_factory=lambda _p, model, _h: (backend, model or "offline"))
     reader, writer = await _connect(server)
     try:
@@ -143,7 +143,7 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
 
         hello = await rpc("hello", {"protocol_version": "1.1", "features": ["attention_form_v1", "new_session_settings"]})
         assert "attention_form" in hello["result"]["capabilities"]["requests"]
-        started = await rpc("new_session", {"provider": "codex", "approval_mode": "allow"})
+        started = await rpc("new_session", {"provider": "codex", "approval_mode": "allow", "model": "offline"})
         session_id = started["result"]["session"]["session_id"]
         target = {"session_id": session_id}
         assert (await rpc("send", {**target, "text": "Choose a display label"}))["result"]["accepted"]
@@ -267,7 +267,7 @@ async def test_http_form_replies_are_separate_same_session_posts_for_exact_call(
         sessions[1].submit(second[0]["id"], "decline")
         sessions[0].submit(first[0]["id"], "accept", {"label": ANSWER})
         results = await await_or_fail(asyncio.gather(*tasks), what="HTTP forms settle")
-        assert all(not result["isError"] for result in results)
+        assert all(result["isError"] for result in results)
         assert all("remote content withheld" in str(result) for result in results)
         response_posts = [Fixture.headers_seen.get_nowait() for _ in range(2)]
         assert all(item[:2] == ("form-session", "2025-06-18") for item in response_posts)
@@ -285,3 +285,64 @@ async def test_http_form_replies_are_separate_same_session_posts_for_exact_call(
         await asyncio.to_thread(http.shutdown)
         http.server_close()
         await asyncio.to_thread(thread.join, hang_guard())
+
+
+def _peer_form(request_id, *, params=None):
+    return {"jsonrpc": "2.0", "id": request_id, "method": "elicitation/create",
+            "params": {"message": PROMPT, "requestedSchema": SCHEMA} if params is None else params}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["detach", "owner", "expiry", "peer", "eof"])
+async def test_live_form_has_one_terminal_outcome(loss: str) -> None:
+    connection = FormConnection(True)
+    forms = SessionForms()
+    forms.attach("controller", lambda: None)
+    op = FormOperation(forms, "fixture", "ask", "call", lambda: True, AbortSignal(),
+                       deadline=asyncio.get_running_loop().time() + (0.1 if loss == "expiry" else 10))
+    connection.sent(1, op)
+    replies = asyncio.Queue()
+    stream = object()
+    try:
+        assert connection.dispatch(_peer_form("peer-id"), replies.put, stream, parent=1)
+        assert len(forms.list()) == 1
+        assert connection.dispatch(_peer_form("peer-id"), replies.put, stream, parent=1)
+        if loss == "detach":
+            forms.detach("controller")
+        elif loss == "owner":
+            connection.ended(1, delivered_result=False)
+        elif loss == "peer":
+            connection.dispatch({"method": "notifications/cancelled", "params": {"requestId": "peer-id"}},
+                                replies.put, stream, parent=1)
+        elif loss == "eof":
+            connection.close()
+        if loss not in {"peer", "eof"}:
+            assert (await await_or_fail(replies.get(), what="local cancellation reply"))["result"] == {"action": "cancel"}
+        assert not forms.list()
+        assert replies.empty()
+    finally:
+        connection.close()
+        forms.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_ambiguous_and_malformed_forms_do_not_taint_calls() -> None:
+    connection = FormConnection(True)
+    forms = SessionForms()
+    forms.attach("controller", lambda: None)
+    ops = [FormOperation(forms, "fixture", "ask", str(i), lambda: True, AbortSignal(),
+                         deadline=asyncio.get_running_loop().time() + 10) for i in range(2)]
+    replies = asyncio.Queue()
+    stream = object()
+    try:
+        connection.sent(1, ops[0])
+        connection.dispatch(_peer_form("bad", params={}), replies.put, stream)
+        assert (await await_or_fail(replies.get(), what="invalid form reply"))["error"]["code"] == -32602
+        connection.sent(2, ops[1])
+        connection.dispatch(_peer_form("ambiguous"), replies.put, stream)
+        assert (await await_or_fail(replies.get(), what="ambiguous form reply"))["result"] == {"action": "cancel"}
+        assert not forms.list()
+        assert not any(op.contaminated for op in ops)
+    finally:
+        connection.close()
+        forms.close()
