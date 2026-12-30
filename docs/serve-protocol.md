@@ -2125,7 +2125,8 @@ every Attention row from `state_attention` and from `state_session` with
 non-decision kinds), `default` (the 0-based index in `options` of the choice
 the agent takes if the user does not answer, or `null`), `recommendation`
 (free-text advice from the older tool contract, or `null`; it never implies a
-default), and `why` (the context, at most 600 characters for new items). A
+default), and `why` (the context: at most 600 characters for a call that
+uses `ask`; a call with the older `title` name may still store up to 32,000). A
 client shows `title`, `options`, `default`, and `recommendation` before `why`.
 Observer rows and rows without the feature are unchanged. Only a home at
 storage epoch 27 or newer stores a `default`.

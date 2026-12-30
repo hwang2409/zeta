@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -101,9 +102,37 @@ _LEGACY_MAX_WHY_CHARS = 32_000
 _MAX_RECOMMENDATION_CHARS = 8_000
 
 
-def _same_request(left: AttentionRecord, right: AttentionRecord) -> bool:
-    fields = ("session_id", "project_id", "lane", "kind", "title", "why", "options", "recommendation", "default")
-    return all(getattr(left, name) == getattr(right, name) for name in fields)
+# A reply's own bound; closing an item stores it as the decision.
+MAX_REPLY_BYTES = 32_000
+# Every character a reply may hold can encode to six JSON bytes (``\\u0001``).
+_WORST_REPLY = "\x01" * MAX_REPLY_BYTES
+_WORST_TEXT = "x" * 64
+
+
+def call_attention_id(session_id: str, tool_call_id: str) -> str:
+    """The item id of one tool call: a replay of the call finds its item, a new call gets a new one."""
+    return hashlib.sha256(f"request_attention\0{session_id}\0{tool_call_id}".encode()).hexdigest()[:32]
+
+
+def require_closable(record: AttentionRecord, decision: str | None, resolved_by: ResolvedBy | None) -> None:
+    """Refuse, before any reply is sent, a closure the reader would reject."""
+    encode_record(replace(record, status="resolved", resolved_at=_now(), decision=decision, resolved_by=resolved_by))
+
+
+def _require_reply_room(record: AttentionRecord) -> None:
+    """A new item keeps room for the largest valid reply, fork link, and reply metadata."""
+    worst = UnverifiedReply("0" * 32, "inbox", _WORST_TEXT, _WORST_TEXT, _WORST_TEXT)
+    closed = replace(
+        record, fork_session_id="f" * 32,
+        unverified_replies=(worst,) * MAX_UNVERIFIED_REPLIES if record.kind == "decision" else (),
+    )
+    try:
+        require_closable(closed, _WORST_REPLY, ResolvedBy("0" * 32, _WORST_TEXT, _WORST_TEXT))
+    except ValueError:
+        raise ValueError(
+            "attention item is too large: options, why, and ask must leave room for a "
+            f"{MAX_REPLY_BYTES}-byte reply within {_MAX_RECORD_BYTES} stored bytes"
+        ) from None
 
 
 def _single_line(value: str) -> str:
@@ -343,8 +372,10 @@ class AttentionStore:
         lane: str = "orchestrator",
         kind: AttentionKind = "decision",
         legacy: bool = False,
+        attention_id: str | None = None,
     ) -> AttentionRecord:
-        """Store one request, or return the identical open one (a retried call files nothing new).
+        """Store one request; ``attention_id`` (from :func:`call_attention_id`) makes a replay
+        of the same call return its stored item, open or resolved, once it is durable.
 
         ``title`` holds the one-line ask; ``default`` names one of ``options`` and is stored as
         its index; ``recommendation`` is free-text advice. ``legacy`` accepts a call made with
@@ -390,8 +421,10 @@ class AttentionStore:
                     f"--target-epoch {FEATURE_EPOCHS[StorageFeature.ATTENTION_DEFAULT]}"
                 )
             default_index = options.index(selected)
+        if attention_id is not None:
+            _check_id(attention_id)
         record = AttentionRecord(
-            id=uuid.uuid4().hex,
+            id=attention_id or uuid.uuid4().hex,
             created_at=_now(),
             session_id=session_id,
             project_id=project_id,
@@ -407,15 +440,16 @@ class AttentionStore:
             default=default_index,
         )
         self._check_epoch(record)
+        _require_reply_room(record)
         with self._resolution_lock(create=True) as attention_fd:
-            for name in sorted(os.listdir(attention_fd)):
-                if not name.endswith(".json") or not _is_hex_id(name[:-5]):
-                    continue
+            if attention_id is not None:
                 try:
-                    existing = self._read_at(attention_fd, name[:-5])
-                except (OSError, ValueError, TypeError):
-                    continue
-                if existing.status == "open" and _same_request(existing, record):
+                    existing = self._read_at(attention_fd, attention_id)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # an earlier run may have failed after its rename: sync before reporting
+                    _sync_record(attention_fd, attention_id)
                     return existing
             self._write_at(attention_fd, record)
         return record
@@ -534,6 +568,8 @@ class AttentionStore:
             ),
             child_directory(session_fd, "attention", create=create) as attention_fd,
         ):
+            if create:
+                os.fsync(session_fd)  # the attention directory entry itself
             fcntl.flock(attention_fd, fcntl.LOCK_EX)
             try:
                 lock_fd = open_session_file(
@@ -609,6 +645,15 @@ class AttentionStore:
     def _write_at(attention_fd: int, record: AttentionRecord) -> None:
         data = encode_record(record)
         write_session_file(attention_fd, f"{record.id}.json", data)
+
+
+def _sync_record(attention_fd: int, attention_id: str) -> None:
+    fd = os.open(f"{attention_id}.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=attention_fd)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(attention_fd)
 
 
 def encode_record(record: AttentionRecord) -> bytes:

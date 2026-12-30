@@ -75,7 +75,7 @@ async def seed(home, cwd, case):
             # test-contract: seam pin the writer clock to exercise the public id tie-breaker.
             with patch.object(attention_records, "_now", return_value=START):
                 records = [store.request(session_id=sid, project_id=None, entry_id=None, entry_seq=None,
-                                         title=f"synthetic attention {index}", why=MARKER) for index in range(5)]
+                                         title="synthetic attention", why=MARKER) for _ in range(5)]
             first, *rest = sorted(record.id for record in records)
             record = next(record for record in records if record.id == first)
             store.replace(replace(record, status="resolved", resolved_at="2026-11-08T00:01:00+00:00"))
@@ -216,10 +216,9 @@ async def test_session_state_websocket(tmp_path, monkeypatch, case):
                     agent_progress.remove_live_agent_lifecycle(paths[-1])
             elif collection == "attention":
                 assert [row["attention_id"] for row in reply["items"]] == attention
-                assert reply["items"][0]["title"].startswith("synthetic attention ")
                 assert reply["items"][0] == {
                     "attention_id": attention[0], "project_id": None, "session_id": sid, "kind": "decision",
-                    "status": "done", "title": reply["items"][0]["title"], "created_ns": 1794096000000000000,
+                    "status": "done", "title": "synthetic attention", "created_ns": 1794096000000000000,
                     "requires_action": True,
                     "updated_ns": 1794096060000000000,
                 }

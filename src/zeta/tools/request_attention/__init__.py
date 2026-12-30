@@ -6,8 +6,14 @@ import asyncio
 from functools import partial
 from typing import Literal, TypedDict
 
-from ...attention_records import MAX_ASK_CHARS, MAX_WHY_CHARS, AttentionStore
+from ...attention_records import (
+    MAX_ASK_CHARS,
+    MAX_WHY_CHARS,
+    AttentionStore,
+    call_attention_id,
+)
 from ...protocol.types import StructuredToolResult
+from ...runtime.execution import ToolExecutionContext
 from .._results import _success_result, text_block
 from ..registry import ToolRegistry
 
@@ -23,7 +29,10 @@ class RequestAttentionArguments(TypedDict, total=False):
 
 
 async def _request_attention(
-    registry: ToolRegistry, arguments: RequestAttentionArguments
+    registry: ToolRegistry,
+    arguments: RequestAttentionArguments,
+    *,
+    execution_context: ToolExecutionContext | None = None,
 ) -> StructuredToolResult:
     if "ask" in arguments and "title" in arguments:
         raise ValueError("give either ask or title, not both")
@@ -47,9 +56,13 @@ async def _request_attention(
         recommendation=arguments.get("recommendation"),
         kind=arguments.get("kind", "decision"),
         legacy="title" in arguments or "recommendation" in arguments,
+        attention_id=(
+            None if execution_context is None
+            else call_attention_id(store.session_id, execution_context.tool_call.id)
+        ),
     )
-    # success follows the commit; a cancelled call may still commit, and its retry
-    # returns that same open item instead of filing a second one
+    # success follows the durable commit; the call id names the item, so a replay of a
+    # cancelled or failed call returns that item (even if answered) and files nothing new
     write = asyncio.create_task(asyncio.to_thread(request))
     write.add_done_callback(lambda task: task.cancelled() or task.exception())
     record = await asyncio.shield(write)

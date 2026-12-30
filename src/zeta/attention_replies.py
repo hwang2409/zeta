@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from .attention_records import (
+    MAX_REPLY_BYTES,
     MAX_UNVERIFIED_REPLIES,
     AttentionRecord,
     AttentionStore,
@@ -23,6 +24,7 @@ from .attention_records import (
     UnverifiedReply,
     broken_record_refusal,
     observed_epoch_for_session,
+    require_closable,
 )
 from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
 from .project_inbox_replies import ReplyCandidate
@@ -33,7 +35,7 @@ from .runtime.project_registry_state import (
 from .state_snapshot import timestamp_ns
 from .storage_format import StorageFeature, feature_enabled, storage_upgrade
 
-_MAX_REPLY_BYTES = 32_000
+_TOO_LARGE = "the reply does not fit the item's stored size limit"
 
 ReplyStatus = Literal[
     "applied", "duplicate", "conflict", "already-resolved", "broken"
@@ -210,12 +212,17 @@ class AttentionReplies:
             reply = self._message_body(record, candidate)
             if isinstance(reply, MessageReplyOutcome):
                 return reply
+            resolved_by = ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session)
+            try:
+                require_closable(record, reply, resolved_by)
+            except ValueError:
+                return self._refusal(candidate, record.title, _TOO_LARGE)
             store.replace(replace(
                 record,
                 status="resolved",
                 resolved_at=_now(),
                 decision=reply,
-                resolved_by=ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session),
+                resolved_by=resolved_by,
             ))
             return MessageReplyOutcome("applied", record.title)
 
@@ -233,8 +240,8 @@ class AttentionReplies:
         body = found[1]["body"]
         if not body.strip():
             return self._refusal(candidate, record.title, "the reply is empty")
-        if len(body.encode()) > _MAX_REPLY_BYTES:
-            return self._refusal(candidate, record.title, f"the reply is over {_MAX_REPLY_BYTES:,} bytes")
+        if len(body.encode()) > MAX_REPLY_BYTES:
+            return self._refusal(candidate, record.title, f"the reply is over {MAX_REPLY_BYTES:,} bytes")
         return self._validate_reply(body)
 
     @staticmethod
@@ -569,7 +576,7 @@ class AttentionReplies:
         if (
             not isinstance(reply, str)
             or not reply.strip()
-            or len(reply.encode()) > _MAX_REPLY_BYTES
+            or len(reply.encode()) > MAX_REPLY_BYTES
         ):
             raise ValueError("reply must be nonempty and within the size limit")
         return reply.strip()
@@ -613,7 +620,13 @@ class AttentionReplies:
         source: Path | None = None,
     ) -> Path:
         for item_id, reply in pairs:
-            self._check_open(self._record(item_id))
+            record = self._record(item_id)
+            self._check_open(record)
+            # refuse before the journal exists, so nothing is sent for an item that cannot close
+            try:
+                require_closable(record, reply, ResolvedBy(_item_message_id(item_id, reply), "x" * 64, from_session))
+            except ValueError:
+                raise ValueError(f"attention item {item_id}: {_TOO_LARGE}") from None
         sequence = 0
         for path in self.attention_dir.glob("sending-*"):
             try:
@@ -715,6 +728,16 @@ class AttentionReplies:
         if any(record.project_id is None for record in records):
             raise ValueError("attention record has no project")
         sender = (journal / ".sender").read_text(encoding="utf-8")
+        for record, (_, reply) in zip(records, pairs):
+            if record.status != "open":
+                continue
+            try:
+                require_closable(
+                    record, reply, ResolvedBy(_item_message_id(record.id, reply), record.project_id, sender),
+                )
+            except ValueError:
+                # send nothing and keep the journal, like a broken record; other journals go on
+                return Broken(record.id, f"{record.id}.json", "too_large", "manual repair", b"")
         # The journal, not the recovering instance, owns the origin; a journal
         # from a build that did not record it resends with the least authority.
         try:

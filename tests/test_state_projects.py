@@ -67,8 +67,7 @@ def seed(home):
         # test-contract: seam freeze the writer clock to exercise the public id tie-breaker
         with patch.object(attention_records, "_now", return_value=WHEN):
             attention_ids = [store.request(session_id=session_id, project_id=project_id, entry_id=None,
-                                           entry_seq=None, title=f"safe title {index}", why=MARKER).id
-                             for index in range(3)]
+                                           entry_seq=None, title="safe title", why=MARKER).id for _ in range(3)]
         return project_id, {
             "entries": entry_project,
             "headings": projects[2].project_id,
