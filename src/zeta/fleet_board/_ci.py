@@ -38,6 +38,10 @@ class CiCheckState(StrEnum):
         return self not in (self.QUEUED, self.PENDING)
 
 
+class CiCheckOrderError(ValueError):
+    """A check run changed its terminal result without a new provider ID."""
+
+
 class CiPublishResult(StrEnum):
     CURRENT = 'current'
     SUPERSEDED = 'superseded'
@@ -75,7 +79,7 @@ class CiScope:
 @dataclass(frozen=True, slots=True)
 class CiCheck:
     key: str  # Stable source-qualified identity, not command output or a URL.
-    run_id: int  # Increasing within one key, including reruns.
+    run_id: int  # Provider check-run ID (new per Actions job attempt) or legacy status ID.
     state: CiCheckState
 
     def __post_init__(self) -> None:
@@ -243,6 +247,9 @@ def publish_ci(
         if same_head:
             for check in old.checks:
                 new = incoming.get(check.key)
+                if (new is not None and new.run_id == check.run_id
+                        and check.key.startswith('check:') and check.state.terminal and new.state != check.state):
+                    raise CiCheckOrderError('terminal check changed without a new check-run ID')
                 if (new is None or new.run_id < check.run_id
                         or new.run_id == check.run_id and (check.state.terminal or
                             check.state is CiCheckState.PENDING and new.state is CiCheckState.QUEUED)):

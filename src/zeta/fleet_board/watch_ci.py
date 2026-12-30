@@ -23,7 +23,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Protocol
+from urllib.parse import urlsplit
 
+from .._ci_facts import (
+    MACOS_CHECK,
+    MACOS_SHARD_PREFIX,
+    REQUIRED_CHECKS_PATH,
+    check_outcome,
+    latest_check_runs,
+    required_contexts,
+)
 from ..core import session_files
 from ..core.session import read_session_metadata
 from ..core.store._child_runs import child_run_segments
@@ -31,12 +40,15 @@ from . import (
     MAX_CI_CHECKS,
     CiCheck,
     CiCheckState,
+    CiObservation,
     CiPublishResult,
     CiScope,
+    CiSnapshot,
     publish_ci,
     read_ci,
     reserve_ci,
 )
+from ._ci import CiCheckOrderError
 
 MIN_POLL_SECONDS: Final[float] = 60.0
 MIN_RATE_LIMIT_SECONDS: Final[float] = 300.0
@@ -44,7 +56,6 @@ DEFAULT_DEADLINE_MINUTES: Final[float] = 60.0
 MAX_DEADLINE_MINUTES: Final[float] = 240.0
 MAX_PAGES: Final[int] = 10
 PER_PAGE: Final[int] = 100
-MACOS_CHECK_NAME: Final[str] = "pytest (macos-latest)"
 CHECK_RUN_PREFIX: Final[str] = "check:"
 LEGACY_STATUS_PREFIX: Final[str] = "status:"
 
@@ -167,10 +178,21 @@ class _IncompleteSnapshot(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class _PrMeta:
+    observed_head: str
+    pr_state: str
+    base: object = None
+    labels: object = None
+
+
+@dataclass(frozen=True, slots=True)
 class _FetchedSnapshot:
     observed_head: str
     pr_state: str
-    checks: tuple[CiCheck, ...]
+    checks: tuple[CiCheck, ...] = ()
+    raw_runs: tuple[dict, ...] = ()
+    base: object = None
+    labels: object = None
 
 
 def _positive_id(value: object) -> bool:
@@ -343,7 +365,8 @@ def _check_key(prefix: str, raw_name: str) -> str:
     if not stripped:
         raise _IncompleteSnapshot("CI check name is empty")
     candidate = f"{prefix}{stripped}"
-    if candidate.isprintable() and len(candidate.encode("utf-8")) <= _MAX_KEY_BYTES:
+    if ((prefix != CHECK_RUN_PREFIX or raw_name == stripped) and candidate.isprintable()
+            and len(candidate.encode("utf-8")) <= _MAX_KEY_BYTES):
         return candidate
     digest = hashlib.sha256(f"{prefix}\0{raw_name}".encode()).hexdigest()[:12]
     suffix = f"~{digest}"
@@ -380,22 +403,24 @@ def _map_check_run_state(run: dict[str, object]) -> CiCheckState:
     return state
 
 
-def _map_check_runs(raw_runs: list[dict[str, object]]) -> dict[str, CiCheck]:
-    mapped: dict[str, CiCheck] = {}
+def _check_fact(run: dict) -> CiCheck:
+    return CiCheck(_check_key(CHECK_RUN_PREFIX, run["name"]), run["id"], _map_check_run_state(run))
+
+
+def _validated_check_runs(raw_runs: list[dict]) -> dict[str, dict]:
+    seen: dict[int, dict] = {}
     for run in raw_runs:
-        run_id = run.get("id")
-        name = run.get("name")
+        run_id, name = run.get("id"), run.get("name")
         if not _positive_id(run_id) or not isinstance(name, str) or not name.strip():
             raise _IncompleteSnapshot("check run missing id or name")
-        state = _map_check_run_state(run)
-        # Match merge_gate.py check selection: duplicate label events add skipped
-        # macOS check runs, which never replace or represent a real macOS result.
-        if name == MACOS_CHECK_NAME and state is CiCheckState.SKIPPED:
-            continue
-        key = _check_key(CHECK_RUN_PREFIX, name)
-        check = CiCheck(key=key, run_id=run_id, state=state)
-        mapped[key] = _prefer_check(mapped.get(key), check)
-    return mapped
+        _map_check_run_state(run)
+        old = seen.get(run_id)
+        if old is not None and any(old.get(field) != run.get(field) for field in (
+            "name", "status", "conclusion", "details_url", "check_suite", "app",
+        )):
+            raise _IncompleteSnapshot("conflicting records for the same check-run ID")
+        seen[run_id] = run
+    return latest_check_runs(raw_runs)
 
 
 def _map_legacy_statuses(raw_statuses: list[dict[str, object]]) -> dict[str, CiCheck]:
@@ -440,6 +465,7 @@ def _fetch_paginated_items(
     base_endpoint: str,
     *,
     list_key: str,
+    query: str = "",
     expected_sha: str | None = None,
     remaining: Callable[[], float],
     min_rate_limit: float,
@@ -452,11 +478,11 @@ def _fetch_paginated_items(
         budget = remaining()
         if budget <= 0:
             raise _IncompleteSnapshot("deadline reached during snapshot fetch")
-        endpoint = (
-            f"{base_endpoint}?per_page={PER_PAGE}"
-            if page == 1
-            else f"{base_endpoint}?per_page={PER_PAGE}&page={page}"
-        )
+        endpoint = f"{base_endpoint}?per_page={PER_PAGE}"
+        if query:
+            endpoint += f"&{query}"
+        if page != 1:
+            endpoint += f"&page={page}"
         response = _get_json(
             client,
             endpoint,
@@ -497,14 +523,22 @@ def _fetch_paginated_items(
     return items
 
 
-def _fetch_snapshot(
+def _pr_label_names(labels: object) -> frozenset[str] | None:
+    if not isinstance(labels, list) or not all(
+        isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels
+    ):
+        return None
+    return frozenset(label["name"] for label in labels)
+
+
+def _fetch_pr(
     client: GitHubClient,
     scope: CiScope,
     *,
     remaining: Callable[[], float],
     min_rate_limit: float,
     wall_time: Callable[[], float],
-) -> _FetchedSnapshot:
+) -> _PrMeta:
     budget = remaining()
     if budget <= 0:
         raise _IncompleteSnapshot("deadline reached before PR fetch")
@@ -524,8 +558,32 @@ def _fetch_snapshot(
     pr_state = pr_body.get("state")
     if pr_state not in ("open", "closed"):
         raise _IncompleteSnapshot("pull request missing valid state")
-    if observed_head != scope.expected_head:
-        return _FetchedSnapshot(observed_head=observed_head, pr_state=pr_state, checks=())
+    base = pr_body.get("base")
+    return _PrMeta(
+        observed_head=observed_head,
+        pr_state=pr_state,
+        base=base.get("ref") if isinstance(base, dict) else None,
+        labels=pr_body.get("labels"),
+    )
+
+
+def _fetch_snapshot(
+    client: GitHubClient,
+    scope: CiScope,
+    *,
+    remaining: Callable[[], float],
+    min_rate_limit: float,
+    wall_time: Callable[[], float],
+) -> _FetchedSnapshot:
+    pr = _fetch_pr(
+        client,
+        scope,
+        remaining=remaining,
+        min_rate_limit=min_rate_limit,
+        wall_time=wall_time,
+    )
+    if pr.observed_head != scope.expected_head:
+        return _FetchedSnapshot(observed_head=pr.observed_head, pr_state=pr.pr_state, checks=())
 
     raw_runs = _fetch_paginated_items(
         client,
@@ -544,11 +602,13 @@ def _fetch_snapshot(
         min_rate_limit=min_rate_limit,
         wall_time=wall_time,
     )
-    combined = {**_map_check_runs(raw_runs), **_map_legacy_statuses(raw_statuses)}
+    selected = _validated_check_runs(raw_runs)
+    checks = {check.key: check for check in map(_check_fact, selected.values())}
+    combined = {**checks, **_map_legacy_statuses(raw_statuses)}
     if len(combined) > MAX_CI_CHECKS:
         raise _IncompleteSnapshot(f"CI check count exceeds limit ({len(combined)}>{MAX_CI_CHECKS})")
     ordered = tuple(combined[key] for key in sorted(combined))
-    return _FetchedSnapshot(observed_head=observed_head, pr_state=pr_state, checks=ordered)
+    return _FetchedSnapshot(pr.observed_head, pr.pr_state, ordered, tuple(raw_runs), pr.base, pr.labels)
 
 
 def _child_components(root: str, child: str) -> tuple[str, ...]:
@@ -595,16 +655,195 @@ def _watcher_lock(home: Path, scope: CiScope) -> Iterator[None]:
             os.close(lock_fd)
 
 
-def _terminal_outcome(checks: tuple[CiCheck, ...], pr_state: str) -> tuple[WatchOutcome, int] | None:
-    if checks and all(check.state.terminal for check in checks):
-        if any(check.state is CiCheckState.FAILED for check in checks):
-            return WatchOutcome.FAILED, EXIT_FAILED
-        if any(check.state is CiCheckState.CANCELED for check in checks):
-            return WatchOutcome.CANCELED, EXIT_FAILED
-        return WatchOutcome.PASSED, EXIT_PASSED
-    if not checks and pr_state != "open":
-        return WatchOutcome.CLOSED, EXIT_FAILED
+def _suite_id(run: dict) -> int | None:
+    suite = run.get("check_suite")
+    value = suite.get("id") if isinstance(suite, dict) else None
+    return value if _positive_id(value) else None
+
+
+def _applicable_runs(fetched: _FetchedSnapshot, contexts: list[str]) -> tuple[list[dict], str | None]:
+    runs = latest_check_runs(list(fetched.raw_runs))
+    if any(context not in runs for context in contexts):
+        return [], "required check runs are missing"
+    required = [runs[context] for context in contexts]
+    if any(label["name"] == "macos" for label in fetched.labels):
+        macos = runs.get(MACOS_CHECK)
+        if macos is None:
+            return [], "labeled macOS coverage is not established on this head"
+        required.append(macos)
+        if check_outcome(macos) == "success":
+            suite = _suite_id(macos)
+            shards = latest_check_runs([
+                run for run in fetched.raw_runs
+                if run["name"].startswith(MACOS_SHARD_PREFIX) and suite is not None and _suite_id(run) == suite
+            ])
+            if not shards or any(check_outcome(shard) != "success" for shard in shards.values()):
+                # A covered skip can make the aggregate green. Only the gate can
+                # check whether another head actually covers this one.
+                return [], "labeled macOS coverage is not established on this head"
+            required.extend(shards.values())
+    return required, None
+
+
+def _actions_run_id(scope: CiScope, run: dict) -> int | None:
+    app = run.get("app")
+    slug = app.get("slug") if isinstance(app, dict) else None
+    if not isinstance(slug, str) or not slug:
+        raise _IncompleteSnapshot("missing app identity for a required check run")
+    if slug != "github-actions":
+        return None
+    url = run.get("details_url")
+    try:
+        parsed = urlsplit(url) if isinstance(url, str) else None
+    except ValueError:
+        parsed = None
+    match = re.fullmatch(rf"/{re.escape(scope.repository)}/actions/runs/([0-9]{{1,19}})/job/([0-9]{{1,19}})",
+                         parsed.path, re.IGNORECASE | re.ASCII) if parsed is not None else None
+    if (parsed is None or parsed.scheme != "https" or parsed.netloc != "github.com" or match is None
+            or not _positive_id(int(match[1])) or int(match[2]) != run["id"]):
+        raise _IncompleteSnapshot("cannot identify the Actions job for a required check run")
+    return int(match[1])
+
+
+def _confirmed_attempts(
+    client: GitHubClient, scope: CiScope, required: list[dict], *,
+    remaining: Callable[[], float], min_rate_limit: float, wall_time: Callable[[], float],
+) -> bool:
+    workflows: dict[int, list[dict]] = {}
+    for run in required:
+        workflow = _actions_run_id(scope, run)
+        if workflow is not None:
+            workflows.setdefault(workflow, []).append(run)
+    if len(workflows) > MAX_PAGES:
+        raise _IncompleteSnapshot("too many required Actions workflows")
+    for workflow, checks in workflows.items():
+        jobs = _fetch_paginated_items(
+            client, f"repos/{scope.repository}/actions/runs/{workflow}/jobs", list_key="jobs",
+            query="filter=all", remaining=remaining, min_rate_limit=min_rate_limit, wall_time=wall_time,
+        )
+        by_id: dict[int, dict] = {}
+        by_name: dict[str, list[dict]] = {}
+        for job in jobs:
+            attempt = job.get("run_attempt")
+            check_url = job.get("check_run_url")
+            name = job.get("name")
+            if (not _positive_id(attempt) or job.get("run_id") != workflow
+                    or job.get("head_sha") != scope.expected_head or not isinstance(check_url, str)
+                    or check_url.lower() != f"https://api.github.com/repos/{scope.repository}/check-runs/{job['id']}"
+                    or not isinstance(name, str) or not name.strip()):
+                raise _IncompleteSnapshot("cannot establish the latest Actions attempt")
+            previous = by_id.get(job["id"])
+            if previous is not None:
+                if previous != job:
+                    raise _IncompleteSnapshot("conflicting records for the same Actions job")
+                continue
+            by_id[job["id"]] = job
+            by_name.setdefault(name, []).append(job)
+        all_jobs = tuple(by_id.values())
+        for check in checks:
+            job = by_id.get(check["id"])
+            if job is None or any(job.get(field) != check[field] for field in ("name", "status", "conclusion")):
+                return False
+            context_jobs = by_name[check["name"]]
+            if any(not _map_check_run_state(candidate).terminal for candidate in context_jobs):
+                return False
+            newest_attempt = max(candidate["run_attempt"] for candidate in context_jobs)
+            if job["run_attempt"] != newest_attempt:
+                return False
+            newest_jobs = [candidate for candidate in context_jobs if candidate["run_attempt"] == newest_attempt]
+            if len(newest_jobs) > 1:
+                raise _IncompleteSnapshot("conflicting Actions jobs for the same attempt and context")
+            if any(candidate["id"] > job["id"] for candidate in context_jobs):
+                raise _IncompleteSnapshot("Actions job IDs disagree with run attempts")
+            for other in all_jobs:
+                if other["run_attempt"] > job["run_attempt"] and not _map_check_run_state(other).terminal:
+                    return False
+    return True
+
+
+class _ObservationOwner:
+    """Single generation-ordered owner for provider head/check ledger publication."""
+
+    def __init__(self, home: Path, scope: CiScope) -> None:
+        self._home = home
+        self._scope = scope
+        self.snapshot: CiSnapshot | None = None
+        self.last_publish: CiPublishResult | None = None
+
+    def reserve(self) -> CiObservation:
+        return reserve_ci(self._home, self._scope)
+
+    def publish(
+        self,
+        observation: CiObservation,
+        *,
+        observed_head: str,
+        checks: tuple[CiCheck, ...] = (),
+    ) -> CiSnapshot | None:
+        scoped_checks = checks if observed_head == self._scope.expected_head else ()
+        self.last_publish = publish_ci(
+            self._home,
+            observation,
+            observed_head=observed_head,
+            checks=scoped_checks,
+        )
+        self.snapshot = read_ci(self._home, self._scope)
+        return self.snapshot
+
+    def refresh(self) -> CiSnapshot | None:
+        self.snapshot = read_ci(self._home, self._scope)
+        return self.snapshot
+
+
+def _revalidate_pr_change(
+    client: GitHubClient,
+    scope: CiScope,
+    owner: _ObservationOwner,
+    fetched: _FetchedSnapshot,
+    fetched_labels: frozenset[str] | None,
+    *,
+    remaining: Callable[[], float],
+    min_rate_limit: float,
+    wall_time: Callable[[], float],
+) -> str | None:
+    if remaining() <= 0:
+        return "deadline reached before PR revalidation"
+    observation = owner.reserve()
+    current = _fetch_pr(
+        client,
+        scope,
+        remaining=remaining,
+        min_rate_limit=min_rate_limit,
+        wall_time=wall_time,
+    )
+    if current.observed_head != fetched.observed_head:
+        owner.publish(observation, observed_head=current.observed_head, checks=())
+        if owner.last_publish is CiPublishResult.STALE:
+            return "waiting for a fresh accepted CI observation"
+        return f"PR head changed to {current.observed_head} during CI evaluation"
+    if current.pr_state != fetched.pr_state:
+        return f"PR state changed to {current.pr_state} during CI evaluation"
+    if fetched_labels is None:
+        return None
+    if current.base != fetched.base:
+        return "PR base changed during CI evaluation"
+    current_labels = _pr_label_names(current.labels)
+    if current_labels is None:
+        raise _IncompleteSnapshot("PR base or label metadata unavailable for main CI preflight")
+    if current_labels != fetched_labels:
+        return "PR labels changed during CI evaluation"
     return None
+
+
+def _required_outcome(runs: list[dict]) -> tuple[WatchOutcome, int] | None:
+    states = {check_outcome(run) for run in runs}
+    if "pending" in states:
+        return None
+    if "failure" in states:
+        return WatchOutcome.FAILED, EXIT_FAILED
+    if "cancelled" in states:
+        return WatchOutcome.CANCELED, EXIT_FAILED
+    return WatchOutcome.PASSED, EXIT_PASSED
 
 
 def watch_ci(
@@ -619,8 +858,10 @@ def watch_ci(
     monotonic: Callable[[], float] = time.monotonic,
     wall_time: Callable[[], float] = time.time,
 ) -> WatchResult:
-    """Poll one PR head until terminal, superseded, incomplete, or bounded deadline.
+    """Poll for the main gate's CI preflight, not merge authorization.
 
+    Missing required runs and unknown labeled macOS coverage keep polling.
+    Unavailable metadata fails incomplete without discarding observed checks.
     Always reserves a local observation generation via ``reserve_ci`` before
     fetching from GitHub, never publishes truncated/partial snapshots, and holds
     an exclusive per-(child, repo, pr) lock so no duplicate watcher runs alongside
@@ -640,123 +881,116 @@ def watch_ci(
         return deadline - monotonic()
 
     polls = 0
-    last_head: str | None = None
-    last_generation: int | None = None
-    last_publish: CiPublishResult | None = None
-    last_checks: tuple[CiCheck, ...] = ()
+    owner = _ObservationOwner(home, scope)
+
+    def result(outcome: WatchOutcome, code: int, reason: str | None = None) -> WatchResult:
+        snap = owner.snapshot
+        if snap is not None and snap.superseded:
+            outcome, code, reason = (WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED,
+                                     f"PR head moved to {snap.observed_head}")
+        return WatchResult(
+            outcome, code, scope, snap.observed_head if snap else None,
+            snap.generation if snap else None, owner.last_publish, snap.checks if snap else (),
+            polls, reason,
+        )
+
+    def confirm_terminal(
+        fetched: _FetchedSnapshot,
+        fetched_labels: frozenset[str] | None,
+        accepted_snapshot: CiSnapshot,
+        outcome: WatchOutcome,
+        code: int,
+        reason: str | None = None,
+    ) -> tuple[WatchResult | None, str | None]:
+        changed = _revalidate_pr_change(
+            transport, scope, owner, fetched, fetched_labels,
+            remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+        )
+        if owner.snapshot is not None and owner.snapshot.superseded:
+            return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED), None
+        if changed is not None:
+            return None, changed
+        verified = owner.refresh()
+        if verified == accepted_snapshot and remaining() > 0:
+            return result(outcome, code, reason), None
+        if verified is not None and verified.superseded:
+            return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED), None
+        return None, None
 
     with _watcher_lock(home, scope):
         while True:
             polls += 1
-            # Reserve host-local generation strictly before any GitHub fetch.
-            observation = reserve_ci(home, scope)
+            observation = owner.reserve()
+            delay = poll_seconds
+            waiting = "waiting for a fresh accepted CI observation"
             try:
                 fetched = _fetch_snapshot(
-                    transport,
-                    scope,
-                    remaining=remaining,
-                    min_rate_limit=rate_limit_seconds,
-                    wall_time=wall_time,
+                    transport, scope, remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
                 )
+                snapshot = owner.publish(
+                    observation, observed_head=fetched.observed_head, checks=fetched.checks,
+                )
+                if snapshot is not None and snapshot.superseded:
+                    return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
+                if (owner.last_publish is CiPublishResult.CURRENT and snapshot is not None
+                        and snapshot.generation == observation.generation):
+                    if fetched.pr_state == "closed":
+                        terminal_result, retry_reason = confirm_terminal(
+                            fetched, None, snapshot, WatchOutcome.CLOSED, EXIT_FAILED, "PR is closed",
+                        )
+                        if terminal_result is not None:
+                            return terminal_result
+                        if retry_reason is not None:
+                            waiting = retry_reason
+                    else:
+                        fetched_labels = _pr_label_names(fetched.labels)
+                        if fetched.base != "main" or fetched_labels is None:
+                            raise _IncompleteSnapshot("PR base or label metadata unavailable for main CI preflight")
+                        if remaining() <= 0:
+                            return result(WatchOutcome.TIMEOUT, EXIT_TIMEOUT, "deadline reached before CI readiness evaluation")
+                        try:
+                            metadata = _get_json(
+                                transport, f"repos/{scope.repository}/{REQUIRED_CHECKS_PATH}", timeout=remaining(),
+                                min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                            )
+                            contexts = required_contexts(metadata.body)
+                        except (ValueError, _IncompleteSnapshot) as exc:
+                            raise _IncompleteSnapshot("required check metadata unavailable for main") from exc
+                        required, missing = _applicable_runs(fetched, contexts)
+                        if missing is not None:
+                            waiting = missing
+                        else:
+                            accepted = {check.key: check for check in snapshot.checks}
+                            # Retained ledger results are observations, not proof that a
+                            # context or attempt is still present in this provider view.
+                            terminal = _required_outcome(required)
+                            if any(accepted.get(check.key) != check for check in map(_check_fact, required)):
+                                waiting = "current required check runs disagree with accepted CI evidence"
+                            elif terminal is None:
+                                waiting = "required check runs are pending"
+                            elif not _confirmed_attempts(
+                                transport, scope, required, remaining=remaining,
+                                min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                            ):
+                                waiting = "required check runs not confirmed by latest Actions jobs"
+                            else:
+                                terminal_result, retry_reason = confirm_terminal(
+                                    fetched, fetched_labels, snapshot, *terminal,
+                                )
+                                if terminal_result is not None:
+                                    return terminal_result
+                                if retry_reason is not None:
+                                    waiting = retry_reason
             except _RateLimited as limited:
-                if remaining() <= limited.delay_seconds:
-                    return WatchResult(
-                        outcome=WatchOutcome.TIMEOUT,
-                        exit_code=EXIT_TIMEOUT,
-                        scope=scope,
-                        observed_head=last_head,
-                        generation=last_generation,
-                        publish_result=last_publish,
-                        checks=last_checks,
-                        polls=polls,
-                        reason="github rate-limit backoff exceeds remaining deadline",
-                    )
-                sleep(limited.delay_seconds)
-                continue
-            except _IncompleteSnapshot as exc:
-                return WatchResult(
-                    outcome=WatchOutcome.INCOMPLETE,
-                    exit_code=EXIT_INCOMPLETE,
-                    scope=scope,
-                    observed_head=last_head,
-                    generation=last_generation,
-                    publish_result=last_publish,
-                    checks=last_checks,
-                    polls=polls,
-                    reason=str(exc),
-                )
-
-            publish_result = publish_ci(
-                home,
-                observation,
-                observed_head=fetched.observed_head,
-                checks=fetched.checks,
-            )
-            last_head = fetched.observed_head
-            last_generation = observation.generation
-            last_publish = publish_result
-            last_checks = fetched.checks
-
-            if fetched.observed_head != scope.expected_head:
-                return WatchResult(
-                    outcome=WatchOutcome.SUPERSEDED,
-                    exit_code=EXIT_SUPERSEDED,
-                    scope=scope,
-                    observed_head=fetched.observed_head,
-                    generation=observation.generation,
-                    publish_result=publish_result,
-                    checks=(),
-                    polls=polls,
-                    reason=f"PR head moved to {fetched.observed_head}",
-                )
-
-            snapshot = read_ci(home, scope)
-            if snapshot is not None:
-                last_head = snapshot.observed_head
-                last_generation = snapshot.generation
-                last_checks = snapshot.checks
-                if snapshot.superseded:
-                    return WatchResult(
-                        outcome=WatchOutcome.SUPERSEDED,
-                        exit_code=EXIT_SUPERSEDED,
-                        scope=scope,
-                        observed_head=snapshot.observed_head,
-                        generation=snapshot.generation,
-                        publish_result=publish_result,
-                        checks=(),
-                        polls=polls,
-                        reason=f"PR head moved to {snapshot.observed_head}",
-                    )
-
-            terminal = _terminal_outcome(last_checks, fetched.pr_state)
-            if terminal is not None:
-                outcome, exit_code = terminal
-                reason = "PR closed with no checks" if outcome is WatchOutcome.CLOSED else None
-                return WatchResult(
-                    outcome=outcome,
-                    exit_code=exit_code,
-                    scope=scope,
-                    observed_head=last_head,
-                    generation=last_generation,
-                    publish_result=publish_result,
-                    checks=last_checks,
-                    polls=polls,
-                    reason=reason,
-                )
-
-            if remaining() <= poll_seconds:
-                return WatchResult(
-                    outcome=WatchOutcome.TIMEOUT,
-                    exit_code=EXIT_TIMEOUT,
-                    scope=scope,
-                    observed_head=last_head,
-                    generation=last_generation,
-                    publish_result=publish_result,
-                    checks=last_checks,
-                    polls=polls,
-                    reason="watch deadline reached before checks became terminal",
-                )
-            sleep(poll_seconds)
+                delay = limited.delay_seconds
+                waiting = "github rate-limit backoff exceeds remaining deadline"
+            except (_IncompleteSnapshot, CiCheckOrderError) as exc:
+                owner.refresh()
+                return result(WatchOutcome.INCOMPLETE, EXIT_INCOMPLETE, str(exc))
+            if remaining() <= delay:
+                owner.refresh()
+                return result(WatchOutcome.TIMEOUT, EXIT_TIMEOUT, waiting)
+            sleep(delay)
 
 
 __all__ = [
@@ -770,7 +1004,6 @@ __all__ = [
     "EXIT_TIMEOUT",
     "EXIT_USAGE",
     "LEGACY_STATUS_PREFIX",
-    "MACOS_CHECK_NAME",
     "MAX_DEADLINE_MINUTES",
     "MAX_PAGES",
     "MIN_POLL_SECONDS",
