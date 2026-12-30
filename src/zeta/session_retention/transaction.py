@@ -43,6 +43,7 @@ from ..storage_format import (
     validate_retention_state,
 )
 from ..transcript_search.index import TranscriptIndexError, remove_indexed_sessions
+from ..watch.references import has_watch_references
 from . import CoordinatorToken
 
 _ARM_NAME = "retention-arm.json"
@@ -403,6 +404,13 @@ class _QuarantineTransaction:
 
     def _reserve_candidate(self, token: CoordinatorToken, candidate: Candidate) -> dict:
         session_id = candidate.session_id
+        home_fd = _open_home(self.home)
+        try:
+            with child_directory(home_fd, "sessions") as sessions_fd, child_directory(sessions_fd, session_id) as root_fd:
+                if has_watch_references(self.lease, root_fd, session_id):
+                    raise CandidateRejected("session is referenced by an active watch")
+        finally:
+            os.close(home_fd)
         txid = uuid.uuid4().hex
         reservation = {
             "schema_version": 1,
@@ -436,6 +444,9 @@ class _QuarantineTransaction:
                 home_fd = _open_home(self.home)
                 try:
                     with child_directory(home_fd, "sessions") as sessions_fd:
+                        with child_directory(sessions_fd, session_id) as root_fd:
+                            if has_watch_references(self.lease, root_fd, session_id):
+                                raise CandidateRejected("session is referenced by an active watch")
                         self._move_to_trash(token, session_id, txn_fd, sessions_fd)
                         os.fsync(sessions_fd)
                         os.fsync(txn_fd)

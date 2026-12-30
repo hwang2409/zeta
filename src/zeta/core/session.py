@@ -1235,6 +1235,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                             "session is currently open or in use"
                         ) from exc
                     prove_directory(self.sessions_dir, full_id, session_fd)
+                    from ..watch.references import has_watch_references
+
+                    if has_watch_references(self._storage_lease, session_fd, full_id):
+                        raise SessionInUseError("session is referenced by an active watch")
                     # fd-based rmtree unlinks nested symlinks without following them.
                     shutil.rmtree(full_id, dir_fd=root_fd)
                     os.fsync(root_fd)
