@@ -168,7 +168,7 @@ class StepDeliveryFlow:
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
-        self._stalled_wake: WakeInputs | None = None
+        self._last_inbox_wake: WakeInputs | None = None
         self._low_capacity_notice_emitted = False
         self._initialize_lock = asyncio.Lock()
         self._input_admission_lock = asyncio.Lock()
@@ -854,20 +854,36 @@ class StepDeliveryFlow:
         return frozenset(inputs)
 
     def admits_wake(self, *, history_retry: bool) -> bool:
-        return self.has_pending_edge and (history_retry or self.wake_inputs() != self._stalled_wake)
+        if not self.has_pending_edge:
+            return False
+        previous = self._last_inbox_wake
+        if history_retry or previous is None:
+            return True
+        pending = self.wake_inputs()
+        if pending - previous or not any(kind == "inbox" for kind, _ in pending):
+            return True
+        # Companion inputs may have been acknowledged and disappeared. That is
+        # not new work. Only the durable fold proves inbox progress, including
+        # for serve, which commits TURN_END after the stream has closed.
+        completed = self.store.delivery_fold.completed_inbox_message_ids
+        return any(kind == "inbox" and mid in completed for kind, mid in previous)
 
-    def settle_wake(self, attempted: WakeInputs, *, retryable: bool) -> None:
-        """Block an unchanged automatic inbox wake, including any mixed inputs."""
-        # Non-inbox wakes keep the turn loop's existing no-progress policy.
-        self._stalled_wake = (
-            attempted if not retryable and any(kind == "inbox" for kind, _ in attempted) else None
+    def settle_wake(
+        self, attempted: WakeInputs, *, acknowledged_inbox_ids: set[str], account_held: bool,
+    ) -> None:
+        """Remember which inputs ran, not whether the provider accepted them."""
+        # Inbox work can join mid-turn; acknowledgements identify that work
+        # but do not prove it completed. Pure non-inbox wakes keep prior policy.
+        attempted |= frozenset(("inbox", mid) for mid in acknowledged_inbox_ids)
+        self._last_inbox_wake = (
+            attempted if not account_held and any(kind == "inbox" for kind, _ in attempted) else None
         )
 
     def capacity_changed(self) -> None:
         """Recheck deferred notifications after a model or account change."""
 
         self._require_owner_loop()
-        self._stalled_wake = None
+        self._last_inbox_wake = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
         if any(

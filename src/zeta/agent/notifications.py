@@ -76,12 +76,11 @@ class _NotificationHold:
     def gated(self, loop: Any) -> bool:
         """Pending notifications wait for a held account; no side effect."""
         flow = loop.step_delivery
-        return (
-            loop.agent_instance_id is None
-            and flow is not None
-            and flow.has_pending_edge
-            and (self._timer is not None or self._held_until(loop) is not None)
-        )
+        return flow is not None and flow.has_pending_edge and self.waiting(loop)
+
+    def waiting(self, loop: Any) -> bool:
+        # An acknowledged inbox row may not be pending again until a rescan.
+        return loop.agent_instance_id is None and (self._timer is not None or self._held_until(loop) is not None)
 
     def close(self) -> None:
         if self._timer is not None:
@@ -429,7 +428,9 @@ class AgentNotificationMixin:
                     self._notification_hold.refresh(self)
                     if attempted_wake is not None and flow is not None:
                         flow.settle_wake(
-                            attempted_wake, retryable=bool(receipt) or self.notification_gated,
+                            attempted_wake,
+                            acknowledged_inbox_ids=receipt,
+                            account_held=self._notification_hold.waiting(self),
                         )
                     if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()
