@@ -106,6 +106,7 @@ _MODULES = {
     "zeta.resident.health": FILESYSTEM,
     "zeta.resident.runtime": SIGNALS,
     "zeta.core.session_execution.lifetime": FILE_LOCKS,
+    "zeta.fleet.machine": SOCKETS,
     "zeta.fleet.presence": FILE_LOCKS,
     "zeta.machine_identity": FILE_LOCKS,
     "zeta.core.login_flow": SOCKETS,
