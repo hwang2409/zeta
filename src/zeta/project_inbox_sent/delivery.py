@@ -41,12 +41,6 @@ class SentDelivery:
 
         inbox = self._inbox
         session, target, message_id, to_session, body, record = inbox._outgoing(**kwargs)
-        if to_session is None and self._can_close_reply(record):
-            # Resolve before saving the immutable envelope. Replay must not
-            # infer new authority or change the destination of a pending send.
-            to_session = self._reply_target_session(record)
-            record["to_session"] = to_session
-
         # At the durable-intent epoch a pending record precedes the recipient
         # publish, so a crash in between recovers to exactly one delivery. The
         # post-publish record() call marks it published; below the epoch it
@@ -192,26 +186,6 @@ class SentDelivery:
             return None
         return None
 
-    def _reply_target_session(self, reply: dict[str, Any]) -> str | None:
-        from ..project_inbox import InboxError, _InboxNotFound, _storage_errors
-
-        inbox = self._inbox
-        name = f"{reply['in_reply_to']}.json"
-        try:
-            with (
-                _storage_errors(),
-                inbox._lock(reply["from"]["project"], exclusive=False) as project_fd,
-                inbox._directory_handles(project_fd, create=False) as dirs,
-            ):
-                found = self._find_reply_original(dirs, name, reply)
-                if found is not None:
-                    return found[2]["from"]["session"]
-        except (InboxError, _InboxNotFound):
-            # An optional reply link must not stop the send. An unresolved
-            # target cannot close the original, even if a later read succeeds.
-            pass
-        return None
-
     def _close_replied_message(self, reply: dict[str, Any], reply_body: str) -> None:
         """Settle an exact local-user reply; the sender intent stays pending on failure."""
         from ..project_inbox import (
@@ -221,7 +195,7 @@ class SentDelivery:
             _storage_errors,
         )
 
-        if not self._can_close_reply(reply) or reply.get("to_session") is None:
+        if not self._can_close_reply(reply):
             return
         inbox = self._inbox
         name = f"{reply['in_reply_to']}.json"
@@ -235,7 +209,9 @@ class SentDelivery:
                     if found is None:
                         return
                     src_fd, status, original = found
-                    if original["from"]["session"] != reply["to_session"]:
+                    # Routing is fixed at send time. Only a caller-supplied
+                    # session narrows which original sender may be answered.
+                    if reply.get("to_session") not in {None, original["from"]["session"]}:
                         return
                     if status == "done":
                         if original.get("reply_id") == reply_id:

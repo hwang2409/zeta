@@ -3511,7 +3511,7 @@ def test_reply_auto_closes_inbox_message_and_enforces_provenance_and_target_sour
 
 
 @pytest.mark.asyncio
-async def test_tui_inbox_send_in_reply_to_auto_closes_inbox_message(tmp_path: Path) -> None:
+async def test_tui_inbox_reply_to_stopped_sender_stays_project_wide_and_closes(tmp_path: Path) -> None:
     from zeta.tui.app import TUIApp
 
     def _setup():
@@ -3587,6 +3587,11 @@ async def test_tui_inbox_send_in_reply_to_auto_closes_inbox_message(tmp_path: Pa
         assert after["done"][0]["reply_id"] == reply_id
         assert after["done"][0]["reply"] == "staging"
         assert after["done"][0]["claimer_session"] == beta_session.store.session_id
+        # The stopped sender has no running session. A different session in its
+        # project must be able to see and take the reply.
+        recipient = ProjectInbox(registry, sessions_root=home / "sessions")
+        visible = await asyncio.to_thread(recipient.list, alpha.project_id, session_id="d" * 32)
+        assert [(row["id"], row["to_session"]) for row in visible["new"]] == [(reply_id, None)]
     finally:
         await app.close()
         await asyncio.to_thread(beta_session.store.close)

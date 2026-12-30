@@ -26,7 +26,7 @@ from zeta import storage_format
 from zeta.memory.entry_store import AddOperation, MemoryEntry, MemorySource
 from zeta.memory.entry_views import active_entries
 from zeta.project_errors import ProjectRegistryBusyError
-from zeta.project_inbox import ProjectInbox
+from zeta.project_inbox import InboxError, ProjectInbox
 from zeta.project_registry import ProjectRegistry
 
 FEATURES = ["projects", "project_writes_v1"]
@@ -644,7 +644,10 @@ async def test_inbox_send_names_an_attention_item_only_with_inbox_reply_to(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_idempotency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pruned", [False, True], ids=["original-retained", "original-pruned"])
+async def test_inbox_send_reply_same_request_retry_after_original_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pruned: bool,
+) -> None:
     alpha, beta = await _off_loop(_projects, tmp_path)
 
     def _setup_messages() -> tuple[str, str, str]:
@@ -703,6 +706,24 @@ async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_id
         }))[-1]["result"]["messages"]
         assert sorted(row["id"] for row in still_new) == sorted([first_q, second_q])
 
+        # Matching project, wrong explicit session: route as requested but leave first_q open.
+        mismatch = (await _request(reader, writer, "wrong-session", "project_inbox_send", {
+            "project_id": beta,
+            "mutation": {
+                "kind": "reply", "title": "wrong session", "body": "not the sender",
+                "delivery_id": "web-wrong-session", "in_reply_to": first_q, "to_session": "d" * 32,
+            },
+        }))[-1]
+        mismatch_id = mismatch["result"]["data"]["message_id"]
+        mismatched = (await _request(reader, writer, "mismatched", "project_inbox", {
+            "project_id": beta, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert [(row["id"], row["to_session"]) for row in mismatched] == [(mismatch_id, "d" * 32)]
+        still_new = (await _request(reader, writer, "after-mismatch", "project_inbox", {
+            "project_id": alpha, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert {row["id"] for row in still_new} == {first_q, second_q}
+
         # Real reply to beta auto-closes first_q in alpha's inbox.
         reply_params = {
             "project_id": beta,
@@ -727,16 +748,9 @@ async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_id
         assert after_done[0]["reply"] == "yes, ship it"
         assert after_done[0]["claimer_session"] == session_id
 
-        # Retrying with the same delivery_id stays idempotent and creates no duplicate reply.
-        retry = await _request(reader, writer, "retry-reply", "project_inbox_send", reply_params)
-        assert retry[-1]["result"] == sent[-1]["result"]
-        beta_inbox = (await _request(reader, writer, "beta-inbox", "project_inbox", {
-            "project_id": beta, "status": "new",
-        }))[-1]["result"]["messages"]
-        assert [(row["id"], row["in_reply_to"], row["to_session"]) for row in beta_inbox] == [
-            (reply_id, first_q, "b" * 32),
-        ]
-
+        # Force the next completion to prune the first original via the real done path.
+        if pruned:
+            monkeypatch.setattr("zeta.project_inbox.DONE_HISTORY_LIMIT", 1)
         # Serve slash_run /inbox send --in-reply-to also auto-closes second_q.
         slash = await _request(reader, writer, "slash-reply", "slash_run", {
             "session_id": session_id,
@@ -758,6 +772,18 @@ async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_id
         assert done_by_id[second_q]["reply_id"] == slash_reply_id
         assert done_by_id[second_q]["reply"] == "checked"
         assert done_by_id[second_q]["claimer_session"] == session_id
+        assert (first_q not in done_by_id) is pruned
+
+        # Retrying with the same delivery_id stays idempotent and creates no duplicate reply.
+        retry = await _request(reader, writer, "retry-reply", "project_inbox_send", reply_params)
+        assert retry[-1]["result"] == sent[-1]["result"]
+        beta_inbox = (await _request(reader, writer, "beta-inbox", "project_inbox", {
+            "project_id": beta, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert [(row["in_reply_to"], row["to_session"]) for row in beta_inbox if row["id"] == reply_id] == [
+            (first_q, None),
+        ]
+
     finally:
         await close_serve(server, writer)
 
@@ -814,5 +840,104 @@ async def test_inbox_send_reports_close_pending_after_delivering_reply(
         reply_id = delivered[0]["id"]
         assert [row["id"] for row in still_open] == [question_id]
         assert sent["result"]["data"] == {"message_id": reply_id, "pending": False, "close_status": "pending"}
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("retry", ["same-request", "poll-replay", "poll-replay-after-move"])
+async def test_inbox_reply_duplicate_after_recipient_rename_waits_for_durability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: str,
+) -> None:
+    from zeta.project_inbox import ProjectInboxScanner
+
+    alpha, beta = await _off_loop(_projects, tmp_path)
+    server = _server(tmp_path)
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd", "inbox_reply_to_v1"])
+    home = tmp_path / "home"
+    try:
+        created = (await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        }))[-1]
+        session_id = created["result"]["session"]["session_id"]
+        # test-contract: seam run the real scanner's retry at the selected fault boundary.
+        server.controllers.attached().runtime.set_background_wake_sink(lambda _sid: None)
+        question_id, source_session = "c" * 32, "b" * 32
+
+        def setup(registry):
+            inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+            inbox.send_user(
+                from_project=beta, from_session=source_session, to_project=alpha,
+                kind="question", title="question", body="open", message_id=question_id,
+            )
+            inbox.list(beta)  # create the recipient directories before fault injection
+
+        await _off_loop(_registry_write, tmp_path, setup)
+        params = {"project_id": beta, "mutation": {
+            "kind": "reply", "title": "answer", "body": "delivered", "to_session": source_session,
+            "delivery_id": "recipient-sync-retry", "in_reply_to": question_id,
+        }}
+        new = home / "projects" / beta / "inbox" / "new"
+        new_stat = new.stat()
+        fsync = os.fsync
+        fail_sync = True
+
+        def sync(fd):
+            info = os.fstat(fd)
+            if fail_sync and (info.st_dev, info.st_ino) == (new_stat.st_dev, new_stat.st_ino):
+                raise OSError("recipient new directory sync unavailable")
+            return fsync(fd)
+
+        async def send(request_id):
+            result = (await _request(reader, writer, request_id, "project_inbox_send", params))[-1]
+            assert "result" in result, result
+            return result["result"]["data"]
+
+        async def rows(project, status):
+            result = (await _request(reader, writer, f"{project}-{status}", "project_inbox", {
+                "project_id": project, "status": status,
+            }))[-1]
+            return result["result"]["messages"]
+
+        def poll():
+            registry = ProjectRegistry(home / "projects")
+            try:
+                scanner = ProjectInboxScanner(registry, alpha, sessions_root=home / "sessions", session_id=session_id)
+                scanner.poll()
+                return [row["id"] for row in scanner.tracker.pending_intents()]
+            finally:
+                registry._storage_lease.close()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", sync)
+            first = await send("first")
+            assert first["pending"] is True
+            reply_id = first["message_id"]
+            assert [row["id"] for row in await rows(beta, "new")] == [reply_id]  # rename succeeded
+            assert [row["id"] for row in await rows(alpha, "new")] == [question_id]
+            status = "new"
+            if retry == "poll-replay-after-move":
+                def interrupted_claim(registry):
+                    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+                    with pytest.raises(InboxError, match="storage is unsafe or unavailable"):
+                        inbox.claim(beta, reply_id, source_session)
+
+                await _off_loop(_registry_write, tmp_path, interrupted_claim)
+                status = "claimed"
+                assert [row["id"] for row in await rows(beta, status)] == [reply_id]
+            result = (await send("retry"))["pending"] if retry == "same-request" else await _off_loop(poll)
+            assert [row["id"] for row in await rows(alpha, "new")] == [question_id], (
+                "original closed before the recipient directory sync succeeded"
+            )
+            assert result == (True if retry == "same-request" else [reply_id])
+
+            fail_sync = False
+            if retry == "same-request":
+                assert await send("recovered") == {"message_id": reply_id, "pending": False}
+            else:
+                assert await _off_loop(poll) == []
+        assert [(row["id"], row["reply_id"]) for row in await rows(alpha, "done")] == [(question_id, reply_id)]
+        assert [row["id"] for state in ("new", "claimed") for row in await rows(beta, state)] == [reply_id]
     finally:
         await close_serve(server, writer)

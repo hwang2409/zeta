@@ -4612,10 +4612,12 @@ running, so only it wakes; otherwise omit `to_session`, so any session of the
 project can take the reply when the owner session is gone. `/inbox send
 --in-reply-to <attention-id>` in the TUI and in `slash_run` does this check
 itself: it addresses the owner only while the owner session is live.
-For a matching local project inbox original, a user reply with persisted user
-origin defaults to the original sender's exact session. A different explicit
-`to_session` still delivers the reply but never auto-closes the original.
-Only a local user reply to that exact source can auto-close an eligible original.
+For a local project inbox reply, omitting `to_session` leaves delivery
+project-wide, even when `in_reply_to` identifies an original sender. A local
+reply with persisted user origin can auto-close the eligible original only
+once delivery to its sender's project is durable. An explicit `to_session`
+routes the reply as requested, but permits closure only when it matches the
+original sender's recorded session.
 
 Inbox claim and done are not exposed: they are agent actions taken by the
 session that does the work, and the TUI has no user transition.

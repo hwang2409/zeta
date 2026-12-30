@@ -30,7 +30,12 @@ from .core.session_files import (
     write_session_file_if_absent,
 )
 from .project_errors import ProjectNotFoundError, ProjectRegistryBusyError
-from .project_inbox_provenance import decorate, delegation_enabled, is_trusted
+from .project_inbox_provenance import (
+    decorate,
+    delegation_enabled,
+    is_trusted,
+    read_delegations,
+)
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
 from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
@@ -46,7 +51,6 @@ from .storage_format import (
     feature_enabled,
     mapping_mutations,
     open_writer,
-    reject_unknown_keys,
     require_closed_variant,
 )
 
@@ -393,35 +397,7 @@ class ProjectInbox:
         ]
 
     def _delegations(self, project_id: str) -> set[tuple[str, str]]:
-        path = self.registry.root / project_id / "inbox" / "delegations.json"
-        try:
-            with path.open(encoding="utf-8") as stream:
-                value = json.load(stream)
-        except FileNotFoundError:
-            return set()
-        except ValueError as exc:
-            raise InboxError("invalid inbox delegations") from exc
-        if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
-            raise InboxError("invalid inbox delegations")
-        if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
-            raise InboxError("invalid inbox delegations")
-        result: set[tuple[str, str]] = set()
-        for item in value["delegations"]:
-            if not isinstance(item, dict):
-                raise InboxError("invalid inbox delegations")
-            try:
-                reject_unknown_keys(item, "inbox_delegation")
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            source, kind = item.get("from_project"), item.get("kind")
-            if not isinstance(source, str) or not isinstance(kind, str):
-                raise InboxError("invalid inbox delegations")
-            try:
-                require_closed_variant("inbox.kind", kind)
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            result.add((source, kind))
-        return result
+        return read_delegations(self.registry.root / project_id / "inbox" / "delegations.json")
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
         return decorate(self.registry, project_id, record, self._delegations(project_id), self.sessions_root)
@@ -632,21 +608,30 @@ class ProjectInbox:
         record: dict[str, Any],
     ) -> Literal["imported", "duplicate"]:
         """Publish one message; the caller already holds the target inbox authority."""
-        new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
+        new_fd, claimed_fd, done_fd, bodies_fd, _wake_fd, inbox_fd = dirs
         name = f"{message_id}.json"
-        for directory_fd in (new_fd, claimed_fd, done_fd):
+        states = (new_fd, claimed_fd, done_fd)
+        for directory_fd in states:
             try:
                 existing = self._read_record(directory_fd, name, bodies_fd)
             except FileNotFoundError:
                 continue
             self._check_duplicate(existing, record)
+            # The file was synced before it became visible. The rename may
+            # still be uncommitted, and the row could have moved since its
+            # first publish. Sync the destination before any possible sources.
+            sources = tuple(fd for fd in states if fd != directory_fd)
+            for fd in (bodies_fd, directory_fd, *sources, inbox_fd):
+                os.fsync(fd)
             return "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
             body_name = f"{message_id}.txt"
             self._publish_once(bodies_fd, body_name, body_bytes)
             record["body"] = {"file": f"bodies/{body_name}"}
-        self.generation.advance(dirs[5])
+        self.generation.advance(inbox_fd)
+        if not self.generation.enabled:
+            os.fsync(inbox_fd)  # Persist the new/bodies entries without a generation write.
         self._publish_record(new_fd, name, record)
         return "imported"
 
@@ -1318,6 +1303,8 @@ class ProjectInbox:
             return
         if read_session_file(directory_fd, name) != data:
             raise InboxError("existing inbox file has different content")
+        # The link can be visible after its directory sync failed.
+        os.fsync(directory_fd)
 
     def _read_record(
         self,
