@@ -123,6 +123,48 @@ def test_prepare_writes_receipt_and_exact_cleanup_removes_only_it(repo: Path) ->
     assert listing(repo) == ""
 
 
+@pytest.mark.platform
+def test_prepare_marks_only_managed_directories(repo: Path) -> None:
+    marker = ".metadata_never_index"
+    (repo / ".venv").mkdir()
+    result = prepare(repo, "w1")
+    assert result.returncode == 0, result.stderr
+    root_marker = repo / ".worktrees" / marker
+    first_inode = root_marker.stat().st_ino if root_marker.is_file() else None
+    result = prepare(repo, "w2")
+    assert result.returncode == 0, result.stderr
+    directories = [repo / ".worktrees", *(repo / ".worktrees" / name / ".venv" for name in ("w1", "w2"))]
+    marked = sum((path / marker).is_file() for path in directories)
+    expected = len(directories) if sys.platform == "darwin" else 0
+    assert marked == expected, f"marked {marked}/{len(directories)} managed directories; expected {expected}"
+    if expected:
+        assert root_marker.stat().st_ino == first_inode
+        assert all((path / marker).stat().st_size == 0 for path in directories)
+    assert not (repo / marker).exists() and not (repo / ".venv" / marker).exists()
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only marker")
+@pytest.mark.parametrize("linked", ["directory", "marker"])
+def test_prepare_does_not_write_through_spotlight_links(repo: Path, linked: str) -> None:
+    marker = ".metadata_never_index"
+    outside = repo.parent / "outside"
+    outside.mkdir()
+    worktrees = repo / ".worktrees"
+    if linked == "directory":
+        worktrees.symlink_to(outside, target_is_directory=True)
+        result = prepare(repo)
+        assert result.returncode == 1 and "is a symbolic link" in result.stderr, result.stderr
+        assert not (outside / "w1").exists()
+    else:
+        worktrees.mkdir()
+        (worktrees / marker).symlink_to(outside / marker)
+        result = prepare(repo)
+        assert result.returncode == 0, result.stderr
+        assert "could not mark" in result.stderr and (worktrees / marker).is_symlink()
+    assert not (outside / marker).exists()
+
+
 @pytest.mark.parametrize(
     ("mode", "message"),
     [("stale-lock", "failed (is uv.lock out of date"), ("wrong-import", "zeta does not import from")],

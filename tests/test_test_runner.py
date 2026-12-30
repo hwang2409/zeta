@@ -84,9 +84,12 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
+    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py"), RUNNER.with_name("worktree.py")):
         shutil.copy2(script, repo / "scripts" / script.name)
     (repo / "src" / "zeta" / "__init__.py").touch()
+    core = Path("src/zeta/worktrees/__init__.py")
+    (repo / core).parent.mkdir()
+    shutil.copy2(ROOT / core, repo / core)
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "test")
@@ -126,6 +129,7 @@ def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None
     assert result.returncode == 2, result.stdout + result.stderr
     assert "is the main checkout" in result.stderr
     assert "unexpected" not in result.stdout + result.stderr
+    assert not (main / ".venv/.metadata_never_index").exists()
 
 
 def test_runner_refuses_wrong_import(tmp_path: Path, runner_repo: Path) -> None:
@@ -155,6 +159,20 @@ def test_runner_records_explicit_test(tmp_path: Path, runner_repo: Path) -> None
     assert "/.venv/bin/python -m pytest -q" in contents
     assert "pytest exit 0" in contents
     assert "1 passed" in contents
+
+
+@pytest.mark.platform
+def test_runner_marks_venv_after_sync(tmp_path: Path, runner_repo: Path) -> None:
+    env = fake_venv(tmp_path, runner_repo, "printf '1 passed\\n'\n")
+    # Simulate uv replacing the existing environment, not just reusing it.
+    (runner_repo / ".venv").rename(runner_repo / "new-venv")
+    (tmp_path / "uv").write_text("#!/bin/sh\nmv new-venv .venv\n")
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "tests/test_deleted.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+    marker = runner_repo / ".venv/.metadata_never_index"
+    assert marker.is_file() == (sys.platform == "darwin"), "runner did not mark the synced environment on Darwin"
+    if marker.exists():
+        assert marker.stat().st_size == 0
 
 
 def test_runner_ignores_deleted_tests_during_discovery(

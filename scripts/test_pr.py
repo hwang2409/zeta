@@ -156,6 +156,10 @@ def run_tests(owner, options):
         env.pop(name, None)
     if owner.run(["uv", "sync", "--locked", "--quiet"], env=env)[0]:
         raise Refused("uv sync --locked failed (is uv.lock out of date with pyproject.toml?)")
+    if sys.platform == "darwin":
+        from worktree import core
+
+        core.exclude_from_spotlight(root / ".venv")
 
     # Allocate into a local before checking for a pending signal. No handler can
     # unwind between allocation and publication to this finally block.

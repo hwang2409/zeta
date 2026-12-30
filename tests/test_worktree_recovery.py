@@ -132,6 +132,7 @@ def test_replaced_or_symlinked_repository_becomes_unavailable_without_mutation(
     assert (repo_a / ".git").is_symlink()
 
 
+@pytest.mark.platform
 def test_crash_between_git_worktree_add_and_receipt_recovers_and_adopts(
     tmp_path: Path,
 ) -> None:
@@ -180,6 +181,8 @@ reserve_or_recover(target, owner, after_worktree_add=lambda _p: os._exit(73))
     receipt_path = repo_a / ".git/worktree-receipts/w-crash.json"
     assert not receipt_path.exists()
     assert Path(target.path) in Repo(repo_a).registered()
+    marker = Path(target.path).parent / ".metadata_never_index"
+    assert marker.is_file() == (sys.platform == "darwin"), "reserved creation did not mark its worktree root on Darwin"
 
     # Recovery classifies as matching registered worktree without receipt, publishes receipt, adopts.
     recovered = reserve_or_recover(target, "parent:7")
