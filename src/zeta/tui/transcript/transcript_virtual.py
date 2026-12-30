@@ -750,34 +750,39 @@ class TranscriptVirtualMixin:
     def _streaming_tail_lines(
         self, value: StreamingText, width: int, height: int
     ) -> tuple[int, list[list[tuple[str, str]]]]:
-        console, output = self._streaming_console(width)
-        base, wrapped = value.tail_with_offset(console, width, height)
-        return base, self._render_wrapped_rows(console, output, value.style, wrapped)
-
-    @staticmethod
-    def _streaming_console(width: int) -> tuple[Console, StringIO]:
         output = StringIO()
-        return Console(
+        console = Console(
             file=output,
             force_terminal=True,
             color_system="truecolor",
             no_color=False,
             width=width,
             theme=RICH_THEME,
-        ), output
-
-    @staticmethod
-    def _render_wrapped_rows(
-        console: Console, output: StringIO, style: str, wrapped: list[Text]
-    ) -> list[list[tuple[str, str]]]:
-        rendered = Text("", style=style)
+        )
+        base_offset, wrapped = value.tail_with_offset(console, width, height)
+        rendered = Text("", style=value.style)
         for index, line in enumerate(wrapped):
             if index:
                 rendered.append("\n")
             rendered.append_text(line)
         console.print(rendered, soft_wrap=True)
         ansi = "\n".join(line.rstrip(" ") for line in output.getvalue().splitlines())
-        return ansi_lines(ansi) if ansi else [[]]
+        lines = ansi_lines(ansi) if ansi else [[]]
+        return base_offset, lines
+
+    @staticmethod
+    def _stream_ink_above(value: StreamingText, width: int, base: int) -> bool:
+        """Prove the stream has ink in a row above ``base``, from its text alone."""
+
+        plain = value.plain
+        lead = len(plain) - len(plain.lstrip())
+        if lead == len(plain) or not plain[lead].isprintable():
+            return False
+        if lead == 0:
+            return base > 0  # Rich starts the first word on row 0.
+        # Leading spaces join the first Rich word, which starts on row 0;
+        # allow one row for a fold before its first ink.
+        return plain[:lead] == " " * lead and lead < width and base > 1
 
     def _assembled_projection(self, width: int) -> PaintProjection:
         """Apply the same trims and line limits to fragments and painted rows."""
@@ -804,19 +809,12 @@ class TranscriptVirtualMixin:
         rows: list[tuple[Any | None, int]] = []
         trimming_trailing_blanks = True
         for unit in reversed(self._units):
-            base, earlier_ink, stream_rows = 0, False, False
+            base, stream_rows = 0, False
             if unit is None:
                 unit_lines = [[]]
             elif isinstance(unit.value, StreamingText) and unit not in self._user_unit_set:
-                stream = unit.value
-                console, output = self._streaming_console(width)
-                clipped = stream.exact_tail(console, width, height)
-                if clipped is None:
-                    unit_lines = self._unit_parsed_lines(unit, width)
-                else:
-                    base, wrapped, earlier_ink = clipped
-                    unit_lines = self._render_wrapped_rows(console, output, stream.style, wrapped)
-                    stream_rows = True
+                base, unit_lines = self._streaming_tail_lines(unit.value, width, height)
+                stream_rows = True
             else:
                 unit_lines = self._unit_parsed_lines(unit, width)
             end = len(unit_lines)
@@ -834,8 +832,11 @@ class TranscriptVirtualMixin:
                 # A blank is safe only if earlier ink rules out the eager
                 # projection's leading trim reaching this row.
                 if (
-                    any(text for _, text in lines[0]) or earlier_ink
-                    or stream_rows and any(text for row in unit_lines[:start] for _, text in row)
+                    any(text for _, text in lines[0])
+                    or stream_rows and (
+                        any(text for row in unit_lines[:start] for _, text in row)
+                        or self._stream_ink_above(unit.value, width, base)
+                    )
                 ):
                     return lines, rows
                 return None

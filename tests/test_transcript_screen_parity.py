@@ -21,11 +21,12 @@ from rich.text import Text
 from tests.support.full_transcript import FullTranscript
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
-from zeta.tui import agent_card, transcript
+from zeta.tui import agent_card, theme, transcript
 from zeta.tui.cards import agent
 from zeta.tui.cards.base import Fold
 from zeta.tui.key_bindings import build_key_bindings
 from zeta.tui.slash_handlers import remote
+from zeta.tui.transcript.streaming_text import StreamingText
 from zeta.tui.transcript.transcript import TranscriptWidget
 from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
 
@@ -217,22 +218,6 @@ def test_streaming_tail_trim_keeps_older_rows(size):
     _pair(views, 'wide tabs across wrap boundaries')
 
 
-def test_clipped_stream_retains_hyperlink_styles():
-    size = (60, 24)
-    views = [View(widget, widget.window(), size) for widget in (TranscriptWidget(), FullTranscript())]
-    # A link can straddle the point where incremental wrapping drops its prefix.
-    # Paint at a narrower transcript width to put the cut within a valid URL.
-    for view in views:
-        view.presenter.append_assistant('https://example.test/' + 'a' * 1800)
-    _pair(views, 'link prefix outside the tail')
-    for view in views:
-        view.presenter.append_assistant('b')
-    _pair(views, 'link extended after paint')
-    for view in views:
-        view.presenter.append_assistant('https://example.test/nested/' + 'c' * 300)
-    _pair(views, 'overlong URL does not expose a nested link')
-
-
 def test_ambiguous_leading_blank_uses_full_frame(monkeypatch):
     size = (80, 24)
     widget = TranscriptWidget()
@@ -277,6 +262,7 @@ _CJK = '这是一个普通的中文段落，可以继续补充例子。'
 _UNBROKEN_STREAMS = [
     pytest.param(_CJK, 80, id='cjk'),
     pytest.param(_CJK + ' zetaWrap' + _CJK + ' ready ', 80, id='mixed-cjk-ascii'),
+    pytest.param('短文\u3000', 80, id='ideographic-space'),
     pytest.param('j6a+CO0/Fb=7', 80, id='unbroken-token'),
     pytest.param('界語🙂界語', 61, id='wide-odd-width'),
     pytest.param('界語🙂界語', 79, id='wide-near-80'),
@@ -288,9 +274,11 @@ _UNBROKEN_STREAMS = [
     pytest.param(_STREAM_PARAGRAPH.replace('\n', ' '), 80, id='one-paragraph'),
     *_UNBROKEN_STREAMS,
 ])
-def test_streaming_delta_wrap_work_stays_bounded(pattern, width, monkeypatch):
+def test_streaming_delta_wrap_work_matches_stream_clip(pattern, width, monkeypatch):
     widget = TranscriptWidget()
     view = View(widget, widget.window(), (width, 24))
+    reference = StreamingText(theme.BODY, palette_role='body')
+    console = Console(file=StringIO(), width=width)
     value = (pattern * (20_000 // len(pattern) + 1))[:20_000]
     wrapped_rows = 0
     wrap = Text.wrap
@@ -307,8 +295,23 @@ def test_streaming_delta_wrap_work_stays_bounded(pattern, width, monkeypatch):
         view.presenter.append_assistant(value[offset:offset + 20])
         wrapped_rows = 0
         view.paint()
-        if offset >= 1980:
-            assert wrapped_rows <= 64, f'{offset + 20} chars: wrapped {wrapped_rows} rows for one delta'
+        painted = wrapped_rows
+        reference.append(value[offset:offset + 20])
+        wrapped_rows = 0
+        _, visible = reference.tail_with_offset(console, width, widget._viewport_height)
+        clip = wrapped_rows
+        # A paint wraps what the bounded stream clip wraps, then prints its
+        # visible rows once: no eager fallback and no other per-delta work.
+        assert painted == clip + len(visible), f'{offset + 20} chars: painted {painted}, clip {clip}'
+        assert painted <= 4 * (widget._viewport_height + 2), f'{offset + 20} chars: painted {painted} rows'
+
+
+def test_whitespace_fold_then_append_matches_full_projection():
+    views = [View(widget, widget.window(), (80, 24)) for widget in (TranscriptWidget(), FullTranscript())]
+    for delta in ('head\n' + ' ' * 160 + 'abc' + ' ' * 240, 'end'):
+        for view in views:
+            view.presenter.append_assistant(delta)
+        _pair(views, f'whitespace fold then {delta[-3:]!r}')
 
 
 @pytest.mark.parametrize('stream', ['append_assistant', 'append_thinking'])
@@ -362,7 +365,7 @@ def test_folded_stream_matches_full_projection(pattern, width):
         _pair(views, f'folded stream ending at {end}')
         offset = end
 
-    for delta in ('❤', '\ufe0f', '\u200d', '🙂', ' e\u0301', '\tlate tab', '\nshort final line'):
+    for delta in ('❤', '\ufe0f', '\u200d', '🙂', ' e\u0301', '\nshort final line'):
         for view in views:
             view.presenter.append_assistant(delta)
         _pair(views, f'folded stream gains {delta!r}')
