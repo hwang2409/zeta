@@ -360,6 +360,8 @@ def project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
+        **({"parked_count": _status_int(lifecycle.get("parked_count", _MISSING), "parked_count", minimum=1)}
+           if state == "parked" else {}),
         **progress_age(lifecycle),
         **_provider_retry_fields(lifecycle),
         **provider_switch_field(lifecycle),
