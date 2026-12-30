@@ -12,6 +12,7 @@ from typing import ClassVar, Literal
 
 from ..core.session import validate_session_id
 from ..core.session_files import SessionError
+from ..storage_format import ACCEPTED_KEY_SETS
 from .presence import FleetAddress
 
 FLEET_NOTIFICATION_KIND = "fleet_message"
@@ -46,7 +47,7 @@ def _bounded_text(value: object, limit: int, field: str) -> None:
 def _claim(value: object) -> FleetAttributionClaim | None:
     if value is None:
         return None
-    if not isinstance(value, Mapping) or set(value) != {"label"}:
+    if not isinstance(value, Mapping) or set(value) != ACCEPTED_KEY_SETS["fleet_attribution_claim"]:
         raise InvalidFleetSend("invalid on_behalf_of claim")
     return FleetAttributionClaim(value["label"])
 
@@ -138,8 +139,8 @@ class FleetExternalMessage:
     @classmethod
     def from_wire(cls, value: object) -> FleetExternalMessage:
         """Decode a stored fleet envelope, not an ingress request. Never grant another authority."""
-        required = {"origin", "author", "authority", "from", "text"}
-        if not isinstance(value, Mapping) or not required <= value.keys() <= required | {"on_behalf_of"}:
+        accepted = ACCEPTED_KEY_SETS["fleet_message_envelope"]
+        if not isinstance(value, Mapping) or not accepted - {"on_behalf_of"} <= value.keys() <= accepted:
             raise InvalidFleetSend("invalid fleet envelope fields")
         if (value["origin"], value["author"], value["authority"]) != (cls.origin, cls.author, cls.authority):
             raise InvalidFleetSend("invalid fleet envelope authority")
@@ -163,7 +164,7 @@ def fleet_notification_data(
 
 
 def validate_fleet_notification(data: Mapping[str, object]) -> None:
-    if set(data) != {"kind", "origin", "event_id", "operation_id", "fleet"} or (
+    if set(data) != ACCEPTED_KEY_SETS["fleet_notification"] or (
         data["kind"] != FLEET_NOTIFICATION_KIND or data["origin"] != "notification"
     ):
         raise InvalidFleetSend("invalid fleet notification fields")

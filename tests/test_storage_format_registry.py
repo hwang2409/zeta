@@ -18,6 +18,7 @@ from unittest import mock
 
 import pytest
 
+from tests.support.notification_fixtures import notification_payloads
 from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
@@ -659,6 +660,8 @@ def test_strict_production_validators_are_bound_to_registry(
         },
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
+    fleet = notification_payloads()["fleet_message"]
+    fleet_envelope = {**fleet["fleet"], "on_behalf_of": {"label": "ops"}}
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
@@ -676,6 +679,12 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),
+        ShapeCase("fleet_notification", store_entry("notification"), fleet, frozenset(fleet)),
+        ShapeCase("fleet_message_envelope", lambda data: store_entry("notification")({**fleet, "fleet": data}),
+                  fleet_envelope, frozenset(fleet_envelope) - {"on_behalf_of"}),
+        ShapeCase("fleet_attribution_claim",
+                  lambda data: store_entry("notification")({**fleet, "fleet": {**fleet_envelope, "on_behalf_of": data}}),
+                  {"label": "ops"}, frozenset({"label"})),
         ShapeCase("hook_config", hook_root, {"hook": []}, frozenset()),
         ShapeCase(
             "hook_record",

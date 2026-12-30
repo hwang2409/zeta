@@ -15,7 +15,9 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType
+from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
+from zeta.server.resource_protocol import Access
 from zeta.storage_format import advance
 
 
@@ -30,10 +32,14 @@ from zeta.storage_format import advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 56
+    assert len(EventDescriptor) == 57
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 52, "connection": 2, "global": 2,
+        "session": 53, "connection": 2, "global": 2,
     }
+    # fleet_message: a session notification for owner, subscribers and read observers, replayed from the transcript.
+    fleet = EventDescriptor.FLEET_MESSAGE
+    assert (fleet.destination, fleet.access, fleet.features, fleet.legacy_observers) == ("session", Access.READ, set(), False)
+    assert NOTIFICATION_WIRE_EVENTS["fleet_message"] is fleet
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
