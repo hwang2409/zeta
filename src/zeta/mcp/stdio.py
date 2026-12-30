@@ -514,9 +514,8 @@ class StdioMCPClient(MCPClient):
         operation = FORM_OPERATION.get() if method == "tools/call" else None
         delivered_result = False
         try:
-            await self._write_request(
-                process, request, before_write=lambda: forms.sent(request_id, operation)
-            )
+            forms.sent(request_id, operation)
+            await self._write_request(process, request)
             if abort_signal is None:
                 raw_response = await asyncio.shield(response)
             else:
@@ -577,14 +576,11 @@ class StdioMCPClient(MCPClient):
         self,
         process: asyncio.subprocess.Process,
         request: Mapping[str, object],
-        *, before_write: Callable[[], None] | None = None,
     ) -> None:
         try:
             async with self._write_lock:
                 if process is not self._process or process.stdin is None:
                     return
-                if before_write is not None:
-                    before_write()
                 process.stdin.write(
                     (json.dumps(request, separators=(",", ":")) + "\n").encode()
                 )

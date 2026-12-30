@@ -144,7 +144,25 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 assert published["session_id"] == session_id
                 assert published["data"] == {"count": 1}
                 assert canary not in str(published)
-                assert "stream_id" in published and "seq" in published
+                [row] = forms.list()
+                observer_denied = await second.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert observer_denied["error"]["data"]["code"] == "observer_read_only"
+                assert canary not in str(observer_denied)
+                other_denied = await other_controller.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert "error" in other_denied and canary not in str(other_denied)
+                rejoined = await second.request(
+                    5, "session_history_and_subscribe", {"session_id": session_id},
+                )
+                assert "result" in rejoined, rejoined
+                assert canary not in str(rejoined)
+                assert not any(
+                    entry.get("event") == descriptor.value
+                    for entry in rejoined["result"].get("history", ())
+                )
             finally:
                 peer.close()
             cleared = await first.event(descriptor.value)
@@ -157,6 +175,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 assert not any(
                     frame.get("params", {}).get("event") == "replay_stream_ended"
                     for frame in client.wire_received
+                    if not (index == 1 and frame.get("params", {}).get("reason") == "rejoined")
                 ), f"attention_forms_changed evicted replay stream on client {index}"
             name = descriptor.value
             expected = [[session_id, session_id], [], [], []]

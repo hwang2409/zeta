@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from functools import partial
 from typing import BinaryIO
 
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-
 from ..core.thread_call import run_owned_thread_call
 from ..tools._spill import SpillStore
 from .blocking_io import mcp_blocking_io
@@ -38,6 +36,8 @@ class _FrameSeal:
     """An unclassified frame may contain a form even if method is last."""
 
     def __init__(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
         self._aead = ChaCha20Poly1305(ChaCha20Poly1305.generate_key())
         self._count = 0
 
@@ -47,8 +47,7 @@ class _FrameSeal:
         nonce = self._count.to_bytes(12, "big")
         self._count += 1
         ciphertext = self._aead.encrypt(nonce, chunk, None)
-        handle.write(struct.pack(">I", len(ciphertext)))
-        handle.write(ciphertext)
+        handle.write(struct.pack(">I", len(ciphertext)) + ciphertext)
 
     def read(self, handle: BinaryIO) -> bytearray:
         handle.seek(0)

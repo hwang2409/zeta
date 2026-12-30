@@ -17,6 +17,7 @@ from prompt_toolkit.keys import Keys
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail, hang_guard, owned_app
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_close import close_serve
 from tests.support.server_client import event, open_serve_tcp, request
 from tests.test_attention_batch_ui import _make_app, _press, _rendered_text, _session
@@ -714,3 +715,177 @@ async def _exercise_http_form_retirement(tmp_path: Path, monkeypatch, source: st
         await asyncio.to_thread(http.shutdown)
         http.server_close()
         await asyncio.to_thread(thread.join, hang_guard())
+
+
+@pytest.mark.asyncio
+async def test_multi_controller_forms_isolate_sessions_reconnect_and_withdraw_on_last_detach(
+    tmp_path: Path,
+) -> None:
+    server = replay_server(tmp_path, "unix", lambda _p, model, _h: (FakeBackend([]), model or "offline"))
+    await server.start()
+    features = ("multi_controller", "attention_form_v1", "approval_reconnect", "turn_reconnect")
+    clients = []
+    peers: list[FormConnection] = []
+    try:
+        controller_a = await connect_replay(server, "unix")
+        controller_b = await connect_replay(server, "unix")
+        participant = await connect_replay(server, "unix")
+        clients.extend((controller_a, controller_b, participant))
+        for client, extra in (
+            (controller_a, features),
+            (controller_b, features),
+            (participant, (*features, "shared_session_interaction")),
+        ):
+            hello = await negotiate(client, extra=extra, protocol_version="1.2")
+            assert "result" in hello, hello
+        session_a = (await controller_a.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        session_b = (await controller_b.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        assert "result" in await controller_a.request(3, "session_history_and_subscribe", {"session_id": session_a})
+        assert "result" in await controller_b.request(3, "session_history_and_subscribe", {"session_id": session_b})
+        joined = await participant.request(2, "session_interaction_join", {"session_id": session_b})
+        assert "result" in joined, joined
+        assert "result" in await participant.request(3, "status", {"session_id": session_b})
+
+        forms_a = server.controllers.resident(session_a).runtime.loop.tool_registry.mcp_forms
+        forms_b = server.controllers.resident(session_b).runtime.loop.tool_registry.mcp_forms
+        assert forms_a.available and forms_b.available
+
+        loop = asyncio.get_running_loop()
+        peer_a, peer_b = FormConnection(True), FormConnection(True)
+        peers.extend((peer_a, peer_b))
+        replies_a: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        replies_b: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        op_a = FormOperation(forms_a, "srv-a", "ask", "call-a", lambda: True, AbortSignal(), deadline=loop.time() + 30)
+        op_b = FormOperation(forms_b, "srv-b", "ask", "call-b", lambda: True, AbortSignal(), deadline=loop.time() + 30)
+        peer_a.sent(1, op_a)
+        peer_b.sent(1, op_b)
+        assert peer_a.dispatch(
+            _peer_form("fa", params={"message": "canary-a", "requestedSchema": SCHEMA}), replies_a.put, parent=1,
+        )
+        assert peer_b.dispatch(
+            _peer_form("fb", params={"message": "canary-b", "requestedSchema": SCHEMA}), replies_b.put, parent=1,
+        )
+        ev_a = await controller_a.event("attention_forms_changed")
+        ev_b = await controller_b.event("attention_forms_changed")
+        assert ev_a["session_id"] == session_a and ev_a["data"] == {"count": 1}
+        assert ev_b["session_id"] == session_b and ev_b["data"] == {"count": 1}
+        assert "canary-a" not in str(ev_a) and "canary-b" not in str(ev_b)
+        [row_a], [row_b] = forms_a.list(), forms_b.list()
+
+        # Other controller and shared-session participant cannot read or hijack forms.
+        for actor, bad_params in (
+            (controller_b, {"session_id": session_a, "id": row_a["id"], "operation": "detail"}),
+            (controller_b, {"session_id": session_b, "id": row_a["id"], "operation": "detail"}),
+            (participant, {"session_id": session_b, "id": row_b["id"], "operation": "detail"}),
+        ):
+            denied = await actor.request(4, "attention_form", bad_params)
+            assert "error" in denied and "canary-a" not in str(denied) and "canary-b" not in str(denied)
+        await participant.request(5, "status", {"session_id": session_b})
+        assert not any(
+            frame.get("params", {}).get("event") in {"attention_forms_changed", "replay_stream_ended"}
+            for frame in participant.wire_received
+        )
+
+        # Participant disconnect does not detach session B's form owner.
+        await participant.close()
+        assert forms_b.available and len(forms_b.list()) == 1
+
+        # Last-detach on session A withdraws session A's form without disturbing session B.
+        await controller_a.close()
+        assert (await await_or_fail(replies_a.get(), what="last detach cancels session A form"))["result"] == {
+            "action": "cancel",
+        }
+        assert not forms_a.available and not forms_a.list()
+        assert forms_b.available and len(forms_b.list()) == 1
+
+        detail_b = await controller_b.request(
+            6, "attention_form", {"session_id": session_b, "id": row_b["id"], "operation": "detail"},
+        )
+        assert detail_b["result"]["form"]["message"] == "canary-b"
+        submit_b = await controller_b.request(
+            7, "attention_form", {
+                "session_id": session_b, "id": row_b["id"], "operation": "submit",
+                "action": "accept", "content": {"label": ANSWER},
+            },
+        )
+        assert submit_b["result"] == {"state": "claimed"}
+        assert (await await_or_fail(replies_b.get(), what="session B form accepted"))["result"] == {
+            "action": "accept", "content": {"label": ANSWER},
+        }
+        assert (await controller_b.event("attention_forms_changed"))["data"] == {"count": 0}
+
+        # Reconnect to graced session A via hello(session_id=...) must bind forms immediately.
+        reconnected = await connect_replay(server, "unix")
+        clients.append(reconnected)
+        reconnect_hello = await reconnected.request(1, "hello", {
+            "protocol_version": "1.2",
+            "features": ["session_replay_seq", *features],
+            "session_id": session_a,
+        })
+        assert "result" in reconnect_hello, reconnect_hello
+        assert forms_a.available, "reconnecting controller via hello(session_id=...) must bind forms immediately"
+
+        peer_a2 = FormConnection(True)
+        peers.append(peer_a2)
+        replies_a2: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        op_a2 = FormOperation(forms_a, "srv-a", "ask", "call-a2", lambda: True, AbortSignal(), deadline=loop.time() + 30)
+        peer_a2.sent(1, op_a2)
+        assert peer_a2.dispatch(
+            _peer_form("fa2", params={"message": "canary-a2", "requestedSchema": SCHEMA}), replies_a2.put, parent=1,
+        )
+        ev_a2 = await reconnected.event("attention_forms_changed")
+        assert ev_a2["session_id"] == session_a and ev_a2["data"] == {"count": 1}
+        assert "canary-a2" not in str(ev_a2)
+        [row_a2] = forms_a.list()
+        detail_a2 = await reconnected.request(
+            2, "attention_form", {"session_id": session_a, "id": row_a2["id"], "operation": "detail"},
+        )
+        assert detail_a2["result"]["form"]["message"] == "canary-a2"
+        submit_a2 = await reconnected.request(
+            3, "attention_form", {
+                "session_id": session_a, "id": row_a2["id"], "operation": "submit",
+                "action": "accept", "content": {"label": ANSWER},
+            },
+        )
+        assert submit_a2["result"] == {"state": "claimed"}
+        assert (await await_or_fail(replies_a2.get(), what="reconnected session A form accepted"))["result"] == {
+            "action": "accept", "content": {"label": ANSWER},
+        }
+        assert (await reconnected.event("attention_forms_changed"))["data"] == {"count": 0}
+
+        # Metadata-only event is not persisted or replayed on join.
+        rejoined = await reconnected.request(4, "session_history_and_subscribe", {"session_id": session_a})
+        assert "result" in rejoined, rejoined
+        assert not any(
+            entry.get("event") == "attention_forms_changed"
+            for entry in rejoined["result"].get("history", ())
+        )
+        assert "canary-a" not in str(rejoined) and "canary-a2" not in str(rejoined)
+
+        # Last-detach after reconnect withdraws any new pending form.
+        peer_a3 = FormConnection(True)
+        peers.append(peer_a3)
+        replies_a3: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        op_a3 = FormOperation(forms_a, "srv-a", "ask", "call-a3", lambda: True, AbortSignal(), deadline=loop.time() + 30)
+        peer_a3.sent(1, op_a3)
+        assert peer_a3.dispatch(
+            _peer_form("fa3", params={"message": "canary-a3", "requestedSchema": SCHEMA}), replies_a3.put, parent=1,
+        )
+        assert (await reconnected.event("attention_forms_changed"))["data"] == {"count": 1}
+        await reconnected.close()
+        assert (await await_or_fail(replies_a3.get(), what="post-reconnect detach cancels form"))["result"] == {
+            "action": "cancel",
+        }
+        assert not forms_a.available and not forms_a.list()
+        await controller_b.request(8, "status", {})
+        for client in (controller_a, controller_b, participant, reconnected):
+            assert not any(
+                frame.get("params", {}).get("event") == "replay_stream_ended"
+                for frame in client.wire_received
+            )
+    finally:
+        for peer in peers:
+            peer.close()
+        for client in clients:
+            await client.close()
+        await server.close()

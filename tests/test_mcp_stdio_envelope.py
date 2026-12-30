@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import zeta.mcp.envelope as envelope_module
 import zeta.mcp.server_actor as server_actor_module
 import zeta.mcp.stdio as stdio_module
 from zeta.core.abort import AbortSignal
@@ -486,16 +487,17 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
     heartbeat = threading.Event()
     parse_threads: list[int] = []
     main_thread = threading.get_ident()
-    real_load = json.load
+    real_load = envelope_module._load_json
 
-    def observed_load(handle):
+    def observed_load(data):
         parse_threads.append(threading.get_ident())
         if threading.get_ident() != main_thread:
             loop.call_soon_threadsafe(heartbeat.set)
             heartbeat.wait(10)
-        return real_load(handle)
+        return real_load(data)
 
-    monkeypatch.setattr(stdio_module.json, "load", observed_load)
+    # test-contract: seam observe the off-thread JSON parse of a spilled frame
+    monkeypatch.setattr(envelope_module, "_load_json", observed_load)
     try:
         frames = [item async for item in client._read_messages(stream, 0, asyncio.Future())]
         assert len(frames) == 1
