@@ -513,7 +513,11 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     keys = gate.call_keys()
     assert {"PATCH pulls/12", "PATCH pulls/13", "POST issues/12/comments", "POST issues/13/comments"} <= set(keys)
     receipt = gate.receipt(merge_sha(TRAIN))
-    assert receipt["train"] == "train/gate-1" and receipt["state"] == "green", receipt
+    assert {key: receipt[key] for key in ("schema_version", "pr", "head", "state", "merge_sha", "train")} == {
+        "schema_version": 1, "pr": TRAIN, "head": gate.merges()[-1][5], "state": "green",
+        "merge_sha": merge_sha(TRAIN), "train": "train/gate-1",
+    }
+    assert "macos_covered_by" not in receipt
     assert [(m["pr"], m["head"]) for m in receipt["members"]] == [(12, heads[12]), (13, heads[13])]
     body = next(c["argv"] for c in gate.calls() if c["key"] == "POST pulls")
     assert all(f"#{pr} | l{pr} | `{heads[pr]}`" in " ".join(body) for pr in (12, 13))
@@ -973,9 +977,11 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun(
         # a concurrent verify of the same merge never polls it, so it cannot rerun it again
         code, output = gate.run("verify", main)
         assert code == 2 and "duplicate" in output, output
-        a.proc.send_signal(signal.SIGKILL)
-        assert a.finish() == -signal.SIGKILL
-        # a later verify still sees the cancelled run as latest: it waits, and never reruns it a second time
+        # Kill the actual lock holder, not its caller. The next verifier must honor the durable rerun record.
+        worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+        assert worker != a.proc.pid
+        os.kill(worker, signal.SIGKILL)
+        assert a.finish() == 5 and "verifier exited -9" in a.output, a.output
         code, output = gate.run("verify", "--deadline-min", WAITS)
         assert code == 5 and reran not in output, output
         go.touch()
@@ -1571,7 +1577,7 @@ def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     assert gate.receipt(f"12-{h12}") is None
     times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
     assert gate.receipt(main) | times == {
-        "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+        "schema_version": 1, "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
     a.proc.send_signal(signal.SIGKILL)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")
@@ -1579,7 +1585,11 @@ def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     assert "recovery started" not in output
     go.touch()
     gate.until("status", done=lambda out: main not in out)
-    assert gate.receipt(main)["state"] == "green" and gate.receipt(main)["failing"] == []
+    settled = gate.receipt(main)
+    assert {key: settled[key] for key in ("schema_version", "pr", "head", "state", "merge_sha", "failing")} == {
+        "schema_version": 1, "pr": 12, "head": h12, "state": "green", "merge_sha": main, "failing": [],
+    }
+    assert "macos_covered_by" not in settled
     assert [argv[2] for argv in gate.merges()] == ["12"]
 
 
@@ -1822,8 +1832,14 @@ def test_status_drops_green_and_red_receipts_older_than_14_days(gate: Harness) -
     (gate.state / "receipts" / f"{old}.lock").write_text("1")
     put_receipt(gate, fresh, "green", 13, age=13 * 86400)
     put_receipt(gate, stuck, "verifying", 14, age=15 * 86400)
-    code, output = gate.run("status")
+    legacy = gate.state / "receipts" / f"{fresh}.json"
+    original = legacy.read_bytes()
+    # This test is about pruning, not recovery of an unowned pending receipt.
+    with (gate.state / "receipts" / f"{stuck}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, output = gate.run("status")
     assert code == 0, output
+    assert legacy.read_bytes() == original
     assert gate.receipt(old) is None and not (gate.state / "receipts" / f"{old}.lock").exists()
     assert gate.receipt(fresh)["state"] == "green" and gate.receipt(stuck)["state"] == "verifying"
 

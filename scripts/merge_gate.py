@@ -57,6 +57,34 @@ commit is known, then `green` or `red` (with the failing check names) when
 main's required checks, `pytest (macos-latest)`, and the main-only check
 `pytest (ubuntu-latest)` (the Python 3.12 shards)
 finish on that commit.
+
+Receipt read contract (ZETA-629): JSON objects in `<git-common-dir>/merge-gate/receipts/`
+(or `<state-dir>/receipts/` when overridden). Only `*.json` files are receipts.
+`<pr>-<head>.json` holds `merging` or `abandoned`; `<merge-sha>.json` holds
+`verifying`, `green` or `red`. A merge publishes the SHA-keyed receipt before
+removing the `merging` one, so readers may briefly see both. Each file is
+published by atomic replacement and terminal receipts expire after 14 days.
+
+- `schema_version`: JSON integer 1. Missing means the original schema (also 1).
+  The gate adds the field when it publishes, not when it reads an existing file.
+- `pr`: JSON integer PR number. `head`: string, the full 40-character lowercase hex
+  commit SHA of that PR (the final head when merging). `state`: string, one of
+  `merging`, `abandoned`, `verifying`, `green`, `red`. `abandoned` does not record
+  a completed merge. `green` and `red` are settled main results.
+- `merge_sha`: full SHA string matching the filename stem in `verifying`, `green`
+  and `red`. Absent in `merging` and `abandoned`.
+- `macos_covered_by`: optional full SHA string. At the top level of a settled
+  receipt it identifies a later main commit whose result covers `merge_sha`.
+  Absent or JSON null means no covering SHA is recorded; that alone is not a
+  macOS verdict. It is not a pre-merge macOS result.
+- A train's top-level `pr` and `head` identify the train PR, not its source PRs.
+  It also has `train` (branch-name string) and `members` (array of objects in train
+  order). Each member has its own `pr` (integer) and `head` (full SHA string), plus
+  optional `macos_covered_by` (the PR head used for pre-merge macOS coverage;
+  absent or null means none recorded). Members inherit the outer merge SHA and
+  state; they have no separate SHA-keyed receipts. Non-train receipts omit these
+  train fields. Additional diagnostic fields may be present.
+
 Coalesced main macOS: a merge commit with no macOS result of its own (missing or
 cancelled before it ran) settles from the nearest later first-parent main commit
 with a completed one (`macos_covered_by`); only a completed success is green. A
@@ -156,6 +184,7 @@ import time
 from pathlib import Path
 
 REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED, NOT_ADMITTED = 1, 2, 3, 4, 5, 6, 7
+RECEIPT_SCHEMA_VERSION = 1
 RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
@@ -304,7 +333,9 @@ class State:
         return {key: receipt for key, receipt in found.items() if receipt}
 
     def write_receipt(self, key: str, receipt: dict) -> None:
-        self._write(f"receipts/{key}.json", {**receipt, "updated_at": time.time()})
+        self._write(f"receipts/{key}.json", {
+            **receipt, "schema_version": RECEIPT_SCHEMA_VERSION, "updated_at": time.time(),
+        })
 
     def drop_receipt(self, key: str) -> None:
         self.path(f"receipts/{key}.json").unlink(missing_ok=True)
