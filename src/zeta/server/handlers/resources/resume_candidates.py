@@ -65,9 +65,15 @@ async def resume_candidates(client, request_id, params, controller):
         shared = _scans[loop] = _SharedScan(loop.create_future(), threading.Event())
         _start(server, shared)
     shared.waiters += 1
+    gone = asyncio.ensure_future(client.connections.peer_gone(client))
     try:
-        scan = await asyncio.shield(shared.future)
+        # the peer's EOF unsubscribes this request at once; others keep the scan
+        await asyncio.wait({shared.future, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not shared.future.done():
+            return {"sessions": [], "complete": False}  # nobody will receive it
+        scan = shared.future.result()
     finally:
+        gone.cancel()
         shared.waiters -= 1
         if shared.waiters == 0 and not shared.future.done():
             shared.stop.set()  # nobody waits: the scan stops at its next file read

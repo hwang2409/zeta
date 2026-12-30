@@ -4702,11 +4702,15 @@ transcript:
   or an accepted finish report lives only in transcripts, so recovery may still settle
   a counted child. `latest_child` is the description of the most recently started one
   (a child not started yet comes first).
-- **Bounds:** one call reads at most 4096 child nodes and 64 MiB of state, 4 MiB per
-  file. `complete: false` means a bound stopped the scan: the rows returned are whole,
-  and older sessions were not checked.
+- **Bounds:** one scan has one work budget: 8192 units, one per session directory
+  listed and one per child node, and 64 MiB read across every metadata, lifecycle,
+  and state file, 4 MiB per file. `complete: false` means the budget ran out: the
+  rows returned are whole, and the sessions not checked are listed by `zeta --resume`.
+  It can come with no rows. An unreadable child subtree is skipped as recovery skips
+  it and does not make the result incomplete.
 - **Execution:** concurrent calls share one scan on its own thread, not a serve read
-  worker. When no call waits any longer, the scan stops at its next file read.
+  worker. A call ends when its connection's peer is lost; when no call waits any
+  longer, the scan stops at its next file read.
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 

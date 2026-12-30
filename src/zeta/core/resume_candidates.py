@@ -12,9 +12,12 @@ under a settled one is re-homed by recovery, so it still counts. What only trans
 record (a completion notice, an accepted finish report) is not checked: a counted child
 is unfinished by compact state, and recovery may still settle it.
 
-Every scan is bounded (tree nodes and state bytes in total) and stops at once when
-``cancelled`` turns true, between any two file reads. A scan that hits a bound returns
-the rows it finished with ``complete`` false; it never returns a partly counted row.
+Every scan has one work budget, charged one unit for each root's metadata and each
+child file it reads (marker, lifecycle, state), and one byte budget charged at every
+read, with a per-file byte limit. It stops at once when ``cancelled`` turns true, before
+any read. A scan that runs out returns the rows it finished with ``complete`` false (no
+rows when it ran out while listing roots, as it cannot know which are newest); it never
+returns a partly counted row.
 """
 
 from __future__ import annotations
@@ -37,23 +40,25 @@ from .agent_state import (
 )
 from .checkpoints import load_session_json
 from .child_runs import marker_resumes
-from .session import SessionManager, list_session_metadata_read_only
+from .session import SessionManager
 from .session_execution import session_owner_status
 from .session_files import (
+    SessionError,
     SessionFileTooLarge,
     child_directory,
     read_session_file,
     session_directory,
+    session_root,
 )
 from .session_metadata import SessionMetadata
 
 logger = logging.getLogger(__name__)
 
 RESUME_CANDIDATE_LIMIT = 3
-# Per scan, over every session it reads.
-SCAN_NODE_BUDGET = 4096
+# Per scan: units (one per root metadata read and one per child), bytes over every read.
+SCAN_WORK_BUDGET = 8192
 SCAN_BYTE_BUDGET = 64 * 1024 * 1024
-STATE_LIMIT = 4 * 1024 * 1024
+FILE_LIMIT = 4 * 1024 * 1024
 
 Visible = Callable[[SessionMetadata], bool]
 
@@ -136,8 +141,12 @@ def resume_candidates(
             raise ScanCancelled
 
     budget = _Budget(check)
+    try:
+        roots = _roots(manager.sessions_dir, budget)
+    except _BudgetSpent:
+        return ResumeScan((), complete=False)
     candidates: list[ResumeCandidate] = []
-    for metadata in list_session_metadata_read_only(manager.sessions_dir, check=check):
+    for metadata in roots:
         check()
         if len(candidates) == RESUME_CANDIDATE_LIMIT:
             break
@@ -157,20 +166,49 @@ def resume_candidates(
 class _Budget:
     def __init__(self, check: Callable[[], None]) -> None:
         self.check = check
-        self.nodes = SCAN_NODE_BUDGET
+        self.units = SCAN_WORK_BUDGET
         self.bytes = SCAN_BYTE_BUDGET
 
-    def node(self) -> None:
+    def unit(self) -> None:
         self.check()
-        self.nodes -= 1
-        if self.nodes < 0:
+        self.units -= 1
+        if self.units < 0:
             raise _BudgetSpent
 
     def read(self, directory_fd: int, name: str) -> bytes:
+        """Every scanner read goes through here: one byte budget, one per-file limit."""
         self.check()
-        data = read_session_file(directory_fd, name, limit=min(STATE_LIMIT, max(self.bytes, 0)))
+        try:
+            data = read_session_file(directory_fd, name, limit=min(FILE_LIMIT, max(self.bytes, 0)))
+        except SessionFileTooLarge:
+            raise _BudgetSpent from None
         self.bytes -= len(data)
         return data
+
+
+def _roots(sessions_dir: Path, budget: _Budget) -> list[SessionMetadata]:
+    """Every readable root's metadata, newest first, read through the budget."""
+    roots: list[SessionMetadata] = []
+    with ExitStack() as scope:
+        try:
+            root_fd = scope.enter_context(session_root(sessions_dir))
+        except FileNotFoundError:
+            return []
+        for name in os.listdir(root_fd):
+            budget.unit()
+            if name.startswith("."):
+                continue  # private staging and coordination are not session entries
+            try:
+                with child_directory(root_fd, name) as directory_fd:
+                    value = load_session_json(budget.read(directory_fd, "meta.json"))
+                if not isinstance(value, dict):
+                    continue
+                metadata = SessionMetadata.from_dict(value, path=sessions_dir / name / "meta.json")
+            except (OSError, SessionError, TypeError, ValueError):
+                continue  # unreadable or not a session: never a row
+            if metadata.session_id == name:
+                roots.append(metadata)
+    return sorted(roots, key=lambda item: item.updated_at, reverse=True)
 
 
 # (started_at or None for a child not started yet, description)
@@ -195,11 +233,9 @@ def _unfinished_children(sessions_dir: Path, session_id: str, budget: _Budget) -
                 subtree: _Found = []
                 try:
                     _child(root_fd, path, marker, subtree, budget)
-                except _Deferred:
-                    continue
+                except (_Deferred, OSError, TypeError, ValueError):
+                    continue  # recovery leaves this subtree as it is; siblings still count
                 found.extend(subtree)
-    except SessionFileTooLarge:
-        raise _BudgetSpent from None
     except (ScanCancelled, _BudgetSpent):
         raise
     except (OSError, TypeError, ValueError) as exc:
@@ -212,7 +248,7 @@ def _unfinished_children(sessions_dir: Path, session_id: str, budget: _Budget) -
 def _child(parent_fd: int, parent_path: Path, marker: dict[str, Any], found: _Found, budget: _Budget) -> None:
     """Add this child and its descendants; raise ``_Deferred`` as recovery's subtree
     lease does (``acquire_recovery_subtree``) when any node of it cannot be decided."""
-    budget.node()
+    budget.unit()
     name = Path(marker["child_session_path"]).name
     if not (name.isascii() and name.isdecimal()):
         return  # recovery opens no store for it and settles the marker
@@ -227,15 +263,12 @@ def _child(parent_fd: int, parent_path: Path, marker: dict[str, Any], found: _Fo
             return
         if session_owner_status(child_fd)[0]:
             raise _Deferred
-        budget.check()
-        lifecycle = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
+        lifecycle = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json", read=budget.read)
         if isinstance(lifecycle, BrokenAgentLifecycle):
             raise _Deferred
         try:
             state = _state(child_fd, path, budget)
             markers = _parse_agent_state(state, path / "session_state.json")["agent_children"]
-        except SessionFileTooLarge:
-            raise _BudgetSpent from None
         except (TypeError, ValueError):
             raise _Deferred from None
         loaded = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None

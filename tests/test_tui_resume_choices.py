@@ -263,6 +263,52 @@ async def test_ctrl_x_digit_opens_the_row_first_and_keeps_this_session_when_it_c
 
 
 @pytest.mark.asyncio
+async def test_a_scan_that_stops_before_any_row_paints_the_fallback_without_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, here = tmp_path / "home", tmp_path / "here"
+    here.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    leads = [(f"lead {index}", "running") for index in range(6)]
+    target = await asyncio.to_thread(_session, SessionManager(home), here, "big-root", *leads)
+    app = await asyncio.to_thread(_bootstrap, home, here, monkeypatch)
+    sessions = home / "sessions"
+    limit = max(path.stat().st_size for path in sessions.glob("*/meta.json")) + 1
+    assert (sessions / target / "session_state.json").stat().st_size > limit
+    # every meta.json fits the per-file limit; the root's child state does not
+    monkeypatch.setattr(candidates_module, "FILE_LIMIT", limit)
+    changed = asyncio.Event()
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        session = app._make_session()
+        session.app.after_render += lambda _app: changed.set()
+        running = asyncio.create_task(app.run(session))
+        running.add_done_callback(lambda _task: changed.set())
+        try:
+            await _until(changed, lambda: "zeta --resume" in _painted(session) or running.done(), "fallback painted")
+            assert "ctrl+x" not in _painted(session)
+            assert app.resume_choices.count(True) == 0  # no pick key without a row
+            pipe.send_text("\x181")  # ctrl+x 1 picks nothing
+            pipe.send_text("y")
+            await _until(changed, lambda: session.default_buffer.text.endswith("y"), "typing still works")
+            assert app.resume_choices.opening is None
+            assert not running.done()
+            assert "zeta --resume" not in _painted(session)  # a draft hides it
+        finally:
+            app.request_exit()
+            await await_or_fail(asyncio.gather(running, return_exceptions=True), what="tui shutdown")
+            await app.close()
+
+
+def _painted(session: object) -> str:
+    """The text of every window the last render drew."""
+    texts = []
+    for window in session.app.layout.visible_windows:
+        if isinstance(window.content, FormattedTextControl):
+            texts.append(fragment_list_to_text(to_formatted_text(window.content.text)))
+    return "\n".join(texts)
+
+
+@pytest.mark.asyncio
 async def test_an_accepted_submission_retires_the_keys_during_startup(tmp_path: Path) -> None:
     app = TUIApp(
         AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
@@ -383,21 +429,28 @@ def _visible_here(tmp_path: Path):
     return project_filter((), None, str(tmp_path))
 
 
-def test_a_subtree_recovery_leaves_as_it_is_counts_nothing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("damage", ["broken lifecycle", "unreadable state"])
+def test_a_subtree_recovery_leaves_as_it_is_counts_nothing(tmp_path: Path, damage: str) -> None:
     manager = SessionManager(tmp_path / "home")
     opened = manager.create(provider="codex", model="offline", cwd=tmp_path, name="root", auto_project=False)
     try:
+        _child(opened.store, "older free lead").close()
         blocked = _child(opened.store, "blocked lead")
         broken = _child(blocked, "broken grandchild")
-        broken_path = broken.agent_lifecycle_path
+        broken_dir = broken.agent_lifecycle_path.parent
         broken.close()
         blocked.close()
         _child(opened.store, "free lead").close()
     finally:
         opened.store.close()
-    broken_path.write_text("{not json")
+    if damage == "broken lifecycle":
+        (broken_dir / "agent_lifecycle.json").write_text("{not json")
+    else:  # reading the child's state fails with an OSError
+        (broken_dir / "session_state.json").chmod(0)
     scan = resume_candidates(manager, visible=_visible_here(tmp_path))
-    assert [(row.unfinished_children, row.latest_child) for row in scan.sessions] == [(1, "free lead")]
+    # only the blocked lead's subtree drops; its siblings, before and after it, still count
+    assert [row.unfinished_children for row in scan.sessions] == [2]
+    assert scan.complete
 
 
 def test_a_scan_bound_returns_whole_rows_and_says_it_stopped(
@@ -408,10 +461,41 @@ def test_a_scan_bound_returns_whole_rows_and_says_it_stopped(
     _session(manager, tmp_path, "newer", ("c", "running"), auto_project=False)
     full = resume_candidates(manager, visible=_visible_here(tmp_path))
     assert [row.name for row in full.sessions] == ["newer", "older"] and full.complete
-    monkeypatch.setattr(candidates_module, "SCAN_NODE_BUDGET", 2)
+    # one unit per root listed (2), then one per child: the newer row fits, the older does not
+    monkeypatch.setattr(candidates_module, "SCAN_WORK_BUDGET", 4)
     bounded = resume_candidates(manager, visible=_visible_here(tmp_path))
     assert [(row.name, row.unfinished_children) for row in bounded.sessions] == [("newer", 1)]
     assert bounded.complete is False
+    # out of work while listing roots: no row can be known newest
+    monkeypatch.setattr(candidates_module, "SCAN_WORK_BUDGET", 1)
+    assert resume_candidates(manager, visible=_visible_here(tmp_path)) == ResumeScan((), False)
+
+
+def test_every_scanner_read_is_byte_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = SessionManager(tmp_path / "home")
+    opened = manager.create(provider="codex", model="offline", cwd=tmp_path, name="root", auto_project=False)
+    try:
+        child = _child(opened.store, "lead")
+        lifecycle = child.agent_lifecycle_path
+        child.close()
+    finally:
+        opened.store.close()
+    reads: list[tuple[str, int | None]] = []
+    real = candidates_module.read_session_file
+
+    def recorded(directory_fd, name, *, limit=None, **kwargs):
+        reads.append((name, limit))
+        return real(directory_fd, name, limit=limit, **kwargs)
+
+    # test-contract: seam observe the limit every scanner read passes.
+    monkeypatch.setattr(candidates_module, "read_session_file", recorded)
+    assert resume_candidates(manager, visible=_visible_here(tmp_path)).complete
+    assert {name for name, _ in reads} == {"meta.json", "session_state.json", "agent_lifecycle.json"}
+    assert all(limit is not None and limit <= candidates_module.FILE_LIMIT for _, limit in reads)
+    # a padded lifecycle over the per-file limit stops the scan instead of reading it
+    lifecycle.write_text(lifecycle.read_text() + " " * 4096)
+    monkeypatch.setattr(candidates_module, "FILE_LIMIT", 4096)
+    assert resume_candidates(manager, visible=_visible_here(tmp_path)) == ResumeScan((), False)
 
 
 def test_cancellation_stops_the_scan_at_every_file_read(tmp_path: Path) -> None:
@@ -485,6 +569,59 @@ async def test_serve_shares_one_scan_off_the_read_workers(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
+async def test_a_peer_close_stops_the_scan_only_when_no_other_request_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch = harness.server.controllers.attached().runtime.cwd
+    await asyncio.to_thread(
+        _session, SessionManager(harness.server.home), launch, "root", ("lead", "running"), project_id=harness.project,
+    )
+    release, started, stops = threading.Event(), threading.Event(), []
+    real = serve_candidates.read_candidates
+
+    def gated(*args, cancelled, **kwargs):
+        stops.append(cancelled.__self__)  # the shared scan's stop flag
+        started.set()
+        assert release.wait(hang_guard())
+        return real(*args, cancelled=cancelled, **kwargs)
+
+    # test-contract: seam hold the shared scan open across client closes.
+    monkeypatch.setattr(serve_candidates, "read_candidates", gated)
+    observer = ["serve_observers", "resume_candidates_v1"]
+    try:
+        await harness.server.start()
+        leaving = await connect(harness, ["resume_candidates_v1"])
+        staying = await connect(harness, observer, role="observer")
+        reader = await connect(harness, role="observer")
+        left = asyncio.create_task(leaving.request("gone", "resume_candidates", {}))
+        assert await await_or_fail(asyncio.to_thread(started.wait, hang_guard()), what="scan started")
+        kept = asyncio.create_task(staying.request("kept", "resume_candidates", {}))
+        leaving._writer.close()  # a normal close while the scan runs
+        await await_or_fail(asyncio.gather(left, return_exceptions=True), what="closed client")
+        for index in range(3):  # more reads than serve has read workers
+            listed = await await_or_fail(reader.request(f"l{index}", "list_sessions", {}), what="list while scanning")
+            assert "result" in listed, listed
+        assert not stops[0].is_set(), "a close stopped a scan another request still waits for"
+        release.set()
+        reply = await await_or_fail(kept, what="the waiting request")
+        assert [row["name"] for row in reply["result"]["sessions"]] == ["root"]
+
+        release.clear()
+        started.clear()
+        alone = await connect(harness, observer, role="observer")
+        abandoned = asyncio.create_task(alone.request("alone", "resume_candidates", {}))
+        assert await await_or_fail(asyncio.to_thread(started.wait, hang_guard()), what="second scan started")
+        alone._writer.close()
+        await await_or_fail(asyncio.gather(abandoned, return_exceptions=True), what="closed client")
+        assert len(stops) == 2
+        assert await await_or_fail(asyncio.to_thread(stops[1].wait, hang_guard()), what="abandoned scan stopped")
+    finally:
+        release.set()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
 async def test_serve_stops_the_scan_when_no_request_waits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from zeta.server.session_visibility import ReadScope
 
@@ -503,7 +640,8 @@ async def test_serve_stops_the_scan_when_no_request_waits(tmp_path: Path, monkey
         read_scope=lambda: ReadScope(None, launch_cwd=str(tmp_path)),
         manager=SimpleNamespace(project_registry=ProjectRegistry(tmp_path / "projects")),
     )
-    request = asyncio.create_task(serve_candidates.resume_candidates(SimpleNamespace(server=server), 1, {}, None))
+    client = SimpleNamespace(server=server, connections=SimpleNamespace(peer_gone=lambda _client: asyncio.sleep(hang_guard())))
+    request = asyncio.create_task(serve_candidates.resume_candidates(client, 1, {}, None))
     assert await await_or_fail(asyncio.to_thread(started.wait, hang_guard()), what="scan started")
     request.cancel()
     with pytest.raises(asyncio.CancelledError):

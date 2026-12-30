@@ -232,7 +232,7 @@ async def test_disconnect_and_shutdown_leave_no_request_tasks(
                 monkeypatch.setattr(server.connections, "mark_lost", mark_lost)
                 client.writer.write_eof()
                 await await_or_fail(lost.wait(), what="the server read the EOF")
-                assert holder.lost, "the connection was not marked lost while its control request ran"
+                assert holder.lost.is_set(), "the connection was not marked lost while its control request ran"
                 slow.gate.set()
                 await await_or_fail(slow.finished.wait(), what="the slow status ended")
                 # loop turns, not wall clock: a loss handler that holds only the slow

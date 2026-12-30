@@ -85,9 +85,16 @@ class ResumeChoices:
         self._candidates = ()
 
     def count(self, composer_empty: bool) -> int:
+        """Rows a key can pick right now."""
         if not composer_empty or self._dismissed or self.opening is not None:
             return 0
         return len(self._candidates)
+
+    def shown(self, composer_empty: bool) -> bool:
+        """Rows, or the notice that a scan stopped early (also with no row and no key)."""
+        return self.count(composer_empty) > 0 or (
+            composer_empty and not self._dismissed and self.opening is None and not self._complete
+        )
 
     def choose(
         self, index: int, *, request_exit: Callable[[], None], notice: Callable[[str], None],
@@ -133,6 +140,8 @@ class ResumeChoices:
     def lines(self, terminal_width: int) -> StyleAndTextTuples:
         indent = " " * CONTENT_MARGIN
         width = max(1, content_width(terminal_width) - 2)
+        if not self._candidates:
+            return [(f"fg:{theme.DIM}", f"{indent}resume: the session scan stopped early; zeta --resume lists them")]
         fragments: StyleAndTextTuples = [(f"fg:{theme.CHROME}", f"{indent}resume a session")]
         for number, candidate in enumerate(self._candidates, start=1):
             key = f"{RESUME_KEY_LABEL} {number}  "
@@ -161,5 +170,5 @@ class ResumeChoices:
                 FormattedTextControl(lambda: self.lines(get_app().output.get_size().columns)),
                 dont_extend_height=True,
             ),
-            Condition(lambda: self.count(composer_empty()) > 0),
+            Condition(lambda: self.shown(composer_empty())),
         )

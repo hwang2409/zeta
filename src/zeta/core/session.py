@@ -213,8 +213,8 @@ def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout
         return read_session_metadata(sessions_dir, session_id, directory_fd=directory_fd)
 
 
-def list_session_metadata_read_only(sessions_dir: Path, *, check: Callable[[], None] = lambda: None) -> list[SessionMetadata]:
-    """List valid sessions from metadata without opening stores; ``check`` may raise to stop."""
+def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
+    """List valid sessions from metadata without opening conversation stores."""
     sessions: list[SessionMetadata] = []
     with ExitStack() as root:
         try:
@@ -222,7 +222,7 @@ def list_session_metadata_read_only(sessions_dir: Path, *, check: Callable[[], N
         except FileNotFoundError:
             return []
         for name in os.listdir(root_fd):
-            if check() or name.startswith("."):  # check returns None or raises
+            if name.startswith("."):
                 continue  # private staging and coordination are not session entries
             with ExitStack() as child:
                 try:
