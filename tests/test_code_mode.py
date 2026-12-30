@@ -167,6 +167,7 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     presenter = TranscriptPresenter(widget, console, lambda: True, console.print)
     for event in events:
         presenter.handle_tool_event(event, aborted=False)
+    widget.create_content(100, 40)
     assert not widget.toggle_fold_in_view(), "a failed code cell and its failed call stay open"
     rendered = widget.render(100)
     assert "Nested call 1: read (error)." in rendered and "wasm backtrace" not in rendered, rendered

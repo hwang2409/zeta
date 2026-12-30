@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.login import isolated_logins
+from tests.support.owned import hang_guard
 from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
@@ -122,7 +124,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -301,6 +303,7 @@ _OWNER_FAILURE_CASES = {
     "session_compact": (
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
+    "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
 }
 
 
@@ -326,13 +329,16 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
         features=frozenset(),
-        connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
+        connections=SimpleNamespace(
+            run_blocking=run_blocking, run_read=run_read, peer_gone=lambda _client: asyncio.sleep(hang_guard()),
+        ),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
+            manager=manager, read_scope=lambda: ReadScope("test-project"),
         ),
     )
     controller = SimpleNamespace(
@@ -1977,6 +1983,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
@@ -1991,12 +1998,18 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
-    assert upgrade_25.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
+    assert upgrade_25.features == (
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+    )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
-    assert storage_upgrade(26) is None
+    upgrade_26 = storage_upgrade(26)
+    assert upgrade_26 is not None and upgrade_26.features == (StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,)
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
+    assert storage_upgrade(27) is None

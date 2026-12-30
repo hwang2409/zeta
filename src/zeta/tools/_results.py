@@ -118,6 +118,7 @@ _ERROR_HINTS: dict[str, str] = {
     "timeout": "increase the timeout or use run_background for long-running work",
     "exit_nonzero": "check stderr; the process ran but exited nonzero",
     "unknown_tool": "call one of the registered tools listed in the schemas",
+    "code_only_tool": "call this tool inside `code` (await tools.<name>(...)), not as a top-level tool call",
     "invalid_tool_action": "use one of the actions listed in the tool schema",
     "tool_action_not_allowed": "use an action allowed by the session tool policy",
     "invalid_arguments": "reread the tool schema and retry with correct arguments",
