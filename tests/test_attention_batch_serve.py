@@ -108,10 +108,16 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
             (dead, "deferred", "Revisit the budget", "action"),
             (dead, "answer", "Build finished", "fyi"),
             (dead, "decided", "Use the blue theme", "fyi"),
+            (dead, "answer", "Historical open answer", "fyi"),
+            (dead, "decided", "Historical open decided", "fyi"),
             (opened, "decision", "Already resolved", None),
             (other, "decision", "Foreign project choice", "elsewhere"),
         ):
             record = await asyncio.to_thread(_seed_attention, owner, owner.metadata.project_id, title, kind=kind)
+            if title.startswith("Historical"):
+                store = AttentionStore(owner.store.session_dir, writer_epoch=5)
+                record = replace(record, status="open", resolved_at=None)
+                await asyncio.to_thread(store.replace, record)
             rows.append((record, expected))
             if title == "Already resolved":
                 store = AttentionStore(owner.store.session_dir, writer_epoch=5)
@@ -122,7 +128,7 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
         sessions = await rpc("state_sessions", {"project_id": project_id})
         assert {row["session_id"]: (row["attention_open"], row["attention_count"]) for row in sessions["items"]} == {
             session_id: (1, 3),  # live decision; resolved and mismatched records count only as stored slots
-            dead.metadata.session_id: (1, 3),  # deferred; open answer and decided records are FYI
+            dead.metadata.session_id: (1, 5),  # one deferred item and four FYI notes
         }
         detail = await rpc("state_session", {"session_id": session_id, "collection": "agents"})
         assert (detail["session"]["attention_open"], detail["session"]["attention_count"]) == (1, 3)
@@ -132,7 +138,11 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
         app = await _make_app(home, opened, session_id)
         async with owned_app(app):
             rendered = _rendered_text(app)
-            assert "● 2 decisions · +1 in other projects · 2 FYI" in rendered, rendered
+            assert "● 2 decisions · +1 in other projects " in rendered, rendered
+            history = await rpc("state_attention", {"project_id": project_id, "status": "done"})
+            new_notes = {record.id for record, expected in rows if expected == "fyi" and not record.title.startswith("Historical")}
+            assert {row["attention_id"] for row in history["items"] if not row["requires_action"]} == new_notes
+            assert "· 2 FYI" in rendered and "· 4 FYI" not in rendered
             for view in ("action", "fyi"):
                 if view == "fyi":
                     _press(app, "f")
@@ -140,9 +150,11 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
                 slash = (await rpc("slash_run", {"session_id": session_id, "text": f"/decisions {view}"}))["text"]
                 page = await rpc("state_attention", {"project_id": project_id, "list": view})
                 result = (await listing({"list": view}))["structuredContent"]
-                expected_ids = {record.id for record, expected in rows if expected == view}
-                assert {row["attention_id"] for row in page["items"]} == expected_ids
-                assert {row["id"] for row in result["items"]} == expected_ids
+                queue_ids = {record.id for record, expected in rows if expected == view and (
+                    view == "action" or record.title.startswith("Historical")
+                )}
+                assert {row["attention_id"] for row in page["items"]} == queue_ids
+                assert {row["id"] for row in result["items"]} == queue_ids
                 assert (result["action_required_total"], result["info_total"]) == (2, 2)
                 for record, expected in rows:
                     # Project-scoped reads keep foreign decisions out; the TUI and /decisions show them.
@@ -150,7 +162,10 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
                     assert (record.title in rendered) == shown, rendered
                     assert (record.title in slash) == shown, slash
             assert "● 2 decisions" in rendered
-            selected = app._decisions_panel.selected.record
+            app._decisions_panel._selected_id = next(iter(new_notes))
+            assert "d dismiss" not in "".join(text for line in app._decisions_panel.render_lines() for _, text in line)
+            selected = next(record for record, _ in rows if record.title == "Historical open answer")
+            app._decisions_panel._selected_id = selected.id
             _press(app, "d")
             await await_or_fail(
                 asyncio.to_thread(_wait_for_records, home, dead.store.session_id, {selected.id}),
@@ -159,7 +174,7 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
             await app._decisions_tick()
             assert selected.title not in _rendered_text(app)
             page = await rpc("state_attention", {"project_id": project_id, "status": "open", "list": "fyi"})
-            remaining = next(record for record, expected in rows if expected == "fyi" and record.id != selected.id)
+            remaining = next(record for record, _ in rows if record.title == "Historical open decided")
             assert [row["attention_id"] for row in page["items"]] == [remaining.id]
             await rpc("slash_run", {"session_id": session_id, "text": f"/decisions dismiss {remaining.id}"})
             result = (await listing({"list": "fyi"}))["structuredContent"]
@@ -730,4 +745,67 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
     finally:
         if watcher is not None:
             await _stop_publication_watcher(watcher)
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+async def test_dismiss_requires_an_unowned_decision_session(tmp_path: Path, surface: str) -> None:
+    project = _seed_slash_fixtures(tmp_path)
+    home = tmp_path / "home"
+    server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    roots = []
+    try:
+        await _request(reader, writer, "hello", "hello", {"protocol_version": "1.0", "client_version": "1.1"})
+        runtime = server.controllers.attached().runtime
+        registry = runtime.manager.project_registry
+        await asyncio.to_thread(registry.create_project, "local", "test", project)
+        await _request(reader, writer, "new", "new_session", {"provider": "codex"})
+        opened = runtime.opened
+        assert opened is not None
+        session_id, project_id = opened.metadata.session_id, opened.metadata.project_id
+        assert project_id is not None
+        for _ in range(3):
+            roots.append(await asyncio.to_thread(_session, home, project_id))
+        _, unknown, stale = roots
+        records = [await asyncio.to_thread(_seed_attention, root, project_id, title)
+                   for root, title in zip(roots, ("Live", "Unknown", "Stale"), strict=True)]
+        stale.store.close()
+        unknown.store.close()
+        lease = unknown.store.session_dir / "runtime.lease"
+        lease.unlink()
+        lease.symlink_to(tmp_path / "missing-lease")
+
+        async def dismiss(item_id):
+            text = f"/decisions dismiss {item_id}"
+            if surface == "tui":
+                try:
+                    return await app.slash_decisions(text.removeprefix("/decisions "))
+                except ValueError as exc:
+                    return str(exc)
+            response = (await _request(reader, writer, "dismiss", "slash_run", {
+                "session_id": session_id, "text": text,
+            }))[-1]
+            return response["error"]["message"] if "error" in response else response["result"]["text"]
+
+        app = await _make_app(home, opened, session_id)
+        async with owned_app(app):
+            assert records[2].title in _rendered_text(app)
+            assert AttentionStore(stale.store.session_dir, writer_epoch=5).get(records[2].id).status == "open"
+            for root, record in zip(roots[:2], records[:2], strict=True):
+                result = await dismiss(record.id)
+                assert not result.startswith("dismissed"), result
+                assert AttentionStore(root.store.session_dir, writer_epoch=5).get(record.id).status == "open"
+            result = await dismiss(records[2].id)
+            assert result == f"dismissed {records[2].id}", result
+            await app._decisions_tick()
+            assert records[2].title not in _rendered_text(app)
+            resolved = AttentionStore(stale.store.session_dir, writer_epoch=5).get(records[2].id)
+            assert (resolved.status, resolved.decision, resolved.resolved_by) == ("resolved", None, None)
+            inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+            assert await asyncio.to_thread(inbox.new_ids, project_id, session_id=stale.store.session_id) == ()
+    finally:
+        for root in roots:
+            root.store.close()
         await close_serve(server, writer)

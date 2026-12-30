@@ -23,6 +23,7 @@ from .storage_format import (
 
 # merge-resolution: src/zeta/attention_records.py constant ATTENTION_KIND_EPOCH -> owned by FEATURE_EPOCHS[StorageFeature.ATTENTION_KINDS]
 AttentionKind = Literal["decision", "answer", "decided", "deferred"]
+_ACTION_KINDS = frozenset({"decision", "deferred"})
 AttentionReason = Literal[
     "unreadable",
     "invalid_name",
@@ -189,7 +190,17 @@ class AttentionRecord:
 
     @property
     def requires_action(self) -> bool:
-        return self.kind in {"decision", "deferred"}
+        return self.kind in _ACTION_KINDS
+
+    @property
+    def auto_acknowledged(self) -> bool:
+        # Auto-ack uses the creation timestamp in the existing resolution field.
+        # Notes manually closed later must not reappear in the FYI view.
+        return (
+            not self.requires_action and self.status == "resolved"
+            and self.resolved_at == self.created_at and self.resolved_by is None
+            and self.decision is None
+        )
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> AttentionRecord:
@@ -336,9 +347,11 @@ class AttentionStore:
             )
         ):
             raise ValueError("attention request fields are invalid or too large")
+        created_at = _now()
+        auto_ack = kind not in _ACTION_KINDS
         record = AttentionRecord(
             id=uuid.uuid4().hex,
-            created_at=_now(),
+            created_at=created_at,
             session_id=session_id,
             project_id=project_id,
             entry_id=entry_id,
@@ -348,7 +361,8 @@ class AttentionStore:
             why=why.strip(),
             options=tuple(item.strip() for item in options),
             recommendation=recommendation.strip() if recommendation else None,
-            status="open",
+            status="resolved" if auto_ack else "open",
+            resolved_at=created_at if auto_ack else None,
             kind=kind,
         )
         self.replace(record, create_directory=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
@@ -143,6 +144,8 @@ async def test_attention_badge_counts_fyi_and_other_project_decisions(tmp_path: 
     try:
         decision = await asyncio.to_thread(_request, owner, project.project_id, "Choose a database")
         note = await asyncio.to_thread(_request, owner, project.project_id, "Build completed", kind="answer")
+        store = AttentionStore(owner.store.session_dir, writer_epoch=5)
+        await asyncio.to_thread(store.replace, replace(note, status="open", resolved_at=None))
         blocked = await asyncio.to_thread(_request, elsewhere, other.project_id, "Install postgres")
         other_note = await asyncio.to_thread(_request, elsewhere, other.project_id, "Beta shipped", kind="answer")
         app = await _make_app(tmp_path, owner, owner.store.session_id)
@@ -157,7 +160,6 @@ async def test_attention_badge_counts_fyi_and_other_project_decisions(tmp_path: 
             fyi = _rendered_text(app)
             assert note.title in fyi and decision.title not in fyi and blocked.title not in fyi
             assert "d dismiss" in fyi and "● 1 decision" in fyi
-            store = AttentionStore(owner.store.session_dir, writer_epoch=5)
             assert (await asyncio.to_thread(store.get, note.id)).status == "open"
             _press(app, "d")
             await await_or_fail(
@@ -165,7 +167,7 @@ async def test_attention_badge_counts_fyi_and_other_project_decisions(tmp_path: 
                 what="dismiss the selected FYI through the TUI",
             )
             await app._decisions_tick()
-            assert "No open FYI items." in _rendered_text(app)
+            assert "No FYI items." in _rendered_text(app)
             _press(app, "f")
             action = _rendered_text(app)
             assert decision.title in action and "● 1 decision · +1 in other projects" in action
@@ -488,6 +490,8 @@ async def test_tui_escape_flushes_two_answers_and_dismisses_non_decision(
     answer = await asyncio.to_thread(
         _request, owner, project.project_id, "Status", kind="answer"
     )
+    store = AttentionStore(owner.store.session_dir, writer_epoch=5)
+    await asyncio.to_thread(store.replace, replace(answer, status="open", resolved_at=None))
     app = await _make_app(tmp_path, owner, owner.store.session_id)
     wakes, wake_event = _install_poll_watcher(app)
 

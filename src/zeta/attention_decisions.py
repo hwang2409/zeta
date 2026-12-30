@@ -93,12 +93,8 @@ def attention_owners(
         yield metadata, session_dir
 
 
-def _is_open_for_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
-    return (
-        record.status == "open"
-        and record.project_id == owner.project_id
-        and record.session_id == owner.session_id
-    )
+def _belongs_to_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
+    return record.project_id == owner.project_id and record.session_id == owner.session_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +218,9 @@ def session_attention_counts(sessions: Path, owner: SessionMetadata, epoch: int)
         stored += 1
         if owner.parent_session_id is None:
             state = store.record_state(attention_id)
-            if isinstance(state, Loaded) and _is_open_for_owner(state.value, owner) and state.value.requires_action:
+            if (isinstance(state, Loaded) and _belongs_to_owner(state.value, owner)
+                and state.value.status == "open" and state.value.requires_action
+            ):
                 action_required += 1
     return stored, action_required
 
@@ -233,8 +231,9 @@ def open_attention_items(
     *,
     unassigned_session: str | None = None,
     epoch: int | None = None,
+    include_auto_ack: bool = False,
 ) -> Iterator[ProjectAttentionItem]:
-    """Read validated open records, including dead top-level predecessors.
+    """Read validated open records, optionally including auto-acked FYIs.
 
     Without a project, serve reads all queues; an unassigned interactive session
     instead reads only its own records.
@@ -247,7 +246,10 @@ def open_attention_items(
         except (OSError, ValueError):
             continue
         for record in records:
-            if isinstance(record, Broken) or _is_open_for_owner(record, metadata):
+            if isinstance(record, Broken) or (
+                _belongs_to_owner(record, metadata)
+                and (record.status == "open" or (include_auto_ack and record.auto_acknowledged))
+            ):
                 yield ProjectAttentionItem(metadata.session_id, record)
 
 
@@ -337,7 +339,7 @@ def open_decisions(
     session_id: str,
     registry_state: ProjectRegistryState | None = None,
 ) -> tuple[DecisionItem, ...]:
-    """Show the viewed project's queue, then open decisions of other projects."""
+    """Show the viewed project's queue and auto-acked FYIs, then other projects' open decisions."""
     home = Path(home)
     try:
         project_id = read_session_metadata(home / "sessions", session_id).project_id
@@ -347,7 +349,10 @@ def open_decisions(
     names = _project_names(state.registry)
     items = (
         _decision_item(item.session_id, item.record, names)
-        for item in open_attention_items(home, project_id, unassigned_session=session_id if project_id is None else None)
+        for item in open_attention_items(
+            home, project_id, unassigned_session=session_id if project_id is None else None,
+            include_auto_ack=True,
+        )
     )
     # A decision only the user can make stalls its project with no signal elsewhere.
     elsewhere = (
@@ -445,9 +450,14 @@ def format_closed_decisions(items: tuple[ProjectAttentionItem, ...]) -> str:
 def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) -> str:
     if fyi is not None:
         items = tuple(item for item in items if item.is_fyi == fyi)
+    else:
+        items = tuple(
+            item for item in items
+            if isinstance(item.record, Broken) or not item.record.auto_acknowledged
+        )
     if not items:
-        return "no open FYI items" if fyi else "no open attention items"
-    lines = ["open FYI items:" if fyi else "open attention items:"]
+        return "no FYI items" if fyi else "no open attention items"
+    lines = ["FYI items:" if fyi else "open attention items:"]
     for index, item in enumerate(items):
         if item.other_project and not (index and items[index - 1].other_project):
             lines.append("open decisions in other projects:")

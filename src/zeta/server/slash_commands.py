@@ -297,8 +297,7 @@ class ServerSlashSession:
             return f"attention record {item.record.id} is broken ({item.record.reason}); repair {item.record.path} before replying"
         replies = self._attention_replies(item.session_id)
         if command == "dismiss":
-            await self._run_attention_operation(replies.dismiss, item.record.id)
-            text = f"dismissed {item.record.id}"
+            text = await self._run_attention_operation(replies.dismiss_item, item.record)
         else:
             if not separator or not reply.strip():
                 return "reply text must be nonempty"

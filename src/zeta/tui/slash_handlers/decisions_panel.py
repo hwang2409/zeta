@@ -261,8 +261,7 @@ class DecisionsMixin:
                 return broken_record_refusal(record)
             replies = self._attention_replies(record.session_id)
             if parts[0] == "dismiss":
-                await self._run_attention_operation(replies.dismiss, attention_id)
-                return f"dismissed {attention_id}"
+                return await self._run_attention_operation(replies.dismiss_item, record)
             if len(parts) < 3 or not parts[2].strip():
                 return "reply text must be nonempty"
             await self._run_attention_operation(
@@ -381,7 +380,7 @@ class DecisionsMixin:
         counts = (
             len(here),
             len(elsewhere),
-            sum(item.is_fyi for item in items),
+            sum(item.is_fyi and item.record.status == "open" for item in items),
             sum(item_id in staged for _, item_id in here),
         )
         changed = counts != (
@@ -530,6 +529,7 @@ class DecisionsMixin:
             and panel.selected is not None
             and not isinstance(panel.selected.record, Broken)
             and panel.selected.record.kind != "decision"
+            and panel.selected.record.status == "open"
         ):
             self._dismiss_selected()
             return

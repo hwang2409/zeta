@@ -199,7 +199,7 @@ class DecisionsPanel:
             overlay.rule(),
         ]
         if loading or not self._items:
-            empty = "No open FYI items." if self._fyi else "No open attention items."
+            empty = "No FYI items." if self._fyi else "No open attention items."
             text = "loading…" if loading else empty
             lines.append([overlay.value(text, theme.DIM)])
             lines.append(overlay.rule())
@@ -224,6 +224,7 @@ class DecisionsPanel:
             selection is not None
             and not isinstance(selection.record, Broken)
             and selection.record.kind != "decision"
+            and selection.record.status == "open"
         ):
             lines.append(overlay.hint("d dismiss"))
         if self._mode == "answer":
