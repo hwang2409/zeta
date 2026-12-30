@@ -196,7 +196,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS.
-    assert storage_format.writer_epoch() == port + 9
+    assert storage_format.writer_epoch() == port + 11
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -467,6 +467,8 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
+        storage_format.StorageFeature.CHILD_PARK,
+        storage_format.StorageFeature.WATCH_INPUT,
     } == set(upgrade.features)
 
 
