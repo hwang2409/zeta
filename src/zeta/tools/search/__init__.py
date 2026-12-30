@@ -169,13 +169,30 @@ def register(registry: ToolRegistry) -> None:
     registry.register_session_tool(
         "search", _search, binding="shared", parallel_safe=True,
         approval_subject="path", approval_subject_resolver=_roots,
-        description=("Find matching lines with ripgrep, with a total match cap and optional context. "
-                     "Roots default to the bash session cwd. Directory walks do not follow symlinks."),
-        parameters={"type": "object", "required": ["pattern"], "additionalProperties": False,
-                    "properties": {
-                        "pattern": {"type": "string", "minLength": 1, "maxLength": 4096},
-                        "paths": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": PATH},
-                        "context": {"type": "integer", "minimum": 0, "maximum": 10},
-                        "max": {"type": "integer", "minimum": 1, "maximum": 1000},
-                    }},
+        description=(
+            "Search UTF-8 workspace files for matching lines using ripgrep regex, "
+            "with a total match cap and optional context lines. "
+            "Roots default to the session cwd; directory walks do not follow symlinks."
+        ),
+        parameters={
+            "type": "object", "required": ["pattern"], "additionalProperties": False,
+            "properties": {
+                "pattern": {
+                    "type": "string", "minLength": 1, "maxLength": 4096,
+                    "description": "Ripgrep regular expression (use (?i) for case-insensitive matching).",
+                },
+                "paths": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": PATH,
+                    "description": "File or directory roots to search (defaults to session cwd).",
+                },
+                "context": {
+                    "type": "integer", "minimum": 0, "maximum": 10,
+                    "description": "Context lines before and after each match (default 0).",
+                },
+                "max": {
+                    "type": "integer", "minimum": 1, "maximum": 1000,
+                    "description": "Total match cap across all roots (default 200).",
+                },
+            },
+        },
     )
