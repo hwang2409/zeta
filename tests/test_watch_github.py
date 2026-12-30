@@ -182,8 +182,10 @@ def test_new_pr_head_cannot_substitute_for_the_pinned_head():
     "different_accepted_conclusions",
     "rerun_in_one_suite_conflicts_with_other_suite",
     "in_progress_earlier_run_same_suite",
+    "same_suite_failure_then_success",
+    "same_suite_success_then_failure",
 ])
-def test_conflicting_same_app_duplicate_suites_return_non_decisive(case):
+def test_conflicting_same_app_check_runs_return_non_decisive(case):
     data = pr_responses()
     check_path = f"/commits/{MERGE}/check-runs"
     if case == "failure_hidden_by_higher_id_success":
@@ -212,21 +214,31 @@ def test_conflicting_same_app_duplicate_suites_return_non_decisive(case):
             check_record(MERGE, id=42, check_suite={"id": 52}, conclusion="failure"),
             check_record(MERGE, id=43, check_suite={"id": 51}, conclusion="success"),
         )
-    else:
+    elif case == "in_progress_earlier_run_same_suite":
         data[check_path] = checks(
             check_record(MERGE, id=41, check_suite={"id": 51}, status="in_progress", conclusion=None),
             check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
         )
+    elif case == "same_suite_failure_then_success":
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="failure"),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
+        )
+    else:
+        data[check_path] = checks(
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
+            check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="failure"),
+        )
     assert collect_pr_checks(PullRequestChecks(REPO, 23, HEAD), ScriptedREST(data)) is None
 
 
-@pytest.mark.parametrize("case", ["same_suite_rerun", "agreeing_suites", "unrelated_app_conflict_ignored"])
-def test_same_suite_rerun_and_agreeing_duplicate_suites_remain_decisive(case):
+@pytest.mark.parametrize("case", ["agreeing_same_suite", "agreeing_suites", "unrelated_app_conflict_ignored"])
+def test_agreeing_duplicate_check_runs_remain_decisive(case):
     data = pr_responses()
     check_path = f"/commits/{MERGE}/check-runs"
-    if case == "same_suite_rerun":
+    if case == "agreeing_same_suite":
         data[check_path] = checks(
-            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="failure"),
+            check_record(MERGE, id=41, check_suite={"id": 51}, conclusion="success"),
             check_record(MERGE, id=42, check_suite={"id": 51}, conclusion="success"),
         )
     elif case == "agreeing_suites":

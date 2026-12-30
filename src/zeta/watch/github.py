@@ -302,9 +302,8 @@ def _policy(repo: _RepoEvidence, pull: _Pull) -> _Policy:
 
 
 def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str, Any]]:
-    suites: dict[tuple[str, int], dict[int, dict[str, Any]]] = {}
+    runs: dict[tuple[str, int], list[dict[str, Any]]] = {}
     seen_ids: set[int] = set()
-    incomplete_suites: set[tuple[str, int, int]] = set()
     for row in repo.pages(f"/commits/{sha}/check-runs?filter=all", key="check_runs"):
         name = _text(row.get("name"))
         if name not in names:
@@ -321,23 +320,15 @@ def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str
         conclusion = row.get("conclusion") if status == "completed" else None
         if status == "completed" and (not isinstance(conclusion, str) or conclusion not in _CONCLUSIONS):
             raise EvidenceUnavailable("check conclusion unavailable")
-        if status != "completed":
-            incomplete_suites.add((name, app, suite_id))
-        key = name, app
-        by_suite = suites.setdefault(key, {})
-        existing = by_suite.get(suite_id)
-        if existing is None or check_id > existing["id"]:
-            by_suite[suite_id] = {
-                "kind": "check", "name": name, "app_id": app, "id": check_id,
-                "suite_id": suite_id, "conclusion": conclusion, "status": status,
-            }
+        runs.setdefault((name, app), []).append({
+            "kind": "check", "name": name, "app_id": app, "id": check_id,
+            "suite_id": suite_id, "conclusion": conclusion, "status": status,
+        })
     checks: dict[tuple[str, int], dict[str, Any]] = {}
-    for key, by_suite in suites.items():
-        name, app = key
-        latest = max(by_suite.values(), key=lambda entry: entry["id"])
-        conclusions = {entry["conclusion"] for entry in by_suite.values()}
-        if (any((name, app, sid) in incomplete_suites for sid in by_suite)
-            or len(conclusions) != 1 or None in conclusions):
+    for key, entries in runs.items():
+        latest = max(entries, key=lambda entry: entry["id"])
+        conclusions = {entry["conclusion"] for entry in entries}
+        if len(conclusions) != 1 or None in conclusions:
             latest = {**latest, "conclusion": None}
         checks[key] = latest
     statuses: dict[str, dict[str, Any]] = {}
