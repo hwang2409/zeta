@@ -402,7 +402,82 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relogin_at", ["entry-sample", "entry-write", "paused"])
+@pytest.mark.parametrize("scheduled", [False, True], ids=["eviction", "scheduled-retry"])
+async def test_login_pause_resumes_unfinished_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheduled: bool,
+) -> None:
+    # Force one row per scan chunk without replacing the scanner or extraction.
+    # test-contract: seam force multiple chunks with a small transcript
+    monkeypatch.setattr(auto_memory, "_MAX_TRANSCRIPT_CHUNK_BYTES", 1)
+    now = [1_000.0]
+    credential = ["initial"]
+    calls: list[int] = []
+
+    def invoke(prompt: str, budget=None) -> str:
+        rows = json.loads(prompt.split("Completed transcript rows:", 1)[1])
+        assert len(rows) == 1
+        seq = rows[0]["seq"]
+        calls.append(seq)
+        if seq == 2:
+            if credential[0] == "initial":
+                raise ProviderLoginRequiredError("not logged in")
+            if scheduled:
+                raise RuntimeError("retry failed after login")
+        return _no_op_proposal(prompt)
+
+    runner, registry, project_id, notices = await asyncio.to_thread(
+        _runner, tmp_path, invoke, transcript_count=3, token_threshold=10**9,
+        minimum_interval=0, retry_backoff_seconds=60, retry_clock=lambda: now[0],
+    )
+    runner._credential_generation = lambda: credential[0]
+
+    def failures() -> list[dict]:
+        return json.loads(runner.position_path.read_text(encoding="utf-8"))["pending_failures"]
+
+    try:
+        original_failures = []
+        if scheduled:
+            await asyncio.to_thread(
+                runner.state.record_failure,
+                seq_start=1, seq_end=3, validation_summary="initial failure",
+                reason="eviction", usage={}, retry_backoff_seconds=60, now=now[0],
+                occurred_at="2026-10-08T00:00:00+00:00",
+            )
+            original_failures = failures()
+            now[0] += 60
+        else:
+            runner.before_eviction(1, 3)
+        await await_or_fail(runner.drain(), what="pause after first no-op chunk")
+        assert calls == [1, 2]
+        assert notices[-1].startswith("automatic project-memory reconciliation paused: ")
+        assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
+        assert runner.last_reconciled_seq == (0 if scheduled else 1)
+        assert failures() == original_failures, "auth pause must not replace or age a retry receipt"
+
+        credential[0] = "rotated"
+        runner.activity(3)
+        await await_or_fail(runner.drain(), what="resume unfinished chunks after login")
+        assert calls == [1, 2, 2, 3], "relogin must not replay the paid no-op chunk"
+        assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
+        if scheduled:
+            (tail,) = failures()
+            assert (tail["seq_start"], tail["seq_end"]) == (2, 2)
+            assert tail["attempt_count"] == 2
+            assert tail["retry_after"] == now[0] + 120
+            assert "scheduled-retry" in tail["reason"]
+            assert runner.last_reconciled_seq == 1
+            assert runner.state.unreconciled_rows(3) == 1
+        else:
+            assert failures() == []
+            assert runner.last_reconciled_seq == 3
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "relogin_at", ["entry-sample", "entry-write", "entry-write-alone", "unchanged", "paused"],
+)
 async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_relogin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relogin_at: str,
 ) -> None:
@@ -468,8 +543,7 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
         return sampled
 
     runner._credential_generation = observed_fingerprint
-    # Stagger relogin and transcript activity after the initial sample, but
-    # before pause entry returns. Include eviction-only work beyond catch-up.
+    # Hold pause entry after the failed credential is sampled.
     publish_pause = runner.state.record_pause
 
     def gated_pause(**kwargs):
@@ -478,21 +552,29 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
         publish_pause(**kwargs)
 
     if relogin_at != "paused":
-        if relogin_at == "entry-write":
+        if relogin_at in {"entry-write", "entry-write-alone", "unchanged"}:
             monkeypatch.setattr(runner.state, "record_pause", gated_pause)
         drain = None
         try:
             runner.catch_up()
             drain = asyncio.create_task(runner.drain())
             await await_or_fail(check_entered.wait(), what="pause entry after initial sample")
-            await asyncio.to_thread(creds.save, relogin_key)
-            await asyncio.to_thread(_append_rows, runner.session_dir, 5, 6)
-            runner.activity(6)
-            runner.before_eviction(5, 6)
+            if relogin_at != "unchanged":
+                await asyncio.to_thread(creds.save, relogin_key)
+            with_activity = relogin_at in {"entry-sample", "entry-write"}
+            if with_activity:
+                await asyncio.to_thread(_append_rows, runner.session_dir, 5, 6)
+                runner.activity(6)
+                runner.before_eviction(5, 6)
             release_check.set()
-            await await_or_fail(drain, what="relogin during pause entry drains")
-            assert calls == [None, relogin_key], "activity during pause entry must trigger exactly one next attempt"
-            assert runner.last_reconciled_seq == 6, "pause entry must preserve queued transcript ranges"
+            await await_or_fail(drain, what="settle after pause entry")
+            if relogin_at == "unchanged":
+                assert calls == [None], "unchanged credentials must not spin"
+                assert runner.last_reconciled_seq == 0
+            else:
+                assert calls == [None, relogin_key], "relogin during pause write must trigger exactly one next attempt"
+                assert runner.last_reconciled_seq == (6 if with_activity else 4)
+            assert sum(row["outcome"] == "paused" for row in _diagnostics(runner)) == 1
             assert loop_thread not in check_threads
         finally:
             release_check.set()

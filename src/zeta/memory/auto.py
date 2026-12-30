@@ -159,6 +159,7 @@ class _PendingRange:
     end: int
     reasons: set[str]
     key: str | None = None
+    retry_prefix: tuple[ReconciliationOutcome, ...] = ()
 
 
 class AutoMemoryReconciler:
@@ -705,6 +706,9 @@ class AutoMemoryReconciler:
                     self._skip_only = False
                 self._last_progress = self._retry_clock()
             except ProviderLoginRequiredError:
+                if item.key is not None:
+                    # The original retry still owns this range. Auth did not finish an attempt.
+                    self._retry_attempts_in_cycle[item.key] -= 1
                 self._pending.insert(0, item)
                 self._pause_for_login(selection.fingerprint)
                 if not self._login_pause_announced:
@@ -724,9 +728,16 @@ class AutoMemoryReconciler:
                             "`zeta accounts login`; until then it retries at most once per "
                             f"{self.config.retry_backoff_seconds:g} s."
                         )
-                # Activity arriving during the attempt or the pause write must
-                # run the login gate before this worker goes to sleep.
-                return self._closing or self._login_trigger_generation == trigger_generation
+                # A credential can rotate during the attempt or the pause write
+                # without any transcript activity. Check once before stopping.
+                if self._closing:
+                    return True
+                if self._login_trigger_generation != trigger_generation:
+                    return False
+                return (
+                    await self._login_gate_closed()
+                    and self._login_trigger_generation == trigger_generation
+                )
             except _ConcurrentMemoryUpdate:
                 self._conflict_retries += 1
                 if not self._closing:
@@ -818,7 +829,14 @@ class AutoMemoryReconciler:
         # the one read position for this item: each chunk resumes where the last ended.
         after = self.state.position_before(cursor)
         reason = "+".join(sorted(item.reasons))
-        retry_outcomes: list[ReconciliationOutcome] = []
+        # A keyed retry must replace its entire original receipt atomically.
+        # Resume from its staged outcomes without changing that durable owner.
+        retry_outcomes = list(item.retry_prefix)
+        item.retry_prefix = ()
+        if retry_outcomes:
+            last = retry_outcomes[-1]
+            cursor = last.seq_end + 1
+            after = (last.seq_end, last.end_offset, last.end_tokens)
         while cursor <= item.end:
             if self._closing:
                 return
@@ -851,6 +869,8 @@ class AutoMemoryReconciler:
                         end_tokens=end_tokens,
                     )
                 cursor = scanned_end + 1
+                if item.key is None:
+                    item.start = cursor
                 after = (scanned_end, end_offset, end_tokens)
                 continue
             raw_transcript = Transcript(self.session_id, tuple(rows))
@@ -900,7 +920,10 @@ class AutoMemoryReconciler:
                             "reasons": dict(sorted(reasons.items())),
                         },
                     )
-            except (ProviderLoginRequiredError, _ConcurrentMemoryUpdate):
+            except ProviderLoginRequiredError:
+                item.retry_prefix = tuple(retry_outcomes)
+                raise
+            except _ConcurrentMemoryUpdate:
                 raise
             except Exception as unit_error:  # noqa: BLE001 - durable failure receipt
                 failure = unit_error
@@ -964,6 +987,8 @@ class AutoMemoryReconciler:
                         occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
                     )
             cursor = selected_end + 1
+            if item.key is None:
+                item.start = cursor
             after = (selected_end, end_offset, end_tokens)
 
         if item.key is not None and retry_outcomes:
@@ -1007,9 +1032,7 @@ class AutoMemoryReconciler:
         self._login_credential = fingerprint
 
     async def _login_gate_closed(self) -> bool:
-        """While paused for login, open for one attempt per backoff, or at once after a re-login."""
-        if self._login_pause is None or self._retry_clock() >= self._login_retry_at:
-            return False
+        """While paused, open the gate if the failed credential has changed."""
         if self._closing:
             return True
         if await self._storage.run(self._credential_generation) == self._login_credential:
