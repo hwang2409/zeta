@@ -1049,7 +1049,8 @@ class ConversationLogMixin:
                             str(facts["prefix_digest"])
                         )
                         for entry in payloads:
-                            self._delivery_fold.apply(entry)
+                            if entry.type == "message":
+                                self._delivery_fold.apply(entry)
                         self._task_notification_ids = set()
                         self._sent_message_receipts = []
                         # Warm snapshots exclude delivery rows and delivery metadata.

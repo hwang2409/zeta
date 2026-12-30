@@ -3,6 +3,7 @@ import copy
 import json
 import random
 import re
+import sqlite3
 import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
@@ -4446,17 +4447,50 @@ def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
         store.close()
 
 
+def test_recall_range_uses_payload_marker_facts_on_warm_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with ConversationStore(tmp_path, session_id="warm-recall") as store:
+        original = store.append_message(text(MessageRole.ASSISTANT, "original"))
+        summary = store.append_compaction_marker("covered summary", original.seq, original.seq)
+        cover = store.append_compaction_marker(
+            "live cover", summary.seq, summary.seq, replaces=[summary.id],
+        )
+        expected = _full_scan_recall_range(branch_entries(store), summary.seq, summary.seq, 0, 8000)
+        assert "covered summary" in expected
+
+    # Only the derived bounds are stale. Indexed payloads and their digest still match.
+    with sqlite3.connect(store.session_dir / "history-index.sqlite3") as connection:
+        connection.execute(
+            "UPDATE warm_rows SET facts=? WHERE seq=?",
+            (json.dumps([original.seq, original.seq, [summary.id], "summary"]), cover.seq),
+        )
+
+    def fail_full_scan(*args: object) -> None:
+        pytest.fail("stale marker facts must not require a cold open")
+
+    # test-contract: seam reject a transcript scan so this exercises warm-open repair.
+    monkeypatch.setattr(ConversationStore, "_iter_physical_rows", fail_full_scan)
+    with ConversationStore(tmp_path, session_id="warm-recall") as reopened:
+        assert recall_history(reopened, seq_start=summary.seq, seq_end=summary.seq) == expected
+
+
 def test_recall_range_decodes_only_requested_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from zeta.core.store._rows import ResidentRows, RowRef
 
+    monkeypatch.setenv("ZETA_STORE_PAYLOAD_CACHE_BYTES", "0")
     store = ConversationStore(tmp_path)
     try:
+        root = store.append_message(text(MessageRole.USER, "root"))
+        summary = store.append_compaction_marker("cold summary", root.seq, root.seq)
         _long_tool_session(store)
         refs = store.branch_refs()
-        target = refs[1].seq
-        store.append_compaction_marker("summary", refs[0].seq, refs[-2].seq)
+        target = refs[3].seq
+        store.append_compaction_marker(
+            "live cover", root.seq, refs[-2].seq, replaces=[summary.id],
+        )
         decoded: list[int] = []
         decode = ResidentRows._decode
 
@@ -4466,9 +4500,11 @@ def test_recall_range_decodes_only_requested_rows(
 
         # test-contract: complexity count actual cold payload decodes, not wall time.
         monkeypatch.setattr(ResidentRows, "_decode", counted)
-        assert recall_history(store, seq_start=target, seq_end=target).startswith(f"seq {target}:")
-        # test-contract: complexity only the requested cold row may be decoded.
-        assert decoded == [target]
+        for seq in (target, summary.seq):
+            decoded.clear()
+            assert recall_history(store, seq_start=seq, seq_end=seq).startswith(f"seq {seq}:")
+            # test-contract: complexity only the requested cold row may be decoded.
+            assert decoded == [seq]
     finally:
         store.close()
 

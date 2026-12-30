@@ -352,10 +352,12 @@ class HistoryIndex:
                 ).fetchone()
                 if unsupported_message is not None:
                     return None
-                # Only active-branch rows reach the delivery fold, as on a cold open.
+                # Rebuild all marker facts from payloads, including markers on
+                # inactive branches that could be selected by a later append.
+                # Only active messages are needed by the delivery fold.
                 payload_rows = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE tui_group IS NOT NULL AND (type='compaction' OR seq>?) "
+                    "WHERE type='compaction' OR (tui_group IS NOT NULL AND seq>?) "
                     "ORDER BY seq",
                     (max(0, len(rows) - 1024),),
                 ).fetchall()

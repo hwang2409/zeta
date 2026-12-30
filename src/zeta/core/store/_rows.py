@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from operator import attrgetter
 from pathlib import Path
 
 from ...agent.receipt import encode_json
@@ -544,8 +546,14 @@ class ResidentRows:
     def warm(
         cls,
         raw_rows: Sequence[tuple[object, ...]],
-        payload_entries: Iterable[ConversationEntry],
+        payload_entries: Sequence[ConversationEntry],
     ) -> ResidentRows:
+        # The warm index checks payload digests, not the separately stored facts.
+        marker_facts = {
+            entry.id: row_facts(entry)
+            for entry in payload_entries
+            if entry.type == "compaction"
+        }
         rows = cls()
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
@@ -558,7 +566,7 @@ class ResidentRows:
                     type=str(entry_type),
                     offset=int(offset),
                     length=int(length),
-                    facts=decode_row_facts(facts),
+                    facts=marker_facts[entry_id] if entry_type == "compaction" else decode_row_facts(facts),
                 )
             )
         rows._rows_by_id = {row.id: row for row in rows.rows}
@@ -636,6 +644,43 @@ class ResidentRows:
 
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
+
+    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...]:
+        """Select messages and covered summaries without reading any payloads."""
+        refs = self.branch_refs()
+        # Parent chains are in ascending seq order, with gaps at forks.
+        seq = attrgetter("seq")
+        start = bisect_left(refs, seq_start, key=seq)
+        end = bisect_right(refs, seq_end, lo=start, key=seq)
+        window = refs[start:end]
+        summaries = {
+            ref.seq for ref in window
+            if ref.type == "compaction" and self._compaction_values(ref)[3] != "evict"
+        }
+        ranges = self._live_marker_ranges(refs) if summaries else ()
+        return tuple(
+            ref for ref in window
+            if ref.type == "message"
+            or (ref.seq in summaries and any(lo <= ref.seq <= hi for lo, hi in ranges))
+        )
+
+    def _live_marker_ranges(self, refs: Sequence[RowRef]) -> list[tuple[int, int]]:
+        # Even a superseded marker contributes its replacement ids; only live
+        # markers contribute coverage. Either may be outside the recall window.
+        markers = [
+            (ref.id, self._compaction_values(ref)) for ref in refs if ref.type == "compaction"
+        ]
+        replaced = {
+            marker_id
+            for _, (_, _, replaces, _, _) in markers
+            if isinstance(replaces, tuple)
+            for marker_id in replaces
+        }
+        return [
+            (lo, hi)
+            for marker_id, (lo, hi, _, _, _) in markers
+            if marker_id not in replaced and type(lo) is int and type(hi) is int
+        ]
 
     def branch_length(self) -> int:
         return len(self._branch_refs)

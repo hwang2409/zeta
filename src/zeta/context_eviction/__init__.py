@@ -5,11 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from operator import attrgetter
 
 from ..core.store import ConversationEntry, ConversationStore
 from ..core.store.eviction_view import eviction_view_items
@@ -641,29 +639,7 @@ def active_compacted_ranges(
 def _recall_range(
     store: ConversationStore, seq_start: int, seq_end: int, offset: int, max_chars: int
 ) -> str:
-    refs = store.branch_refs()
-    # Parent chains are in ascending seq order, with gaps at forks.
-    seq = attrgetter("seq")
-    start = bisect_left(refs, seq_start, key=seq)
-    end = bisect_right(refs, seq_end, lo=start, key=seq)
-    window = refs[start:end]
-
-    # Only summaries in the window need a coverage check. A marker anywhere
-    # on the branch can cover one or supersede the marker that covered it.
-    ranges = []
-    if any(ref.type == "compaction" and ref.facts[3] != EVICTION_KIND for ref in window):
-        markers = [(ref.id, ref.facts) for ref in refs if ref.type == "compaction"]
-        superseded = {marker_id for _, facts in markers for marker_id in (facts[2] or ())}
-        ranges = [(facts[0], facts[1]) for marker_id, facts in markers if marker_id not in superseded]
-    # Exact recall includes every message, whether compacted or still visible.
-    selected = tuple(store.stream_rows(
-        ref for ref in window
-        if ref.type == "message" or (
-            ref.type == "compaction"
-            and ref.facts[3] != EVICTION_KIND
-            and _covered(ref.seq, ranges)
-        )
-    ))
+    selected = tuple(store.stream_rows(store.recall_range_refs(seq_start, seq_end)))
     if not selected:
         return RECALL_NO_RANGE_MATCH
     return _render_range(
