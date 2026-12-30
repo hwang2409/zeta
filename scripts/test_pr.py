@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from test_pr_owner import Interrupted, Owner
+from test_slot import enter_group
 
 USAGE = """usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
 
@@ -266,4 +267,5 @@ def main():
 
 
 if __name__ == "__main__":
+    enter_group()
     sys.exit(main())

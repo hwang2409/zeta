@@ -1,27 +1,28 @@
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import os
 import pwd
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from select import select
 from types import SimpleNamespace
 
 import pytest
 
+from tests import test_test_runner as runner_tests
 from tests.support.owned import hang_guard
+from tests.test_test_runner import fake_venv
 
 ROOT = Path(__file__).parents[1]
-HOST_TEST_SLOT_SH = (
-    Path(pwd.getpwuid(os.getuid()).pw_dir)
-    / ".zeta/scratch/neenmachine/local-ci/test-slots"
-).with_name("test-slot.sh")
+LEGACY_SH = ROOT / "tests/fixtures/test-slot/legacy.sh"
+runner_repo = runner_tests.runner_repo
 
 
 def _load_module(name: str, path: Path):
@@ -33,40 +34,9 @@ def _load_module(name: str, path: Path):
 
 
 @pytest.fixture
-def slot_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    repo = tmp_path / "main"
-    (repo / "scripts").mkdir(parents=True)
-    (repo / "tests").mkdir()
-    (repo / "src" / "zeta").mkdir(parents=True)
-    for name in ("test-pr.sh", "test_pr.py", "test_pr_owner.py"):
-        shutil.copy2(ROOT / "scripts" / name, repo / "scripts" / name)
-    (repo / "src" / "zeta" / "__init__.py").touch()
-    (repo / "tests" / "test_inert.py").write_text("def test_ok():\n    assert True\n")
-    for role in ("AUTHOR", "COMMITTER"):
-        monkeypatch.setenv(f"GIT_{role}_NAME", "test")
-        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
-    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True)
-    wt = tmp_path / "repo"
-    subprocess.run(["git", "worktree", "add", "-q", str(wt)], cwd=repo, check=True)
-    return wt
-
-
-def _fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
-    uv = tmp_path / "uv"
-    uv.write_text("#!/bin/sh\n")
-    uv.chmod(0o755)
-    py = repo / ".venv" / "bin" / "python"
-    py.parent.mkdir(parents=True, exist_ok=True)
-    py.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = -c ]; then printf \'%s\\n\' "$PWD/src/zeta/__init__.py"; exit 0; fi\n'
-        + pytest_body
-    )
-    py.chmod(0o755)
-    return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+def slot_repo(runner_repo, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    return runner_repo
 
 
 def _read_until(stream, needle: bytes) -> bytes:
@@ -83,245 +53,35 @@ def _read_until(stream, needle: bytes) -> bytes:
     return buf
 
 
-def _sibling_slot(slot_dir: Path, idx: int) -> subprocess.Popen[bytes]:
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-c", "import signal; signal.pause()"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    slot = slot_dir / f"slot.{idx}"
-    slot.mkdir(parents=True)
-    (slot / "pid").write_text(f"{proc.pid}\n", encoding="utf-8")
-    return proc
-
-
-def _stop(procs: list[subprocess.Popen[bytes]]) -> None:
-    for proc in procs:
-        if proc.poll() is None:
-            proc.kill()
+def _stop(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=hang_guard(10))
+    except subprocess.TimeoutExpired:
+        proc.kill()
         proc.wait(timeout=hang_guard(10))
 
 
 def test_slot_dir_ignores_isolated_home_and_refuses_bad_count(
-    tmp_path: Path, slot_repo: Path
+    tmp_path: Path, slot_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    owner = _load_module("test_pr_owner_probe", ROOT / "scripts" / "test_pr_owner.py")
+    pool = _load_module("test_slot_probe", ROOT / "scripts" / "test_slot.py")
+    monkeypatch.delenv("ZETA_TEST_SLOT_DIR", raising=False)
     isolated = tmp_path / "isolated-home"
     isolated.mkdir()
     login_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    assert owner.slot_dir({"HOME": str(isolated)}) == (
+    monkeypatch.setenv("HOME", str(isolated))
+    assert pool.slot_dir() == (
         login_home / ".zeta/scratch/neenmachine/local-ci/test-slots"
     )
-    env = _fake_venv(tmp_path, slot_repo, "exit 1\n")
+    env = fake_venv(tmp_path, slot_repo, "exit 1\n")
     env.update(ZETA_TEST_SLOT_DIR=str(tmp_path / "slots"), TEST_SLOTS="0")
     res = subprocess.run(
-        ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "r.txt"), "tests/test_inert.py"],
+        ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "r.txt"), "tests/test_deleted.py"],
         cwd=slot_repo, env=env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
     )
     assert res.returncode == 2 and "refusing:" in res.stderr
-
-
-@pytest.mark.platform
-def test_three_slots_cap_4th_admission_and_plan_bypass(tmp_path: Path, slot_repo: Path) -> None:
-    slot_dir = tmp_path / "slots"
-    slot_dir.mkdir()
-    gates = [tmp_path / f"g{i}" for i in range(4)]
-    markers = [tmp_path / f"m{i}" for i in range(4)]
-    for g in gates:
-        os.mkfifo(g)
-    fds = [os.open(g, os.O_RDWR) for g in gates]
-    base_env = _fake_venv(
-        tmp_path, slot_repo,
-        'printf "%s\\n" "$$" > "$M"; printf "READY\\n"; read -r _ < "$G"; printf "1 passed\\n"\n',
-    )
-    base_env["ZETA_TEST_SLOT_DIR"] = str(slot_dir)
-    base_env.pop("TEST_SLOTS", None)
-    procs: list[subprocess.Popen[bytes]] = []
-    try:
-        for i in range(3):
-            p = subprocess.Popen(
-                ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / f"r{i}.txt"), "tests/test_inert.py"],
-                cwd=slot_repo, env={**base_env, "G": str(gates[i]), "M": str(markers[i])},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-            procs.append(p)
-        for p in procs:
-            assert p.stdout is not None
-            _read_until(p.stdout, b"READY\n")
-        assert {int((slot_dir / f"slot.{n}/pid").read_text()) for n in (1, 2, 3)} == {p.pid for p in procs}
-
-        # --plan must not block when all 3 slots are busy.
-        plan = subprocess.run(
-            ["sh", "scripts/test-pr.sh", "--plan", "--record", str(tmp_path / "plan.txt")],
-            cwd=slot_repo, env=base_env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
-        )
-        assert plan.returncode == 0 and "all 3 test slots busy" not in plan.stderr
-
-        p4 = subprocess.Popen(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "r3.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env={**base_env, "G": str(gates[3]), "M": str(markers[3])},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(p4)
-        assert p4.stderr is not None and p4.stdout is not None
-        _read_until(p4.stderr, b"all 3 test slots busy, waiting")
-        assert not markers[3].exists()
-
-        os.write(fds[0], b"go\n")
-        assert procs[0].wait(timeout=hang_guard(15)) == 0
-        _read_until(p4.stdout, b"READY\n")
-        assert {int((slot_dir / f"slot.{n}/pid").read_text()) for n in (1, 2, 3)} == {
-            procs[1].pid, procs[2].pid, p4.pid,
-        }
-        for i in (1, 2, 3):
-            os.write(fds[i], b"go\n")
-        for p in procs[1:]:
-            assert p.wait(timeout=hang_guard(15)) == 0
-        assert list(slot_dir.glob("slot.*")) == []
-    finally:
-        for fd in fds:
-            os.close(fd)
-        _stop(procs)
-
-
-@pytest.mark.platform
-def test_cancellation_and_stale_reclaim(tmp_path: Path, slot_repo: Path) -> None:
-    slot_dir = tmp_path / "slots"
-    slot_dir.mkdir()
-    holders = [_sibling_slot(slot_dir, 1), _sibling_slot(slot_dir, 2)]
-    gate = tmp_path / "gate"
-    os.mkfifo(gate)
-    fd = os.open(gate, os.O_RDWR)
-    env = _fake_venv(
-        tmp_path, slot_repo,
-        f'printf "READY\\n"; read -r _ < {shlex.quote(str(gate))}; printf "1 passed\\n"\n',
-    )
-    env.update(ZETA_TEST_SLOT_DIR=str(slot_dir), TEST_SLOTS="3")
-    procs: list[subprocess.Popen[bytes]] = []
-    try:
-        # Active holder cancelled via SIGTERM -> exact -SIGTERM and slot freed for waiter.
-        pa = subprocess.Popen(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "a.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(pa)
-        assert pa.stdout is not None
-        _read_until(pa.stdout, b"READY\n")
-        assert int((slot_dir / "slot.3/pid").read_text()) == pa.pid
-
-        # Queued waiter cancelled via SIGINT -> exact -SIGINT without launching pytest.
-        pc = subprocess.Popen(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "c.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(pc)
-        assert pc.stderr is not None
-        _read_until(pc.stderr, b"all 3 test slots busy, waiting")
-        pc.send_signal(signal.SIGINT)
-        assert pc.wait(timeout=hang_guard(15)) == -signal.SIGINT
-        assert not (tmp_path / "c.txt").exists()
-
-        pb = subprocess.Popen(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "b.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(pb)
-        assert pb.stderr is not None and pb.stdout is not None
-        _read_until(pb.stderr, b"all 3 test slots busy, waiting")
-        pa.send_signal(signal.SIGTERM)
-        assert pa.wait(timeout=hang_guard(15)) == -signal.SIGTERM
-        _read_until(pb.stdout, b"READY\n")
-        assert int((slot_dir / "slot.3/pid").read_text()) == pb.pid
-        os.write(fd, b"go\n")
-        assert pb.wait(timeout=hang_guard(15)) == 0
-        assert not (slot_dir / "slot.3").exists()
-
-        # Dead PID and >5s empty/corrupt slots reclaimed; fresh empty slot preserved.
-        dead = subprocess.Popen([sys.executable, "-I", "-S", "-c", "pass"])
-        dead.wait(timeout=hang_guard(10))
-        _stop(holders)
-        holders.clear()
-        shutil.rmtree(slot_dir / "slot.1")
-        shutil.rmtree(slot_dir / "slot.2")
-        (slot_dir / "slot.1").mkdir()  # fresh empty (<5s): must stay
-        (slot_dir / "slot.2").mkdir()
-        (slot_dir / "slot.2/pid").write_text(f"{dead.pid}\n")
-        (slot_dir / "slot.3").mkdir()
-        (slot_dir / "slot.3/pid").write_text("0\n")
-        old = time.time() - 15
-        os.utime(slot_dir / "slot.3", (old, old))
-        fast_env = _fake_venv(tmp_path, slot_repo, "printf '1 passed\\n'\n")
-        fast_env.update(ZETA_TEST_SLOT_DIR=str(slot_dir), TEST_SLOTS="3")
-        r1 = subprocess.run(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "r1.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=fast_env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
-        )
-        assert r1.returncode == 0 and (slot_dir / "slot.1").is_dir() and not (slot_dir / "slot.2").exists()
-        os.utime(slot_dir / "slot.1", (old, old))
-        r2 = subprocess.run(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "r2.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=fast_env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
-        )
-        assert r2.returncode == 0 and not (slot_dir / "slot.1").exists()
-    finally:
-        os.close(fd)
-        _stop(procs)
-        _stop(holders)
-
-
-@pytest.mark.platform
-def test_test_slot_wrapper_coexistence(tmp_path: Path, slot_repo: Path) -> None:
-    fake_home = tmp_path / "home"
-    slot_dir = fake_home / ".zeta/scratch/neenmachine/local-ci/test-slots"
-    slot_dir.mkdir(parents=True)
-    if HOST_TEST_SLOT_SH.is_file() and sys.platform == "darwin":
-        wrapper = str(HOST_TEST_SLOT_SH)
-    else:
-        stub = tmp_path / "test-slot.sh"
-        stub.write_text(
-            "#!/bin/bash\nset -uo pipefail\n"
-            'D="$HOME/.zeta/scratch/neenmachine/local-ci/test-slots"; mkdir -p "$D"\n'
-            'mkdir "$D/slot.1" && echo $$ > "$D/slot.1/pid"\n'
-            'trap \'rm -rf "$D/slot.1"\' EXIT\n"$@"\n'
-        )
-        stub.chmod(0o755)
-        wrapper = str(stub)
-    env = _fake_venv(tmp_path, slot_repo, "printf '1 passed\\n'\n")
-    env.update(HOME=str(fake_home), ZETA_TEST_SLOT_DIR=str(slot_dir), TEST_SLOTS="1")
-
-    wrapped = subprocess.run(
-        ["bash", wrapper, "sh", "scripts/test-pr.sh", "--record", str(tmp_path / "w.txt"), "tests/test_inert.py"],
-        cwd=slot_repo, env=env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
-    )
-    assert wrapped.returncode == 0, wrapped.stdout + wrapped.stderr
-    assert "all 1 test slots busy" not in wrapped.stderr
-    assert list(slot_dir.glob("slot.*")) == []
-
-    gate = tmp_path / "wg"
-    os.mkfifo(gate)
-    gfd = os.open(gate, os.O_RDWR)
-    procs: list[subprocess.Popen[bytes]] = []
-    try:
-        holder = subprocess.Popen(
-            ["bash", wrapper, "sh", "-c", f"printf 'HELD\\n'; read -r _ < {shlex.quote(str(gate))}"],
-            cwd=slot_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(holder)
-        assert holder.stdout is not None
-        _read_until(holder.stdout, b"HELD\n")
-        waiter = subprocess.Popen(
-            ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "wt.txt"), "tests/test_inert.py"],
-            cwd=slot_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        procs.append(waiter)
-        assert waiter.stderr is not None
-        _read_until(waiter.stderr, b"all 1 test slots busy, waiting")
-        os.write(gfd, b"go\n")
-        assert holder.wait(timeout=hang_guard(15)) == 0
-        assert waiter.wait(timeout=hang_guard(15)) == 0
-        assert list(slot_dir.glob("slot.*")) == []
-    finally:
-        os.close(gfd)
-        _stop(procs)
 
 
 def test_xdist_cap_at_conftest_and_runner_seam(
@@ -349,7 +109,7 @@ def test_xdist_cap_at_conftest_and_runner_seam(
 
     # Runner dispatch sets cap env vars without injecting PYTEST_ADDOPTS.
     log = tmp_path / "env.log"
-    env = _fake_venv(
+    env = fake_venv(
         tmp_path, slot_repo,
         f'printf "%s|%s|%s\\n" "${{PYTEST_ADDOPTS-<UNSET>}}" "${{_ZETA_TEST_PR_MAX_XDIST_WORKERS-<UNSET>}}" "${{PYTEST_XDIST_AUTO_NUM_WORKERS-<UNSET>}}" > {shlex.quote(str(log))}\n'
         "printf '1 passed\\n'\n",
@@ -357,10 +117,197 @@ def test_xdist_cap_at_conftest_and_runner_seam(
     env["ZETA_TEST_SLOT_DIR"] = str(tmp_path / "slots")
     env.pop("PYTEST_ADDOPTS", None)
     env.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
+    env.pop("_ZETA_TEST_PR_MAX_XDIST_WORKERS", None)
     res = subprocess.run(
-        ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "x.txt"), "tests/test_inert.py"],
+        ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "x.txt"), "tests/test_deleted.py"],
         cwd=slot_repo, env=env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
     )
     assert res.returncode == 0, res.stderr
     addopts, max_w, auto_w = log.read_text().strip().split("|")
     assert addopts == "<UNSET>" and max_w == "4" and 1 <= int(auto_w) <= 4
+
+    # Hosted test-pr leaves the host pool and xdist configuration untouched.
+    hosted_root = tmp_path / "hosted"
+    res = subprocess.run(
+        runner(tmp_path, "ci"), cwd=slot_repo, text=True, capture_output=True,
+        env={**env, "GITHUB_ACTIONS": "true", "TEST_SLOTS": "0", "ZETA_TEST_SLOT_DIR": str(hosted_root)},
+        timeout=hang_guard(15), check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert log.read_text().strip() == "<UNSET>|<UNSET>|<UNSET>"
+    assert not hosted_root.exists()
+
+
+def runner(tmp_path, label):
+    return ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / f"{label}.txt"), "tests/test_deleted.py"]
+
+
+@pytest.fixture
+def shim(tmp_path, slot_repo):
+    wrapper = tmp_path / "test-slot.sh"
+    entry = shlex.quote(str(slot_repo / "scripts/test_slot.py"))
+    wrapper.write_text(f'#!/bin/sh\nexec python3 -E -S {entry} "$@"\n')
+    return ["sh", str(wrapper)]
+
+
+def start(stack, repo, env, cmd):
+    proc = subprocess.Popen(cmd, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stack.callback(_stop, proc)
+    stack.callback(proc.stderr.close)
+    stack.callback(proc.stdout.close)
+    return proc
+
+
+def fifo(stack, tmp_path, name):
+    gate = tmp_path / name
+    os.mkfifo(gate)
+    fd = os.open(gate, os.O_RDWR)
+    stack.callback(os.close, fd)
+    return gate, fd
+
+
+@pytest.mark.platform
+def test_legacy_and_repo_share_three_live_slots(tmp_path, slot_repo, shim):
+    home = tmp_path / "home"
+    root = home / ".zeta/scratch/neenmachine/local-ci/test-slots"
+    env = fake_venv(tmp_path, slot_repo, 'echo READY; read -r _ < "$G"; echo "1 passed"\n')
+    env.update(HOME=str(home), ZETA_TEST_SLOT_DIR=str(root))
+    env.pop("TEST_SLOTS", None)
+    with ExitStack() as stack:
+        gates = [fifo(stack, tmp_path, f"gate{i}") for i in range(4)]
+        starts = [{**env, "G": str(gate)} for gate, _ in gates]
+        legacy = ["bash", str(LEGACY_SH), "sh", "-c", 'echo READY; read -r _ < "$G"']
+        old1 = start(stack, slot_repo, starts[0], legacy)
+        _read_until(old1.stdout, b"READY\n")
+        new = start(stack, slot_repo, starts[1], runner(tmp_path, "mixed"))
+        _read_until(new.stdout, b"READY\n")
+        old2 = start(stack, slot_repo, starts[2], legacy)
+        _read_until(old2.stdout, b"READY\n")
+        pgid = int((root / "slot.2/pgid").read_text())
+        assert [int((root / f"slot.{i}/pid").read_text()) for i in (1, 2, 3)] == [old1.pid, pgid, old2.pid]
+        assert pgid != new.pid
+        plan = subprocess.run(
+            ["sh", "scripts/test-pr.sh", "--plan", "--record", str(tmp_path / "plan.txt")],
+            cwd=slot_repo, env=env, capture_output=True, check=False, timeout=hang_guard(10),
+        )
+        assert plan.returncode == 0, plan.stderr
+        # New shim + test-pr holds one lease, not two, when a legacy holder exits.
+        cancel = start(stack, slot_repo, starts[3], runner(tmp_path, "cancel"))
+        _read_until(cancel.stderr, b"all 3 test slots busy")
+        cancel.send_signal(signal.SIGINT)
+        assert cancel.wait(timeout=hang_guard(10)) == -signal.SIGINT
+        assert not (tmp_path / "cancel.txt").exists()
+        queued = start(stack, slot_repo, starts[3], [*shim, *runner(tmp_path, "nested")])
+        _read_until(queued.stderr, b"all 3 test slots busy")
+        assert not (tmp_path / "nested.txt").exists()
+        os.write(gates[0][1], b"go\n")
+        assert old1.wait(timeout=hang_guard(10)) == 0
+        _read_until(queued.stdout, b"READY\n")
+        assert len(list(root.glob("slot.*"))) == 3
+        for _, fd in gates[1:]:
+            os.write(fd, b"go\n")
+        assert [p.wait(timeout=hang_guard(10)) for p in (new, old2, queued)] == [0, 0, 0]
+        assert not list(root.glob("slot.*"))
+
+
+@pytest.mark.platform
+def test_group_keeps_lease_after_leader_dies(tmp_path, slot_repo):
+    root = tmp_path / "slots"
+    marker = tmp_path / "worker"
+    env = fake_venv(tmp_path, slot_repo, (
+        'if [ -n "${G:-}" ]; then echo "$$ $PPID" > "$M"; echo HOLDING; read -r _ < "$G"; fi\n'
+        'echo ADMITTED; echo "1 passed"\n'
+    ))
+    env.update(ZETA_TEST_SLOT_DIR=str(root), TEST_SLOTS="1", M=str(marker))
+    with ExitStack() as stack:
+        if sys.platform == "linux":
+            # Adopt the deliberately orphaned worker, even when container init doesn't reap.
+            lib = ctypes.CDLL(None, use_errno=True)
+            old = ctypes.c_int()
+            assert lib.prctl(37, ctypes.byref(old), 0, 0, 0) == 0
+            assert lib.prctl(36, 1, 0, 0, 0) == 0
+            stack.callback(lib.prctl, 36, old.value, 0, 0, 0)
+        gate, fd = fifo(stack, tmp_path, "gate")
+        holder = start(stack, slot_repo, {**env, "G": str(gate)}, runner(tmp_path, "holder"))
+        _read_until(holder.stdout, b"HOLDING\n")
+        worker, leader = map(int, marker.read_text().split())
+        pidfd = None
+        if sys.platform == "linux":
+            pidfd = os.pidfd_open(worker)
+            stack.callback(os.close, pidfd)
+        try:
+            os.kill(leader, signal.SIGKILL)
+            assert holder.wait(timeout=hang_guard(10)) == -signal.SIGKILL
+            os.kill(worker, 0)
+            queued = start(stack, slot_repo, env, runner(tmp_path, "queued"))
+            _assert_queued(queued, "a surviving worker still owns the slot")
+            assert int((root / "slot.1/pgid").read_text()) == os.getpgid(worker) == leader
+        finally:
+            os.write(fd, b"go\n")
+            if pidfd is not None:
+                ready, _, _ = select([pidfd], [], [], hang_guard(10))
+                assert ready, "orphan did not exit after opening the gate"
+                assert os.waitpid(worker, os.WNOHANG)[0] == worker
+        _read_until(queued.stdout, b"ADMITTED\n")
+        assert queued.wait(timeout=hang_guard(10)) == 0
+        assert not (root / "slot.1").exists()
+
+
+def _assert_queued(proc, why):
+    try:
+        _read_until(proc.stderr, b"all 1 test slots busy")
+    except AssertionError as exc:
+        raise AssertionError(why) from exc
+
+
+@pytest.mark.platform
+def test_stale_deletion_serializes_reopening(tmp_path, slot_repo):
+    root = tmp_path / "slots"
+    env = fake_venv(tmp_path, slot_repo, 'echo "$LABEL"; if [ -n "${G:-}" ]; then read -r _ < "$G"; fi\n')
+    env.update(ZETA_TEST_SLOT_DIR=str(root), TEST_SLOTS="1")
+    # Pause the first claimant after unlink, before deletion returns. A second
+    # caller must not enter even though slot.1 is absent.
+    hook = tmp_path / "pause_delete.py"
+    hook.write_text('''
+import os, runpy, shutil, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / 'scripts'))
+remove = shutil.rmtree
+def paused(path, *args, **kwargs):
+    remove(path, *args, **kwargs)
+    if not Path(os.environ['DELETED']).exists():
+        Path(os.environ['DELETED']).touch()
+        print('DELETING', flush=True)
+        with open(os.environ['DELETE_GATE']) as gate:
+            gate.readline()
+shutil.rmtree = paused
+sys.argv = ['scripts/test_pr_owner.py', *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''.lstrip())
+    with ExitStack() as stack:
+        with subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True) as stale:
+            assert stale.wait(timeout=hang_guard(10)) == 0
+        (root / "slot.1").mkdir(parents=True)
+        for key in ("pgid", "pid"):
+            (root / "slot.1" / key).write_text(str(stale.pid))
+        delete_gate, release_delete = fifo(stack, tmp_path, "delete")
+        hold_gate, release_hold = fifo(stack, tmp_path, "hold")
+        first = start(stack, slot_repo, {
+            **env, "DELETED": str(tmp_path / "deleted"), "DELETE_GATE": str(delete_gate), "G": str(hold_gate),
+            "LABEL": "FIRST",
+        }, [sys.executable, "-E", "-S", str(hook), *runner(tmp_path, "first")[2:]])
+        # An assertion failure must still release the first claimant's gates.
+        stack.callback(os.write, release_hold, b"go\n")
+        stack.callback(os.write, release_delete, b"go\n")
+        _read_until(first.stdout, b"DELETING\n")
+        assert not (root / "slot.1").exists()
+        second = start(stack, slot_repo, {**env, "LABEL": "SECOND"}, runner(tmp_path, "second"))
+        _assert_queued(second, "admission reopened before the stale deletion finished")
+        assert not (root / "slot.1").exists()
+        os.write(release_delete, b"go\n")
+        _read_until(first.stdout, b"FIRST\n")
+        assert second.poll() is None and (root / "slot.1/pgid").is_file()
+        os.write(release_hold, b"go\n")
+        _read_until(second.stdout, b"SECOND\n")
+        assert [p.wait(timeout=hang_guard(10)) for p in (first, second)] == [0, 0]
+        assert not (root / "slot.1").exists()

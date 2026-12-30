@@ -84,8 +84,9 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
-        shutil.copy2(script, repo / "scripts" / script.name)
+    monkeypatch.setenv("ZETA_TEST_SLOT_DIR", str(tmp_path / "slots"))
+    for name in ("test-pr.sh", "test_pr.py", "test_pr_owner.py", "test_slot.py"):
+        shutil.copy2(RUNNER.with_name(name), repo / "scripts" / name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
