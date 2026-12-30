@@ -1184,7 +1184,8 @@ def test_covered_skip_head_behind_an_environment_change_on_main_updates_and_wait
     ))
     gate.set(f"GET commits/{new}/check-runs", runs_reply(
         *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN))
-    code, output = gate.run("run", "12", "--lane", "a")
+    # Subprocess latency must not spend the simulated macOS wait budget.
+    code, output = gate.run("run", "12", "--lane", "a", fake_clock=True, macos_wait_seconds=2400)
     assert code == 0, output
     assert f"waiting for macOS on {new[:12]}" in output, output
     assert [argv[5] for argv in gate.merges()] == [new]
