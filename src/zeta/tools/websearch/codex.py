@@ -225,6 +225,7 @@ async def search(
             read=read,
             timeout=CODEX_SEARCH_TIMEOUT,
             deadline=CODEX_SEARCH_DEADLINE,
+            endpoint_class="websearch",
             serializer_version="codex-websearch-v1",
             adapter="codex-websearch",
             model=CODEX_SEARCH_MODEL,
