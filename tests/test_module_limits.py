@@ -26,8 +26,9 @@ MAX_FILE_LINES = 1508
 # server/session_visibility.py owner (one rule for session reads and resume).
 # The ZETA-111 schema generator lives in its own server/protocol_schema/ package.
 # 26 for server/handlers/resources/: one module per negotiated feature family, and
-# openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602).
-MAX_FILES_PER_DIRECTORY = 26
+# openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602); 27 for
+# usage_read_v1 (ZETA-618), which is its own negotiated family.
+MAX_FILES_PER_DIRECTORY = 27
 
 
 def test_module_limits() -> None:

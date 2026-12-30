@@ -66,7 +66,6 @@ from .telemetry import (
     telemetry_tools,
     telemetry_trace,
 )
-from .usage import usage_query
 
 Handler = Callable[
     [object, str | int, dict[str, Any], SessionUse | None], Awaitable[object]
@@ -172,7 +171,6 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.TELEMETRY_SERIES: _N,
     _M.TELEMETRY_AGENT_TREE: _N,
     _M.TELEMETRY_SESSION_DETAIL: _N,
-    _M.USAGE_QUERY: _N,
     # account_list_idle_v1
     ("account_list_idle_v1", "account_list"): _O,
     ("account_list_idle_v1", "login_start"): _O,
@@ -215,6 +213,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
     ("session_compact_v1", "session_compact"): _O,
+    ("usage_read_v1", "usage_query"): _N,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -844,7 +843,6 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.TELEMETRY_SERIES: telemetry_series,
     MethodDescriptor.TELEMETRY_AGENT_TREE: telemetry_agent_tree,
     MethodDescriptor.TELEMETRY_SESSION_DETAIL: telemetry_session_detail,
-    MethodDescriptor.USAGE_QUERY: usage_query,
 }
 if HANDLERS.keys() != set(MethodDescriptor):
     raise RuntimeError("serve method handlers are not exhaustive")

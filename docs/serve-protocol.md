@@ -585,7 +585,6 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
-| `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -628,6 +627,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -5831,6 +5831,7 @@ The shared slash registry has this order and surface availability:
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
 | `decisions` | yes | read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed |
+| `usage` | yes | retained token usage: `/usage [fleet] [--since 7d] [--by session|model|project]` |
 | `send` | no | send a follow-up to a run: `/send <id> <message>` |
 | `help` | yes | list commands |
 | `approve` | no | `/approve [key]` |

@@ -96,7 +96,9 @@ def test_cli_text_and_json_cover_the_whole_home(tmp_path, monkeypatch, capsys):
     assert main(["usage"]) == 0
     text = capsys.readouterr().out
     assert "partial coverage: totals are lower bounds" in text and "total tokens" not in text
-    assert main(["usage", "--by", "account"]) == 2
+    with pytest.raises(SystemExit) as refused:
+        main(["usage", "--by", "account"])
+    assert refused.value.code == 2
     assert main(["usage", "--since", "all"]) == 2
     capsys.readouterr()
 
@@ -133,7 +135,7 @@ def _press(app: TUIApp, key) -> None:
 
 @pytest.mark.asyncio
 async def test_tui_usage_panel_viewed_session_fleet_child_and_stale(tmp_path, monkeypatch):
-    fixture = seed(tmp_path)
+    fixture = await asyncio.to_thread(seed, tmp_path)
     app = _make_app(fixture)
     gate = threading.Event()
     entered = threading.Event()
@@ -234,7 +236,7 @@ async def test_serve_usage_query_scope_paging_auth_and_slash(tmp_path):
         # only the visible root and its child: the other project's root is filtered before grouping
         assert result["scope"] == "project" and result["account_attribution"] == "unavailable"
         assert [(row["key"]["model"], row["requests"]) for row in result["rows"]] == [("model-a", 2), ("model-b", 1)]
-        assert result["total"]["total_tokens"] == 374 and result["coverage"]["readable_logs"] == 2
+        assert result["total"]["total_tokens"] == 374 and result["coverage"]["readable_logs"] == 3  # with plain's new session
         assert not result["coverage"]["partial"] and result["next_cursor"] is None
 
         first = (await ctrl.request("p1", "usage_query", {"by": "model", "limit": 1}))["result"]
@@ -267,8 +269,8 @@ async def test_serve_usage_query_scope_paging_auth_and_slash(tmp_path):
         text = json.loads(fleet)["result"]["text"]
         assert "[authorized project]" in text and "codex/model-a" in text and "total tokens 374" in text
         own = (await ctrl.request("so", "slash_run", {"session_id": attached, "text": "/usage"}))["result"]
-        assert own["kind"] == "output" and "[viewed session]" in own["text"] and "no retained completions" in own["text"]
-        listed = (await ctrl.request("l", "slash_list", {}))["result"]["commands"]
+        assert own["kind"] == "output" and f"[viewed session {attached[:8]}]" in own["text"] and "no retained completions" in own["text"]
+        listed = (await ctrl.request("l", "slash_list", {"session_id": attached}))["result"]["commands"]
         assert any(entry["name"] == "usage" and not entry["client_only"] for entry in listed)
         await ctrl.close()
     finally:

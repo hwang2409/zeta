@@ -30,12 +30,18 @@ from ...cli.usage_query import query_usage
 from ...core.session import list_session_metadata_read_only
 from ...project_registry import ProjectRegistryError
 from ...read_page import InvalidParams, Key, TooLarge, descending_page, resume
-from ..protocol import ErrorDescriptor, FrameCodec, ProtocolError, resource_error
+from ..protocol import (
+    ErrorDescriptor,
+    FrameCodec,
+    ProtocolError,
+    invalid_resource_params,
+    resource_error,
+)
+from ..resource_protocol import require_params
 from ..session_visibility import ListedSessions, ReadScope
 
 _CODEC = FrameCodec()
 _HANDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}(?::[1-9][0-9]{0,17}){0,16}")
-_PARAMS = frozenset({"since", "by", "session_id", "limit", "cursor"})
 _ORDER = (Key("sort_tokens", int, descending=True), Key("sort_key", str, descending=True))
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
@@ -52,7 +58,7 @@ class _Hidden(Exception):
 
 
 def _invalid() -> ProtocolError:
-    return ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
+    return invalid_resource_params()
 
 
 def scoped_usage(
@@ -93,8 +99,7 @@ def scoped_usage(
 
 
 def _parse(params: dict[str, Any]) -> tuple[str, str, str | None, int]:
-    if not isinstance(params, dict) or not params.keys() <= _PARAMS:
-        raise _invalid()
+    require_params(params, optional=("since", "by", "session_id", "limit", "cursor"))
     since = params.get("since", DEFAULT_SINCE)
     by = params.get("by", "session")
     session = params.get("session_id")
@@ -162,7 +167,7 @@ async def usage_query(client, request_id, params, controller):
         except TooLarge:
             raise ProtocolError(ErrorDescriptor.RESULT_TOO_LARGE, "result exceeds frame limit") from None
 
-    return await client.connections.run_read(client, run)
+    return await client.connections.run_read(client, run, None, fence=False)
 
 
 async def slash_usage_text(
