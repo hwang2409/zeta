@@ -1,53 +1,238 @@
-"""A configured host grant is neither a process default nor a project grant."""
+"""Scripted GitHub App issuance and evidence; no keys, live API, or user persona."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
-from zeta.watch.authority import WatchAccessRefused, github_authority
-from zeta.watch.github import EvidenceUnavailable
+from zeta.watch.authority import (
+    GitHubAppIssuer,
+    GitHubGrant,
+    WatchAccessRefused,
+    github_authority,
+)
+from zeta.watch.github import (
+    EvidenceUnavailable,
+    PullRequestChecks,
+    RequiredContextsUnknown,
+    RunAttempt,
+    collect_pr_checks,
+    collect_run_attempt,
+)
 from zeta.watch.polling import Repository
 
-REPO = Repository("github.com", "owner/repo")
+REPO = Repository("github.com", "acme/widget")
+HEAD = "a" * 40
+BASE = "b" * 40
+PR = PullRequestChecks(REPO.name, 17, HEAD)
+ATTEMPT = RunAttempt(REPO.name, 7, 2)
+PREFIX = f"/repos/{REPO.name}"
+PR_GRANT = GitHubGrant(41, 73, 101, REPO.name, (
+    "administration", "checks", "contents", "metadata", "pull_requests", "statuses",
+), "managed-reader")
+RUN_GRANT = GitHubGrant(41, 73, 101, REPO.name, ("actions", "metadata"), "managed-reader")
 
 
-def test_grant_revalidation_refuses_narrower_principal_and_changed_credential(monkeypatch):
-    paths = []
+class Provider:
+    def __init__(self, grant=PR_GRANT):
+        self.grant = grant
+        self.now = 1_800_000_000.0
+        self.current = True
+        self.permissions = self.grant.permission_map()
+        self.effective = dict(self.permissions)
+        self.installation = {"app_id": 41, "id": 73, "suspended_at": None}
+        self.repositories = [{"id": 101, "full_name": REPO.name}]
+        self.issued = 0
+        self.requests = []
+        self.ready = False
+        self.force_classic_404 = False
+        self.next_rules_page = False
+        self.reject_membership = False
+        self.issuer = GitHubAppIssuer(
+            grant, app_jwt=lambda _: "app-fixture", is_current=lambda: self.current,
+            clock=lambda: self.now, monotonic=lambda: self.now, transport=httpx.MockTransport(self.respond),
+        )
 
-    def respond(request):
-        paths.append(request.url.path)
-        value = {"id": 202} if request.url.path == "/user" else {"id": 303, "full_name": "Owner/Repo"}
-        return httpx.Response(200, json=value, headers={"X-OAuth-Scopes": "repo"})
+    def open(self, *, selector=PR, **kwargs):
+        return github_authority(REPO, host_owner=True, issuer=self.issuer, selector=selector, **kwargs)
 
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setenv("ZETA_WATCH_GITHUB_TOKEN", "ghp_" + "x" * 36)
-    with github_authority(REPO, host_owner=True, transport=transport) as (grant, read):
-        expected = grant.binding()
-        assert read("/repos/owner/repo") == {"id": 303, "full_name": "Owner/Repo"}
-        with pytest.raises(EvidenceUnavailable, match="outside repository scope"):
-            read("/repos/different/private")
-    before = list(paths)
-    with (pytest.raises(WatchAccessRefused, match="no matching host"),
-          github_authority(REPO, host_owner=False, expected=expected, transport=transport)):
-        pytest.fail("narrower client must not receive provider facts")
-    monkeypatch.setenv("ZETA_WATCH_GITHUB_TOKEN", "ghp_" + "y" * 36)
-    with (pytest.raises(WatchAccessRefused, match="credential has changed"),
-          github_authority(REPO, host_owner=True, expected=expected, transport=transport)):
-        pytest.fail("takeover must not repin the credential")
-    assert paths == before
+    def respond(self, request):
+        assert request.url.host == "api.github.com"
+        assert request.headers["x-github-api-version"] == "2022-11-28"
+        path = request.url.path
+        auth = request.headers["authorization"]
+        self.requests.append((request.method, path, auth))
+        if path == f"{PREFIX}/installation":
+            assert request.method == "GET" and auth == "Bearer app-fixture"
+            return httpx.Response(200, json={**self.installation, "permissions": self.permissions})
+        if path == "/app/installations/73/access_tokens":
+            assert request.method == "POST" and auth == "Bearer app-fixture"
+            assert json.loads(request.content) == {"repository_ids": [101], "permissions": self.grant.permission_map()}
+            self.issued += 1
+            return httpx.Response(201, json={
+                "permissions": self.effective, "token": f"installation-fixture-{self.issued}",
+                "expires_at": datetime.fromtimestamp(self.now + 60, UTC).isoformat(),
+            })
+        assert request.method == "GET" and auth == f"Bearer installation-fixture-{self.issued}"
+        if path == "/installation/repositories":
+            if self.reject_membership:
+                return httpx.Response(401)
+            return httpx.Response(200, json={"total_count": len(self.repositories), "repositories": self.repositories})
+        if self.force_classic_404 and path.endswith("/protection/required_status_checks"):
+            return httpx.Response(404)
+        if path == f"{PREFIX}/rules/branches/main" and self.next_rules_page:
+            return httpx.Response(200, json=[], headers={"Link": f'<https://api.github.com{path}?page=2>; rel="next"'})
+        return httpx.Response(200, json=self.evidence(path.removeprefix(PREFIX)))
+
+    def evidence(self, path):
+        classic = {"context": "classic", "app_id": 66}
+        run = f"/actions/runs/{ATTEMPT.run_id}/attempts/{ATTEMPT.attempt}"
+        repo = self.repositories[0]
+        return {
+            "/pulls/17": {"number": 17, "state": "open", "merged": False, "mergeable": False,
+                          "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE, "repo": repo}},
+            "/branches/main": {"name": "main", "commit": {"sha": BASE}},
+            "/branches/main/protection/required_status_checks": {"strict": False, "contexts": ["classic"], "checks": [classic]},
+            "/rules/branches/main": [{
+                "type": "required_status_checks", "ruleset_id": 20,
+                "ruleset_source_type": "Organization", "ruleset_source": "acme",
+                "parameters": {"strict_required_status_checks_policy": False,
+                               "required_status_checks": [{"context": "inherited", "integration_id": 97}]},
+            }],
+            f"/commits/{HEAD}/check-runs": {"total_count": 2, "check_runs": [
+                {"id": index, "name": name, "app": {"id": app}, "head_sha": HEAD, "check_suite": {"id": 33},
+                 "status": "completed" if self.ready else "queued", "conclusion": "success" if self.ready else None}
+                for index, (name, app) in enumerate([("classic", 66), ("inherited", 97)], 1)
+            ]},
+            f"/commits/{HEAD}/statuses": [],
+            run: {"id": ATTEMPT.run_id, "run_attempt": ATTEMPT.attempt, "head_sha": HEAD,
+                  "status": "completed", "conclusion": "success", "updated_at": "2027-01-01T00:00:00Z",
+                  "repository": repo},
+            run + "/jobs": {"total_count": 1, "jobs": [{
+                "id": 12, "run_id": ATTEMPT.run_id, "head_sha": HEAD, "status": "completed",
+                "name": "build", "conclusion": "success",
+            }]},
+        }[path]
 
 
-def test_same_credential_loses_access_on_repo_entitlement_change(monkeypatch):
-    monkeypatch.setenv("ZETA_WATCH_GITHUB_TOKEN", "ghp_" + "x" * 36)
-    repository_id = 303
+def test_same_pr_grant_renews_while_parked_without_an_admin_persona():
+    provider = Provider()
+    with provider.open() as (grant, first):
+        saved = grant.binding()
+        assert saved == {
+            "host": "github.com", "principal_kind": "github_app_installation", "issuer": "managed-reader",
+            "repository": REPO.name, "repository_id": 101, "app_id": 41, "installation_id": 73,
+            "permissions": PR_GRANT.permission_map(),
+        }
+        assert collect_pr_checks(PR, first) is None
+    before = len(provider.requests)
+    provider.now += 60
+    provider.ready = True
+    with provider.open(expected=saved) as (grant, second):
+        assert grant.binding() == saved
+        result = collect_pr_checks(PR, second)
+        second.require_current()
+    assert result["state"] == "checks_passed" and result["evaluated_sha"] == HEAD
+    assert {(row["name"], row["app_id"]) for row in result["required"]} == {("classic", 66), ("inherited", 97)}
+    assert provider.issued == 2
+    calls = provider.requests[before:]
+    assert calls and all(auth != "Bearer installation-fixture-1" for _, _, auth in calls)
+    assert not any(path in ("/user", PREFIX) for _, path, _ in provider.requests)
+    with pytest.raises(WatchAccessRefused):
+        first.require_current()
 
-    def respond(request):
-        value = {"id": 202} if request.url.path == "/user" else {"id": repository_id, "full_name": "Owner/Repo"}
-        return httpx.Response(200, json=value)
 
-    transport = httpx.MockTransport(respond)
-    with github_authority(REPO, host_owner=True, transport=transport) as (grant, _):
-        expected = grant.binding()
-    repository_id = 304
-    with (pytest.raises(WatchAccessRefused, match="grant has changed"),
-          github_authority(REPO, host_owner=True, expected=expected, transport=transport)):
-        pytest.fail("recreated repository does not inherit the watch grant")
+def test_permission_revocation_blocks_reuse_even_with_same_installation_and_membership():
+    provider = Provider()
+    with provider.open() as (grant, proof):
+        saved = grant.binding()
+    before = len(provider.requests)
+    del provider.permissions["administration"]
+    with pytest.raises(WatchAccessRefused), provider.open(expected=saved):
+        pytest.fail("unchanged membership does not prove current permissions")
+    assert provider.requests[before:] == [("GET", f"{PREFIX}/installation", "Bearer app-fixture")]
+    with pytest.raises(WatchAccessRefused):
+        proof.require_current()
+    provider.permissions = PR_GRANT.permission_map()
+    with provider.open(expected=saved) as (_, proof):
+        proof.require_current()
+    assert provider.issued == 1  # cached mint reused only after current coverage returned
+
+
+@pytest.mark.parametrize("change", ["old_binding", "local_revoke", "app", "installation", "suspension", "repo_id", "extra_repo", "write", "extra_permission"])
+def test_changed_or_unproved_grant_is_held(change):
+    provider = Provider()
+    saved = PR_GRANT.binding()
+    if change == "old_binding":
+        saved = {"locator": "env:ZETA_WATCH_GITHUB_TOKEN", "credential_id": "old-fingerprint"}
+    elif change == "local_revoke":
+        provider.current = False
+    elif change == "app":
+        provider.installation["app_id"] = 42
+    elif change == "installation":
+        provider.installation["id"] = 74
+    elif change == "suspension":
+        provider.installation["suspended_at"] = "2027-01-01T00:00:00Z"
+    elif change == "repo_id":
+        provider.repositories[0]["id"] = 102
+    elif change == "extra_repo":
+        provider.repositories.append({"id": 102, "full_name": "acme/other"})
+    elif change == "write":
+        provider.effective["checks"] = "write"
+    else:
+        provider.effective["actions"] = "read"
+    with pytest.raises(WatchAccessRefused), provider.open(expected=saved):
+        pytest.fail("an unproved installation must not yield a reader")
+    assert not any(path.startswith(f"{PREFIX}/pulls/") for _, path, _ in provider.requests)
+
+
+def test_owner_and_explicit_issuer_are_required_even_with_configured_opaque_token(monkeypatch):
+    monkeypatch.setenv("ZETA_WATCH_GITHUB_TOKEN", "not-a-real-credential")
+    with pytest.raises(WatchAccessRefused), github_authority(REPO, host_owner=True, selector=PR):
+        pytest.fail("the process environment cannot provide watch credentials")
+    provider = Provider()
+    with pytest.raises(WatchAccessRefused), github_authority(REPO, host_owner=False, issuer=provider.issuer, selector=PR):
+        pytest.fail("only a host owner has watch authority")
+    assert provider.requests == []
+
+
+def test_unexpected_cached_bearer_rejection_does_not_trigger_an_inline_mint():
+    provider = Provider()
+    with provider.open() as (grant, _):
+        saved = grant.binding()
+    provider.reject_membership = True
+    before = len(provider.requests)
+    with pytest.raises(WatchAccessRefused), provider.open(expected=saved):
+        pytest.fail("revoked bearer must not authorize reading evidence")
+    assert [method for method, _, _ in provider.requests[before:]] == ["GET", "GET"]
+    assert provider.issued == 1
+
+
+@pytest.mark.parametrize("invalid_policy", ["classic_404", "truncated_rules"])
+def test_incomplete_policy_has_typed_status_and_cannot_fetch_a_run(invalid_policy):
+    provider = Provider()
+    provider.force_classic_404 = invalid_policy == "classic_404"
+    provider.next_rules_page = invalid_policy == "truncated_rules"
+    with provider.open() as (_, read):
+        with pytest.raises(RequiredContextsUnknown) as unknown:
+            collect_pr_checks(PR, read)
+        assert unknown.value.status == "required_contexts_unknown"
+        with pytest.raises(EvidenceUnavailable):
+            read(f"{PREFIX}/actions/runs/7/attempts/2")
+    assert not any("/actions/" in path for _, path, _ in provider.requests)
+
+
+def test_run_uses_its_separate_grant_and_scopes_reads_to_the_exact_attempt():
+    provider = Provider(RUN_GRANT)
+    with pytest.raises(WatchAccessRefused), provider.open():
+        pytest.fail("actions authority cannot be used for pinned PR checks")
+    with provider.open(selector=ATTEMPT) as (_, read):
+        with pytest.raises(EvidenceUnavailable):
+            read(f"{PREFIX}/actions/runs/7/attempts/1")
+        result = collect_run_attempt(ATTEMPT, read)
+    assert (result["run_id"], result["attempt"], result["head_sha"]) == (7, 2, HEAD)
+    assert all("/actions/" not in path or path.startswith(f"{PREFIX}/actions/runs/7/attempts/2")
+               for _, path, _ in provider.requests)
