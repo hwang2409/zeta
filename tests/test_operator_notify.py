@@ -88,7 +88,7 @@ async def test_root_turn_rings_the_terminal_and_runs_the_hook_once(tmp_path: Pat
             # an error turn signals the error only, never also completion
             assert written == [FAILED if fails else FINISHED]
             await hooks.close()
-            payloads = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            payloads = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
             assert payloads == [
                 {"event": "notification", "session_id": store.session_id, "kind": "error" if fails else "completion"},
             ]
@@ -169,11 +169,10 @@ async def test_serve_sends_approval_then_completion_once_and_only_with_the_featu
         frames = await await_or_fail(_frames_until(client, "approval_request"), what="the approval request")
         await client.send(4, "deny", {"request_id": "read-1"})
         frames += await await_or_fail(_frames_until(client, "agent_end"), what="the turn end")
-        if negotiated:
-            # the turn-end signal is a background event: it may come just after agent_end
-            if not any(frame.get("event") == "operator_notification" and frame["data"]["kind"] == "completion"
-                       for frame in frames):
-                frames += await await_or_fail(_frames_until(client, "operator_notification"), what="completion")
+        completion = {"event": "operator_notification", "data": {"kind": "completion"}}
+        # the turn-end signal is a background event: it may come just after agent_end
+        if negotiated and not any(completion.items() <= frame.items() for frame in frames):
+            frames += await await_or_fail(_frames_until(client, "operator_notification"), what="completion")
         # a later reply bounds the stream: any event the turn sent arrives before it
         await client.send(5, "status", {})
         frames += await await_or_fail(_frames_until_reply(client, 5), what="status")
