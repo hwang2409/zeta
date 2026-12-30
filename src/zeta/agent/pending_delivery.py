@@ -96,6 +96,12 @@ OwedWake = Literal["none", "pending", "claimed"]
 
 
 @dataclass(frozen=True, slots=True)
+class _InboxWake:
+    inputs: WakeInputs
+    acknowledged_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedRequest:
     messages: tuple[Message, ...]
     notification_ids: tuple[str, ...] = ()
@@ -168,7 +174,7 @@ class StepDeliveryFlow:
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
-        self._last_inbox_wake: WakeInputs | None = None
+        self._last_inbox_wake: _InboxWake | None = None
         self._low_capacity_notice_emitted = False
         self._initialize_lock = asyncio.Lock()
         self._input_admission_lock = asyncio.Lock()
@@ -860,23 +866,30 @@ class StepDeliveryFlow:
         if history_retry or previous is None:
             return True
         pending = self.wake_inputs()
-        if pending - previous or not any(kind == "inbox" for kind, _ in pending):
+        pending_inbox = {mid for kind, mid in pending if kind == "inbox"}
+        if not pending_inbox or pending - previous.inputs:
             return True
-        # Companion inputs may have been acknowledged and disappeared. That is
-        # not new work. Only the durable fold proves inbox progress, including
-        # for serve, which commits TURN_END after the stream has closed.
+        # A task-only staged request can leave an inbox successor it never
+        # presented. In contrast, losing companions after an inbox ACK does
+        # not reauthorize the same inbox IDs.
+        if pending != previous.inputs and pending_inbox.isdisjoint(previous.acknowledged_ids):
+            return True
+        # Only the durable fold proves inbox progress, including for serve,
+        # which commits TURN_END after the stream has closed.
         completed = self.store.delivery_fold.completed_inbox_message_ids
-        return any(kind == "inbox" and mid in completed for kind, mid in previous)
+        return any(kind == "inbox" and mid in completed for kind, mid in previous.inputs)
 
     def settle_wake(
         self, attempted: WakeInputs, *, acknowledged_inbox_ids: set[str], account_held: bool,
     ) -> None:
-        """Remember which inputs ran, not whether the provider accepted them."""
-        # Inbox work can join mid-turn; acknowledgements identify that work
-        # but do not prove it completed. Pure non-inbox wakes keep prior policy.
+        """Remember attempted work; the next admission checks durable progress."""
+        # Inbox work can join mid-turn. Include its IDs, but do not count
+        # acknowledgement as completion. Pure non-inbox wakes keep prior policy.
         attempted |= frozenset(("inbox", mid) for mid in acknowledged_inbox_ids)
         self._last_inbox_wake = (
-            attempted if not account_held and any(kind == "inbox" for kind, _ in attempted) else None
+            _InboxWake(attempted, frozenset(acknowledged_inbox_ids))
+            if not account_held and any(kind == "inbox" for kind, _ in attempted)
+            else None
         )
 
     def capacity_changed(self) -> None:
