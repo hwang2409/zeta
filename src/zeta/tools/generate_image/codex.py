@@ -96,6 +96,7 @@ async def generate(
             read=read,
             timeout=CODEX_IMAGE_TIMEOUT,
             deadline=CODEX_IMAGE_DEADLINE,
+            endpoint_class="image_generation",
             serializer_version="codex-image-v1",
             adapter="codex-image",
             model=CODEX_IMAGE_MODEL,
