@@ -16,7 +16,6 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
-from ..cli.upgrade.hooks import serve_startup
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
@@ -36,6 +35,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..tools.code._guest import missing_runtime_notice
+from ..upgrade.hooks import serve_startup
 from . import (
     accounts,
     login,

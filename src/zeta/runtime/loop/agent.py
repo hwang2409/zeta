@@ -44,7 +44,6 @@ from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
 from ...agent.turn_limit import ChildTurnControl
-from ...cli.upgrade.hooks import runtime_admission
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
 from ...core.context import ContextAssembler
@@ -110,6 +109,7 @@ from ...tools.registry import (
     ToolOrigin,
     _validate_unique_tool_call_ids,
 )
+from ...upgrade.hooks import runtime_admission
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (

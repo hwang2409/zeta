@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from ..cli.upgrade.hooks import serve_admission
 from ..runtime.foreground_events import SessionEventSource
+from ..upgrade.hooks import serve_admission
 from .approval_settlement.owner import queue_traceback
 from .protocol import ErrorDescriptor, ProtocolError
 from .session_replay import PendingReplayJoin, ReplayScopeId

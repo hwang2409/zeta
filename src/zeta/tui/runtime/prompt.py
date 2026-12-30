@@ -10,10 +10,10 @@ from prompt_toolkit.filters import to_filter
 from prompt_toolkit.layout.controls import BufferControl
 from rich.text import Text
 
-from ...cli.upgrade.hooks import tui_startup
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
 from ...subscription_proxy.status import read_process_status
+from ...upgrade.hooks import tui_startup
 from .. import theme
 from ..cards.picker_card import PickerCardControl
 from ..composer import FullScreenPromptSession

@@ -10,7 +10,6 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
-from ..cli.upgrade.hooks import tui_admission
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.commands.custom_commands import CustomCommand, InlineShellResult
@@ -27,6 +26,7 @@ from ..protocol.types import (
 from ..tools._shared.shell import run_inline_shell_batch
 from ..tui.composer import UndoCandidate, parse_input
 from ..tui.user import USER_DISPLAY_TEXT_METADATA
+from ..upgrade.hooks import tui_admission
 from ._approval_pipeline import ApprovalPipelineMixin
 from .messages import (
     _AbortAction,

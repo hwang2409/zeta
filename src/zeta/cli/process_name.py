@@ -14,7 +14,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .upgrade.hooks import cli_startup
+from ..upgrade.hooks import cli_startup
 
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
 _ALIAS_ROOT_NAME = "process-name"
