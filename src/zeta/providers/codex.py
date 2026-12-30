@@ -989,7 +989,12 @@ def _decode_terminal_response(
 ) -> StreamEvent:
     response = payload.get("response")
     if event_type == "response.failed":
-        detail = response.get("error") if isinstance(response, Mapping) else None
+        detail = None
+        if isinstance(response, Mapping):
+            detail = response.get("error")
+            response_usage = response.get("usage")
+            if isinstance(response_usage, Mapping):
+                report_attempt_usage(normalize_usage(response_usage))
         if not isinstance(detail, Mapping):
             detail = {}
         raise _codex_stream_failure(

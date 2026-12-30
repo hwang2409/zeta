@@ -21,7 +21,12 @@ import httpx
 from ..core.abort import AbortSignal
 from ..core.checkpoints import ConversationEntry
 from ..core.http_privacy import response_from_error
-from ..core.session_tree_budget import AttemptLease, BudgetUsageError, TurnLease
+from ..core.session_tree_budget import (
+    AttemptLease,
+    BudgetUsageError,
+    TurnLease,
+    observed_tokens,
+)
 from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import ProviderLoginRequiredError
 from ..protocol.types import (
@@ -422,6 +427,9 @@ def is_completion_sentinel(event: StreamEvent) -> bool:
 @dataclass(slots=True)
 class _AttemptUsage:
     latest: Mapping[str, Any] | None = None
+    # Preserve the ledger's missing/invalid usage outcome on successful turns
+    # without letting a bad report erase chargeable usage on failure.
+    success_usage_error: Mapping[str, Any] | None = None
 
 
 _ATTEMPT_USAGE: ContextVar[_AttemptUsage | None] = ContextVar("provider_attempt_usage", default=None)
@@ -433,10 +441,16 @@ def report_attempt_usage(usage: Mapping[str, Any], *, terminal: bool = False) ->
     if snapshot is None:
         return
     if "input_tokens" in usage and "output_tokens" in usage:
-        snapshot.latest = dict(usage)
-    elif terminal and snapshot.latest is None:
+        try:
+            observed_tokens(usage)
+        except BudgetUsageError:
+            snapshot.success_usage_error = dict(usage)
+        else:
+            snapshot.latest = dict(usage)
+            snapshot.success_usage_error = None
+    elif terminal and snapshot.latest is None and snapshot.success_usage_error is None:
         # A successful completion must have a complete observation.
-        snapshot.latest = {}
+        snapshot.success_usage_error = {}
 
 
 _ATTEMPT_END = object()
@@ -522,7 +536,20 @@ class IteratorProviderAttempt:
         if self._resume_after_event:
             self._resume_after_event = False
             self._resume.set()
-        item = await self._queue.get()
+        return self._deliver(await self._queue.get())
+
+    def read_ready_after_wire(self) -> AttemptSignal | None:
+        # No await: the producer cannot extend this ready prefix while we drain it.
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                self._transport_pending = False
+                return None
+            if item is not _TRANSPORT_SIGNAL:
+                return self._deliver(item)
+
+    def _deliver(self, item: AttemptSignal | BaseException | object) -> AttemptSignal:
         if item is _ATTEMPT_END:
             raise StopAsyncIteration
         if isinstance(item, BaseException):
@@ -799,7 +826,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     signal.activity is TransportActivity.TRANSPORT_ONLY
                     and now >= self._model_deadline
                 ):
-                    raise ProviderStallError("model progress", self._model_idle)
+                    ready = (
+                        self._attempt.read_ready_after_wire()
+                        if isinstance(self._attempt, IteratorProviderAttempt)
+                        else None
+                    )
+                    if ready is None:
+                        raise ProviderStallError("model progress", self._model_idle)
+                    signal = ready
             except StopAsyncIteration:
                 if self._attempt_salvaged:
                     await self._terminate()
@@ -1354,7 +1388,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         finally:
             if lease is not None:
                 try:
-                    await lease.settle(usage.latest if usage is not None else None)
+                    settled_usage = None
+                    if usage is not None:
+                        settled_usage = usage.latest
+                        if primary is None and usage.success_usage_error is not None:
+                            settled_usage = usage.success_usage_error
+                    await lease.settle(settled_usage)
                 except BudgetUsageError:
                     # An invalid observation must not replace a provider failure
                     # or cancellation that already owns the outcome.

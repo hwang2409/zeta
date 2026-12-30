@@ -30,6 +30,7 @@ from zeta.protocol.types import (
     ToolSchema,
 )
 from zeta.providers.anthropic import AnthropicLoginRequiredError, _decode_response
+from zeta.providers.codex import _decode_response as _decode_codex_response
 from zeta.providers.completion import (
     AttemptSignal,
     CompletionClock,
@@ -42,6 +43,7 @@ from zeta.providers.completion import (
     TaskDeadlineExceeded,
     TransportActivity,
     report_attempt_usage,
+    report_provider_record,
     report_transport_activity,
 )
 from zeta.providers.ollama import OllamaBackend
@@ -717,7 +719,7 @@ async def test_cancel_after_queue_wake_settles_terminal_usage_once() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["claude", "openai", "ollama"])
+@pytest.mark.parametrize("provider", ["claude", "claude-invalid-delta", "openai", "ollama"])
 async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None:
     lease = AsyncMock(spec=AttemptLease)
     turn = AsyncMock(spec=TurnLease)
@@ -728,11 +730,13 @@ async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None
     published: list[StreamEvent] = []
     cumulative = {"input_tokens": 5, "output_tokens": 9}
     expected = dict(cumulative)
-    if provider == "claude":
+    if provider.startswith("claude"):
         frames = [
             {"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 1}}},
             {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}},
         ]
+        if provider == "claude-invalid-delta":
+            frames.append({"type": "message_delta", "delta": {}, "usage": {"output_tokens": None}})
     elif provider == "openai":
         frames = [{"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 9}}]
         expected.update(frames[0]["usage"])
@@ -758,7 +762,7 @@ async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None
 
     response = httpx.Response(200, stream=Wire())
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        if provider == "claude":
+        if provider.startswith("claude"):
             attempt = IteratorProviderAttempt(_decode_response(response))
             backend = _AttemptBackend([attempt], ManualDeadlineClock())
         elif provider == "openai":
@@ -779,7 +783,7 @@ async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None
             owner.cancel()
             await _within(asyncio.gather(owner, return_exceptions=True))
             await _within(completion.aclose())
-            if provider != "claude":
+            if not provider.startswith("claude"):
                 await _within(backend.aclose())
     assert not any(event.type is StreamEventType.MESSAGE_END for event in published)
     # test-contract: seam one admission through the turn lease
@@ -788,6 +792,42 @@ async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None
     turn.retire.assert_awaited_once()
     # test-contract: seam accounting is visible at the attempt lease, not in the stream
     lease.settle.assert_awaited_once_with(expected)
+
+
+@pytest.mark.asyncio
+async def test_codex_failed_terminal_and_retry_settle_independent_usage() -> None:
+    first_lease = AsyncMock(spec=AttemptLease)
+    second_lease = AsyncMock(spec=AttemptLease)
+    turn = AsyncMock(spec=TurnLease)
+    turn.admit_attempt.side_effect = [first_lease, second_lease]
+    failed_usage = {"input_tokens": 5, "output_tokens": 2}
+    retry_usage = {"input_tokens": 13, "output_tokens": 3}
+
+    def attempt(kind: str, terminal: dict[str, Any]) -> IteratorProviderAttempt:
+        frames = [{"type": "response.created", "response": {}}, {"type": kind, "response": terminal}]
+        content = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+        return IteratorProviderAttempt(_decode_codex_response(httpx.Response(200, content=content)))
+
+    backend = _AttemptBackend([
+        attempt("response.failed", {"error": {"code": "invalid_request_error"}, "usage": failed_usage}),
+        attempt("response.completed", {"usage": retry_usage}),
+    ], ManualDeadlineClock())
+    completion = backend.complete([], [], control=replace(_control(), session_tree_turn=turn))
+    try:
+        events = await _within(_collect(completion))
+    finally:
+        await _within(completion.aclose())
+    assert [event.type for event in events] == [
+        StreamEventType.MESSAGE_START, StreamEventType.RETRY,
+        StreamEventType.MESSAGE_START, StreamEventType.MESSAGE_END,
+    ]
+    assert events[1].data["reason"] == "invalid_request_error"
+    # test-contract: seam each admission owns its own settlement
+    first_lease.settle.assert_awaited_once_with(failed_usage)
+    # test-contract: seam the retry settles independently
+    second_lease.settle.assert_awaited_once_with(retry_usage)
+    # test-contract: seam retirement is visible at the turn lease
+    turn.retire.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -904,6 +944,32 @@ async def test_continuous_wire_wakes_cannot_defer_elapsed_model_deadline() -> No
     assert event.data["is_stall"] is True
     # The last wire wake before expiry was at 890; transport cannot expire before 980.
     assert 900 <= reports[-1] < 915
+
+
+@pytest.mark.asyncio
+async def test_ready_progress_behind_wire_wins_elapsed_model_deadline() -> None:
+    clock = ManualDeadlineClock()
+    terminal = StreamEvent(StreamEventType.MESSAGE_END)
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        for now in range(0, 900, 89):
+            report_transport_activity()
+            clock.advance(now)
+            await asyncio.sleep(0)
+        # A whole SSE record can be processed in the same producer turn:
+        # wire first, decoded model progress next, then the public event.
+        report_transport_activity()
+        report_provider_record("response.completed")
+        clock.advance(900)
+        yield terminal
+
+    backend = _AttemptBackend([IteratorProviderAttempt(source())], clock)
+    completion = backend.complete([], [], control=_control())
+    try:
+        event = await _within(anext(completion))
+    finally:
+        await _within(completion.aclose())
+    assert event == terminal
 
 
 class _BlockingCloseAttempt(_SequenceAttempt):
