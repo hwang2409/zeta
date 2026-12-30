@@ -882,6 +882,47 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
+async def test_external_frame_failure_preserves_partial_work(tmp_path):
+    async with _external_session(tmp_path, "partial-frame-failure") as (
+        _server, client, scope, run_id, output, _tui,
+    ):
+        ended = await client.event("child_ended", {"run_id": run_id})
+        child = ended["child"]
+        assert child["status"] == "failed"
+        assert child["turns_used"] == 0
+        assert child["tool_count"] == 1
+        assert "acp_limit: inbound frame" in child["final_result"]
+        assert (tmp_path / "inspection.txt").read_text() == "fixture artifact"
+        assert "Inspection reached the artifact." in child["final_result"]
+        assert str(tmp_path) in child["final_result"]
+        assert "Inspection reached the artifact." in output.getvalue()
+        assert "acp_limit: inbound frame" in output.getvalue()
+        listed = await client.request(5, "child_run_list", scope)
+        assert "Inspection reached the artifact." in json.dumps(listed["result"])
+        pid = next(row["pid"] for row in _journal(tmp_path) if "pid" in row)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_external_report_survives_normalized_reply_truncation(tmp_path):
+    async with _external_session(tmp_path, "long-report") as (
+        _server, client, scope, run_id, output, _tui,
+    ):
+        child = (await client.event("child_ended", {"run_id": run_id}))["child"]
+        assert child["status"] == "failed"
+        assert child["turns_used"] == 1
+        assert "Closing report after long output." in child["final_result"]
+        assert "Closing report after long output." in output.getvalue()
+        history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
+        messages = json.dumps(history["result"]["messages"], ensure_ascii=False)
+        assert messages.count("Retained opening.") == 1
+        assert messages.count("[ACP reply truncated]") == 1
+        assert "Closing report after long output." not in messages
+
+
+@pytest.mark.asyncio
 async def test_external_agent_text_streams_live_to_serve_and_tui(tmp_path, monkeypatch):
     async with _watched_agy_child(tmp_path, monkeypatch, "text-stream") as (server, client, scope, run_id, wait_card):
         observer = await connect_replay(server, "unix")
@@ -962,7 +1003,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             })
             assert "result" in reply, reply
         ended = await client.event("child_ended", {"run_id": run_id})
-        assert ended["child"]["status"] == ("failed" if case == "truncated" else "completed"), ended
+        assert ended["child"]["status"] == ("failed" if case == "non-final" else "completed"), ended
         history = await client.request(7, "session_history_and_subscribe", scope)
         questions = _questions(history, run_id)
         prompts = [row["frame"]["params"] for row in _journal(tmp_path)
