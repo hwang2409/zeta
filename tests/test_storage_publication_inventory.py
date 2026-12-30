@@ -92,6 +92,9 @@ _RAW_PUBLICATION = {
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     # Lease-checked diagnostic projection, not authoritative session or budget state.
     ("resident/health.py", "write_resident_health", "os.replace"),
+    # Ephemeral lease-checked fleet presence and per-home random machine ID, not stored session/project format.
+    ("fleet/machine.py", "ensure_machine_id", "os.replace"),
+    ("fleet/presence.py", "_write_presence_record_locked", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -233,6 +236,9 @@ _RAW_DELETION = {
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),
     ("voice/whisper_cpp.py", "download_model", "unlink"),
+    # staged temp-file cleanup on failed atomic fleet presence / machine-id write
+    ("fleet/machine.py", "ensure_machine_id", "unlink"),
+    ("fleet/presence.py", "_write_presence_record_locked", "unlink"),
 }
 
 _VARIANT_APPEND_SEAMS = {

@@ -657,7 +657,7 @@ HELLO_PARAMS = _object(
     {
         "client_version": STRING,
         "features": STRINGS,
-        "role": _enum("controller", "observer"),
+        "role": _enum("controller", "observer", "fleet_controller"),
         "session_id": STRING,
         "mcp_bindings": {"type": "array", "items": OBJECT},
         "token": STRING,

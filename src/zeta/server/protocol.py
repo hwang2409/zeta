@@ -435,6 +435,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    FLEET_READ_V1 = "fleet_read_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -445,8 +446,39 @@ class FeatureDescriptor(StrEnum):
 
 
 FEATURES = tuple(item.value for item in FeatureDescriptor)
+FLEET_FEATURES = frozenset({FeatureDescriptor.FLEET_READ_V1.value})
+FLEET_CONTROLLER_FEATURES = FLEET_FEATURES | frozenset({FeatureDescriptor.PING.value})
 if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
     raise RuntimeError("feature requirements and implications must name declared features")
+
+
+def validate_hello_role(
+    requested_role: object,
+    protocol_version: str,
+    features: frozenset[str],
+) -> str:
+    """Validate hello ``role`` against negotiated protocol version and features."""
+    if requested_role not in {"controller", "observer", "fleet_controller"}:
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "role must be 'controller', 'observer', or 'fleet_controller'",
+        )
+    role = str(requested_role)
+    if role == "observer" and (
+        protocol_version == "1.0" or "serve_observers" not in features
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "observer requires protocol 1.1 and serve_observers",
+        )
+    if role == "fleet_controller" and (
+        protocol_version == "1.0" or not (features & FLEET_FEATURES)
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "fleet_controller requires protocol 1.1 and a negotiated fleet feature",
+        )
+    return role
 
 
 # hello offers each of these only on a home whose epoch has the stored feature it needs
@@ -799,8 +831,9 @@ class MethodDescriptor(Enum):
             )
             and (item.feature is None or item.feature in features)
             and (role != "observer" or item.access is Access.READ)
+            and (role != "fleet_controller" or item.feature in FLEET_CONTROLLER_FEATURES)
         ]
-        return sorted(methods) if role == "observer" else methods
+        return sorted(methods) if role in {"observer", "fleet_controller"} else methods
 
 
 def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:

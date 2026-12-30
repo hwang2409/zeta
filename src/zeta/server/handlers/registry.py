@@ -212,6 +212,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_auth_complete_v1", "mcp_auth_complete"): _O,
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
+    ("fleet_read_v1", "fleet.list"): _N,
     ("session_compact_v1", "session_compact"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
@@ -896,6 +897,7 @@ async def dispatch(
         getattr(client, "role", None), method, descriptor.access if descriptor is not None else None,
         # home_settings_v1 shipped on main before the shared resource codes and keeps main's reply
         resource=isinstance(descriptor, ResourceDescriptor) and descriptor.feature != "home_settings_v1",
+        feature=descriptor.feature if descriptor is not None else None,
     )
     if descriptor is None:
         raise ProtocolError(

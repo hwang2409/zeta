@@ -69,10 +69,21 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    surface: OwnerSurface = "tui"
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionLeaseProbe:
+    """Result of probing the actual kernel-backed runtime.lease."""
+
+    live: bool
+    state: Literal["owned", "external"] | None = None
+    surface: OwnerSurface | None = None
+    epoch: str | None = None
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -155,6 +166,68 @@ def execution_owner_state(
             return "external"
         fcntl.flock(fd, fcntl.LOCK_UN)
         return None
+    finally:
+        os.close(fd)
+
+
+def probe_runtime_execution_lease(
+    directory_fd: int, *, expected_epoch: str | None = None
+) -> ExecutionLeaseProbe:
+    """Probe the actual runtime.lease kernel lock, surface, and execution epoch.
+
+    Unlike directory flocks or PID hints, this checks the live ``runtime.lease``
+    lock itself (or the in-process active owned lease registry) and excludes
+    recovery, child, releasing, and unactivated leases.
+    """
+
+    stat = os.fstat(directory_fd)
+    identity = (stat.st_dev, stat.st_ino)
+    with _REGISTRY_LOCK:
+        local = _REGISTRY.get(identity)
+        if local is not None and local.pid == os.getpid():
+            if (
+                local.state == "owned"
+                and local.active_runtimes > 0
+                and local.surface in {"tui", "serve", "headless"}
+                and (expected_epoch is None or local.epoch == expected_epoch)
+            ):
+                return ExecutionLeaseProbe(
+                    live=True,
+                    state="owned",
+                    surface=local.surface,
+                    epoch=local.epoch,
+                )
+            return ExecutionLeaseProbe(live=False)
+    try:
+        fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDWR)
+    except (FileNotFoundError, OSError):
+        return ExecutionLeaseProbe(live=False)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return ExecutionLeaseProbe(live=False)
+        surface, _pid, epoch = _read_owner_hint(fd)
+        if (
+            surface not in {"tui", "serve", "headless"}
+            or epoch is None
+            or (expected_epoch is not None and epoch != expected_epoch)
+        ):
+            return ExecutionLeaseProbe(live=False)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ExecutionLeaseProbe(
+                live=True,
+                state="external",
+                surface=surface,
+                epoch=epoch,
+            )
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return ExecutionLeaseProbe(live=False)
     finally:
         os.close(fd)
 
@@ -259,6 +332,7 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
+                surface=owner.surface,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
@@ -329,6 +403,25 @@ class SessionExecutionLease:
                 or _REGISTRY.get(owned.identity) is not owned
             ):
                 raise StaleSessionOwnerError("session execution capability is stale")
+
+    @property
+    def owner_surface(self) -> OwnerSurface:
+        return self._owned.surface
+
+    @property
+    def is_active_owned(self) -> bool:
+        """Whether this capability holds a live, activated, non-recovery lease."""
+
+        owned = self._owned
+        with _REGISTRY_LOCK:
+            return (
+                not self._closed
+                and owned.pid == os.getpid()
+                and owned.state == "owned"
+                and owned.active_runtimes > 0
+                and self.epoch == owned.epoch
+                and _REGISTRY.get(owned.identity) is owned
+            )
 
     @contextmanager
     def serialize_mutation(self) -> Iterator[None]:

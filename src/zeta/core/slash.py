@@ -713,6 +713,7 @@ class SlashSession(Protocol):
     async def slash_resident_budget(self, args: str) -> str: ...
 
     async def slash_resident_health(self, args: str) -> str: ...
+    async def slash_fleet(self, args: str) -> str: ...
 
     def slash_theme(self, args: str) -> str: ...
 
@@ -1351,6 +1352,9 @@ def _register_builtins(
         serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="resident_health_v1"),
         reason=native,
     ))
+    registry.register(safe(
+        "fleet", delegate("slash_fleet"), "list active fleet roots: /fleet [list]",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="fleet_read_v1"), reason=native))
     registry.register(
         safe(
             "memory",

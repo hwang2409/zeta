@@ -105,6 +105,8 @@ _MODULES = {
     "zeta.subscription_proxy.runtime": SIGNALS,
     "zeta.resident.health": FILESYSTEM,
     "zeta.resident.runtime": SIGNALS,
+    "zeta.fleet.machine": FILE_LOCKS,
+    "zeta.fleet.presence": FILE_LOCKS,
     "zeta.core.login_flow": SOCKETS,
     "zeta.remote.descriptor": SOCKETS,
     "zeta.server.diagnostics": SOCKETS,

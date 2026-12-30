@@ -116,7 +116,23 @@ def require_secret_refusal(client: Any, params: Mapping[str, Any], document: str
         raise closed_error(ErrorDescriptor.SECRET_DETECTED)
 
 
-def require_access(role: str, method: str, access: Access | None, *, resource: bool) -> None:
+def require_access(
+    role: str,
+    method: str,
+    access: Access | None,
+    *,
+    resource: bool,
+    feature: str | None = None,
+) -> None:
+    if role == "fleet_controller":
+        from .protocol import FLEET_CONTROLLER_FEATURES, ErrorDescriptor, ProtocolError
+
+        if feature not in FLEET_CONTROLLER_FEATURES:
+            raise ProtocolError(
+                ErrorDescriptor.METHOD_NOT_FOUND,
+                f"method is unavailable to fleet_controller: {method}",
+            )
+        return
     if role == "observer" and access is not Access.READ:
         from .protocol import ErrorDescriptor, ProtocolError
 
