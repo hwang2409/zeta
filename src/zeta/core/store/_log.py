@@ -1004,6 +1004,7 @@ class ConversationLogMixin:
     def _load_full(
         self: ConversationStore,
         *, on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
+        require_complete: bool = False,
     ) -> None:
         self._full_reload_count += 1
         if not self._read_only and self._repair_enabled:
@@ -1085,6 +1086,8 @@ class ConversationLogMixin:
                     source, validator.validated_prefix
                 ):
                     last_row = physical_row
+                    if require_complete and not physical_row.terminated:
+                        raise ConversationIntegrityError("incomplete conversation row")
                     if physical_row.torn:
                         torn_row = physical_row
                         break
@@ -1104,6 +1107,13 @@ class ConversationLogMixin:
                 # The pathname may already point to a newer generation.
                 self._set_log_stat(stat, self._prefix_fingerprint(fd, stat.st_size))
                 observation.store_validated = True
+            elif require_complete:
+                current = os.stat("conversation.jsonl", dir_fd=self.directory_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (
+                    stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                ):
+                    raise ConversationIntegrityError("conversation changed during strict read")
+                self._set_log_stat(stat, self._prefix_fingerprint(fd, stat.st_size))
             elif not self._read_only and last_row is not None and not last_row.terminated:
                 self._write_bytes(b"\n")
             else:

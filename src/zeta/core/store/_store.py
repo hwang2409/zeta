@@ -137,6 +137,7 @@ class ConversationStore(
         _lock_deadline: float | None = None,
         _read_only: bool = False,
         _observer_snapshot: bool = False,
+        _strict_snapshot: bool = False,
         _must_exist: bool = False,
         _collect_persisted_appends: bool = False,
         _validated_log_state: _DetachedLogState | None = None,
@@ -186,6 +187,10 @@ class ConversationStore(
             self.session_dir = self.root_dir / self.session_id
             if _observer_snapshot and not _read_only:
                 raise ValueError("observer snapshots must be read-only")
+            if _strict_snapshot and (not _read_only or not _must_exist or _observer_snapshot
+                                     or _transcript_observation is not None or _history_index is not None
+                                     or _repair_explicit or _on_validated_delivery is not None):
+                raise ValueError("strict snapshot requires a fresh read-only store")
             self._read_only = _read_only
             self._observer_snapshot = _observer_snapshot
             self._transcript_observation = _transcript_observation
@@ -225,7 +230,7 @@ class ConversationStore(
             self.path = self.session_dir / "conversation.jsonl"
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
-            self._history_index_owner = _history_index is None
+            self._history_index_owner = _history_index is None and not _strict_snapshot
             # One background sidecar rebuild per owner store; close settles it.
             self._history_rebuild: threading.Thread | None = None
             self._history_rebuild_lock = threading.Lock()
@@ -279,7 +284,9 @@ class ConversationStore(
                     self._reset_generation,
                     lambda: self._reset_generation,
                 )
-                if _read_only:
+                if _strict_snapshot:
+                    self._load_full(require_complete=True)
+                elif _read_only:
                     # The observer index exists before the load so a current sidecar serves the warm path.
                     self._initialize_history_index(observer=True)
                     if _on_validated_delivery is not None:

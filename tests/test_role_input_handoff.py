@@ -39,7 +39,8 @@ ROLE = "a" * 32
 
 
 @pytest.mark.parametrize("surface", ["tui", "serve"])
-async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypatch, surface):
+@pytest.mark.parametrize("torn", [False, True], ids=["joined-input", "malformed-tail"])
+async def test_role_switch_validates_joined_original(tmp_path, monkeypatch, surface, torn):
     home = tmp_path / "isolated"
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
@@ -106,7 +107,8 @@ async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypat
             args = build_parser().parse_args(["--resume", binding.root_id, "--provider", "codex"])
             if refusal is not None:
                 with pytest.raises(RoleError, match=refusal):
-                    await asyncio.to_thread(create_app, args, role_resume=binding)
+                    app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                    await stack.enter_async_context(owned_app(app))
                 return None
             app = await asyncio.to_thread(create_app, args, role_resume=binding)
             await stack.enter_async_context(owned_app(app))
@@ -126,7 +128,25 @@ async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypat
             assert "error" in reply and refusal in str(reply["error"]), reply
         else:
             assert "error" not in reply, reply
-        return None
+        return client
+
+    if torn:
+        path = home / "sessions" / source / "conversation.jsonl"
+        original = path.read_bytes() + b'{"type":'
+        path.write_bytes(original)
+        async with AsyncExitStack() as stack:
+            await resume(stack, successor, refusal="role_busy")
+        assert await asyncio.to_thread(pointer) == old
+        assert path.read_bytes() == original
+        assert not backends
+
+        # Same-root activation still uses the ordinary writable recovery path.
+        async with AsyncExitStack() as stack:
+            await resume(stack, origin)
+        assert await asyncio.to_thread(pointer) == old
+        assert path.read_bytes() != original
+        assert all(not fake.calls for fake in backends)
+        return
 
     writer = (await asyncio.to_thread(manager.open, source)).store
     with writer:
@@ -167,11 +187,14 @@ async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypat
     # test-contract: seam observe acknowledgment only after the real durable mutation.
     monkeypatch.setattr(ConversationStore, "acknowledge_staged_delivery", observe_ack)
     async with AsyncExitStack() as stack:
-        app = await resume(stack, origin)
-        if app is not None:
-            await await_or_fail(app._consume_turn("", notification=True), what="TUI dispatches original committed row")
+        peer = await resume(stack, origin)
+        if surface == "tui":
+            await await_or_fail(peer._consume_turn("", notification=True), what="TUI dispatches original committed row")
+        else:
+            await await_or_fail(peer.event("agent_end", {"session_id": source}), what="Unix watch turn joined")
         await await_or_fail(acknowledged.wait(), what="provider evidence acknowledges original input")
-    assert [len(fake.calls) for fake in backends] == [1]
+    assert [sum("<watch_result>" in str(message.content) for message in messages)
+            for fake in backends for messages, _ in fake.calls] == [1]
     assert backends[0].request_bytes[0].count(b"<watch_result>") == 1
 
     async with AsyncExitStack() as stack:

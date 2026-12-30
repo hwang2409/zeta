@@ -264,7 +264,8 @@ class RoleClaim:
             leases[root] = lease
         resolve_refs(fds, refs, self._project_id)
         if current is not None and current != record:
-            self._require_settled_old_input(current.current_root, leases[current.current_root])
+            root = current.current_root
+            self._require_settled_old_input(root, fds[root], leases[root])
         authorize_roots(anchors, refs, permit)
         for lease in leases.values():
             lease.assert_owned()
@@ -278,20 +279,21 @@ class RoleClaim:
                 os.fsync(fd)
         return leases
 
-    def _require_settled_old_input(self, root: str, lease: SessionExecutionLease) -> None:
-        # Private acquisition excludes a resident runtime until its joined close
-        # releases the old execution lease. Read under that same fence before CAS.
-        with ConversationStore(
-            self._home / "sessions", session_id=root, _must_exist=True,
-            _execution_lease=lease, _storage_lease=self._registry._storage_lease,
-            _mutation_target=True,
-        ) as store:
-            # Acceptance inserts a staged singleton; provider-start ack removes
-            # it from this map, not from the accepted-result fold. Keep this
-            # owner retryable until a successor can consume the original row
-            # without either restaging it or widening its visibility.
-            if store.delivery_fold.staged_watch_inputs:
-                raise RoleBusy("role_busy")
+    def _require_settled_old_input(self, root: str, root_fd: int, lease: SessionExecutionLease) -> None:
+        # Read every byte under the joined owner's private execution fence. A
+        # switch may neither repair this transcript nor decide from a prefix.
+        lease.assert_owned()
+        try:
+            with ConversationStore(
+                self._home / "sessions", session_id=root, _must_exist=True,
+                _read_only=True, _strict_snapshot=True, _expected_directory=os.fstat(root_fd),
+                _storage_lease=self._registry._storage_lease,
+            ) as store:
+                staged = bool(store.delivery_fold.staged_watch_inputs)
+        except (OSError, ValueError):
+            raise RoleBusy("role_busy") from None
+        if staged:
+            raise RoleBusy("role_busy")
 
     def brief(self, permit: Permit) -> RoleBrief:
         record = self.read()
