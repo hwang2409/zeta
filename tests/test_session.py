@@ -24,7 +24,7 @@ from rich.text import Text
 import zeta.tui.app as tui_app
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, owned_app
 from zeta.cli.main import build_parser, main
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
@@ -1927,6 +1927,41 @@ async def test_vim_mode_defaults_on_and_persists_on_resume(
         build_parser().parse_args(["--resume", session_id, "--provider", "codex"]),
     )
     assert resumed.vim_mode is False
+
+
+@pytest.mark.asyncio
+async def test_vim_default_setting_starts_new_sessions_and_resume_keeps_each_sessions_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
+    first = await asyncio.to_thread(create_app, _args())
+    async with owned_app(first):
+        assert await registry.dispatch_async(first, "/vim default") == (
+            "vim default for new sessions: on · this session keeps its own /vim"
+        )
+        assert await registry.dispatch_async(first, "/vim default off") == (
+            "vim default for new sessions: off · this session keeps its own /vim"
+        )
+        assert (home / "settings.toml").read_text(encoding="utf-8") == "vim_mode = false"
+        assert first.vim_mode is True, "the home default changed the running session"
+        first_id = first.loop.store.session_id
+
+    second = await asyncio.to_thread(create_app, _args())
+    async with owned_app(second):
+        assert second.vim_mode is False
+        second_id = second.loop.store.session_id
+        assert SessionManager(home).read_metadata(second_id).vim_mode is False
+        assert await registry.dispatch_async(second, "/vim on") == "vim mode: on"
+
+    for session_id in (first_id, second_id):
+        resumed = await asyncio.to_thread(
+            create_app,
+            build_parser().parse_args(["--resume", session_id, "--provider", "codex"]),
+        )
+        async with owned_app(resumed):
+            assert resumed.vim_mode is True, "resume took the home default over the session's own value"
 
 
 def test_legacy_session_metadata_defaults_vim_mode_on(

@@ -728,7 +728,7 @@ class ServerRuntime:
             ),
             project_id=project.project_id if project is not None else None,
             tool_allow=config.tool_allow, tool_deny=config.tool_deny, tool_allow_layers=config.tool_allow_layers,
-            compaction_budget=budget, budget_pinned=pinned,
+            compaction_budget=budget, budget_pinned=pinned, vim_mode=config.vim_mode,
         ), config
 
     async def resume_operation(

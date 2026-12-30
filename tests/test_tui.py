@@ -16259,14 +16259,38 @@ async def test_unknown_slash_command_clears_the_composer_so_the_next_command_is_
             app._active_session = session
             rendered: list[str] = []
             app._print_system = rendered.append
-            for text in ("/exit", "/quit", "/exti"):
+            for text, hint in (("/exti", " did you mean /exit?"), ("/xyzzy", "")):
                 await app._handle_prompt_value(text)
 
                 assert session.default_buffer.text == "", "rejected command stayed in the composer"
-                assert rendered[-1] == (
-                    f"unknown command {text}. ctrl+d exits. type // to send it as text."
-                )
+                assert rendered[-1] == f"unknown command {text}. type // to send it as text.{hint}"
             assert backend.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/exit", "/quit"])
+async def test_exit_and_quit_end_the_tui_like_ctrl_d(tmp_path: Path, command: str) -> None:
+    backend = FakeBackend([])
+    app = TUIApp(
+        AgentLoop(
+            backend, ConversationStore(tmp_path / "sessions"),
+            skip_mcp_mount=True, skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+    )
+    with create_pipe_input() as pipe:
+        session = _display_session(app, pipe, True)
+        run_task = asyncio.create_task(app.run(session))
+        try:
+            await wait_until(lambda: app._input_loop_active)
+            pipe.send_text(command + "\r")
+            await await_or_fail(run_task, what=f"{command} ends the TUI")
+        finally:
+            if not run_task.done():
+                app.request_exit()
+                await await_or_fail(run_task, what="TUI shutdown after a failed exit")
+    assert backend.calls == []
 
 
 @pytest.mark.parametrize(

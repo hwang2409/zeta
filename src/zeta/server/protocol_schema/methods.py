@@ -151,6 +151,7 @@ DEFS: dict[str, dict[str, object]] = {
     "HomeSettings": _object({
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
+        "vim": _object({"default": {"anyOf": [BOOLEAN, {"const": "unknown"}]}}),
     }),
     "NotificationContextClaim": _params({"items": {
         "type": "array", "minItems": 1, "maxItems": 256,
@@ -841,6 +842,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "changes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"oneOf": [
                 _params({"key": {"const": "telemetry.enabled"}, "value": BOOLEAN}),
                 _params({"key": {"const": "approval.default"}, "value": _enum("ask", "allow")}),
+                _params({"key": {"const": "vim.default"}, "value": BOOLEAN}),
             ]}},
         }),
         "result": _object({"revision": STRING, "settings": _ref("HomeSettings"), "restart": _RESTART}),

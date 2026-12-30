@@ -40,6 +40,7 @@ from ...core.approval import ApprovalDecision
 from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
+from ...core.commands.vim_default import run_vim_default
 from ...core.permission_grants import permission_snapshot
 from ...core.project_context import project_command_view
 from ...core.session import (
@@ -1068,6 +1069,14 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         self.request_new_session()
         return "starting a fresh session..."
 
+    def slash_exit(self, args: str) -> str:
+        """`/exit` and `/quit`: the same graceful exit as ctrl+d."""
+
+        if args.strip():
+            return "exit unchanged: /exit and /quit take no arguments"
+        self.request_exit()
+        return ""
+
     async def slash_name(self, args: str) -> str:
         """Persist a session label shown in the resume picker."""
 
@@ -1237,8 +1246,10 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         requested = args.strip().lower()
         if not args:
             return f"vim mode: {'on' if self.vim_mode else 'off'}"
+        if requested.startswith("default"):
+            return await asyncio.to_thread(run_vim_default, self._zeta_home or env_home(), requested)
         if requested not in {"on", "off", "toggle"}:
-            return "vim mode unchanged: use /vim on, /vim off, or /vim toggle"
+            return "vim mode unchanged: use /vim on, /vim off, /vim toggle, or /vim default on|off"
         enabled = not self.vim_mode if requested == "toggle" else requested == "on"
         was_enabled = self.vim_mode
         if self._on_vim_mode_change is not None:

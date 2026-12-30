@@ -718,11 +718,30 @@
             "source"
           ],
           "type": "object"
+        },
+        "vim": {
+          "properties": {
+            "default": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "const": "unknown"
+                }
+              ]
+            }
+          },
+          "required": [
+            "default"
+          ],
+          "type": "object"
         }
       },
       "required": [
         "approval",
-        "telemetry"
+        "telemetry",
+        "vim"
       ],
       "type": "object"
     },
@@ -13928,6 +13947,22 @@
                         "ask",
                         "allow"
                       ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "vim.default"
+                    },
+                    "value": {
+                      "type": "boolean"
                     }
                   },
                   "required": [

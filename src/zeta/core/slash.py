@@ -692,6 +692,8 @@ class SlashSession(Protocol):
 
     def slash_new(self, args: str) -> str: ...
 
+    def slash_exit(self, args: str) -> str: ...
+
     def slash_name(self, args: str) -> str: ...
 
     def slash_project(self, args: str) -> str: ...
@@ -1126,7 +1128,7 @@ def _memory_read_only(args: str) -> bool:
 
 
 def _vim_mutates(args: str) -> bool:
-    return args.strip().lower() in {"on", "off", "toggle"}
+    return " ".join(args.split()).lower() in {"on", "off", "toggle", "default on", "default off"}
 
 
 def _project_mutates(args: str) -> bool:
@@ -1235,7 +1237,7 @@ def _register_builtins(
         safe(
             "vim",
             delegate("slash_vim", strip=True),
-            "show or change vim mode",
+            "show or change vim mode: /vim [on|off|toggle|default [on|off]]",
             serve=ServeSlash(mutates=_vim_mutates, runs_while_busy=_no_args),
             reason=loop_owned,
         )
@@ -1309,6 +1311,8 @@ def _register_builtins(
         ("undo", "slash_undo", "restore the previous workspace snapshot", native),
         ("redo", "slash_redo", "restore the next workspace snapshot", native),
         ("new", "slash_new", "start a fresh session in this window", loop_owned),
+        ("exit", "slash_exit", "exit zeta, like ctrl+d", loop_owned),
+        ("quit", "slash_exit", "exit zeta, like ctrl+d", loop_owned),
         ("name", "slash_name", "name the current session for the picker", loop_owned),
     ):
         registry.register(safe(name, delegate(method), description, reason=reason))

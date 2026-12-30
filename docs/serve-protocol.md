@@ -3786,10 +3786,10 @@ The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision
 `home_settings_get` and `home_settings_update` read and change the home
 `$ZETA_HOME/settings.toml`. Only an allowlisted projection crosses the wire;
 endpoints, paths, environment values, and other keys are never returned or
-accepted. The editable keys are `telemetry.enabled` and `approval.default`. Controllers and observers
+accepted. The editable keys are `telemetry.enabled`, `approval.default`, and `vim.default`. Controllers and observers
 may call `home_settings_get`; `home_settings_update` is controller-only, and an
 observer receives `-32008` `observer_read_only`. Both run off the event loop.
-Serve sends no event for these methods. In the local TUI, `/permissions` shows the current session, durable home, and process-effective defaults separately; `/permissions default ask|allow` edits the same home key.
+Serve sends no event for these methods. In the local TUI, `/permissions` shows the current session, durable home, and process-effective defaults separately; `/permissions default ask|allow` edits the same home key, and `/vim default on|off` edits `vim.default`.
 
 `revision` is `sha256:` plus the SHA-256 of the exact file bytes; a missing
 file hashes as empty bytes and projects defaults. `telemetry.source` is
@@ -3799,12 +3799,12 @@ endpoint, `enabled: true`, `editable: false`).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"home_settings_get","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"settings_malformed":false}}
+{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"},"vim":{"default":true}},"settings_malformed":false}}
 ```
 
 A file that does not parse or that zeta would refuse at startup projects as
 `settings_malformed: true`, telemetry source `"unknown"` (not editable),
-and both approval fields `"unknown"`.
+both approval fields `"unknown"`, and `vim.default` `"unknown"`.
 
 `home_settings_update` params are exactly `expected_revision` and `changes`,
 a list with exactly one change. For `{"key":"telemetry.enabled","value":true|false}`, the update
@@ -3826,7 +3826,7 @@ zeta writers only; an editor that writes after that reread is not detected.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"telemetry.enabled","value":true}]}}
-{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"},"vim":{"default":true}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
 ```
 
 The result projects the exact committed bytes. A process reads `[otel]` once
@@ -3858,6 +3858,14 @@ write and keeps the revision. The restart result is
 `{"serve":false,"sessions":[],"complete":true}`: session A keeps the mode it
 captured before the CAS; a later session B captures the new effective mode
 without restarting serve. `set_settings` still changes only its active session.
+
+`settings.vim.default` is the vim mode that newly created sessions start
+with. It uses the top-level `vim_mode` key; absence means `true`. Only a
+boolean is accepted, and the edit follows the same byte rules as `yolo`. The
+restart result is the same as for `approval.default`: a later `new_session`
+reads the new value without restarting serve. Each session stores its own
+`vim_mode` in its metadata; resume and `/vim on|off|toggle` use and change
+only that stored value, never the home default.
 
 Serve serializes home reads, updates, and new-session approval admission.
 After disk publication it commits one in-memory snapshot before the update
@@ -5733,6 +5741,10 @@ implementation for the frontend client. Two RPCs cover the surface.
     its authorship stay server-side.
   - `client_only`: the command exists but must run in the client (name is
     echoed back for the client's dispatch table).
+    `/exit` and `/quit` are always `client_only` (`name` `"exit"` or
+    `"quit"`): the server does nothing. A client that maps them closes only
+    its own view or connection; it never stops serve, the session, or other
+    clients.
   - `unknown`: the shared dispatcher did not handle the input as a command, so the client may use it as model input; this includes multiline or non-slash-safe input, existing root-absolute paths, and argument-bearing input without a close command match. Path detection uses the host filesystem, so `/tmp` passes through only where that path exists.
   - `error`: the shared dispatcher reported a bounded failure `text`, such as
     an unknown slash-safe command. The text tells users to type `//` to send
@@ -5752,7 +5764,7 @@ The shared slash registry has this order and surface availability:
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
-| `vim` | yes | show or change vim mode |
+| `vim` | yes | show or change vim mode: `/vim [on|off|toggle|default [on|off]]` |
 | `plan` | yes | show or change plan mode |
 | `implement` | yes | implement the proposed plan |
 | `project-instructions` | yes | open or create private project instructions in your editor |
@@ -5767,6 +5779,8 @@ The shared slash registry has this order and surface availability:
 | `undo` | no | restore the previous workspace snapshot |
 | `redo` | no | restore the next workspace snapshot |
 | `new` | no | start a fresh session in this window |
+| `exit` | no | exit zeta, like ctrl+d |
+| `quit` | no | exit zeta, like ctrl+d |
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |

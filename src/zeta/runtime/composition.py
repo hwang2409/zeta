@@ -169,6 +169,7 @@ def compose_runtime(
                 context_files=[str(path) for path in project_context.files],
                 skill_catalog=skill_catalog,
                 agent_catalog=agent_catalog,
+                vim_mode=config.vim_mode,
                 budget_pinned=budget_pinned,
                 project_memory_offset=project_context.memory_offset,
                 project_memory_length=project_context.memory_length,

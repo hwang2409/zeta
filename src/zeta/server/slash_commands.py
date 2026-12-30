@@ -29,6 +29,7 @@ from ..attention_records import Broken
 from ..config.settings import load_settings
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
 from ..core.commands.slash_registry import BusyPolicy, SlashLock, SlashSurface
+from ..core.commands.vim_default import run_vim_default
 from ..core.project_context import project_command_view
 from ..core.session import SessionError, persist_metadata_change
 from ..core.slash import (
@@ -459,8 +460,10 @@ class ServerSlashSession:
     async def slash_vim(self, args: str) -> str:
         runtime = self._runtime
         requested = args.strip().lower()
+        if requested.startswith("default"):
+            return await asyncio.to_thread(run_vim_default, runtime.home, requested)
         if requested not in {"", "on", "off", "toggle"}:
-            return "vim mode unchanged: use /vim on, /vim off, or /vim toggle"
+            return "vim mode unchanged: use /vim on, /vim off, /vim toggle, or /vim default on|off"
         current = runtime.metadata.vim_mode
         if not requested:
             return f"vim mode: {'on' if current else 'off'}"

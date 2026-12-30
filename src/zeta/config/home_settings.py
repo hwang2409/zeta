@@ -4,7 +4,8 @@ A client sees an allowlisted projection plus ``revision``, the SHA-256 of the ex
 (an absent file hashes as empty bytes). An update names that revision; it takes the sibling
 ``settings.toml.lock``, rereads the bytes under the lock, and refuses a stale revision, so an edit
 finished before the reread is never lost. The lock serializes zeta writers only; an editor that
-writes after the reread is not stopped. The edit touches only top-level ``provider``, ``yolo``, or the built-in telemetry endpoint,
+writes after the reread is not stopped. The edit touches only top-level ``provider``, ``yolo``, ``vim_mode``,
+or the built-in telemetry endpoint,
 checked against a ``tomlkit`` parse, and a
 candidate is published only after ``load_settings``'s own validation accepts it. An update that
 turns telemetry on first runs the telemetry start preflight, so it never writes a setting that
@@ -58,7 +59,6 @@ _DOTTED = re.compile(rb"""[ \t]*(?:otel|"otel"|'otel')[ \t]*\.""" + _KEY)
 
 
 _YOLO_KEY = re.compile(rb"""[ \t]*(?:yolo|"yolo"|'yolo')[ \t]*=""")
-_YOLO = re.compile(rb"[ \t]*yolo[ \t]*=[ \t]*(true|false)[ \t]*(?:#[^\r\n]*)?\r?\n?\Z")
 
 
 class HomeSettingsError(Exception):
@@ -79,6 +79,7 @@ def get(home: Path) -> dict[str, Any]:
         settings = {
             "telemetry": {"source": "unknown", "editable": False},
             "approval": {"default": "unknown"},
+            "vim": {"default": "unknown"},
         }
         return {"revision": _revision(raw), "settings": settings, "settings_malformed": True}
     return {"revision": _revision(raw), "settings": settings, "settings_malformed": False, "home_yolo": home_yolo}
@@ -109,7 +110,10 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
                     raise HomeSettingsError("custom_home_setting") from None
                 raise
             if key == "approval.default":
-                candidate = raw if current["approval"]["default"] == value else _with_yolo(raw, value == "allow")
+                candidate = raw if current["approval"]["default"] == value else _with_bool(raw, "yolo", value == "allow")
+            elif key == "vim.default":
+                assert type(value) is bool
+                candidate = raw if current["vim"]["default"] == value else _with_bool(raw, "vim_mode", value)
             elif key == "provider":
                 assert isinstance(value, str)
                 candidate = _with_provider(raw, value)
@@ -158,7 +162,7 @@ def _parse_changes(expected_revision: object, changes: object, *, allow_provider
     if type(change) is not dict or change.keys() != {"key", "value"}:
         raise HomeSettingsError("invalid_params")
     key, value = change["key"], change["value"]
-    if key == "telemetry.enabled" and type(value) is bool:
+    if key in ("telemetry.enabled", "vim.default") and type(value) is bool:
         return key, value
     if key == "approval.default" and type(value) is str and value in ("ask", "allow"):
         return key, value
@@ -220,6 +224,7 @@ def _project(raw: bytes, home: Path) -> tuple[dict[str, Any], bool | None]:
     return {
         "telemetry": telemetry_projection(settings),
         "approval": {"default": "allow" if settings.yolo else "ask"},
+        "vim": {"default": settings.vim_mode is not False},
     }, settings.yolo
 
 
@@ -253,29 +258,31 @@ def _duplicate_yolo(raw: bytes) -> bool:
     return False
 
 
-def _with_yolo(raw: bytes, enabled: bool) -> bytes:
+def _with_bool(raw: bytes, name: str, enabled: bool) -> bytes:
+    """Set one top-level boolean in place, or insert it before the first table."""
     expected = _document(raw)
     newline = b"\r\n" if b"\r\n" in raw else b"\n"
     lines = raw.splitlines(keepends=True)
     first_table = _first_table(lines, 0)
-    matches = [(i, m) for i, line in enumerate(lines[:first_table]) if (m := _YOLO.fullmatch(line))]
+    assignment = re.compile(rb"[ \t]*" + name.encode() + rb"[ \t]*=[ \t]*(true|false)[ \t]*(?:#[^\r\n]*)?\r?\n?\Z")
+    matches = [(i, m) for i, line in enumerate(lines[:first_table]) if (m := assignment.fullmatch(line))]
     value = b"true" if enabled else b"false"
-    if "yolo" in expected:
-        if len(matches) != 1 or type(expected["yolo"]) is not bool:
+    if name in expected:
+        if len(matches) != 1 or type(expected[name]) is not bool:
             raise HomeSettingsError("custom_home_setting")
         i, match = matches[0]
         lines[i] = lines[i][: match.start(1)] + value + lines[i][match.end(1) :]
     else:
         if matches:
             raise HomeSettingsError("custom_home_setting")
-        assignment = b"yolo = " + value
+        line = name.encode() + b" = " + value
         if first_table < len(lines) or raw.endswith(b"\n"):
-            assignment += newline
+            line += newline
         elif raw:
-            assignment = newline + assignment
-        lines.insert(first_table, assignment)
+            line = newline + line
+        lines.insert(first_table, line)
     candidate = b"".join(lines)
-    expected["yolo"] = enabled
+    expected[name] = enabled
     try:
         if _document(candidate) == expected:
             return candidate

@@ -51,6 +51,7 @@ class PreparedInitialSession:
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
     compaction_budget: int = 200_000
     budget_pinned: bool = False
+    vim_mode: bool = True
 
 
 @dataclass(slots=True)
@@ -214,7 +215,7 @@ async def create_or_recover(manager, identity, prepare, resident):
             project_id=creation.project_id, auto_project=False,
             tool_allow=creation.tool_allow, tool_deny=creation.tool_deny,
             tool_allow_layers=creation.tool_allow_layers, compaction_budget=creation.compaction_budget,
-            budget_pinned=creation.budget_pinned,
+            budget_pinned=creation.budget_pinned, vim_mode=creation.vim_mode,
             _session_id=session_id, _publication_attempt=attempt, _pending_operation=pending,
         )
         try:

@@ -9445,7 +9445,8 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, "
+        "exit-quit, vim-default"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -11189,9 +11190,11 @@ async def test_slash_run_guards_mutations_while_approvals_pending(
         # An unknown `/vim` argument is read-only, even while approval is pending.
         assert (await run("vim-invalid", "/vim bogus"))["result"] == {
             "kind": "output",
-            "text": "vim mode unchanged: use /vim on, /vim off, or /vim toggle",
+            "text": "vim mode unchanged: use /vim on, /vim off, /vim toggle, or /vim default on|off",
         }
         assert server.controllers.attached().runtime.metadata.vim_mode is True
+        # `/vim default off` writes the home settings file — must reject.
+        assert (await run("vim-default", "/vim  default OFF"))["error"]["code"] == -32004
         # `/compact` mutates the context store — must reject.
         assert (await run(4, "/compact"))["error"]["code"] == -32004
         # `/model` with args mutates settings — must reject.

@@ -122,6 +122,7 @@ _TOP_KEYS = frozenset(
         "otel",
         "voice",
         "subscription_proxy",
+        "vim_mode",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -319,6 +320,8 @@ class Settings:
     allow_hooks: bool | None = None
     allow_external_tools: bool | None = None
     memory_auto: bool | None = None
+    # default vim mode for newly created sessions; a session keeps its own value
+    vim_mode: bool | None = None
     memory_model: str | None = None
     memory_token_threshold: int | None = None
     memory_idle_minutes: int | None = None
@@ -363,6 +366,7 @@ class ResolvedConfig:
     allow_hooks: bool = False
     allow_external_tools: bool = False
     memory_auto: bool = True
+    vim_mode: bool = True
     memory_model: str = "gpt-5.6-luna"
     memory_token_threshold: int = 50_000
     memory_idle_minutes: int = 10
@@ -617,6 +621,7 @@ def resolve(
             if cli_auto_memory is None
             else cli_auto_memory
         ),
+        vim_mode=settings.vim_mode is not False,
         memory_model=settings.memory_model or "gpt-5.6-luna",
         memory_token_threshold=settings.memory_token_threshold or 50_000,
         memory_idle_minutes=settings.memory_idle_minutes or 10,
@@ -854,6 +859,7 @@ def _validate(
         data, "workspace_snapshot_cap", notices
     )
     auto_project = _validated_bool(data, "auto_project", notices)
+    vim_mode = _validated_bool(data, "vim_mode", notices)
     inbox_enabled = _validated_inbox(data, notices)
     anthropic_oauth_compat = _validated_anthropic(data, notices)
     agents_table = data.get("agents", {})
@@ -951,6 +957,7 @@ def _validate(
         workspace_snapshot_cap=workspace_snapshot_cap,
         ollama_base_url=ollama_base_url,
         auto_project=auto_project,
+        vim_mode=vim_mode,
         inbox_enabled=inbox_enabled,
         code_mode_enabled=code_mode_enabled,
         enforce_approvals=enforce_approvals,

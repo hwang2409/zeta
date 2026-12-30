@@ -32,8 +32,6 @@ async def unknown_slash_command(
         return None
     return UnknownSlashCommand(
         f"unknown command /{name}."
-        # swapped-letter typos of /exit and /quit get the same hint
-        + (" ctrl+d exits." if sorted(name) in (sorted("exit"), sorted("quit")) else "")
         + " type // to send it as text."
         + (f" did you mean /{suggestion[0]}?" if suggestion else "")
     )

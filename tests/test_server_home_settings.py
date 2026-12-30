@@ -94,7 +94,10 @@ async def test_observers_read_but_never_update_home_settings(tmp_path: Path) -> 
     assert "home_settings_update" not in observer_hello["capabilities"]["requests"]
     assert _wire(got["result"]) == _wire({
         "revision": _revision(b'model = "gpt-5.6-luna"\n'),
-        "settings": {"telemetry": {"enabled": False, "source": "off", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}},
+        "settings": {
+            "telemetry": {"enabled": False, "source": "off", "editable": True},
+            "approval": {"default": "ask", "effective_default": "ask"}, "vim": {"default": True},
+        },
         "settings_malformed": False,
     })
     assert _wire(refused["error"]) == _wire({
@@ -150,7 +153,10 @@ async def test_controller_update_checks_revision_and_lists_restarts(
     assert written == f'otel.endpoint = "{BUILTIN}"\n'.encode()
     assert _wire(updated["result"]) == _wire({
         "revision": _revision(written),
-        "settings": {"telemetry": {"enabled": True, "source": "builtin", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}},
+        "settings": {
+            "telemetry": {"enabled": True, "source": "builtin", "editable": True},
+            "approval": {"default": "ask", "effective_default": "ask"}, "vim": {"default": True},
+        },
         "restart": {"serve": True, "sessions": [session_id], "complete": True},
     })
 
@@ -241,7 +247,10 @@ async def test_a_filesystem_failure_names_no_path(tmp_path: Path, monkeypatch: p
 
 CUSTOM = b'otel.endpoint = "http://127.0.0.1:9999/v1/traces"\n'
 NO_RESTART = {"serve": True, "sessions": [], "complete": True}
-OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}}
+OFF_SETTINGS = {
+    "telemetry": {"enabled": False, "source": "off", "editable": True},
+    "approval": {"default": "ask", "effective_default": "ask"}, "vim": {"default": True},
+}
 
 
 @pytest.mark.asyncio
@@ -273,7 +282,10 @@ OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": Tru
             "code": -32000, "message": "settings.toml does not parse or validate", "data": {"code": "settings_malformed"},
         }}, id="malformed-update"),
         pytest.param(b"model = [\n", "file", "home_settings_get", None, {"result": {
-            "revision": _revision(b"model = [\n"), "settings": {"telemetry": {"source": "unknown", "editable": False}, "approval": {"default": "unknown", "effective_default": "unknown"}},
+            "revision": _revision(b"model = [\n"), "settings": {
+                "telemetry": {"source": "unknown", "editable": False},
+                "approval": {"default": "unknown", "effective_default": "unknown"}, "vim": {"default": "unknown"},
+            },
             "settings_malformed": True,
         }}, id="malformed-get"),
         pytest.param(b"", "symlink", "home_settings_update", OFF, {"error": {
@@ -364,6 +376,48 @@ async def test_approval_default_over_real_serve_wire(tmp_path, flags, enforce, b
         assert refused["error"]["data"]["code"] == "settings_malformed"
         _, hello = await _client(contract, "observer", ["serve_observers", *FEATURES])
         assert hello["default_approval_mode"] == "allow"
+    finally:
+        await contract.close()
+
+
+async def test_vim_default_reaches_new_sessions_and_resume_keeps_each_sessions_own(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    settings = home / "settings.toml"
+    settings.write_bytes(b"# vim default is absent\r\n[approval]\n")
+    operation = "idempotent_new_session_v1"
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        client, hello = await _client(contract, features=[*FEATURES, operation])
+        assert operation in hello["capabilities"]["features"]
+        a = (await client.request("a", "new_session"))["result"]["session"]
+        assert a["vim_mode"] is True
+        got = (await client.request("get", "home_settings_get"))["result"]
+        assert got["settings"]["vim"] == {"default": True}
+        reply = await client.request("update", "home_settings_update", {
+            "expected_revision": got["revision"], "changes": [{"key": "vim.default", "value": False}],
+        })
+        assert reply["result"]["settings"]["vim"] == {"default": False}
+        assert reply["result"]["restart"] == {"serve": False, "sessions": [], "complete": True}
+        assert settings.read_bytes() == b"# vim default is absent\r\nvim_mode = false\r\n[approval]\n"
+        b = (await client.request("b", "new_session"))["result"]["session"]
+        assert b["vim_mode"] is False
+        created = (await client.request("op", "new_session", {"operation_id": "vim-op"}))["result"]
+        assert created["duplicate"] is False and created["session"]["vim_mode"] is False
+        # the per-session override wins over the home default on resume
+        resumed = (await client.request("resume-a", "resume", {"session_id": a["session_id"]}))["result"]
+        assert resumed["session"]["vim_mode"] is True
+        slash = (await client.request("slash", "slash_run", {
+            "session_id": a["session_id"], "text": "/vim default on",
+        }))["result"]
+        assert slash == {"kind": "output", "text": "vim default for new sessions: on · this session keeps its own /vim"}
+        assert settings.read_bytes() == b"# vim default is absent\r\nvim_mode = true\r\n[approval]\n"
+        resumed = (await client.request("resume-b", "resume", {"session_id": b["session_id"]}))["result"]
+        assert resumed["session"]["vim_mode"] is False
+        bad = await client.request("bad", "home_settings_update", {
+            "expected_revision": _revision(settings.read_bytes()), "changes": [{"key": "vim.default", "value": "off"}],
+        })
+        assert _wire(bad["error"]) == _wire(INVALID)
     finally:
         await contract.close()
 
