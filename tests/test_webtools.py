@@ -15,7 +15,7 @@ from rich.console import Console
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta.accounts.store import AccountCredentials
-from zeta.codex import CodexLoginRequiredError
+from zeta.codex import CodexHTTPError, CodexLoginRequiredError
 from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
@@ -2280,3 +2280,45 @@ async def test_websearch_tool_surface_includes_both_ddg_route_causes(
     assert "DuckDuckGo Lite: HTTP 503" in text
     assert "synthetic-private" not in text
     assert calls == ["html.duckduckgo.com", "lite.duckduckgo.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["HTML", "Lite"])
+async def test_websearch_decode_rejection_preserves_prior_causes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    calls = []
+    rejected_host = f"{route.lower()}.duckduckgo.com"
+
+    async def hosted(query, signal, **_kwargs):
+        raise CodexHTTPError("synthetic-private-codex", status_code=503)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, text='<body class="body--home">challenge</body>')
+
+    decode = websearch.response_text
+
+    def reject_decoder(response: httpx.Response) -> str:
+        if response.request.url.host == rejected_host:
+            raise LookupError("synthetic-private-charset")
+        return decode(response)
+
+    _mock_client(monkeypatch, handler)
+    monkeypatch.setattr(websearch.codex, "search", hosted)
+    monkeypatch.setattr(websearch, "response_text", reject_decoder)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(ToolCall("search-1", "websearch", {"query": "zeta"}))
+    finally:
+        await registry.close()
+
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    expected = ["Codex: HTTP 503 (provider unavailable; try again later)"]
+    if route == "Lite":
+        expected.append("DuckDuckGo HTML: provider challenge; try again later (HTTP 200)")
+    expected.append(f"DuckDuckGo {route}: unsupported text encoding; check provider status (HTTP 200)")
+    assert text.splitlines() == expected
+    assert "synthetic-private" not in text
+    assert calls == ["html.duckduckgo.com"] + (["lite.duckduckgo.com"] if route == "Lite" else [])

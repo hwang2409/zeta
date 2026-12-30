@@ -300,7 +300,16 @@ async def _ddg_search(
                 )
             _check_abort(signal)
             try:
-                return parse(response_text(response), max_results=max_results)
+                body = response_text(response)
+            except LookupError:
+                _check_abort(signal)
+                causes.append(
+                    f"DuckDuckGo {route}: unsupported text encoding; check provider status "
+                    f"(HTTP {response.status_code})"
+                )
+                break
+            try:
+                return parse(body, max_results=max_results)
             except (SearchProviderChallengeError, SearchParserError) as exc:
                 _check_abort(signal)
                 # Only the existing HTML page failures have evidence for using Lite.
