@@ -50,7 +50,7 @@ from ..context_eviction import _fact_floor
 from ..context_eviction.source_messages import SourceMessages
 from ..context_eviction.notification_lanes import (
     PendingQuestionSnapshot, RawNotificationSource,
-    is_notification_receipt, notification_lane_candidate, parse_bundle,
+    is_inherited_notification_history, is_notification_receipt, notification_lane_candidate, parse_bundle,
 )
 from ..compaction import (
     CompactionPolicy,
@@ -1039,7 +1039,10 @@ class ContextAssembler(ContextMarkerMixin):
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        sources = sources.without(seq for seq, message in records if is_notification_receipt(message))
+        sources = sources.without(
+            seq for seq, message in records
+            if is_notification_receipt(message) or is_inherited_notification_history(message)
+        )
         fixed = [
             *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),

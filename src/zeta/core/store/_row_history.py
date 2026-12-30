@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import threading
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -53,6 +54,7 @@ def history_for_new_session(
     """Copy a branch prefix at its original source coordinates, not its delivery journal."""
     from ...context_eviction.notification_lanes import (
         inherited_notification_history,
+        inherited_notification_sources,
         is_notification_receipt,
     )
     from ._delivery_fold import staged_notification_ids
@@ -80,6 +82,7 @@ def history_for_new_session(
     omitted_notifications = fleet_notification_ids | pending_child_completions
     source_markers: list[ConversationEntry] = []
     copied_markers: list[ConversationEntry] = []
+    retained_receipt_seqs: list[int] = []
     for entry in physical_prefix:
         message = entry.data["message"] if entry.type == "message" else None
         metadata = message.get("metadata", {}) if message is not None else {}
@@ -104,12 +107,25 @@ def history_for_new_session(
             # A notification pack keeps its text; its rebuild sources stay behind.
             source_markers.append(entry)
             if (view := eviction_view_items(entry, source_markers)) is not None:
+                decoded = [Message.from_dict(item["message"]) for item in view]
+                # Packing covers receipts from its first selected row through the
+                # marker end, except raw receipts still projected directly and
+                # receipts already represented by an older inherited notice.
+                represented = inherited_notification_sources(decoded)
+                represented.update(
+                    item["seq"] for item in view
+                    if staged_notification_ids(item["message"].get("metadata", {}))
+                )
                 projected = []
                 changed = False
-                for item in view:
+                for item, projected_message in zip(view, decoded, strict=True):
                     message = item["message"]
-                    if is_notification_receipt(decoded := Message.from_dict(message)):
-                        copy = inherited_notification_history(decoded).to_dict()
+                    if is_notification_receipt(projected_message):
+                        start = bisect_left(retained_receipt_seqs, item["seq"])
+                        end = bisect_right(retained_receipt_seqs, entry.data["source_seq_end"])
+                        copy = inherited_notification_history(projected_message, (
+                            seq for seq in retained_receipt_seqs[start:end] if seq not in represented
+                        )).to_dict()
                     else:
                         ids = staged_notification_ids(message.get("metadata", {}))
                         copy = discussion_message(message, fleet=not fleet_notification_ids.isdisjoint(ids))
@@ -127,6 +143,8 @@ def history_for_new_session(
                         data["view"] = projected
                     entry = replace(entry, data=data)
             copied_markers.append(entry)
+        elif ids:
+            retained_receipt_seqs.append(entry.seq)
         yield entry
 
 

@@ -10,7 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
+from tests.support.branch_reads import (
+    branch_entries,
+    branch_messages,
+    marker_view,
+    resident_entries,
+)
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail, hang_guard
@@ -23,6 +28,7 @@ from zeta.context_eviction.notification_lanes import is_notification_receipt
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
+from zeta.core.store._step_delivery import NotificationInput
 from zeta.core.store.eviction_view import stored_eviction_view
 from zeta.core.store.notification_context import (
     NotificationContextRegistry,
@@ -614,11 +620,20 @@ async def test_discussion_copy_keeps_settled_fleet_and_child_run_history(tmp_pat
         await asyncio.to_thread(manager._storage_lease.close)
 
 
+def _notice_texts(context):
+    return [block.text for msg in provider_messages(context.messages) for block in msg.content
+            if isinstance(block, TextContent) and block.text.startswith("[zeta] context eviction: ")]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("view", "with_fleet"), [
-    ("full", False), ("delta", False), ("delta", True),
-], ids=["full-child-only", "delta-child-only", "delta-fleet-and-child"])
-async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_path, monkeypatch, view, with_fleet):
+@pytest.mark.parametrize(("view", "with_fleet", "task_anchor"), [
+    pytest.param("full", False, False, id="full-child-only"),
+    pytest.param("delta", False, False, id="delta-child-only"),
+    pytest.param("delta", True, False, id="delta-fleet-and-child"),
+    pytest.param("full", True, True, id="full-retained-task-anchor"),
+    pytest.param("delta", True, True, id="delta-retained-task-anchor"),
+])
+async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_path, monkeypatch, view, with_fleet, task_anchor):
     home = tmp_path / "home"
     await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
     manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
@@ -627,7 +642,7 @@ async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_p
         manager.create, provider="codex", model="offline", cwd=tmp_path, project_id=project.project_id,
     )
     store = source.store
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")]) for _ in range(1 + with_fleet)])
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")]) for _ in range(1 + with_fleet + task_anchor)])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), budget_home=home)
     loop.session_metadata = source.metadata
     # test-contract: seam drive the real spool scan at an exact transcript cut.
@@ -636,6 +651,15 @@ async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_p
     try:
         await loop.activate()
         await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("old filler " * 9000)]))
+        if task_anchor:
+            await loop.step_delivery.produce(NotificationInput(
+                "task_exit", notification_payloads()["task_exited"], dedupe_key="task-1",
+            ))
+            async with asyncio.timeout(hang_guard(30)):
+                async for _ in loop.run_notification_turn():
+                    pass
+            task_receipt, = [row for row in branch_entries(store) if row.type == "message"
+                             and row.data["message"].get("metadata", {}).get("zeta_event") == "agent_notifications"]
         if with_fleet:
             owner = await asyncio.to_thread(current_owner, home, sid)
             receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
@@ -673,6 +697,11 @@ async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_p
         assert ("fleet_message=1" in packed) == with_fleet
         marker = store.latest_compaction_marker()
         assert "view_zlib" in marker.data and ("view_base" in marker.data) == (view == "delta")
+        if task_anchor:
+            assert "task_exited=1" in packed
+            packed_item, = [item for item in marker_view(store, marker)
+                            if is_notification_receipt(Message.from_dict(item["message"]))]
+            assert packed_item["seq"] == task_receipt.seq
         anchor = await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
         record = await asyncio.to_thread(
             AttentionStore(store.session_dir, writer_epoch=WRITER_EPOCH).request,
@@ -682,19 +711,47 @@ async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_p
         fork_id = await asyncio.to_thread(create_discussion_fork, home, sid, record.id)
         fork = await asyncio.to_thread(manager.open, fork_id)
         try:
-            await fork.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("fork filler " * 900)]))
             assembler = ContextAssembler(fork.store, token_budget=12_000)
+            inherited = f"[zeta] context eviction: {packed}"
+            initial_marker = fork.store.latest_compaction_marker()
+            direct = await assembler.assemble_context()
+            assert _notice_texts(direct).count(inherited) == 1
+            if task_anchor:
+                assert any(row.id == task_receipt.id and row.seq == task_receipt.seq
+                           for row in branch_entries(fork.store))
+
+            live_run_id = f"{fork_id}:1"
+            await fork.store.append_child_run_started_async(live_run_id, None, "live worker", "task", "now")
+            await fork.store.append_agent_notification_if_absent_async({
+                **notification_payloads()["agent_completion"],
+                "child_instance_id": live_run_id, "child_session_path": str(fork.store.session_dir / "agents/1"),
+            })
+            live_loop = AgentLoop(FakeBackend([ScriptedTurn(content=[TextContent("noted")])]), fork.store,
+                                  skill_catalog=SkillCatalog.empty(), budget_home=home)
+            live_loop.session_metadata = fork.metadata
             try:
+                await live_loop.activate()
+                async with asyncio.timeout(hang_guard(30)):
+                    async for _ in live_loop.run_notification_turn():
+                        pass
+            finally:
+                await live_loop.close()
+
+            previous = initial_marker
+            for _ in range(2):
+                await fork.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("fork filler " * 900)]))
                 context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
-            except ConversationIntegrityError as exc:
-                pytest.fail(f"discussion fresh eviction lost its inherited packed notification history: {exc}")
-            assert fork.store.latest_compaction_marker().id != marker.id, "the fork did not run a fresh eviction"
-            # The copy keeps the notice the model saw, with no source-root rebuild contract.
-            assert not _packed_receipts(context)
-            notices = [block.text for msg in provider_messages(context.messages) for block in msg.content
-                       if isinstance(block, TextContent) and block.text.startswith("[zeta] context eviction: ")]
-            assert f"[zeta] context eviction: {packed}" in notices
-            assert not fork.store.agent_notifications()
+                fresh = fork.store.latest_compaction_marker()
+                assert fresh.id != previous.id, "the fork did not run a fresh eviction"
+                previous = fresh
+                notices = _notice_texts(context)
+                assert notices.count(inherited) == 1, "fresh eviction must keep inherited notification history exactly once"
+                live, = _packed_receipts(context)
+                assert f"[notification lane {live_run_id}] agent_completion=1" in live
+                assert run_id not in live and "fleet_message=" not in live and "task_exited=" not in live
+                assert all("source-only context" not in text for text in notices)
+                assert not fork.store.agent_notifications()
+                assert not fork.store.delivery_fold.fleet_notifications
         finally:
             await asyncio.to_thread(fork.store.close)
     finally:
