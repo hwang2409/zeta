@@ -238,11 +238,14 @@ async def test_operator_notification_is_live_only_and_keeps_old_subscribers_join
         await server.close()
 
 
-# delivery table for the one noncritical owner: (pressure, a capable peer gets the notice)
-@pytest.mark.parametrize(("pressure", "delivered"), [("none", True), ("queue", False), ("ledger", False)])
+# delivery table for the one noncritical owner: (pressure, capable peers that get the notice).
+# the owner is not joined, so a full replay ledger leaves its plain frame alone.
+@pytest.mark.parametrize(("pressure", "delivered"), [
+    ("none", {"owner", "joined"}), ("queue", set()), ("ledger", {"owner"}),
+])
 @pytest.mark.asyncio
 async def test_operator_notification_under_pressure_drops_and_never_evicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pressure: str, delivered: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pressure: str, delivered: set[str],
 ) -> None:
     """Without queue or replay-ledger headroom the notice drops: no overflow, no stream ends."""
     server = replay_server(tmp_path, "unix", _backend_factory)
@@ -265,10 +268,10 @@ async def test_operator_notification_under_pressure_drops_and_never_evicts(
                 patch.setattr(replay_ledger, "REPLAY_MAX_RECORDS", 0)
             server.publish_session_event(source, EventDescriptor.OPERATOR_NOTIFICATION, data={"kind": "completion"})
         server.publish_session_event(source, EventDescriptor.ACCOUNT_STATE_UNKNOWN, data={})
-        for client in clients:
+        for client, role in zip(clients, ("owner", "joined", "old"), strict=True):
             await client.request(99, "status", {})
             names = [frame.get("params", {}).get("event") for frame in client.wire_received]
-            expected = int(delivered and client is not old)
+            expected = int(role in delivered)
             assert names.count("operator_notification") == expected, (pressure, names)
             assert "account_state_unknown" in names, f"{pressure}: a later frame was lost"
             assert "replay_stream_ended" not in names, f"{pressure}: a join was evicted"
