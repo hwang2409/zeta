@@ -176,6 +176,14 @@ class _IncompleteSnapshot(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class _PrMeta:
+    observed_head: str
+    pr_state: str
+    base: object = None
+    labels: object = None
+
+
+@dataclass(frozen=True, slots=True)
 class _FetchedSnapshot:
     observed_head: str
     pr_state: str
@@ -513,14 +521,22 @@ def _fetch_paginated_items(
     return items
 
 
-def _fetch_snapshot(
+def _pr_label_names(labels: object) -> frozenset[str] | None:
+    if not isinstance(labels, list) or not all(
+        isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels
+    ):
+        return None
+    return frozenset(label["name"] for label in labels)
+
+
+def _fetch_pr(
     client: GitHubClient,
     scope: CiScope,
     *,
     remaining: Callable[[], float],
     min_rate_limit: float,
     wall_time: Callable[[], float],
-) -> _FetchedSnapshot:
+) -> _PrMeta:
     budget = remaining()
     if budget <= 0:
         raise _IncompleteSnapshot("deadline reached before PR fetch")
@@ -540,8 +556,32 @@ def _fetch_snapshot(
     pr_state = pr_body.get("state")
     if pr_state not in ("open", "closed"):
         raise _IncompleteSnapshot("pull request missing valid state")
-    if observed_head != scope.expected_head:
-        return _FetchedSnapshot(observed_head=observed_head, pr_state=pr_state, checks=())
+    base = pr_body.get("base")
+    return _PrMeta(
+        observed_head=observed_head,
+        pr_state=pr_state,
+        base=base.get("ref") if isinstance(base, dict) else None,
+        labels=pr_body.get("labels"),
+    )
+
+
+def _fetch_snapshot(
+    client: GitHubClient,
+    scope: CiScope,
+    *,
+    remaining: Callable[[], float],
+    min_rate_limit: float,
+    wall_time: Callable[[], float],
+) -> _FetchedSnapshot:
+    pr = _fetch_pr(
+        client,
+        scope,
+        remaining=remaining,
+        min_rate_limit=min_rate_limit,
+        wall_time=wall_time,
+    )
+    if pr.observed_head != scope.expected_head:
+        return _FetchedSnapshot(observed_head=pr.observed_head, pr_state=pr.pr_state, checks=())
 
     raw_runs = _fetch_paginated_items(
         client,
@@ -566,9 +606,7 @@ def _fetch_snapshot(
     if len(combined) > MAX_CI_CHECKS:
         raise _IncompleteSnapshot(f"CI check count exceeds limit ({len(combined)}>{MAX_CI_CHECKS})")
     ordered = tuple(combined[key] for key in sorted(combined))
-    base = pr_body.get("base")
-    return _FetchedSnapshot(observed_head, pr_state, ordered, tuple(raw_runs),
-                            base.get("ref") if isinstance(base, dict) else None, pr_body.get("labels"))
+    return _FetchedSnapshot(pr.observed_head, pr.pr_state, ordered, tuple(raw_runs), pr.base, pr.labels)
 
 
 def _child_components(root: str, child: str) -> tuple[str, ...]:
@@ -679,29 +717,81 @@ def _confirmed_attempts(
     for workflow, checks in workflows.items():
         jobs = _fetch_paginated_items(
             client, f"repos/{scope.repository}/actions/runs/{workflow}/jobs", list_key="jobs",
-            query="filter=latest", remaining=remaining, min_rate_limit=min_rate_limit, wall_time=wall_time,
+            query="filter=all", remaining=remaining, min_rate_limit=min_rate_limit, wall_time=wall_time,
         )
         by_id: dict[int, dict] = {}
-        attempts: set[int] = set()
+        by_name: dict[str, list[dict]] = {}
         for job in jobs:
             attempt = job.get("run_attempt")
             check_url = job.get("check_run_url")
+            name = job.get("name")
             if (not _positive_id(attempt) or job.get("run_id") != workflow
                     or job.get("head_sha") != scope.expected_head or not isinstance(check_url, str)
-                    or check_url.lower() != f"https://api.github.com/repos/{scope.repository}/check-runs/{job['id']}"):
+                    or check_url.lower() != f"https://api.github.com/repos/{scope.repository}/check-runs/{job['id']}"
+                    or not isinstance(name, str) or not name.strip()):
                 raise _IncompleteSnapshot("cannot establish the latest Actions attempt")
-            attempts.add(attempt)
             previous = by_id.get(job["id"])
-            if previous is not None and previous != job:
-                raise _IncompleteSnapshot("conflicting records for the same Actions job")
+            if previous is not None:
+                if previous != job:
+                    raise _IncompleteSnapshot("conflicting records for the same Actions job")
+                continue
             by_id[job["id"]] = job
-        if len(attempts) > 1:
-            raise _IncompleteSnapshot("mixed Actions attempts in latest jobs response")
+            by_name.setdefault(name, []).append(job)
+        all_jobs = tuple(by_id.values())
         for check in checks:
             job = by_id.get(check["id"])
             if job is None or any(job.get(field) != check[field] for field in ("name", "status", "conclusion")):
                 return False
+            context_jobs = by_name[check["name"]]
+            if any(not _map_check_run_state(candidate).terminal for candidate in context_jobs):
+                return False
+            newest_attempt = max(candidate["run_attempt"] for candidate in context_jobs)
+            if job["run_attempt"] != newest_attempt:
+                return False
+            newest_jobs = [candidate for candidate in context_jobs if candidate["run_attempt"] == newest_attempt]
+            if len(newest_jobs) > 1:
+                raise _IncompleteSnapshot("conflicting Actions jobs for the same attempt and context")
+            if any(candidate["id"] > job["id"] for candidate in context_jobs):
+                raise _IncompleteSnapshot("Actions job IDs disagree with run attempts")
+            for other in all_jobs:
+                if other["run_attempt"] > job["run_attempt"] and not _map_check_run_state(other).terminal:
+                    return False
     return True
+
+
+def _revalidate_pr_change(
+    client: GitHubClient,
+    scope: CiScope,
+    fetched: _FetchedSnapshot,
+    fetched_labels: frozenset[str] | None,
+    *,
+    remaining: Callable[[], float],
+    min_rate_limit: float,
+    wall_time: Callable[[], float],
+) -> str | None:
+    if remaining() <= 0:
+        return "deadline reached before PR revalidation"
+    current = _fetch_pr(
+        client,
+        scope,
+        remaining=remaining,
+        min_rate_limit=min_rate_limit,
+        wall_time=wall_time,
+    )
+    if current.observed_head != fetched.observed_head:
+        return f"PR head changed to {current.observed_head} during CI evaluation"
+    if current.pr_state != fetched.pr_state:
+        return f"PR state changed to {current.pr_state} during CI evaluation"
+    if fetched_labels is None:
+        return None
+    if current.base != fetched.base:
+        return "PR base changed during CI evaluation"
+    current_labels = _pr_label_names(current.labels)
+    if current_labels is None:
+        raise _IncompleteSnapshot("PR base or label metadata unavailable for main CI preflight")
+    if current_labels != fetched_labels:
+        return "PR labels changed during CI evaluation"
+    return None
 
 
 def _required_outcome(runs: list[dict]) -> tuple[WatchOutcome, int] | None:
@@ -780,45 +870,64 @@ def watch_ci(
                 if (last_publish is CiPublishResult.CURRENT and snapshot is not None
                         and snapshot.generation == observation.generation):
                     if fetched.pr_state == "closed":
-                        return result(WatchOutcome.CLOSED, EXIT_FAILED, "PR is closed")
-                    if (fetched.base != "main" or not isinstance(fetched.labels, list)
-                            or not all(isinstance(label, dict) and isinstance(label.get("name"), str)
-                                       for label in fetched.labels)):
-                        raise _IncompleteSnapshot("PR base or label metadata unavailable for main CI preflight")
-                    if remaining() <= 0:
-                        return result(WatchOutcome.TIMEOUT, EXIT_TIMEOUT, "deadline reached before CI readiness evaluation")
-                    try:
-                        metadata = _get_json(
-                            transport, f"repos/{scope.repository}/{REQUIRED_CHECKS_PATH}", timeout=remaining(),
-                            min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                        changed = _revalidate_pr_change(
+                            transport, scope, fetched, None,
+                            remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
                         )
-                        contexts = required_contexts(metadata.body)
-                    except (ValueError, _IncompleteSnapshot) as exc:
-                        raise _IncompleteSnapshot("required check metadata unavailable for main") from exc
-                    required, missing = _applicable_runs(fetched, contexts)
-                    if missing is not None:
-                        waiting = missing
-                    else:
-                        accepted = {check.key: check for check in snapshot.checks}
-                        # Retained ledger results are observations, not proof that a
-                        # context or attempt is still present in this provider view.
-                        terminal = _required_outcome(required)
-                        if any(accepted.get(check.key) != check for check in map(_check_fact, required)):
-                            waiting = "current required check runs disagree with accepted CI evidence"
-                        elif terminal is None:
-                            waiting = "required check runs are pending"
-                        elif not _confirmed_attempts(
-                            transport, scope, required, remaining=remaining,
-                            min_rate_limit=rate_limit_seconds, wall_time=wall_time,
-                        ):
-                            waiting = "required check runs not confirmed by latest Actions jobs"
+                        if changed is not None:
+                            waiting = changed
                         else:
                             verified = read_ci(home, scope)
                             if verified == snapshot and remaining() > 0:
-                                return result(*terminal)
+                                return result(WatchOutcome.CLOSED, EXIT_FAILED, "PR is closed")
                             snapshot = verified
                             if snapshot is not None and snapshot.superseded:
                                 return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
+                    else:
+                        fetched_labels = _pr_label_names(fetched.labels)
+                        if fetched.base != "main" or fetched_labels is None:
+                            raise _IncompleteSnapshot("PR base or label metadata unavailable for main CI preflight")
+                        if remaining() <= 0:
+                            return result(WatchOutcome.TIMEOUT, EXIT_TIMEOUT, "deadline reached before CI readiness evaluation")
+                        try:
+                            metadata = _get_json(
+                                transport, f"repos/{scope.repository}/{REQUIRED_CHECKS_PATH}", timeout=remaining(),
+                                min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                            )
+                            contexts = required_contexts(metadata.body)
+                        except (ValueError, _IncompleteSnapshot) as exc:
+                            raise _IncompleteSnapshot("required check metadata unavailable for main") from exc
+                        required, missing = _applicable_runs(fetched, contexts)
+                        if missing is not None:
+                            waiting = missing
+                        else:
+                            accepted = {check.key: check for check in snapshot.checks}
+                            # Retained ledger results are observations, not proof that a
+                            # context or attempt is still present in this provider view.
+                            terminal = _required_outcome(required)
+                            if any(accepted.get(check.key) != check for check in map(_check_fact, required)):
+                                waiting = "current required check runs disagree with accepted CI evidence"
+                            elif terminal is None:
+                                waiting = "required check runs are pending"
+                            elif not _confirmed_attempts(
+                                transport, scope, required, remaining=remaining,
+                                min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                            ):
+                                waiting = "required check runs not confirmed by latest Actions jobs"
+                            else:
+                                changed = _revalidate_pr_change(
+                                    transport, scope, fetched, fetched_labels,
+                                    remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                                )
+                                if changed is not None:
+                                    waiting = changed
+                                else:
+                                    verified = read_ci(home, scope)
+                                    if verified == snapshot and remaining() > 0:
+                                        return result(*terminal)
+                                    snapshot = verified
+                                    if snapshot is not None and snapshot.superseded:
+                                        return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
             except _RateLimited as limited:
                 delay = limited.delay_seconds
                 waiting = "github rate-limit backoff exceeds remaining deadline"
