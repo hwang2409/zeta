@@ -1356,8 +1356,6 @@ async def _run_installed_child(
             error=False,
             status="running",
         )
-        if scope is not None and isinstance(structured := running_result.get("structuredContent"), dict):
-            structured["sandbox"] = scope.wire()
         running_tool_result = validate_result(running_result, tool_call.id)
         await _publish_background_start(
             loop, tool_call, running_tool_result, child_instance_id, child_path, child_depth,

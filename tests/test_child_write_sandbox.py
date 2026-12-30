@@ -459,4 +459,4 @@ def test_a_test_process_under_sandbox_exec_reports_inherited(layout: Layout) -> 
         env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "inherited outer sandbox; zeta scope not applied None"
+    assert proc.stdout.strip() == "inherited zeta scope not applied None"

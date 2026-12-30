@@ -105,6 +105,7 @@ from .cards.tool import (
     is_image_read,
     read_content,
     read_header,
+    sandbox_status_line,
     todo_label,
 )
 from .hyperlinks import linkify
@@ -842,6 +843,8 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         structured = result.structured_content
         if isinstance(structured, dict) and type(structured.get("exit_code")) is int:
             line += f" · exit {structured['exit_code']}"
+        if isinstance(structured, dict) and (sandbox := sandbox_status_line(structured.get("sandbox"))):
+            line += f" · {_strip_terminal_controls(sandbox)}"  # a child's unusual sandbox stays visible folded
     elif name == "code":
         line = f"code · {code_label(event)}"
     elif name == "todo" and (label := todo_label(result.structured_content)) is not None:

@@ -902,7 +902,7 @@ def child_write_scope(
     if not os.path.exists(SANDBOX_EXEC):
         return ChildWriteScope("unavailable", "no sandbox-exec")
     if process_is_sandboxed():
-        return ChildWriteScope("inherited", "outer sandbox; zeta scope not applied")
+        return ChildWriteScope("inherited", "zeta scope not applied")
     real = os.path.realpath
     cwd, home, zeta_home = real(cwd), real(home), real(zeta_home)
     reasons: list[str] = []

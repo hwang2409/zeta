@@ -138,4 +138,9 @@ class ChildResultPayloadMixin:
         )
         if lifecycle is not None:
             result["structuredContent"]["model"] = resolve_recorded_child_model(lifecycle).model
+        # The child's live write-sandbox state, on its start and terminal results (TUI card, serve tool_end).
+        owner = getattr(self, "_background_owner", None)
+        child_loop = owner.loop_for_run(child_instance_id) if owner is not None and child_instance_id else None
+        if (scope := getattr(getattr(child_loop, "tool_registry", None), "write_scope", None)) is not None:
+            result["structuredContent"]["sandbox"] = scope.wire()
         return result

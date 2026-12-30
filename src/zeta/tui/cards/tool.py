@@ -12,7 +12,6 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ...core.context_parts.code_audit import code_projection
-from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
 from ..hyperlinks import linked_lines
@@ -581,7 +580,7 @@ def sandbox_status_line(record: object) -> str | None:
     reason = record.get("reason")
     if state == "on" and not reason:
         return None
-    return f"sandbox: {describe_sandbox(state, reason if isinstance(reason, str) else None)}"
+    return f"sandbox {state}: {reason}" if isinstance(reason, str) and reason else f"sandbox {state}"
 
 
 def code_label(event: StreamEvent) -> str:

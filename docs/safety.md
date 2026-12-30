@@ -1,7 +1,9 @@
 # Safety and tool policy
 
-Zeta's file and shell tools run on the host as the current user. Zeta is not a
-security sandbox.
+Zeta's file and shell tools run on the host as the current user. A root
+session's tools are not sandboxed. A child agent's shell commands run in an OS
+write sandbox on macOS (see below); it limits where they can write, not what
+they can read or which hosts they can reach.
 
 ## Tool availability
 
@@ -102,6 +104,51 @@ Availability and approval are independent. A tool must first pass the tool
 policy; approval cannot enable a tool that is unavailable. Conversely, an
 advertised tool can still stop for approval. Child agents inherit the parent's
 policy and can only remove tools.
+
+## Child agent write sandbox
+
+On macOS, every `bash` command and background task of a child agent runs under
+`/usr/bin/sandbox-exec` with a write-only profile. Reads, network access, and
+process creation are not limited. The child can write:
+
+- its cwd, the OS temp dirs (`/private/tmp`, `/private/var/tmp`, the per-user
+  folder that holds `$TMPDIR`), `/dev`, and tool caches (`~/.cache`, `~/.npm`,
+  `~/Library/Caches`, uv and cargo caches, and the dirs named by
+  `UV_CACHE_DIR`, `XDG_CACHE_HOME`, and `npm_config_cache`);
+- `~/.zeta/scratch`;
+- in a linked worktree: its own git dir, the repository's objects, refs, branch
+  reflogs, `packed-refs`, `.worktrees/`, worktree metadata, and `merge-gate`;
+- in a plain repository: its `.git`, except `config`, `hooks`, and `info`.
+
+It cannot write the rest of `~/.zeta` (sessions, accounts, settings, agents,
+projects, telemetry), the zeta checkout that runs (and its `.git`), the rest
+of a linked worktree's `.git` (such as `config`), credential stores (`~/.ssh`,
+`~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.config/git`, `Library/Keychains`,
+and others), shell startup files, `~/.gitconfig`, or the host tmux socket dir.
+It also cannot rename a directory that holds one of these. The most specific
+entry wins: `~/.zeta/scratch` is writable inside the protected `~/.zeta`.
+A cwd inside a protected tree (for example a child started in the zeta
+checkout without a worktree) is not writable; the spawn result, `agent_status`,
+and each bash result say so.
+
+Children also get `branch.autoSetupMerge=false`, `gc.auto=0`, and
+`maintenance.auto=false` as git config (after any `GIT_CONFIG_COUNT` entries
+of the user's), and a private `TMUX_TMPDIR`, so `tmux -L` servers of one child
+are out of reach of others.
+
+The state is `on`, `inherited` (zeta already runs in a sandbox; profiles cannot
+nest, so zeta adds none), `unavailable` (no `sandbox-exec`, a scope too deep to
+express, or Linux, where enforcement is not shipped yet), or `off`. Programs
+that apply their own macOS sandbox (headless Chrome, SwiftPM, zeta's telemetry
+capture worker) fail inside a child; use their no-sandbox option.
+
+Global settings only:
+
+```toml
+[sandbox]
+children = true           # false turns the sandbox off for every child
+write = ["~/data"]        # extra writable roots; never /, $HOME, or live ~/.zeta state
+```
 
 ## Host execution and extensions
 
