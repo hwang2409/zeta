@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from ...agent.receipt import encode_json
 from .. import history_status, session_files
@@ -20,6 +20,9 @@ from ..checkpoints import ConversationEntry
 from . import _row_history
 from .notification_context import history as association_history
 from .notification_context.fold import AssociationFold
+
+if TYPE_CHECKING:
+    from ._rows import _LazyBranch
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -672,6 +675,7 @@ class HistoryIndex:
         facts: object,
         entries: tuple[object, ...],
         stored: Mapping[str, object],
+        branch: _LazyBranch,
     ) -> None:
         if not entries:
             return
@@ -682,8 +686,25 @@ class HistoryIndex:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
         if stored.get("schema_version") != self.SCHEMA_VERSION:
             raise HistoryIndexUnavailableError("outdated history index schema")
-        if association_history.requires_rebuild(connection, entries):
+        if association_history.requires_rebuild(entries, branch.proves_no_type):
             raise HistoryIndexUnavailableError("association ownership requires a rebuild")
+        ack_targets = tuple(
+            entry.data["notification_id"] for entry in entries if entry.type == "notification_ack"
+        )
+        if ack_targets:
+            # These are the direct predecessor facts, or the boundary proven by
+            # the checked suffix digest. Check the physical rows too, before any
+            # writes: the disposable sidecar uses journal_mode=OFF.
+            seq, entry_id = connection.execute(
+                "SELECT seq,id FROM entries ORDER BY seq DESC LIMIT 1"
+            ).fetchone() or (0, None)
+            (count,) = connection.execute("SELECT COUNT(*) FROM entries").fetchone()
+            last_seq = stored.get("last_seq")
+            if (
+                count != last_seq or seq != last_seq or entry_id != stored.get("last_id")
+                or not _row_history.ack_targets_pending(connection, ack_targets)
+            ):
+                raise HistoryIndexUnavailableError("ack does not match history index predecessor rows")
         projected, total, tui_total = self._project_entries(
             entries,
             int(stored.get("history_groups", 0)),
@@ -726,14 +747,14 @@ class HistoryIndex:
         )
 
     def catch_up_validated(
-        self, source_facts: object, validated_rows: Sequence[object]
+        self, source_facts: object, validated_rows: _LazyBranch
     ) -> bool:
         """Append only rows after a matching indexed boundary."""
         with self._lock:
             return self._catch_up_unlocked(source_facts, validated_rows)
 
     def _catch_up_unlocked(
-        self, source_facts: object, validated_rows: Sequence[object]
+        self, source_facts: object, validated_rows: _LazyBranch
     ) -> bool:
         self._check_open()
         if self._observer:
@@ -755,7 +776,7 @@ class HistoryIndex:
                     if suffix_start is None:
                         return False
                     self._append_entries(
-                        connection, source_facts, tuple(validated_rows[suffix_start:]), stored
+                        connection, source_facts, tuple(validated_rows[suffix_start:]), stored, validated_rows
                     )
             self._available = True
             return True
@@ -838,7 +859,7 @@ class HistoryIndex:
         directory_fd: int,
         facts: Mapping[str, object],
         generation: int,
-        branch: Sequence[object],
+        branch: _LazyBranch,
         entries: tuple[object, ...] = (),
         *,
         predecessor: Mapping[str, object] | None = None,
@@ -868,7 +889,7 @@ class HistoryIndex:
                 done = (
                     bool(entries) and predecessor is not None
                     and (self._available or not catch_up)
-                    and self._apply_unlocked(facts, entries, predecessor)
+                    and self._apply_unlocked(facts, entries, predecessor, branch)
                 )
                 if not done and catch_up:
                     done = self._catch_up_unlocked(facts, branch)
@@ -877,7 +898,7 @@ class HistoryIndex:
                             return None  # a later writer won after the log check
                         refs = rebuild.refs()
                         self._sync_unlocked(rebuild.facts, refs, lambda: rebuild.rows(refs))
-                        done = self._apply_unlocked(facts, entries, rebuild.facts)
+                        done = self._apply_unlocked(facts, entries, rebuild.facts, branch)
             except HistoryIndexClosedError:
                 return False  # the store closed first; nothing to write
             except Exception:  # derived state never fails the commit
@@ -904,6 +925,7 @@ class HistoryIndex:
 
     def _apply_unlocked(
         self, facts: object, entries: tuple[object, ...], predecessor: Mapping[str, object],
+        branch: _LazyBranch,
     ) -> bool:
         """Prove the predecessor for every direct post-fsync delta.
 
@@ -912,7 +934,7 @@ class HistoryIndex:
         try:
             with closing(self._connection(write=True)) as connection, connection:
                 # A different store can write the sidecar. Keep the prefix check,
-                # registration lookup and delta write in one SQLite transaction.
+                # physical row checks and delta write in one SQLite transaction.
                 connection.execute("BEGIN IMMEDIATE")
                 stored = history_status.stored_facts(connection) or {}
                 if not all(
@@ -920,7 +942,7 @@ class HistoryIndex:
                     for key in ("st_dev", "st_ino", "repair_generation", "last_seq", "last_id", "prefix_digest")
                 ):
                     return False
-                self._append_entries(connection, facts, entries, stored)
+                self._append_entries(connection, facts, entries, stored, branch)
             self._available = True
             return True
         except (HistoryIndexUnavailableError, OSError, sqlite3.Error, TypeError, ValueError):

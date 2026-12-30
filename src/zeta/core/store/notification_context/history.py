@@ -14,7 +14,7 @@ from . import _ROW, ASSOCIATED_EVENT, STAGED_CONTEXT
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from ...checkpoints import ConversationEntry
     from .fold import AssociationFold
@@ -27,7 +27,7 @@ def affects_ownership(entry: ConversationEntry) -> bool:
 
 
 def requires_rebuild(
-    connection: sqlite3.Connection, entries: Iterable[ConversationEntry],
+    entries: Iterable[ConversationEntry], proves_no_type: Callable[[str], bool],
 ) -> bool:
     has_ack = False
     for entry in entries:
@@ -36,10 +36,8 @@ def requires_rebuild(
         elif affects_ownership(entry):
             return True
     # An ack can consume an existing registration, but it cannot create one.
-    # The index retains every physical registration, even on inactive branches.
-    return has_ack and connection.execute(
-        'SELECT 1 FROM entries WHERE type=? LIMIT 1', (_ROW,),
-    ).fetchone() is not None
+    # Use validated physical row references, not a negative lookup in the cache.
+    return has_ack and not proves_no_type(_ROW)
 
 
 def public_entry_data(kind: str, data: dict) -> dict:

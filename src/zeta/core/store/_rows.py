@@ -9,6 +9,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 from ...agent.receipt import encode_json
@@ -866,7 +867,7 @@ class ResidentRows:
             self._payload_lru.move_to_end(ref.seq)
         return entry
 
-    def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> Sequence[ConversationEntry]:
+    def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> _LazyBranch:
         """Branch rows plus an unpublished tail, decoded only when indexed, so a
         history-index catch-up reads O(missed rows) instead of the whole branch."""
         return _LazyBranch(self, self.rows, len(self.rows), tail)
@@ -966,6 +967,14 @@ class _LazyBranch(Sequence[ConversationEntry]):
 
     def __len__(self) -> int:
         return self._count + len(self._tail)
+
+    def proves_no_type(self, entry_type: str) -> bool:
+        """Check pinned physical row types without reading transcript payloads."""
+        return (
+            not any(ref.type == entry_type for ref in islice(self._refs, self._count))
+            and len(self._refs) >= self._count
+            and not any(entry.type == entry_type for entry in self._tail)
+        )
 
     def __getitem__(self, index):
         if isinstance(index, slice):
