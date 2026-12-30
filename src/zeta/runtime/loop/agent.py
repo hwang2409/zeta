@@ -104,6 +104,7 @@ from ...telemetry.recorder import ObservationRecorder
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
 from ...tools.agent import AgentModelPolicy, agent_model_policy
+from ...tools.bash import describe_bash
 from ...tools.registry import (
     ToolExecutionContext,
     ToolOrigin,
@@ -421,7 +422,8 @@ class AgentLoop(
                     continue
                 schema["description"] = self.child_model_policy().provider_description
                 break
-        # The code description names only what this loop lets a script call.
+        # The bash and code descriptions name only tools available on this loop.
+        schemas = describe_bash(self.tool_registry, schemas)
         return canonical_tool_schemas(describe_code(self.tool_registry, schemas, headless=getattr(self, "one_shot", False)))
     async def _append_resource_notice(self) -> None:
         if (notice := await self._resource_notice.due(self)) is not None:
