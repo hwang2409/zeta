@@ -10,6 +10,11 @@ const joinMethod = "session_history_and_subscribe";
 const sharedMethod = "session_interaction_join";
 const resident = (s) => s.row.resident === true;
 const stored = (s) => s.row.in_scope === true && !resident(s);
+const endsHistoryGroup = (row) => Boolean(row && (
+  row.role === "user" || row.role === "assistant" || row.role === "tool" ||
+  row.notification || row.transcript_recovery || row.event === "turn_start" ||
+  (row.role === "system" && !row.event && Array.isArray(row.content))
+));
 const has = (link, method, ...features) => link?.requests.includes(method) &&
   features.every((name) => link.features.includes(name));
 const canReplay = (link) => has(link, joinMethod, "session_replay_seq", "in_flight_replay");
@@ -31,6 +36,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
   const view = transcriptView();
   const delivery = deliveries(paint);
   const readingPositions = new Map();
+  const disconnectedOwners = new Set();
   const maxSavedPositions = 32;
   let catalog;
   let selected;
@@ -54,8 +60,33 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     clearTimeout(participantTimer);
     participantTimer = undefined;
   };
+  function setActionDisabled(el, disabled) {
+    if (!disabled) {
+      el.disabled = false;
+      el.removeAttribute("tabindex");
+      el.setAttribute("aria-disabled", "false");
+      return;
+    }
+    el.setAttribute("aria-disabled", "true");
+    if (document.activeElement === el) {
+      el.disabled = false;
+      el.tabIndex = -1;
+    } else {
+      el.disabled = true;
+      el.removeAttribute("tabindex");
+    }
+  }
+  for (const id of ["new-session", "acquire", "reload-history", "older", "newer", "latest", "stop"]) {
+    $(id).addEventListener("blur", (event) => {
+      const el = event.currentTarget;
+      if (el.getAttribute("aria-disabled") === "true") {
+        el.disabled = true;
+        el.removeAttribute("tabindex");
+      }
+    });
+  }
   function saveReading(s) {
-    if (!s?.session_id || !s.model) return;
+    if (!s?.session_id || !s.transcript) return;
     const captured = view.captureAnchor();
     if (!captured) return;
     readingPositions.delete(s.session_id);
@@ -87,7 +118,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
   }
   function paint(reset = false, anchor = null) {
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
-    $("new-session").setAttribute("aria-disabled", String(busy));
+    setActionDisabled($("new-session"), busy);
     notifyLink();
     const s = selected;
     if (!s) return;
@@ -99,33 +130,40 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     const blocked = Boolean(value?.pending && (s.authority === "owner" || value.pending.state !== "uncertain"));
     const canSubmit = Boolean(canDeliver && value?.text.trim() && !blocked);
     const canLiveHistory = Boolean(s.mode === "live" && s.live && has(link, "session_history"));
+    const firstCursor = s.transcript?.firstCursor;
+    const canLiveOlder = canLiveHistory && (
+      s.older ? s.next != null :
+      s.transcript?.trimmed ? (firstCursor == null || firstCursor > 0) :
+      s.next != null
+    );
     const canOlder = Boolean(!busy && s.cursors.length < 128 &&
-      (s.mode === "live" ? (canLiveHistory && (s.next != null || (!s.older && s.model?.trimmed))) : s.next != null));
+      (s.mode === "live" ? canLiveOlder : s.next != null));
     const canNewer = Boolean(!busy && s.older);
     const canStop = Boolean(write && running && has(link, "abort") && !s.stopping);
-    $("access").textContent = s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
+    $("access").textContent = s.reclaimable && resident(s) && !s.authority && !s.interrupted ? "Owner disconnected" :
+      s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
       s.interrupted ? "Interrupted" : s.mode === "stored" ? "Stored · read-only" : "No live access";
     $("acquire").hidden = !next;
-    $("acquire").setAttribute("aria-disabled", String(busy));
+    setActionDisabled($("acquire"), busy);
     if (next) $("acquire").textContent = next[0];
     $("reload-history").hidden = !catalog || !s.session_id || s.interrupted;
-    $("reload-history").setAttribute("aria-disabled", String(busy));
+    setActionDisabled($("reload-history"), busy);
     $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · approve in the zeta TUI` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
-      s.model?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
-    $("transcript-nav").hidden = !s.model;
-    $("older").setAttribute("aria-disabled", String(!canOlder));
-    $("newer").setAttribute("aria-disabled", String(!canNewer));
-    $("latest").setAttribute("aria-disabled", String(busy || !s.model));
+      s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
+    $("transcript-nav").hidden = !s.transcript;
+    setActionDisabled($("older"), !canOlder);
+    setActionDisabled($("newer"), !canNewer);
+    setActionDisabled($("latest"), busy || !s.transcript);
     $("composer").hidden = !value || !(s.authority || s.interrupted || value.text || value.pending);
     if (value && $("draft").value !== value.text) $("draft").value = value.text;
     $("send").disabled = !canSubmit || running;
     $("steer").disabled = !canSubmit || !running || !has(link, "steer");
-    $("stop").setAttribute("aria-disabled", String(!canStop));
+    setActionDisabled($("stop"), !canStop);
     $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
       value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
-    view.update(s.older ?? s.model, s.model ? "No messages on this page." : s.note || "No transcript loaded.", reset, anchor);
+    view.update(s.older ?? s.transcript, s.transcript ? "No messages on this page." : s.note || "No transcript loaded.", reset, anchor);
   }
   function initialize(row, note, {focus = true} = {}) {
     saveReading(selected);
@@ -133,7 +171,11 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     close();
     generation++;
     receiver = undefined;
-    selected = {row, ...row, note, cursors: [], eventRevision: 0};
+    if (row.session_id && row.resident !== true) disconnectedOwners.delete(row.session_id);
+    selected = {
+      row, ...row, note, cursors: [], eventRevision: 0,
+      reclaimable: Boolean(row.session_id && row.resident === true && disconnectedOwners.has(row.session_id)),
+    };
     view.show(selected);
     catalogChanged();
     paint(true);
@@ -154,12 +196,29 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       }
     }
   }
-  function setPage(s, response, mode) {
+  function setPage(s, response, mode, pageEnd = response?.history_validator?.end) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
-    const model = projection();
-    for (const row of response.messages) model.message(row);
-    const next = mode === "live" ? response.next_before : response.next_cursor;
-    return {model, next, validator: response.history_validator};
+    const transcript = projection();
+    if (mode === "live") {
+      const base = response.next_before ?? 0;
+      let groupCount = 0;
+      for (const row of response.messages) if (endsHistoryGroup(row)) groupCount++;
+      const exact = Number.isSafeInteger(pageEnd) && base + groupCount === pageEnd;
+      let group = base;
+      for (const row of response.messages) {
+        const meta = {
+          ...(typeof row?.id === "string" ? {rowId: row.id} : {}),
+          ...(exact ? {cursor: group} : {}),
+        };
+        transcript.message(row, undefined, meta);
+        if (endsHistoryGroup(row)) group++;
+      }
+      const next = transcript.trimmed && Number.isSafeInteger(transcript.firstCursor) ?
+        (transcript.firstCursor > 0 ? transcript.firstCursor : null) : response.next_before;
+      return {transcript, next, validator: response.history_validator};
+    }
+    for (const row of response.messages) transcript.message(row);
+    return {transcript, next: response.next_cursor, validator: response.history_validator};
   }
   async function readStored(s, cursor) {
     const connection = catalog;
@@ -189,7 +248,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
           if (!active(s)) return;
           const olderPage = setPage(s, olderResp, "stored");
           s.cursors = [...saved.cursors];
-          s.older = olderPage.model;
+          s.older = olderPage.transcript;
           s.next = olderPage.next;
           if (!saved.follow) anchor = saved.anchor;
         } catch { /* Fall back to the newest stored page if a saved cursor is invalid. */ }
@@ -200,12 +259,12 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     paint(true, anchor);
   }
   async function reconcileSettledTools(s, target) {
-    if (!s?.model?.hasUnreconciledTools || !s.live || !target || link !== target || !has(target, "session_history")) return;
+    if (!s?.transcript?.hasUnreconciledTools || !s.live || !target || link !== target || !has(target, "session_history")) return;
     const epoch = generation;
     try {
       const page = await target.rpc.call("session_history", {session_id: s.session_id, before: null});
       if (epoch === generation && active(s) && link === target && s.live && Array.isArray(page?.messages)) {
-        if (s.model.reconcileTools(page.messages)) paint();
+        if (s.transcript.reconcileTools(page.messages)) paint();
       }
     } catch { /* Keep the local Stopped state when history read is unavailable. */ }
   }
@@ -263,7 +322,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       if (status?.state !== "idle") return;
       if (s.turn !== "idle") {
         s.turn = "idle";
-        s.model?.settleTools();
+        s.transcript?.settleTools();
         delivery.turnEnded(s.session_id);
         paint();
       }
@@ -277,7 +336,8 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     catch { return; }
     if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
     if (!s.older) {
-      Object.assign(s, setPage(s, page, "live"), {newest: page.next_before});
+      const livePage = setPage(s, page, "live");
+      Object.assign(s, livePage, {newest: livePage.next});
       paint();
     }
     await reconcileIdlePages(s, target, record, revision, epoch, page);
@@ -296,7 +356,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
         if (["agent_start", "turn_start"].includes(frame.event)) { s.turn = "running"; cancelParticipantCheck(); }
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) {
           s.turn = "idle";
-          if (installed && s.model?.hasUnreconciledTools) void reconcileSettledTools(s, target);
+          if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target);
         }
         if (frame.event === "tool_start") { s.turn = "tool"; cancelParticipantCheck(); }
         if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
@@ -324,8 +384,11 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     }
     if (!active(s) || link !== target) return;
     if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) throw new Error("Invalid interaction");
-    Object.assign(s, setPage(s, page, "live"), {turn: page.status.state, mode: "live", newest: page.next_before,
-      older: null, cursors: [], note: "", interrupted: false, reclaiming: false, reclaimable: false});
+    if (kind !== "reader") disconnectedOwners.delete(id);
+    const livePage = setPage(s, page, "live");
+    Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
+      older: null, cursors: [], note: "", interrupted: false, reclaiming: false,
+      reclaimable: kind === "reader" ? Boolean(resident(s) && disconnectedOwners.has(id)) : false});
     feed.install(page);
     if (invalid) {
       if (retry) return join(s, target, kind, false, {restore});
@@ -335,28 +398,20 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     s.live = true;
     s.approvals = feed.approvalCount;
     s.authority = kind === "reader" ? null : kind;
-    if (s.next == null && s.model.trimmed && has(target, "session_history")) {
-      try {
-        const bounded = await target.rpc.call("session_history", {session_id: id, before: null});
-        if (active(s) && link === target && s.live && !s.older && bounded?.next_before != null) {
-          s.newest = s.next = bounded.next_before;
-          s.validator = bounded.history_validator;
-        }
-      } catch { /* Older will retry session_history on demand. */ }
-    }
     if (!active(s) || link !== target) return;
     let anchor = null;
     const saved = restore ? readingPositions.get(id) : null;
     if (saved && saved.mode === "live") {
       if (saved.cursors.length && saved.validator && has(target, "session_history")) {
         try {
+          const savedBefore = saved.cursors.at(-1);
           const olderResp = await target.rpc.call("session_history", {
-            session_id: id, before: saved.cursors.at(-1), history_validator: saved.validator,
+            session_id: id, before: savedBefore, history_validator: saved.validator,
           });
           if (active(s) && link === target && s.live) {
-            const olderPage = setPage(s, olderResp, "live");
+            const olderPage = setPage(s, olderResp, "live", savedBefore);
             s.cursors = [...saved.cursors];
-            s.older = olderPage.model;
+            s.older = olderPage.transcript;
             s.next = olderPage.next;
             s.validator = saved.validator;
             if (!saved.follow) anchor = saved.anchor;
@@ -486,9 +541,11 @@ export function workspace(catalogChanged, sessionLinkChanged) {
         }
       } catch (error) {
         close();
-        if (kind === "participant" && error?.reason === "session_mismatch" && resident(s)) {
+        if (kind === "participant" && error?.code === -32003 && error?.reason === "session_mismatch" && resident(s)) {
+          disconnectedOwners.add(s.session_id);
           s.reclaimable = true;
         } else if (reclaim) {
+          disconnectedOwners.delete(s.session_id);
           s.reclaimable = false;
         }
         s.interrupted ||= s.authority === "owner";
@@ -497,25 +554,91 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       }
     });
   }
+  function rowMatchesEntry(row, targetEntry) {
+    if (!row || !targetEntry) return false;
+    if (targetEntry.rowId && row.id === targetEntry.rowId) return true;
+    if (targetEntry.kind === "tool" && targetEntry.toolId) {
+      if (row.tool_result?.tool_call_id === targetEntry.toolId) return true;
+      if (Array.isArray(row.content) && row.content.some((b) => b?.type === "tool_use" && b.tool_call?.id === targetEntry.toolId)) return true;
+    }
+    if (targetEntry.kind === "user" && targetEntry.deliveryId && row.role === "user" && row.delivery_id === targetEntry.deliveryId) return true;
+    if ((targetEntry.kind === "user" || targetEntry.kind === "assistant") && row.role === targetEntry.kind && Array.isArray(row.content)) {
+      return row.content.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.startsWith(targetEntry.text.slice(0, 120)));
+    }
+    return false;
+  }
+  async function locateWindowAnchor(s, target) {
+    const entries = [...(s.transcript?.entries.values() ?? [])];
+    const anchor = entries.find((e) => e.rowId || e.toolId || e.deliveryId || e.kind === "user" || e.kind === "assistant");
+    if (!anchor) return null;
+    const anchorIndex = entries.indexOf(anchor);
+    const nextEntry = entries[anchorIndex + 1] ?? null;
+    let before = null;
+    let validator;
+    let fallback = null;
+    let nextPageFirstRow = null;
+    for (let hops = 0; hops < 6; hops++) {
+      const params = before == null ? {session_id: s.session_id, before: null} :
+        {session_id: s.session_id, before, history_validator: validator};
+      const page = await target.rpc.call("session_history", params);
+      if (!active(s) || !s.live || link !== target || !Array.isArray(page?.messages)) return null;
+      validator ??= page.history_validator;
+      const pageEnd = before ?? page.history_validator?.end;
+      const pageStart = page.next_before ?? 0;
+      let groupCount = 0;
+      for (const row of page.messages) if (endsHistoryGroup(row)) groupCount++;
+      let group = 0;
+      const exact = Number.isSafeInteger(pageEnd) && pageStart + groupCount === pageEnd;
+      const matches = [];
+      for (let i = 0; i < page.messages.length; i++) {
+        const row = page.messages[i];
+        const g = exact ? pageStart + group : Math.max(pageStart, (pageEnd ?? groupCount) - (groupCount - group));
+        if (rowMatchesEntry(row, anchor)) {
+          const strong = Boolean(anchor.rowId || anchor.toolId || anchor.deliveryId);
+          let follower = nextPageFirstRow;
+          for (let j = i + 1; j < page.messages.length; j++) {
+            if (endsHistoryGroup(page.messages[j])) { follower = page.messages[j]; break; }
+          }
+          if (strong || !nextEntry || !follower || rowMatchesEntry(follower, nextEntry)) matches.push(g);
+        }
+        if (endsHistoryGroup(row)) group++;
+      }
+      if (matches.length) return {cursor: matches[0], validator};
+      nextPageFirstRow = page.messages.find(endsHistoryGroup) ?? nextPageFirstRow;
+      fallback = page.next_before;
+      if (page.next_before == null) return {cursor: null, validator};
+      before = page.next_before;
+    }
+    return {cursor: fallback, validator};
+  }
   async function older(s) {
     if (s.mode === "live" && (!s.live || !has(link, "session_history"))) return;
-    if (s.next == null && !(s.mode === "live" && !s.older && s.model?.trimmed)) return;
     const target = link;
     let cursor = s.next;
-    if (cursor == null) {
-      const newest = await target.rpc.call("session_history", {session_id: s.session_id, before: null});
-      if (!active(s) || !s.live || link !== target) return;
-      if (newest?.next_before == null) return;
-      s.newest = cursor = newest.next_before;
-      s.validator = newest.history_validator;
+    if (s.mode === "live" && !s.older && s.transcript?.trimmed) {
+      const firstCursor = s.transcript.firstCursor;
+      if (Number.isSafeInteger(firstCursor) && s.validator) {
+        if (firstCursor <= 0) { s.newest = s.next = null; return; }
+        s.newest = cursor = firstCursor;
+      } else {
+        const located = await locateWindowAnchor(s, target);
+        if (!active(s) || !s.live || link !== target) return;
+        if (located?.cursor == null || located.cursor <= 0) {
+          s.newest = s.next = null;
+          return;
+        }
+        s.newest = cursor = located.cursor;
+        s.validator = located.validator;
+      }
     }
+    if (cursor == null) return;
     const response = s.mode === "stored" ? await readStored(s, cursor) : await target.rpc.call("session_history", {
       session_id: s.session_id, before: cursor, history_validator: s.validator,
     });
     if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
-    const page = setPage(s, response, s.mode);
+    const page = setPage(s, response, s.mode, cursor);
     s.cursors.push(cursor); // Keep cursors, not previous pages.
-    s.older = page.model;
+    s.older = page.transcript;
     s.next = page.next;
     if (s.mode === "live" && s.authority !== "owner" && s.draft?.pending?.state === "uncertain") {
       delivery.reconcile(s.session_id, response.messages, {checkPending: true, idle: false});
@@ -582,7 +705,10 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     s.note = "";
     if (method === "send") s.turn = "running";
     const source = link;
-    void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
+    void delivery.submit(targetDelivery(), s.draft, method).then(async (accepted) => {
+      if (accepted && active(s) && !$("composer").hidden && !$("draft").disabled) {
+        $("draft").focus();
+      }
       if (!active(s) || link !== source || !s.live || !has(source, "status")) return;
       try {
         const revision = s.eventRevision;
@@ -590,7 +716,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
         if (active(s) && link === source && s.live && s.eventRevision === revision && ["idle", "tool", "running"].includes(status?.state)) {
           s.turn = status.state;
           if (s.turn === "idle") {
-            s.model?.settleTools();
+            s.transcript?.settleTools();
             delivery.turnEnded(s.session_id);
             void reconcileSettledTools(s, source);
           }
@@ -626,7 +752,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       if (active(s) && link === source) {
         if (result?.aborted) {
           s.turn = "idle";
-          s.model?.settleTurn(true);
+          s.transcript?.settleTurn(true);
           delivery.turnEnded(s.session_id);
           void reconcileSettledTools(s, source);
         }
@@ -645,6 +771,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     attach(state) { catalog = state; paint(); },
     offline() {
       catalog = undefined;
+      disconnectedOwners.clear();
       cancelReclaim();
       generation++;
       busy = false;
@@ -659,34 +786,45 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       paint();
     },
     syncRows(rows) {
-      if (!catalog || busy || !selected?.session_id || !Array.isArray(rows)) return;
+      if (!catalog || busy || !Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (row.resident !== true) disconnectedOwners.delete(row.session_id);
+      }
+      if (!selected?.session_id) return;
       const fresh = rows.find((row) => row.session_id === selected.session_id);
       if (!fresh) return;
       const changed = fresh.resident !== selected.row.resident ||
         fresh.in_use !== selected.row.in_use ||
         fresh.in_scope !== selected.row.in_scope;
+      const applyRow = (row) => {
+        selected.row = row;
+        selected.name = row.name;
+        if (row.provider !== undefined) selected.provider = row.provider;
+        if (row.model !== undefined) selected.model = row.model;
+      };
       if (selected.authority && selected.live && fresh.resident === true) {
-        selected.row = fresh;
-        selected.name = fresh.name;
+        applyRow(fresh);
         view.show(selected);
         paint();
         return;
       }
-      if (changed || selected.reclaimable || (!selected.live && !selected.interrupted && selected.mode !== "stored")) {
+      if (changed || (!selected.live && !selected.interrupted && selected.mode !== "stored")) {
         const s = initialize(fresh, "Loading transcript…", {focus: false});
         void lock(s, () => read(s));
       } else {
-        selected.row = fresh;
-        selected.name = fresh.name;
+        applyRow(fresh);
         view.show(selected);
         paint();
       }
     },
     select(row) {
       if (!catalog || busy) return;
+      if (row.resident !== true) disconnectedOwners.delete(row.session_id);
       if (row.session_id === selected?.session_id && selected.authority && selected.live && row.resident === true) {
         selected.row = row;
         selected.name = row.name;
+        if (row.provider !== undefined) selected.provider = row.provider;
+        if (row.model !== undefined) selected.model = row.model;
         view.show(selected);
         paint();
         $("session-title").focus();

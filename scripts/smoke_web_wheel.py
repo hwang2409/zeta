@@ -154,18 +154,25 @@ def check_replay(browser, base, tokens, release, artifacts):
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1)
         expect(page.locator("#session-status")).to_have_text("Ready")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        header_text = page.locator("#session-head").inner_text()
+        assert "[object" not in header_text, f"N1: session header must not contain '[object': {header_text!r}"
+        expect(page.locator("#session-meta")).to_contain_text("ollama / fixture:1", timeout=15000)
         assert page.locator("#entries .entry-text").all_text_contents() == ["Synthetic replay\nexactly once", "Fixture reply: complete"]
         release.clear()
         draft.fill("Second turn")
         page.get_by_role("button", name="Send").click()
         expect(page.get_by_text("Second turn", exact=True)).to_have_count(1)
+        expect(draft).to_be_focused(timeout=15000)
         expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible()
         draft.fill("Steer me")
         page.get_by_role("button", name="Steer").click()
         expect(page.get_by_text("Steer me", exact=True)).to_have_count(1)
+        expect(draft).to_be_focused(timeout=15000)
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(3, timeout=15000)
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(page.locator("#delivery-status")).to_have_text("", timeout=15000)
         # B1: live transcript order after steer must match durable history order.
         assert page.locator("#entries .entry-text").all_text_contents() == [
             "Synthetic replay\nexactly once",
@@ -308,12 +315,28 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#history-position")).not_to_contain_text("reload", ignore_case=True)
         expect(older).to_have_attribute("aria-disabled", "false", timeout=15000)
-        for step in range(1, 6):
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        resumed_header = page.locator("#session-head").inner_text()
+        assert "[object" not in resumed_header, f"N1: session header must not contain '[object': {resumed_header!r}"
+        expect(page.locator("#entries > li")).to_have_count(256, timeout=15000)
+        window_first = page.locator("#entries > li .entry-text").first.inner_text()
+        window_last = page.locator("#entries > li .entry-text").last.inner_text()
+        assert window_first == "stored question 072", f"unexpected live window start: {window_first!r}"
+        older.focus()
+        older.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(older).to_be_focused()
+        expect(page.locator("#entries > li .entry-text").last).not_to_have_text(window_last, timeout=15000)
+        page1_last = page.locator("#entries > li .entry-text").last.inner_text()
+        assert page1_last == "stored answer 071", (
+            f"N2: first live Older page must end directly before {window_first!r}, got {page1_last!r}"
+        )
+        for step in range(2, 6):
             if page.get_by_text("stored question 000", exact=True).count():
                 break
             older.focus()
             older.press("Enter")
-            label = "History · 1 page back" if step == 1 else f"History · {step} pages back"
+            label = f"History · {step} pages back"
             expect(page.locator("#history-position")).to_have_text(label, timeout=15000)
             expect(older).to_be_focused()
         expect(page.get_by_text("stored question 000", exact=True)).to_be_visible(timeout=15000)
@@ -324,9 +347,12 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(page.locator("#history-position")).not_to_contain_text("History ·", timeout=15000)
         expect(reload_btn).to_be_focused()
 
-        # B2 + M3 (Stop mid-tool settles tool card without reload and keeps focus).
+        # B2 + M3 + N4 (unusable controls not tab stops; Stop mid-tool settles and keeps focus).
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        assert page.evaluate(
+            "['older','newer','stop'].every((i)=>{const e=document.getElementById(i);return e.disabled || e.tabIndex < 0;})"
+        ), "N4: unusable Older/Newer/Stop must not be tab stops"
         root = page.locator("#session-meta").inner_text().split(" · ")[0]
         draft = page.get_by_role("textbox", name="Message")
         draft.fill("TOOLCALL bash stop")
@@ -340,7 +366,7 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(stop_btn).to_be_focused()
         expect(page.locator("details.tool summary span").last).to_have_text("Stopped", timeout=15000)
 
-        # M1: after tab reload, Join live work maps -32003/session_mismatch and offers Reclaim session.
+        # M1 + N5: -32003/session_mismatch remembers Owner disconnected + Reclaim across Refresh/reselect.
         page.reload()
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
@@ -350,6 +376,14 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
         page.locator("#acquire").click()
         expect(page.locator("#session-status")).to_contain_text("no connected owner", timeout=15000)
+        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
+        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
+        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
         expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
         page.locator("#acquire").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -378,7 +412,7 @@ def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
             name=f"Catalog fixture {number + 1:02d}",
         )
         if long_fixture:
-            for i in range(140):
+            for i in range(200):
                 opened.store.append_message(
                     with_message_origin(
                         Message(MessageRole.USER, [TextContent(f"stored question {i:03d}")]),

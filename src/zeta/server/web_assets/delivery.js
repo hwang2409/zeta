@@ -68,6 +68,7 @@ export function deliveries(refresh) {
     value.notice = restored ? "Steer dropped. Restored to draft." : "Steer dropped.";
     refresh();
   }
+  const acceptedNotice = (notice) => notice === "Message accepted." || notice === "Steer accepted.";
   return {
     draft,
     event(id, frame) {
@@ -83,14 +84,14 @@ export function deliveries(refresh) {
         if (frame.status === "dropped") dropRemembered(value, frame.delivery_id);
         else if (frame.status === "delivered") value.steers.delete(frame.delivery_id);
       }
-      if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event) && !value.pending && value.notice === "Message accepted.") {
+      if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event) && !value.pending && acceptedNotice(value.notice)) {
         value.notice = "";
         refresh();
       }
     },
     turnEnded(id) {
       const value = drafts.get(id);
-      if (value && !value.pending && value.notice === "Message accepted.") {
+      if (value && !value.pending && acceptedNotice(value.notice)) {
         value.notice = "";
         refresh();
       }
@@ -131,16 +132,21 @@ export function deliveries(refresh) {
       refresh();
       try {
         const result = await target.rpc.call(method, {session_id: target.id, text: value.text, delivery_id: record.id});
-        if (result?.accepted !== true || (method === "send" && result.session_id !== target.id)) settle(value, record, null);
-        else settle(value, record, method === "send" ? "delivered" : "queued");
+        if (result?.accepted !== true || (method === "send" && result.session_id !== target.id)) {
+          settle(value, record, null);
+          return false;
+        }
+        settle(value, record, method === "send" ? "delivered" : "queued");
+        return true;
       } catch (error) {
         // Only errors known to precede delivery release the submission lock.
-        if (value.pending !== record) return;
+        if (value.pending !== record) return false;
         if ([-32601, -32602, -32003, -32004, -32008].includes(error.code)) {
           value.pending = null;
           value.notice = error.code === -32004 ? "Turn state changed. Draft kept." : "Message refused. Draft kept.";
           refresh();
         } else settle(value, record, null);
+        return false;
       }
     },
     async check(target, value) {

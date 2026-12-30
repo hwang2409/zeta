@@ -17,9 +17,21 @@ const contentText = (content) => {
 export function projection() {
   const entries = new Map();
   const settledWithoutResult = new Set();
+  const pendingApprovals = new Map();
   let lastKey = 0;
   let partial;
   let trimmed = false;
+  function clearPendingApprovalForTool(toolId) {
+    for (const [reqId, id] of pendingApprovals) {
+      if (id === toolId) pendingApprovals.delete(reqId);
+    }
+  }
+  function hasPendingApproval(toolId) {
+    for (const id of pendingApprovals.values()) {
+      if (id === toolId) return true;
+    }
+    return false;
+  }
   function put(key, row) {
     entries.set(key, row);
     if (entries.size > entryLimit) {
@@ -30,21 +42,26 @@ export function projection() {
   function text(kind, value, key = ++lastKey, extra) {
     if (value) put(key, {kind, text: clipped(value), ...extra});
   }
-  function tool(call, result, output, forcedState) {
+  function tool(call, result, output, forcedState, meta) {
     const id = call?.id ?? result?.tool_call_id;
     if (!id) return;
     const key = `tool:${id}`;
     const previous = entries.get(key);
     if (result) settledWithoutResult.delete(id);
+    if (result || forcedState === "Running" || forcedState === "Stopped") clearPendingApprovalForTool(id);
     const state = result ? (result.is_canceled ? "Stopped" : result.is_error ? "Error" : "Done") :
       forcedState ? (forcedState === "Waiting for approval" && previous && ["Done", "Error", "Stopped"].includes(previous.state) ?
         previous.state : forcedState) :
       previous?.state ?? "Running";
+    const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
+    const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
     put(key, {
-      kind: "tool", name: call?.name ?? previous?.name ?? "Tool",
+      kind: "tool", toolId: id, name: call?.name ?? previous?.name ?? "Tool",
       args: call?.arguments === undefined ? previous?.args : plain(call.arguments),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
+      ...(cursor !== undefined ? {cursor} : {}),
+      ...(rowId !== undefined ? {rowId} : {}),
     });
   }
   function markDropped(deliveryId, droppedText) {
@@ -57,24 +74,29 @@ export function projection() {
       }
     }
   }
-  function message(row, replaceKey) {
+  function message(row, replaceKey, meta) {
     if (!row || row.agent_instance_id) return false;
     let replaced = false;
-    if (row.tool_result) tool(null, row.tool_result);
+    const baseMeta = meta ? {
+      ...(meta.cursor !== undefined ? {cursor: meta.cursor} : {}),
+      ...(meta.rowId !== undefined ? {rowId: meta.rowId} : {}),
+    } : undefined;
+    if (row.tool_result) tool(null, row.tool_result, null, null, baseMeta);
     if (row.role === "assistant" || row.role === "user") {
-      const extra = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
+      const delivery = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
+      const extra = baseMeta || delivery ? {...baseMeta, ...delivery} : undefined;
       for (const block of Array.isArray(row.content) ? row.content : []) {
         if (block.type === "text") {
           const key = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text ? replaceKey : undefined;
           if (key !== undefined) replaced = true;
           text(row.role, block.text, key, extra);
-        } else if (block.type === "tool_use") tool(block.tool_call);
+        } else if (block.type === "tool_use") tool(block.tool_call, null, null, null, baseMeta);
         else if (block.type === "image") text(row.role, "[Image attachment]", undefined, extra);
       }
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
       markDropped(row.delivery_id, droppedText);
-      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`);
+      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, undefined, baseMeta);
     }
     return replaced;
   }
@@ -95,9 +117,11 @@ export function projection() {
   function settleTools() {
     let changed = false;
     for (const [key, row] of entries) {
-      if (row.kind === "tool" && (row.state === "Running" || row.state === "Waiting for approval")) {
+      if (row.kind !== "tool") continue;
+      const toolId = row.toolId ?? String(key).slice(5);
+      if (row.state === "Running" || (row.state === "Waiting for approval" && !hasPendingApproval(toolId))) {
         put(key, {...row, state: "Stopped"});
-        settledWithoutResult.add(key.slice(5));
+        settledWithoutResult.add(toolId);
         changed = true;
       }
     }
@@ -142,17 +166,22 @@ export function projection() {
         break;
       }
       case "approval_request":
-        if (frame.tool_call) tool(frame.tool_call, null, null, "Waiting for approval");
+        if (frame.tool_call?.id) {
+          if (typeof frame.request_id === "string") pendingApprovals.set(frame.request_id, frame.tool_call.id);
+          tool(frame.tool_call, null, null, "Waiting for approval");
+        }
         break;
       case "approval_end": {
-        const id = frame.tool_call?.id;
+        const resolvedId = typeof frame.request_id === "string" ? pendingApprovals.get(frame.request_id) : undefined;
+        if (typeof frame.request_id === "string") pendingApprovals.delete(frame.request_id);
+        const id = frame.tool_call?.id ?? resolvedId;
         const existing = id ? entries.get(`tool:${id}`) : null;
         if (existing?.state === "Waiting for approval") {
           const decision = frame.data?.decision;
           const reason = frame.reason ?? frame.data?.reason;
-          if (decision === "approve") tool(frame.tool_call, null, null, "Running");
-          else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled") {
-            tool(frame.tool_call, null, null, "Stopped");
+          if (decision === "approve") tool(frame.tool_call ?? {id}, null, null, "Running");
+          else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled" || decision === "abort") {
+            tool(frame.tool_call ?? {id}, null, null, "Stopped");
             settledWithoutResult.add(id);
           }
         }
@@ -172,6 +201,8 @@ export function projection() {
     entries, message, event, settleTurn, settleTools, reconcileTools,
     get hasUnreconciledTools() { return settledWithoutResult.size > 0; },
     get trimmed() { return trimmed; },
+    get firstEntry() { return entries.values().next().value ?? null; },
+    get firstCursor() { return entries.values().next().value?.cursor ?? null; },
   };
 }
 
@@ -212,7 +243,7 @@ export function replay(session, invalidate, updated) {
     }
     seq = frame.seq;
     if (frame.event === "approval_request" || frame.event === "approval_end") approval(frame);
-    session.model.event(frame);
+    session.transcript.event(frame);
     updated(frame, approvals.size);
   }
   return {
@@ -229,7 +260,7 @@ export function replay(session, invalidate, updated) {
       for (const row of page.messages) if (row.event === "approval_end") approval(row);
       for (const request of approvals.values()) {
         if (!request.agent_instance_id && !request.delegated && request.tool_call) {
-          session.model.event({event: "approval_request", ...request});
+          session.transcript.event({event: "approval_request", ...request});
         }
       }
       const buffered = waiting;
