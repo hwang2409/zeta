@@ -1,17 +1,20 @@
 import {openSocket} from "./rpc.js";
 import {workspace, workFeatures} from "./workspace.js";
 
+import {childrenView} from "./children.js";
+
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", ...workFeatures];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 let current;
+const children = childrenView();
 const work = workspace((reload) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
   }
   if (reload && current) void loadSessions(current, [0]);
-});
+}, children.update);
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -155,9 +158,9 @@ async function loadProjects(state) {
   }
 }
 
-function hello(role, sessionId) {
+function hello(role, sessionId, extra = []) {
   // On multi-controller serve, an exact session_id in hello is resident-only.
-  return {protocol_version: "1.0", client_version: "1.2", role, features,
+  return {protocol_version: "1.0", client_version: "1.2", role, features: [...new Set([...features, ...extra])],
     ...(sessionId && {session_id: sessionId})};
 }
 
@@ -177,13 +180,13 @@ function startConnection() {
   }
   const role = $("requested-role").value;
   const state = {offsets: [0], next: null, projectOffset: 0, role};
-  state.open = (onClose, onEvent, sessionId) => {
+  state.open = (onClose, onEvent, sessionId, socketRole = role, extra) => {
     const target = {};
     target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
     target.ready = target.rpc.ready.then(async () => {
-      const result = await target.rpc.call("hello", hello(role, sessionId));
+      const result = await target.rpc.call("hello", hello(socketRole, sessionId, extra));
       capabilities(target, result);
-      if (role === "controller" && !target.features.includes("multi_controller")) throw new Error("Controller unavailable");
+      if (socketRole === "controller" && !target.features.includes("multi_controller")) throw new Error("Controller unavailable");
     });
     return target;
   };

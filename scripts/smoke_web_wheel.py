@@ -31,13 +31,14 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
 @contextmanager
 def offline_model():
     release = Event()
+    child_release = Event()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/api/show":
                 body = b'{"model_info": {}, "capabilities": ["completion", "tools"]}'
                 self.send_response(200)
@@ -51,7 +52,27 @@ def offline_model():
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
+            messages = request["messages"]
+            last = messages[-1]
+            prompt = last.get("content") if last.get("role") == "user" else None
+            tools = {entry["function"]["name"] for entry in request.get("tools", [])}
             try:
+                if "agent" in tools and prompt in {"Start child fixture", "First child fixture"}:
+                    task = "First child fixture" if prompt == "Start child fixture" else "Nested child fixture"
+                    self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
+                        "prompt": task, "description": task, "background": prompt == "Start child fixture",
+                    }}}]}, True)
+                    return
+                if prompt == "Nested child fixture":
+                    self.frame({"content": "Nested child transcript fixture"}, True)
+                    return
+                if "finish" in tools:
+                    self.frame({"content": "First child transcript fixture"}, False)
+                    child_release.wait(20)
+                    self.frame({"tool_calls": [{"function": {"name": "finish", "arguments": {
+                        "status": "done", "summary": "Synthetic child finished",
+                    }}}]}, True)
+                    return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
                 release.wait(15)
@@ -59,13 +80,19 @@ def offline_model():
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+
+        def frame(self, message, done):
+            self.wfile.write(json.dumps({"message": message, "done": done, "done_reason": "stop"}).encode() + b"\n")
+            self.wfile.flush()
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", release
+            yield f"http://127.0.0.1:{server.server_port}", release, child_release
         finally:
             release.set()
+            child_release.set()
             server.shutdown()
             thread.join(timeout=5)
 
@@ -143,6 +170,82 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.screenshot(path=artifacts / "05-live-narrow-dark.png")
 
 
+def check_children(browser, base, tokens, child_release, artifacts):
+    with browser.new_context(viewport={"width": 1160, "height": 760}, color_scheme="light") as context:
+        def connect(role="controller"):
+            page = context.new_page()
+            page.goto(base)
+            page.get_by_label("Connect as").select_option(role)
+            field = page.get_by_label("Serve token")
+            field.fill(tokens[f"{role}_token"])
+            field.press("Enter")
+            return page
+
+        owner = connect()
+        owner.get_by_role("button", name="New session").click()
+        expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = owner.locator("#session-meta").inner_text().split(" · ")[0]
+        owner.get_by_role("textbox", name="Message").fill("Start child fixture")
+        owner.get_by_role("button", name="Send", exact=True).click()
+        owner.get_by_role("button", name="Child agents").press("Enter")
+        outer = owner.get_by_role("button", name="First child fixture", exact=True)
+        expect(outer).to_be_visible(timeout=15000)
+        nested = owner.get_by_role("button", name="Nested child fixture", exact=True)
+        expect(nested).to_be_visible(timeout=15000)
+        toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
+        toggle.press("Space")
+        expect(nested).to_be_hidden()
+        toggle.press("Enter")
+        expect(nested).to_be_visible()
+        assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))")
+        nested.press("Enter")
+        expect(owner.locator("#child-title")).to_be_focused()
+        expect(owner.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
+        expect(owner.locator("#child-entries")).not_to_contain_text("Start child fixture")
+        expect(owner.get_by_role("button", name="Send follow-up")).to_be_hidden()
+        owner.screenshot(path=artifacts / "06-child-tree-light.png")
+        outer.click()
+        draft = owner.get_by_role("textbox", name="Follow-up to this child")
+        draft.fill("Synthetic follow-up")
+        draft.press("Control+Enter")
+        expect(owner.locator("#child-send-status")).to_have_text("Follow-up queued for this child.")
+        expect(draft).to_have_value("")
+
+        participant = connect()
+        participant.locator("#rows li").filter(has_text=root).get_by_role("button").click()
+        participant.get_by_role("button", name="Join live work").click()
+        expect(participant.locator("#access")).to_have_text("Live · participant")
+        participant.get_by_role("button", name="Child agents").click()
+        participant.get_by_role("button", name="First child fixture", exact=True).click()
+        expect(participant.locator("#child-send-scope")).to_contain_text("Participant · read-only")
+        expect(participant.get_by_role("button", name="Send follow-up")).to_be_hidden()
+        participant.get_by_role("button", name="Parent transcript").click()
+        expect(participant.locator("#access")).to_have_text("Live · participant")
+        expect(participant.get_by_role("button", name="Child agents")).to_be_focused()
+        message = participant.get_by_role("textbox", name="Message")
+        message.fill("Participant retained root writes")
+        participant.get_by_role("button", name="Send", exact=True).click()
+        expect(participant.locator("#entries")).to_contain_text("Participant retained root writes")
+        participant.close()
+
+        observer = connect("observer")
+        observer.locator("#rows li").filter(has_text=root).get_by_role("button").click()
+        observer.get_by_role("button", name="Child agents").click()
+        observer.get_by_role("button", name="Nested child fixture", exact=True).click()
+        expect(observer.locator("#child-send-scope")).to_contain_text("Observer · read-only")
+        expect(observer.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
+        observer.close()
+        child_release.set()
+        expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        owner.set_viewport_size({"width": 390, "height": 820})
+        owner.emulate_media(color_scheme="dark")
+        assert owner.evaluate("document.documentElement.scrollWidth === innerWidth")
+        owner.screenshot(path=artifacts / "07-child-detail-narrow-dark.png")
+        owner.get_by_role("button", name="Child tree", exact=True).press("Enter")
+        expect(outer).to_be_focused()
+        expect(owner.locator("#child-detail")).to_be_hidden()
+
+
 def seed(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
 
@@ -155,7 +258,7 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         opened.store.close()
 
 
-def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event) -> None:
+def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event, child_release: Event) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1100, "height": 760}, color_scheme="light")
         page_errors = []
@@ -215,6 +318,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        check_children(browser, base, tokens, child_release, artifacts)
 
 
 def main(artifacts: Path) -> None:
@@ -222,7 +326,7 @@ def main(artifacts: Path) -> None:
 
     assert Path(sys.prefix) in Path(zeta.__file__).resolve().parents, "zeta must come from the installed wheel"
     artifacts.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
+    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release, child_release):
         home = Path(raw_home)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
@@ -238,7 +342,7 @@ def main(artifacts: Path) -> None:
         ) as server:
             try:
                 tokens = discovery(home / "zeta/run/serve.ws.json", server)
-                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release)
+                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release, child_release)
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("serve printed a credential")

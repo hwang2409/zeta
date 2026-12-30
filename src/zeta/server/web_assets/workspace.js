@@ -21,7 +21,7 @@ const failed = (error) => ({
   [-32009]: "The transcript changed during the read. Reload the transcript to start again.",
 }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 
-export function workspace(catalogChanged) {
+export function workspace(catalogChanged, childrenChanged) {
   const view = transcriptView();
   const delivery = deliveries(paint);
   let catalog;
@@ -48,6 +48,8 @@ export function workspace(catalogChanged) {
     $("new-session").disabled = busy;
     const s = selected;
     if (!s) return;
+    childrenChanged({id: s.session_id, name: s.name, row: s.row, live: s.live,
+      authority: s.authority, catalog, owner: !busy && s.live && s.authority === "owner" ? link : null});
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
     const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));
