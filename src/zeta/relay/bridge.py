@@ -543,8 +543,14 @@ class RelayBridge:
                 self._opened_join = join
                 self._mark_live()
 
+        def on_heartbeat() -> None:
+            # Reset only once the server proves the reopened stream healthy, so a
+            # server that accepts and drops at once still backs off.
+            if self._stream_current(join):
+                self._backoff = 1
+
         try:
-            async with aclosing(self._client.stream(join, on_open=on_open)) as frames:
+            async with aclosing(self._client.stream(join, on_open=on_open, on_heartbeat=on_heartbeat)) as frames:
                 async for cursor, message in frames:
                     if not self._stream_current(join):
                         break

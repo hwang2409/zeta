@@ -176,11 +176,17 @@ async def _lines(response: httpx.Response) -> AsyncIterator[bytes]:
         raise RelayProtocolError("incomplete relay stream line")
 
 
-async def _frames(response: httpx.Response) -> AsyncIterator[tuple[int, Message]]:
+async def _frames(
+    response: httpx.Response, on_heartbeat: Callable[[], None] | None = None,
+) -> AsyncIterator[tuple[int, Message]]:
     fields: dict[bytes, bytes] = {}
     last_cursor = 0
     async for line in _lines(response):
-        if line.startswith(b":") or (not line and not fields):
+        if line.startswith(b":"):
+            if on_heartbeat is not None:
+                on_heartbeat()
+            continue
+        if not line and not fields:
             continue
         if not line:
             cursor = _cursor(fields)
@@ -322,6 +328,7 @@ class RelayClient:
 
     async def stream(
         self, join: Join, *, on_open: Callable[[], None] | None = None,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> AsyncIterator[tuple[int, Message]]:
         try:
             async with self._http.stream("GET", "/relay/api/stream", headers=_auth(join.bearer)) as response:
@@ -332,7 +339,7 @@ class RelayClient:
                     raise RelayProtocolError("relay stream must be text/event-stream")
                 if on_open is not None:
                     on_open()
-                async for frame in _frames(response):
+                async for frame in _frames(response, on_heartbeat):
                     yield frame
             return
         except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError):
