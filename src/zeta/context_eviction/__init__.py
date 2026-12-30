@@ -636,10 +636,42 @@ def active_compacted_ranges(
     ]
 
 
+def _hidden_recall_rows(branch: Sequence[ConversationEntry]) -> list[ConversationEntry]:
+    ranges = active_compacted_ranges(branch)
+    # A later eviction can receipt a summary marker's record at the marker's
+    # own seq, so a covered summary marker is recallable like a message row.
+    return [
+        entry
+        for entry in branch
+        if (
+            entry.type == "message"
+            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
+        )
+        and _covered(entry.seq, ranges)
+    ]
+
+
+def _scan_recall_range(
+    store: ConversationStore, seq_start: int, seq_end: int,
+) -> tuple[ConversationEntry, ...]:
+    """Original exact recall: resolve coverage from fully decoded branch entries."""
+    branch = tuple(store.stream_rows(store.branch_refs()))
+    hidden_seqs = {entry.seq for entry in _hidden_recall_rows(branch)}
+    return tuple(
+        entry for entry in branch
+        if seq_start <= entry.seq <= seq_end
+        and (entry.type == "message" or entry.seq in hidden_seqs)
+    )
+
+
 def _recall_range(
     store: ConversationStore, seq_start: int, seq_end: int, offset: int, max_chars: int
 ) -> str:
-    selected = tuple(store.stream_rows(store.recall_range_refs(seq_start, seq_end)))
+    refs = store.recall_range_refs(seq_start, seq_end)
+    selected = (
+        _scan_recall_range(store, seq_start, seq_end)
+        if refs is None else tuple(store.stream_rows(refs))
+    )
     if not selected:
         return RECALL_NO_RANGE_MATCH
     return _render_range(
@@ -673,19 +705,7 @@ def recall_history(
         if seq_start < 1 or seq_end < seq_start:
             raise ValueError("invalid sequence range")
         return _recall_range(store, seq_start, seq_end, offset, max_chars)
-    branch = tuple(store.stream_rows(store.branch_refs()))
-    ranges = active_compacted_ranges(branch)
-    # A later eviction can receipt a summary marker's record at the marker's
-    # own seq, so a covered summary marker is recallable like a message row.
-    hidden = [
-        entry
-        for entry in branch
-        if (
-            entry.type == "message"
-            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
-        )
-        and _covered(entry.seq, ranges)
-    ]
+    hidden = _hidden_recall_rows(tuple(store.stream_rows(store.branch_refs())))
     if query is None or not query.strip():
         raise ValueError("provide query or both seq_start and seq_end")
     folded = query.casefold().strip()

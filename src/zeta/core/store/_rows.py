@@ -99,6 +99,7 @@ class RowRef:
     offset: int = 0
     length: int = 0
     facts: object | None = None
+    marker_facts_verified: bool = False
 
 
 def sent_message_receipts(entry: ConversationEntry) -> tuple[tuple[str, str], ...]:
@@ -506,6 +507,8 @@ class ResidentRows:
             offset,
             size,
             row_facts(entry, message_json),
+            # These facts come directly from the in-process payload, not a sidecar.
+            marker_facts_verified=entry.type == "compaction",
         )
         self.rows.append(row)
         self._rows_by_id[row.id] = row
@@ -547,6 +550,8 @@ class ResidentRows:
         cls,
         raw_rows: Sequence[tuple[object, ...]],
         payload_entries: Sequence[ConversationEntry],
+        *,
+        marker_facts_digest_checked: bool = False,
     ) -> ResidentRows:
         rows = cls()
         for raw in raw_rows:
@@ -561,6 +566,7 @@ class ResidentRows:
                     offset=int(offset),
                     length=int(length),
                     facts=decode_row_facts(facts),
+                    marker_facts_verified=marker_facts_digest_checked and entry_type == "compaction",
                 )
             )
         rows._rows_by_id = {row.id: row for row in rows.rows}
@@ -639,31 +645,68 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
-    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...]:
-        """Select messages and covered summaries without reading any payloads."""
+    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...] | None:
+        """Select without reading payloads; None requires a full-scan recall."""
         refs = self.branch_refs()
-        # Parent chains are in ascending seq order, with gaps at forks.
         seq = attrgetter("seq")
         start = bisect_left(refs, seq_start, key=seq)
         end = bisect_right(refs, seq_end, lo=start, key=seq)
         window = refs[start:end]
-        summaries = {
-            ref.seq for ref in window
-            if ref.type == "compaction" and self._compaction_values(ref)[3] != "evict"
-        }
+        if not self._valid_recall_window(refs, start, end, seq_start, seq_end):
+            return None
+        markers = tuple(ref for ref in window if ref.type == "compaction")
+        if any(not ref.marker_facts_verified for ref in markers):
+            return None
+        summaries = {ref.seq for ref in markers if self._compaction_values(ref)[3] != "evict"}
         ranges = self._live_marker_ranges(refs) if summaries else ()
+        if ranges is None:
+            return None
         return tuple(
             ref for ref in window
             if ref.type == "message"
             or (ref.seq in summaries and any(lo <= ref.seq <= hi for lo, hi in ranges))
         )
 
-    def _live_marker_ranges(self, refs: Sequence[RowRef]) -> list[tuple[int, int]]:
+    def _valid_recall_window(
+        self, refs: Sequence[RowRef], start: int, end: int, lo: int, hi: int,
+    ) -> bool:
+        # Check the whole window, including omitted row types, plus its neighbors.
+        # Parent links prove bisect did not skip rows at either cut (even for an empty slice).
+        before = refs[start - 1] if start else None
+        after = refs[end] if end < len(refs) else None
+        if (before is not None and before.seq >= lo) or (after is not None and after.seq <= hi):
+            return False
+        parent = before.id if before is not None else None
+        prev_seq = lo - 1
+        for i in range(start, end):
+            ref = refs[i]
+            if not prev_seq < ref.seq <= hi or ref.parent_id != parent:
+                return False
+            if ref.type in {"message", "compaction"} and not self._active_source_ref(ref):
+                return False
+            prev_seq, parent = ref.seq, ref.id
+        if after is not None:
+            return after.parent_id == parent
+        return parent == (self.rows[-1].id if self.rows else None)
+
+    def _active_source_ref(self, ref: RowRef) -> bool:
+        return ref.seq in self._context_source_seqs and self._rows_by_id.get(ref.id) is ref
+
+    def _live_marker_ranges(self, refs: Sequence[RowRef]) -> list[tuple[int, int]] | None:
         # Even a superseded marker contributes its replacement ids; only live
         # markers contribute coverage. Either may be outside the recall window.
-        markers = [
-            (ref.id, self._compaction_values(ref)) for ref in refs if ref.type == "compaction"
-        ]
+        markers = []
+        parent = None
+        for ref in refs:
+            if ref.parent_id != parent:
+                return None
+            parent = ref.id
+            if ref.type == "compaction":
+                if not ref.marker_facts_verified or not self._active_source_ref(ref):
+                    return None
+                markers.append((ref.id, self._compaction_values(ref)))
+        if parent != (self.rows[-1].id if self.rows else None):
+            return None
         replaced = {
             marker_id
             for _, (_, _, replaces, _, _) in markers

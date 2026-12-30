@@ -274,6 +274,8 @@ class HistoryIndex:
             except (HistoryIndexError, OSError, sqlite3.Error):
                 return None
             try:
+                # Project headers from the same snapshot whose payload digest we check.
+                connection.execute("BEGIN")
                 facts = history_status.stored_facts(connection)
                 expected = {
                     "st_dev": stat.st_dev,

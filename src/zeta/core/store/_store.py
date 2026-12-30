@@ -1306,7 +1306,7 @@ class ConversationStore(
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
-    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...]:
+    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...] | None:
         return self._resident_rows.recall_range_refs(seq_start, seq_end)
 
     def unresolved_notification_evidence(

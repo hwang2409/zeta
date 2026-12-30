@@ -4456,17 +4456,112 @@ def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
         store.close()
 
 
+def test_recall_range_seeded_full_scan_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = random.Random(2597)
+    # test-contract: seam normal recalls must not run the fallback, even on summary windows.
+    monkeypatch.setattr(eviction_module, "_scan_recall_range", lambda *_: pytest.fail("unexpected scan"))
+    for trial in range(12):
+        with ConversationStore(tmp_path / str(trial)) as store:
+            root = store.append_message(text(MessageRole.USER, "root"))
+            target = store.append_compaction_marker("target", root.seq, root.seq)
+            stale = store.append_compaction_marker("stale", target.seq, target.seq)
+            middle = store.append_compaction_marker("middle", root.seq, root.seq, replaces=[stale.id])
+            newest = store.append_compaction_marker("newest", middle.seq, middle.seq, replaces=[middle.id])
+            anchor = store.append_message(text(MessageRole.USER, "fork anchor"))
+            rows = [anchor]
+            for i in range(rng.randint(20, 45)):
+                parent = rng.choice(rows).id if rng.random() < 0.25 else None
+                if rng.random() < 0.4:
+                    lo, hi = sorted(rng.choices([root.seq, *(row.seq for row in rows)], k=2))
+                    marker_ids = [row.id for row in rows if row.type == "compaction"]
+                    rows.append(store.append_compaction_marker(
+                        f"summary {i}", lo, hi, parent_id=parent,
+                        replaces=rng.sample(marker_ids, min(len(marker_ids), rng.randrange(3))),
+                    ))
+                else:
+                    rows.append(store.append_message(
+                        text(MessageRole.ASSISTANT, f"row {i} café\n" * rng.randint(1, 250)),
+                        parent_id=parent,
+                    ))
+            branch = branch_entries(store)
+            active_seqs = {entry.seq for entry in branch}
+            last = rows[-1].seq
+            ranges = [(seq, seq) for seq in (target.seq, middle.seq, newest.seq, last + 1)]
+            ranges += [(row.seq, row.seq) for row in rows if row.seq not in active_seqs]
+            for _ in range(80):
+                lo = rng.randint(1, last + 2)
+                hi = lo if rng.random() < 0.5 else rng.randint(lo, last + 3)
+                ranges.append((lo, hi))
+            for lo, hi in ranges:
+                cap = rng.choice([1, 50, 317, 8000, 100_000])
+                offset = rng.choice([0, 0, cap, rng.randint(1, 5000), 100_000])
+                assert recall_history(
+                    store, seq_start=lo, seq_end=hi, offset=offset, max_chars=cap,
+                ) == _full_scan_recall_range(branch, lo, hi, offset, cap), (trial, lo, hi, offset, cap)
+
+
+@pytest.mark.parametrize("fault", ["bounds", "order", "branch", "window-marker", "cover-marker"])
+def test_recall_range_falls_back_when_selection_is_not_proven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    from zeta.core.store import _rows as rows_module
+
+    with ConversationStore(tmp_path) as store:
+        first = store.append_message(text(MessageRole.USER, "first"))
+        summary = store.append_compaction_marker("covered summary", first.seq, first.seq)
+        cover = store.append_compaction_marker("cover", summary.seq, summary.seq)
+        start, end = (first.seq, summary.seq) if fault == "order" else (summary.seq, summary.seq)
+        branch = branch_entries(store)
+        expected = _full_scan_recall_range(branch, start, end, 0, 8000)
+        assert "covered summary" in expected
+        resident = store._resident_rows
+        refs = store.branch_refs()
+        # test-contract: seam invalidate only the bounded selection; keep the fallback's input intact.
+        monkeypatch.setattr(store, "branch_refs", lambda: refs)
+        if fault == "bounds":
+            monkeypatch.setattr(rows_module, "bisect_right", lambda *_, **__: len(refs))
+        elif fault == "order":
+            monkeypatch.setattr(resident, "branch_refs", lambda: (refs[1], refs[0], refs[2]))
+        elif fault == "branch":
+            # test-contract: seam remove active membership from one otherwise valid ref.
+            monkeypatch.setattr(resident, "_context_source_seqs", {first.seq, cover.seq})
+        else:
+            unverified = summary.seq if fault == "window-marker" else cover.seq
+            unverified_refs = tuple(
+                replace(ref, marker_facts_verified=False) if ref.seq == unverified else ref
+                for ref in refs
+            )
+            monkeypatch.setattr(resident, "branch_refs", lambda: unverified_refs)
+            # test-contract: seam preserve branch membership while invalidating provenance only.
+            monkeypatch.setattr(resident, "_rows_by_id", {ref.id: ref for ref in unverified_refs})
+        scanned = []
+        stream = store.stream_rows
+
+        def track_stream(selected: Sequence[rows_module.RowRef]):
+            scanned.append(tuple(ref.seq for ref in selected))
+            return stream(selected)
+
+        monkeypatch.setattr(store, "stream_rows", track_stream)
+        assert recall_history(store, seq_start=start, seq_end=end) == expected
+        assert scanned == [tuple(entry.seq for entry in branch)]
+
+
 def test_recall_range_uses_payload_marker_facts_on_warm_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zeta.core.store._rows import ResidentRows
+
     with ConversationStore(tmp_path, session_id="warm-recall") as store:
         original = store.append_message(text(MessageRole.ASSISTANT, "original"))
         summary = store.append_compaction_marker("covered summary", original.seq, original.seq)
         cover = store.append_compaction_marker(
-            "live cover", summary.seq, summary.seq, replaces=[summary.id],
+            "abandoned cover", summary.seq, summary.seq, replaces=[summary.id],
         )
         expected = _full_scan_recall_range(branch_entries(store), summary.seq, summary.seq, 0, 8000)
         assert "covered summary" in expected
+        store.append_message(text(MessageRole.ASSISTANT, "other branch"), parent_id=summary.id)
 
     # Only the derived bounds are stale. Indexed payloads and their digest still match.
     with sqlite3.connect(store.session_dir / "history-index.sqlite3") as connection:
@@ -4476,11 +4571,27 @@ def test_recall_range_uses_payload_marker_facts_on_warm_reopen(
         )
 
     def fail_full_scan(*args: object) -> None:
-        pytest.fail("stale marker facts must not require a cold open")
+        pytest.fail("verified warm marker facts must not require a full scan")
 
-    # test-contract: seam reject a transcript scan so this exercises warm-open repair.
+    hydrated = []
+    warm = ResidentRows.warm
+
+    def record_warm_payloads(raw_rows, payloads, **kwargs):
+        hydrated.extend(entry.seq for entry in payloads)
+        return warm(raw_rows, payloads, **kwargs)
+
+    # test-contract: seam force warm open and record hydration before resident trimming.
     monkeypatch.setattr(ConversationStore, "_iter_physical_rows", fail_full_scan)
+    monkeypatch.setattr(ResidentRows, "warm", staticmethod(record_warm_payloads))
+    # test-contract: seam warm-open recall must use the bounded path.
+    monkeypatch.setattr(eviction_module, "_scan_recall_range", fail_full_scan)
     with ConversationStore(tmp_path, session_id="warm-recall") as reopened:
+        assert summary.seq in hydrated
+        assert cover.seq not in hydrated
+        assert recall_history(
+            reopened, seq_start=summary.seq, seq_end=summary.seq,
+        ) == eviction_module.RECALL_NO_RANGE_MATCH
+        reopened.append_message(text(MessageRole.ASSISTANT, "reactivated"), parent_id=cover.id)
         assert recall_history(reopened, seq_start=summary.seq, seq_end=summary.seq) == expected
 
 
