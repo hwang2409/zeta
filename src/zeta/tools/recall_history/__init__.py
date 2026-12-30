@@ -6,7 +6,6 @@ import asyncio
 from typing import Any
 
 from ...context_eviction import (
-    RECALL_DEFAULT_MAX_CHARS,
     RECALL_HARD_MAX_CHARS,
     recall_history,
 )
@@ -21,7 +20,8 @@ async def _recall_history(registry: ToolRegistry, arguments: dict[str, Any]) -> 
         seq_start=arguments.get("seq_start"),
         seq_end=arguments.get("seq_end"),
         offset=arguments.get("offset", 0),
-        max_chars=arguments.get("max_chars", RECALL_DEFAULT_MAX_CHARS),
+        max_chars=arguments.get("max_chars"),
+        limit=arguments.get("limit"),
     )
 
 
@@ -38,7 +38,8 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Read exact messages on the active branch by sequence range, or search "
             "messages hidden by compaction. Range results paginate "
-            "the deterministic rendered text; continue with the exact offset shown."
+            "the deterministic rendered text by character offset and max_chars "
+            "(or its alias limit); continue with the exact offset shown."
         ),
         parameters={
             "type": "object",
@@ -56,6 +57,15 @@ def register(registry: ToolRegistry) -> None:
                     "minimum": 1,
                     "maximum": RECALL_HARD_MAX_CHARS,
                     "description": "Maximum rendered-content characters per page.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": RECALL_HARD_MAX_CHARS,
+                    "description": (
+                        "Alias for max_chars: maximum rendered-content characters per page "
+                        "(not a message or row count). Cannot conflict with max_chars."
+                    ),
                 },
             },
             "additionalProperties": False,

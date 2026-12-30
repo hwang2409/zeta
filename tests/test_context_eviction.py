@@ -4377,6 +4377,201 @@ def test_oversized_recall_range_pages_one_entry_without_losing_content(
     assert '"content":"oversized result ' in expected
 
 
+def test_recall_history_limit_alias_exact_sequence_continuation_and_surfaces(
+    tmp_path: Path,
+) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from zeta.agent.receipt import receipt_tool_result
+    from zeta.server.event_contract import tool_end, tool_start
+    from zeta.tui.cards.base import Fold
+    from zeta.tui.render import render_event
+
+    def render_plain(renderable: object) -> str:
+        buffer = StringIO()
+        Console(file=buffer, width=120, force_terminal=False, color_system=None).print(renderable)
+        return buffer.getvalue()
+
+    store = ConversationStore(tmp_path)
+    call, result = tool_pair(
+        "bash",
+        "call-1",
+        "oversized result " * 400,
+        arguments={"command": "generate-report", "timeout": 30},
+    )
+    call_entry = store.append_message(call)
+    entry = store.append_message(result)
+    store.append_compaction_marker("summary", call_entry.seq, entry.seq)
+    expected = "\n".join(
+        (
+            f"seq {call_entry.seq}: "
+            + json.dumps(call.to_dict(), sort_keys=True, separators=(",", ":")),
+            f"seq {entry.seq}: "
+            + json.dumps(result.to_dict(), sort_keys=True, separators=(",", ":")),
+        )
+    )
+    registry = ToolRegistry(
+        tmp_path,
+        session_store=store,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        schema = registry.definitions_by_name["recall_history"].parameters
+        assert "limit" in schema["properties"]
+        assert "max_chars" in schema["properties"]
+        assert "character" in schema["properties"]["limit"]["description"].lower()
+
+        # Exact sequence continuation using the `limit` alias matches `max_chars` losslessly.
+        offset = 0
+        chunks: list[str] = []
+        first_call: ToolCall | None = None
+        first_raw: dict[str, Any] | None = None
+        while True:
+            tool_call = ToolCall(
+                f"recall-{offset}",
+                "recall_history",
+                {
+                    "seq_start": call_entry.seq,
+                    "seq_end": entry.seq,
+                    "offset": offset,
+                    "limit": 1000,
+                },
+            )
+            raw = asyncio.run(registry.execute(tool_call))
+            assert raw["isError"] is False, raw["content"][0]["text"]
+            if first_call is None:
+                first_call = tool_call
+                first_raw = raw
+            page = raw["content"][0]["text"]
+            content, marker = page.rsplit("\n[", 1)
+            assert content
+            chunks.append(content)
+            if marker == "end of range]":
+                break
+            match = re.fullmatch(
+                rf"truncated; continue with seq_start={call_entry.seq}, "
+                rf"seq_end={entry.seq}, offset=(\d+)]",
+                marker,
+            )
+            assert match is not None
+            next_offset = int(match.group(1))
+            assert next_offset > offset
+            offset = next_offset
+        assert "".join(chunks) == expected
+
+        # Existing max_chars callers and equal simultaneous limits continue to work identically.
+        via_max_chars = asyncio.run(
+            registry.execute(
+                ToolCall(
+                    "recall-max",
+                    "recall_history",
+                    {"seq_start": call_entry.seq, "seq_end": entry.seq, "offset": 0, "max_chars": 1000},
+                )
+            )
+        )
+        via_equal = asyncio.run(
+            registry.execute(
+                ToolCall(
+                    "recall-both-equal",
+                    "recall_history",
+                    {
+                        "seq_start": call_entry.seq,
+                        "seq_end": entry.seq,
+                        "offset": 0,
+                        "max_chars": 1000,
+                        "limit": 1000,
+                    },
+                )
+            )
+        )
+        assert first_raw is not None and first_call is not None
+        assert via_max_chars["content"][0]["text"] == first_raw["content"][0]["text"]
+        assert via_equal["content"][0]["text"] == first_raw["content"][0]["text"]
+
+        # Conflicting simultaneous limits are rejected in both tool dispatch and Python API.
+        conflict_call = ToolCall(
+            "recall-conflict",
+            "recall_history",
+            {
+                "seq_start": call_entry.seq,
+                "seq_end": entry.seq,
+                "max_chars": 1000,
+                "limit": 500,
+            },
+        )
+        conflict_raw = asyncio.run(registry.execute(conflict_call))
+        assert conflict_raw["isError"] is True
+        assert "max_chars" in conflict_raw["content"][0]["text"]
+        assert "limit" in conflict_raw["content"][0]["text"]
+        with pytest.raises(ValueError, match="max_chars.*limit|limit.*max_chars"):
+            recall_history(
+                store,
+                seq_start=call_entry.seq,
+                seq_end=entry.seq,
+                max_chars=1000,
+                limit=500,
+            )
+
+        # Query mode also honors `limit` as the rendered-character budget.
+        query_raw = asyncio.run(
+            registry.execute(
+                ToolCall("recall-query", "recall_history", {"query": "generate-report", "limit": 120})
+            )
+        )
+        assert query_raw["isError"] is False
+        assert len(query_raw["content"][0]["text"]) <= 120
+
+        # Real TUI + zeta serve render path for both valid `limit` call and conflict error.
+        ok_res = receipt_tool_result(first_call.id, first_raw)
+        ok_start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=first_call)
+        ok_end = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=first_call, tool_result=ok_res
+        )
+        folded = render_event(ok_end)
+        assert isinstance(folded, Fold)
+        assert "recall_history" in render_plain(folded.summary)
+        assert "limit=1000" in render_plain(folded.summary)
+        assert "continue with seq_start=" in render_plain(folded.content)
+
+        # Eviction receipt normalizes `limit` into the existing `max_chars` receipt key.
+        evicted = evict_messages(
+            [
+                (1, Message(MessageRole.ASSISTANT, [ToolUseContent(first_call)])),
+                (2, Message(MessageRole.TOOL_RESULT, tool_result=ok_res)),
+            ],
+            fixed_tokens=0,
+            target_tokens=1,
+        )
+        receipt = next(
+            receipt_payload(message.tool_result.content, "workflow result receipt")
+            for message in evicted.messages
+            if message.tool_result is not None
+        )
+        assert receipt["max_chars"] == 1000
+
+        wire_start = tool_start(ok_start, fidelity=True)
+        assert wire_start["tool_call"]["arguments"]["limit"] == 1000
+        wire_end = tool_end(ok_end, fidelity=True)
+        assert wire_end["tool_call"]["arguments"]["limit"] == 1000
+        assert wire_end["tool_result"]["is_error"] is False
+        assert "continue with seq_start=" in wire_end["tool_result"]["content"]
+
+        err_res = receipt_tool_result(conflict_call.id, conflict_raw)
+        err_end = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=conflict_call, tool_result=err_res
+        )
+        err_card = render_event(err_end)
+        assert not isinstance(err_card, Fold)
+        assert "error" in render_plain(err_card)
+        wire_err = tool_end(err_end, fidelity=True)
+        assert wire_err["tool_result"]["is_error"] is True
+    finally:
+        asyncio.run(registry.close())
+        store.close()
+
+
 def test_recall_query_mode_is_unchanged_by_range_pagination(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     entry = store.append_message(with_message_origin(text(MessageRole.USER, "searchable pagination needle"), MessageOrigin.USER))

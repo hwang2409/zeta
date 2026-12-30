@@ -10,6 +10,8 @@ from typing import Any
 from ...project_errors import ProjectRegistryBusyError
 from ...project_inbox import (
     KINDS,
+    LIST_PAGE_DEFAULT_LIMIT,
+    LIST_PAGE_LIMIT,
     InboxBusyError,
     InboxError,
     ProjectInbox,
@@ -34,7 +36,7 @@ _ACTIONS = {
     ),
     "list": ToolAction(
         required_fields=frozenset(),
-        allowed_fields=frozenset({"action", "status"}),
+        allowed_fields=frozenset({"action", "status", "offset", "limit"}),
         requires_approval=False,
         capability_class="read",
     ),
@@ -264,17 +266,14 @@ def _run_inbox(
     if action == "send":
         return _send(inbox, project_id, session_id, arguments)
     if action == "list":
-        status = arguments.get("status", "new")
-        listed = inbox.list(project_id, session_id=session_id)
-        messages = listed[status]
-        invalid = [
-            item for item in listed["invalid"] if item["status"] == status
-        ]
-        return _result(
-            "list",
+        page = inbox.list_page(
             project_id,
-            {"status": status, "messages": messages, "invalid": invalid},
+            status=arguments.get("status", "new"),
+            session_id=session_id,
+            offset=arguments.get("offset", 0),
+            limit=arguments.get("limit", LIST_PAGE_DEFAULT_LIMIT),
         )
+        return _result("list", project_id, page)
     if action == "sent":
         page = inbox.sent(
             project_id,
@@ -355,11 +354,30 @@ def register(registry: ToolRegistry) -> None:
                     ),
                 },
                 "id": {"type": "string"},
-                "status": {"type": "string", "enum": ["new", "claimed", "done"]},
+                "status": {
+                    "type": "string",
+                    "enum": ["new", "claimed", "done"],
+                    "description": "Inbox status to list (action=list only; default: new).",
+                },
                 "outcome": {"type": "string"},
                 "reply": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Zero-based item offset for list or sent pagination "
+                        "(output bounding over live inbox state, not a snapshot)."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": LIST_PAGE_LIMIT,
+                    "description": (
+                        "Maximum messages returned per page for list or sent "
+                        f"(default {LIST_PAGE_DEFAULT_LIMIT}, max {LIST_PAGE_LIMIT})."
+                    ),
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
