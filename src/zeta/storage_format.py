@@ -1140,44 +1140,64 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
             pass
 
 
+@contextmanager
+def _exclusive_home(home_fd: int) -> Iterator[None]:
+    drain_releases()  # a dropped lease must not count as an active writer
+    fd = _open_lock(home_fd)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageFormatError("stored-format home has active writers") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _check_target(expected_epoch: int, target_epoch: int, *, allow_same: bool = False) -> None:
+    if target_epoch > WRITER_EPOCH or target_epoch < expected_epoch or (
+        not allow_same and target_epoch == expected_epoch
+    ):
+        raise StorageFormatError("stored-format target must be newer and supported")
+
+
+def _check_epoch(observed: int, expected: int) -> None:
+    if observed != expected:
+        raise StorageFormatError(f"stored-format epoch changed: expected {expected}, found {observed}")
+
+
+def _needs_incarnations(expected: int, target: int) -> bool:
+    return expected < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
+
+
+def _advance_locked(home_fd: int, *, expected_epoch: int, target_epoch: int) -> None:
+    """Mutate only under the caller's EX, after its epoch/backup preconditions."""
+    if _needs_incarnations(expected_epoch, target_epoch):
+        try:
+            migrate_incarnations(home_fd)
+        except (OSError, ValueError) as exc:
+            raise StorageFormatError("cannot migrate session incarnations") from exc
+    _publish_manifest(home_fd, target_epoch)
+
+
 def advance(
     home: str | Path, *, expected_epoch: int, target_epoch: int | None = None
 ) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
-
     if target_epoch is None:
         target_epoch = WRITER_EPOCH
-    if target_epoch > WRITER_EPOCH or target_epoch <= expected_epoch:
-        raise StorageFormatError("stored-format target must be newer and supported")
+    _check_target(expected_epoch, target_epoch)
     path = Path(home).expanduser()
-    drain_releases()  # a lease this process dropped must not count as an active writer
     directory = private_dir(path, create=True)
     assert not isinstance(directory, Absent)
-    with directory:
-        fd = _open_lock(directory.fd)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise StorageFormatError("stored-format home has active writers") from exc
-            observed = _read_manifest(path, directory.fd, absent_epoch=0)
-            migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target_epoch
-            if migration and observed == target_epoch:
-                # Publication may have completed before the caller observed success.
-                os.fsync(directory.fd)
-                return
-            if observed != expected_epoch:
-                raise StorageFormatError(
-                    f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
-                )
-            if migration:
-                try:
-                    migrate_incarnations(directory.fd)
-                except (OSError, ValueError) as exc:
-                    raise StorageFormatError("cannot migrate session incarnations") from exc
-            _publish_manifest(directory.fd, target_epoch)
-        finally:
-            os.close(fd)
+    with directory, _exclusive_home(directory.fd):
+        observed = _read_manifest(path, directory.fd, absent_epoch=0)
+        if _needs_incarnations(expected_epoch, target_epoch) and observed == target_epoch:
+            # Publication may have completed before the caller observed success.
+            os.fsync(directory.fd)
+            return
+        _check_epoch(observed, expected_epoch)
+        _advance_locked(directory.fd, expected_epoch=expected_epoch, target_epoch=target_epoch)
 
 
 def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationReport:

@@ -25,7 +25,6 @@ supervisor that launched it kill it (its own child only) and count a failed laun
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import os
 import signal
@@ -43,7 +42,7 @@ from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process
 from .paths import STARTUP_PROGRESS, startup_progress_mark
-from .process import MISMATCH, _home_id, open_receiver_lock
+from .process import MISMATCH, _home_id, _read_home_id, receiver_lock
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
@@ -66,8 +65,11 @@ def supervisor_for(home: Path, endpoint: str) -> ReceiverSupervisor | None:
         raise TelemetryError("OpenTelemetry support is not installed; install zeta[otel]")
     directory = home / "telemetry"
     try:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        home_id = _home_id(directory)
+        try:
+            home_id = _read_home_id(directory / "home-id")
+        except FileNotFoundError:
+            with receiver_lock(directory, create_directory=True):
+                home_id = _home_id(directory)
     except (OSError, RuntimeError) as exc:
         raise TelemetryError(f"cannot read the telemetry home id: {exc}") from None
     return ReceiverSupervisor(home, home_id)
@@ -213,16 +215,10 @@ class ReceiverSupervisor:
     def _receiver_exited(self) -> bool:
         """The old receiver released the home's receiver lock (this probe frees it at once)."""
         try:
-            lock = open_receiver_lock(self._home / "telemetry")
+            with receiver_lock(self._home / "telemetry"):
+                return True
         except (OSError, RuntimeError):
             return False
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        finally:
-            os.close(lock)  # closing the descriptor releases the lock
-        return True
 
     def _launch_once(self) -> bool:
         """Launch one receiver and wait until some receiver of this home answers."""
