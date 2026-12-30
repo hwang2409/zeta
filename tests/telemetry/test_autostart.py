@@ -91,6 +91,38 @@ class Launches:
                 child.wait(timeout=10)
 
 
+@pytest.mark.platform
+def test_first_start_waits_for_owner_to_publish_home_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "telemetry"
+    home_id = "a" * 32
+
+    def publish(seconds: float) -> None:
+        assert seconds > 0
+        (directory / "home-id").write_text(home_id)
+
+    monkeypatch.setattr(autostart.time, "sleep", publish)
+    with process.receiver_lock(directory, create_directory=True):
+        try:
+            starter = autostart.supervisor_for(tmp_path, OTLP_URL)
+        except autostart.TelemetryError as exc:
+            pytest.fail(f"concurrent first start failed before home-id was published: {exc}")
+    assert starter is not None and starter.home_id == home_id
+
+
+@pytest.mark.platform
+def test_receiver_io_failure_after_acquisition_is_not_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    (tmp_path / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
+
+    def fail(*args) -> int:
+        raise BlockingIOError("injected receiver I/O failure")
+
+    # test-contract: seam inject a transient I/O failure after receiver lock acquisition
+    monkeypatch.setattr(process, "_serve", fail)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        assert process.run_receiver(tmp_path, listener=listener) == 1
+    assert capsys.readouterr().err == "zeta otel receiver: injected receiver I/O failure\n"
+
+
 def test_concurrent_starters_produce_one_receiver(tmp_path: Path, builtin_port: None, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -109,7 +141,7 @@ def test_concurrent_starters_produce_one_receiver(tmp_path: Path, builtin_port: 
         assert len(launches.alive()) == 1, "two receivers are running"
         (loser_output,) = [output.read_text() for child, output in launches.children if child.poll() is not None]
         assert "cannot listen" not in loser_output, f"the loser got past the receiver lock: {loser_output!r}"
-        assert "already running at http://127.0.0.1:4323" in loser_output or "another receiver holds" in loser_output, loser_output
+        assert "already running at http://127.0.0.1:4323" in loser_output or "another owner holds" in loser_output, loser_output
         assert all(options["start_new_session"] is True and options["stdin"] == subprocess.DEVNULL for options in launches.options)
         assert all(options["command"][-3:] == ["otel", "receiver", "--idle-exit"] for options in launches.options)
         assert receiver_ready(home)
