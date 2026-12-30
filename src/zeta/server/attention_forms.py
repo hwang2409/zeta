@@ -24,9 +24,9 @@ async def attention_form(client, request_id, params, controller):
     client.server.controllers.require_current(client, controller, runtime.session_id)
     if not controller.is_current_binding(client) or client.role != "controller" or client.peer_closed():
         raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-    if runtime.loop is None:
+    forms = visible_attention_forms(client, runtime)
+    if forms is None:
         raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-    forms = runtime.loop.tool_registry.mcp_forms
     try:
         if operation == "detail":
             return {"form": forms.detail(item_id)}
@@ -41,34 +41,52 @@ METHODS = (ResourceMethod("attention_form", Access.SESSION_MUTATION, attention_f
 
 def detach_attention_forms(client) -> None:
     forms, client._attention_forms = client._attention_forms, None
+    staged, client._staged_attention_forms = client._staged_attention_forms, None
     if forms is not None:
         forms.detach(client)
+    if staged is not None:
+        staged.detach(client)
 
 
 def _can_answer(client) -> bool:
     return FEATURE in client.features and client.role == "controller" and not client.peer_closed()
 
 
-@contextmanager
-def stage_attention_forms(client, control):
-    """Authorize the lifecycle caller's incoming loop before MCP discovery.
+def visible_attention_forms(client, runtime):
+    if _can_answer(client) and runtime.loop is not None:
+        forms = runtime.loop.tool_registry.mcp_forms
+        if forms is client._attention_forms:
+            return forms
+    return None
 
-    The swap holds an exclusive setup lease, but has not published that loop
-    for RPC access yet. Keep the outgoing binding intact until commit.
-    """
+
+@contextmanager
+def stage_attention_forms(client, control, *, existing=False):
+    """Authorize MCP discovery, not controller access, while setup owns the loop."""
     staged = None
 
-    def bind() -> None:
+    def stage() -> None:
         nonlocal staged
-        if _can_answer(client):
-            staged = _attach(client, control)
+        if not _can_answer(client):
+            return
+        staged = control.runtime.loop.tool_registry.mcp_forms
+        assert client._staged_attention_forms is None
+        if client._attention_forms is staged:
+            client._attention_forms = None
+        client._staged_attention_forms = staged
+        _attach(client, control)
 
-    with control.runtime.before_activate(bind):
-        try:
+    try:
+        if existing:
+            stage()
             yield
-        finally:
-            if staged is not None and staged is not client._attention_forms:
-                staged.detach(client)
+        else:
+            with control.runtime.before_activate(stage):
+                yield
+    finally:
+        if staged is not None and staged is client._staged_attention_forms:
+            client._staged_attention_forms = None
+            staged.detach(client)
 
 
 def _is_current_binding(client, controller) -> bool:
@@ -82,31 +100,40 @@ def _is_current_binding(client, controller) -> bool:
     )
 
 
-def bind_attention_forms(client, controller) -> None:
+def bind_attention_forms(client, controller, *, commit=False) -> None:
     if (not _can_answer(client) or controller.runtime.loop is None
             or not _is_current_binding(client, controller)):
         return
     forms = controller.runtime.loop.tool_registry.mcp_forms
-    if forms is not client._attention_forms:
-        detach_attention_forms(client)
-        client._attention_forms = _attach(client, controller.control)
+    staged = forms is client._staged_attention_forms
+    if forms is client._attention_forms or (staged and not commit):
+        return
+    previous, client._attention_forms = client._attention_forms, forms
+    if previous is not None:
+        previous.detach(client)
+    if staged:
+        client._staged_attention_forms = None
+        if forms.list():
+            _refresh(client, controller.control, forms, controller.runtime.session_id)
+    else:
+        _attach(client, controller.control)
 
 
-def _attach(client, control):
-    from .protocol import EventDescriptor
-
+def _attach(client, control) -> None:
     runtime = control.runtime
     forms = runtime.loop.tool_registry.mcp_forms
     session_id = runtime.session_id
+    forms.attach(client, lambda: _refresh(client, control, forms, session_id))
 
-    def refresh() -> None:
-        if (client.peer_closed() or runtime.session_id != session_id
-                or client.server.controllers.event_owner(control.event_source(session_id)) is not client):
-            return
-        client.connections.publish_session(
-            client, EventDescriptor.ATTENTION_FORMS_CHANGED, session_id, owner_only=True,
-            data={"count": len(forms.list())},
-        )
 
-    forms.attach(client, refresh)
-    return forms
+def _refresh(client, control, forms, session_id) -> None:
+    from .protocol import EventDescriptor
+
+    runtime = control.runtime
+    if (visible_attention_forms(client, runtime) is not forms or runtime.session_id != session_id
+            or client.server.controllers.event_owner(control.event_source(session_id)) is not client):
+        return
+    client.connections.publish_session(
+        client, EventDescriptor.ATTENTION_FORMS_CHANGED, session_id, owner_only=True,
+        data={"count": len(forms.list())},
+    )

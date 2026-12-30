@@ -125,10 +125,12 @@ class ServerSlashSession:
         approval_control: _ApprovalProjection | None = None,
         slash_lock: SlashLock | None = None,
         *, include_relay_assignment_senders: bool = False,
+        attention_form_rows: Callable[[], tuple[dict, ...]] = tuple,
     ) -> None:
         self._runtime = runtime
         self._approval_control = approval_control
         self._include_relay_assignment_senders = include_relay_assignment_senders
+        self._attention_form_rows = attention_form_rows
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
 
     # --- runnable server-side ---
@@ -190,7 +192,7 @@ class ServerSlashSession:
         return "usage: /retention [arm|disarm]"
 
     async def slash_decisions(self, args: str) -> str:
-        loop, opened = self._active_loop_and_session()
+        _loop, opened = self._active_loop_and_session()
         command, _, remainder = args.strip().partition(" ")
         registry_state = self._runtime.manager.project_registry_state
         if command == "batch":
@@ -222,7 +224,7 @@ class ServerSlashSession:
             registry_state,
         )
         fyi = {"action": False, "fyi": True}.get(command)
-        forms = loop.tool_registry.mcp_forms.list() if command != "fyi" else ()
+        forms = self._attention_form_rows() if command != "fyi" else ()
         return format_open_decisions(items, fyi=fyi, forms=forms)
 
     def _active_loop_and_session(self):
@@ -696,6 +698,7 @@ async def run_command(
     slash_lock: SlashLock | None = None,
     busy: bool = False,
     registry: SlashCommandRegistry | None = None,
+    attention_form_rows: Callable[[], tuple[dict, ...]] = tuple,
 ) -> dict[str, object]:
     """Dispatch one slash invocation through the shared registry."""
 
@@ -737,7 +740,7 @@ async def run_command(
     if name in {entry[0] for entry in registry.mcp_prompt_entries}:
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
     session = ServerSlashSession(
-        runtime, approval_control, slash_lock=slash_lock,
+        runtime, approval_control, slash_lock=slash_lock, attention_form_rows=attention_form_rows,
         include_relay_assignment_senders="relay_assignment_senders_v1" in registry.serve_features,
     )
     result = await registry.dispatch_async(session, text)

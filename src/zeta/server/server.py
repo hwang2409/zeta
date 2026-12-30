@@ -43,7 +43,11 @@ from . import control as control_module
 from .accounts import AccountOperations
 from .approval_settlement import RequestSettlement, request_settlement
 from .approval_settlement.owner import ExcInfo, queue_traceback
-from .attention_forms import bind_attention_forms, detach_attention_forms
+from .attention_forms import (
+    bind_attention_forms,
+    detach_attention_forms,
+    stage_attention_forms,
+)
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
@@ -680,6 +684,7 @@ class _Client:
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
         self._attention_forms = None
+        self._staged_attention_forms = None
         self.handshaken = False
         # sticky: a legacy hello, the controller role, or a subscription exempts it from the unattached idle deadline
         self._attached = False
@@ -1252,33 +1257,37 @@ class _Client:
         admission = None
         acquisition = None
         try:
-            admission = self._admit_controller_hello(hello)
-            multi = admission is not None and admission.mode == "multi"
-            # Multi must refuse a conflicting hello before claiming its output queue.
-            role = "controller" if multi else self._claim_hello_role(hello)
-            result = self._hello_result(hello, role)
-            if role == "controller":
-                requested_id = params.get("session_id")
-                session_id = requested_id if multi and isinstance(requested_id, str) else None
-                with self.server.controllers.owned(self, session_id) as controller:
-                    acquisition = controller.acquisition
-                    if multi:
-                        self._claim_hello_role(hello)
-                    with controller.control.hold_wake_start():
-                        await self._setup_controller_hello(params, deadline, controller)
-            elif "mcp_bindings" in params:
-                raise ProtocolError(
-                    ErrorDescriptor.INVALID_PARAMS,
-                    "mcp_bindings require a controller connection",
-                )
-            if admission is not None:
-                self.server.controllers.commit_hello(admission)
-            if acquisition is not None:
-                with self.server.controllers.commit_session(
-                    acquisition, self.resident_release_policy
-                ) as committed:
-                    bind_attention_forms(self, committed)
-            self.handshaken = True
+            with contextlib.ExitStack() as setup:
+                admission = self._admit_controller_hello(hello)
+                multi = admission is not None and admission.mode == "multi"
+                # Multi must refuse a conflicting hello before claiming its output queue.
+                role = "controller" if multi else self._claim_hello_role(hello)
+                result = self._hello_result(hello, role)
+                if role == "controller":
+                    requested_id = params.get("session_id")
+                    session_id = requested_id if multi and isinstance(requested_id, str) else None
+                    with self.server.controllers.owned(self, session_id) as controller:
+                        acquisition = controller.acquisition
+                        if multi:
+                            self._claim_hello_role(hello)
+                        hello_controller = controller
+                        with controller.control.hold_wake_start():
+                            await self._setup_controller_hello(params, deadline, controller, setup)
+                elif "mcp_bindings" in params:
+                    raise ProtocolError(
+                        ErrorDescriptor.INVALID_PARAMS,
+                        "mcp_bindings require a controller connection",
+                    )
+                if admission is not None:
+                    self.server.controllers.commit_hello(admission)
+                if acquisition is not None:
+                    with self.server.controllers.commit_session(
+                        acquisition, self.resident_release_policy
+                    ) as committed:
+                        bind_attention_forms(self, committed, commit=True)
+                elif role == "controller":
+                    bind_attention_forms(self, hello_controller, commit=True)
+                self.handshaken = True
         except BaseException:
             try:
                 if acquisition is not None:
@@ -1331,7 +1340,8 @@ class _Client:
         self,
         params: dict[str, Any],
         deadline: float,
-        controller: SessionController,
+        controller: SessionUse,
+        setup: contextlib.ExitStack,
     ) -> None:
         reconnect_bindings = None
         if "mcp_bindings" in params:
@@ -1371,9 +1381,9 @@ class _Client:
                 require_host_binding=require_host_binding,
             )
         if reconnect_bindings is not None:
+            setup.enter_context(stage_attention_forms(self, controller.control, existing=True))
             await controller.control.reattach_mcp_bindings(*reconnect_bindings)
         self.connections.activate_controller(self)
-        bind_attention_forms(self, controller)
         if not reconnect:
             if self.server.controllers.controller_mode == "multi":
                 await controller.control.controller_ready()

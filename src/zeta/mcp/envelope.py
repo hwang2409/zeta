@@ -119,20 +119,24 @@ class MCPCallEnvelope:
         if self._handle is None:
             await self._reserve(self.total)
             temporary = self.spill_store.temporary_file()
+            def open_spill() -> tuple[_FrameSeal, BinaryIO]:
+                # Construct the seal before opening the file, so a failed cold
+                # import or key initialization leaves no file to hand back.
+                return _FrameSeal(), temporary.__enter__()
+
             if self._join_spill:
-                def open_spill() -> None:
-                    self._handle = temporary.__enter__()
+                def adopt_spill() -> None:
+                    self._seal, self._handle = open_spill()
                     self._temporary = temporary
 
-                await mcp_blocking_io(open_spill)
+                await mcp_blocking_io(adopt_spill)
             else:
-                self._handle = await run_owned_thread_call(
-                    temporary.__enter__,
-                    lambda _handle: temporary.__exit__(None, None, None),
+                self._seal, self._handle = await run_owned_thread_call(
+                    open_spill,
+                    lambda _spill: temporary.__exit__(None, None, None),
                     close_is_thread_safe=True,
                 )
                 self._temporary = temporary
-            self._seal = _FrameSeal()
             self._spill_buffer.extend(b"".join(self._parts))
             self._parts.clear()
         extra = self.total - self._reserved

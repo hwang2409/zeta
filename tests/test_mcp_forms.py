@@ -31,6 +31,7 @@ from zeta.mcp.http import StreamableHTTPMCPClient
 from zeta.mcp.mount import mount_mcp_servers
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer
+from zeta.server.protocol import ErrorDescriptor, EventDescriptor, ProtocolError
 from zeta.tools._spill import SpillStore
 
 _REAL_ASYNC_HTTP = httpx.AsyncHTTPTransport.handle_async_request
@@ -232,6 +233,10 @@ class _HTTPFormFixture(BaseHTTPRequestHandler):
             self._respond(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {
                 "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
             }})
+        elif method == "tools/list":
+            self._respond(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": [
+                {"name": "ask", "description": "Ask for a label", "inputSchema": {"type": "object"}},
+            ]}})
         elif method == "notifications/initialized":
             self._respond(202)
         elif method is None:
@@ -889,3 +894,138 @@ async def test_multi_controller_forms_isolate_sessions_reconnect_and_withdraw_on
         for client in clients:
             await client.close()
         await server.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["hello", "resume"])
+@pytest.mark.parametrize("outcome", ["commit", "failure", "detach"])
+async def test_replacement_peer_negotiates_forms_before_controller_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, outcome: str,
+) -> None:
+    class Fixture(_HTTPFormFixture):
+        headers_seen = queue.Queue()
+
+    async def send_loopback(transport, request):
+        assert request.url.host == "127.0.0.1" and request.url.port == http.server_port
+        return await _REAL_ASYNC_HTTP(transport, request)
+
+    http = LoopbackHTTPServer(("127.0.0.1", 0), Fixture)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    # test-contract: seam permit HTTP only to the real loopback MCP peer.
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send_loopback)
+    config_path = home_config_path(tmp_path)
+    config_path.parent.mkdir(mode=0o700, parents=True)
+    config_path.write_text(json.dumps({"servers": {"fixture": {
+        "transport": "streamable-http", "url": f"http://127.0.0.1:{http.server_port}/mcp",
+    }}}))
+    server = replay_server(tmp_path, "unix", lambda _p, model, _h: (FakeBackend([]), model or "offline"))
+    features = ("multi_controller", "approval_reconnect", "session_mcp_bindings", "resume_attach", "attention_form_v1")
+    clients = []
+    initialized, proceed = asyncio.Event(), asyncio.Event()
+    peer = FormConnection(True)
+    answers: asyncio.Queue[dict] = asyncio.Queue()
+    thread.start()
+    try:
+        await server.start()
+        first = await connect_replay(server, "unix")
+        clients.append(first)
+        assert "result" in await negotiate(first, extra=features, protocol_version="1.2")
+        bindings = [{"server": "fixture", "headers": {"Authorization": "Bearer first"}}]
+        opened = await first.request(2, "new_session", {"mcp_bindings": bindings})
+        sid = opened["result"]["session"]["session_id"]
+        record = server.controllers.resident(sid)
+        agent_loop = record.runtime.loop
+        forms = agent_loop.tool_registry.mcp_forms
+        await agent_loop.ensure_mcp_servers()
+        assert Fixture.headers_seen.get_nowait() == {"elicitation": {}}
+        owner = server.controllers.owner_of(record)
+        await first.close()
+        await owner.release_controller()
+        assert not forms.available
+
+        broadcasts = []
+        publish = server.connections.publish_session
+
+        def observe(owner, descriptor, session_id, **fields):
+            if descriptor is EventDescriptor.ATTENTION_FORMS_CHANGED:
+                broadcasts.append(fields["data"])
+            return publish(owner, descriptor, session_id, **fields)
+
+        # test-contract: seam observe the real event publisher even while hello buffers output.
+        monkeypatch.setattr(server.connections, "publish_session", observe)
+        ensure = agent_loop._ensure_mcp_servers
+
+        async def gate_discovery():
+            await ensure()
+            initialized.set()
+            await await_or_fail(proceed.wait(), what="finish replacement lifecycle setup")
+            if outcome == "failure":
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "replacement setup failed")
+
+        # test-contract: seam stop after real replacement discovery, before lifecycle commit.
+        monkeypatch.setattr(agent_loop, "_ensure_mcp_servers", gate_discovery)
+        returning = await connect_replay(server, "unix")
+        clients.append(returning)
+        params = {"session_id": sid, "mcp_bindings": [
+            {"server": "fixture", "headers": {"Authorization": "Bearer replacement"}},
+        ]}
+        if method == "hello":
+            params.update(protocol_version="1.2", features=["session_replay_seq", *features])
+        else:
+            assert "result" in await negotiate(returning, extra=features, protocol_version="1.2")
+        await returning.send(2, method, params)
+        await await_or_fail(initialized.wait(), what="replacement finished real MCP discovery")
+        assert Fixture.headers_seen.get_nowait() == {"elicitation": {}}, "replacement initialize omitted elicitation"
+        assert forms.available, "replacement discovered MCP with no staged form owner"
+
+        # Model an in-flight tool form while the lifecycle is paused. The real
+        # HTTP peer above verifies capability negotiation, not just this registry.
+        operation = FormOperation(forms, "fixture", "ask", "during-rebind", lambda: True, AbortSignal(),
+                                  deadline=asyncio.get_running_loop().time() + hang_guard())
+        peer.sent(1, operation)
+        assert peer.dispatch(_peer_form("replacement"), answers.put, parent=1)
+        # Dispatch publishes synchronously; settlement runs in the owned peer task.
+        [row] = forms.list()
+        target = {"session_id": sid, "id": row["id"]}
+        # Hello does not dispatch concurrent reads until it handshakes. Resume
+        # has a live control lane, so try both operations before releasing it.
+        if method == "resume":
+            for request_id, operation_params in (
+                (3, {"operation": "detail"}),
+                (4, {"operation": "submit", "action": "decline"}),
+            ):
+                assert "error" in await returning.request(request_id, "attention_form", {**target, **operation_params})
+        assert answers.empty(), "a staged form was answered before commit"
+        assert not broadcasts, "a staged form published before commit"
+
+        if outcome == "detach":
+            await returning.close()
+        else:
+            proceed.set()
+            result = await returning.response(2)
+            if outcome == "commit":
+                assert "result" in result, result
+                changed = await returning.event("attention_forms_changed")
+                assert changed["session_id"] == sid and changed["data"] == {"count": 1}
+                detail = await returning.request(5, "attention_form", {**target, "operation": "detail"})
+                assert detail["result"]["form"]["message"] == PROMPT
+                await returning.close()
+            else:
+                assert result["error"]["message"] == "replacement setup failed"
+                assert not broadcasts, "failed setup published a form event"
+        assert (await await_or_fail(answers.get(), what="last staged or committed owner withdraws form"))["result"] == {
+            "action": "cancel",
+        }
+        assert not forms.available and not forms.list()
+        if outcome != "commit":
+            assert not broadcasts, "an uncommitted form published an event"
+    finally:
+        proceed.set()
+        peer.close()
+        for client in clients:
+            await client.close()
+        await server.close()
+        await asyncio.to_thread(http.shutdown)
+        http.server_close()
+        await asyncio.to_thread(thread.join, hang_guard())
