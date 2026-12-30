@@ -66,7 +66,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
         store = ConversationStore(tmp_path / "sessions")
         app = TUIApp(
             AgentLoop(FakeBackend([ScriptedTurn(content=[TextContent("done")])]), store, skill_catalog=SkillCatalog.empty()),
-            provider="codex", model="offline", console=Console(file=StringIO()),
+            provider="codex", model="offline", console=Console(file=StringIO()), zeta_home=tmp_path,
         )
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
             async with owned_app(app) as owner:

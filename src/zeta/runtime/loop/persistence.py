@@ -23,9 +23,8 @@ from ...core.session_files import (
     write_json_file,
     write_session_file,
 )
-from ...storage_format import WriterLease, mapping_mutations
-
 from ...input_redaction import redact_oauth_callbacks
+from ...storage_format import WriterLease, mapping_mutations
 
 DRAFT_WRITE_DELAY = 0.2
 PERSISTENCE_FLUSH_TIMEOUT = 2.0

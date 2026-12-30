@@ -128,10 +128,9 @@ def _lock(fd: int) -> None:
 def _sessions(root: int | None, visit: Callable[[int], int], *, child: bool = False) -> Iterator[int]:
     if root is None:
         return
-    pattern = _CHILD_ID if child else _ROOT_ID
     for name in sorted(os.listdir(root)):
-        if not pattern.fullmatch(name):
-            # Housekeeping under these roots is not part of the published session tree.
+        if name.startswith(".") or (child and not _CHILD_ID.fullmatch(name)):
+            # Ignore private staging, as normal session enumeration does.
             continue
         with _directory(root, name) as directory:
             assert directory is not None
