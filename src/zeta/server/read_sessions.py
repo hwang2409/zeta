@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 from .. import attention_records
 from ..attention_decisions import session_attention_counts
+from ..core.agent_progress import live_agent_generation
 from ..core.child_runs import (
     child_run_directories,
     read_child_run_metadata,
@@ -28,6 +29,7 @@ from ..core.session_files import (
     session_root,
 )
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
+from .page_snapshot import Dependencies, Snapshot, SortedRows
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible
@@ -88,8 +90,8 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
     }
 
 
-def _agent_rows(fd, path, session_id):
-    for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id):
+def _agent_rows(fd, path, session_id, *, watch=None):
+    for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id, watch=watch):
         if lifecycle is None:
             continue
         session_id, parent_run_id = run_row_identity(run_id)
@@ -152,6 +154,7 @@ def _parse(method, params, collection, detail):
 
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
+    snapshots=None,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
@@ -168,6 +171,12 @@ def read_session_page(
     if listed is not None and select is not None:
         listed.require_project(select)
     annotated = listed if in_scope else None
+    cached_agents = collection == "agents" and not detail and snapshots is not None
+    snapshot_key = home, start.scope
+
+    def position(row):
+        # Zero is the null sentinel; shift real values so even the Unix epoch sorts first.
+        return (0 if row[stamp] is None else row[stamp] + 1, row[identity])
 
     def generation():
         paths = [home / "storage-format.json", root]
@@ -226,7 +235,25 @@ def read_session_page(
             else:
                 require_visible(scope, registry, metadata[0])
         else:
-            metadata = list_session_metadata_read_only(root)
+            metadata = None
+        deps = None
+        if cached_agents:
+            if metadata == []:
+                return None, [], False
+            # Visibility above is always live. No cached row can authorize a by-id read.
+            live = live_agent_generation()
+            cached = snapshots.get(snapshot_key) if start.position is not None else None
+            if (cached is not None and cached.generation == live and cached.dependencies.unchanged()
+                    and live == live_agent_generation()):
+                after, more = cached.rows.after(start.position, room)
+                return None, after, more
+            deps = Dependencies()
+            if by_id:
+                deps.watch(root)
+                deps.watch(root / select)
+        watch = deps.watch if deps is not None else None
+        if metadata is None:
+            metadata = list_session_metadata_read_only(root, watch=watch)
         if not metadata:
             return session, rows, False
         with session_root(root) as root_fd:
@@ -243,9 +270,17 @@ def read_session_page(
                             shape=lambda items, cursor, session=session: detail_shape(session, items, cursor),
                         )
                     if collection == "agents":
-                        rows.extend(_agent_rows(fd, root / sid, sid))
+                        rows.extend(_agent_rows(fd, root / sid, sid, watch=watch))
                     else:
                         rows.extend(_task_rows(fd, sid, sid in active or session_owner_status(fd)[0]))
+        if deps is not None:
+            sorted_rows = SortedRows(
+                (row for row in rows if status is None or row["status"] == status), position, descending=True,
+            )
+            if deps.unchanged() and live == live_agent_generation():
+                snapshots.put(snapshot_key, Snapshot(sorted_rows, live, deps))
+            after, more = sorted_rows.after(start.position, room)
+            return None, after, more
         return session, rows, False
 
     result = validated_state_read(home, "sessions", generation, read_sessions if sessions else read)
@@ -253,11 +288,7 @@ def read_session_page(
         return result
     session, rows, more = result
 
-    def position(row):
-        # Zero is the null sentinel; shift real values so even the Unix epoch sorts first.
-        return (0 if row[stamp] is None else row[stamp] + 1, row[identity])
-
-    after = sorted(
+    after = rows if cached_agents else sorted(
         (row for row in rows if (status is None or row["status"] == status)
          and (start.position is None or position(row) < start.position)),
         key=position, reverse=True,

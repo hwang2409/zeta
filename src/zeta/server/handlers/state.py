@@ -58,6 +58,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
             registry=server.manager.project_registry, in_scope=in_scope,
+            snapshots=client.connections.state_reader.snapshots,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

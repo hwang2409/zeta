@@ -21,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 _lock = threading.Lock()
 # Writers replace the map, so readers never wait behind a publication sink.
 _lifecycles: dict[str, dict[str, Any]] = {}
+_lifecycle_generation = 0
 # serve's lifecycle projection sinks: sink(kind, run_id, row, number, store), where
 # kind is "progress" (number = revision), "started" or "ended" (number = parent row seq)
 ChildRunSink = Callable[[str, str, dict[str, object], int, object | None], None]
@@ -104,11 +105,17 @@ def publish_child_ended(run_id: str, receipt_sequence: int, lifecycle: object) -
 def publish_live_agent_lifecycle(path: Path, lifecycle: dict[str, Any]) -> None:
     """Publish a detached lifecycle snapshot without touching disk."""
 
-    global _lifecycles
+    global _lifecycles, _lifecycle_generation
     key = os.path.abspath(path)
     snapshot = copy.deepcopy(lifecycle)
     with _lock:
         _lifecycles = {**_lifecycles, key: snapshot}
+        _lifecycle_generation += 1
+
+
+def live_agent_generation() -> int:
+    with _lock:
+        return _lifecycle_generation
 
 
 def live_agent_lifecycle(path: str | Path) -> dict[str, Any] | None:
@@ -152,13 +159,14 @@ def read_agent_lifecycle(path: str | Path) -> object:
 def remove_live_agent_lifecycle(path: str | Path) -> None:
     """Stop publishing a child after its terminal transition is durable."""
 
-    global _lifecycles
+    global _lifecycles, _lifecycle_generation
     key = os.path.abspath(path)
     with _lock:
         if key in _lifecycles:
             remaining = _lifecycles.copy()
             del remaining[key]
             _lifecycles = remaining
+            _lifecycle_generation += 1
 
 
 def live_subtree_progress(session_dir: str | Path) -> list[object]:

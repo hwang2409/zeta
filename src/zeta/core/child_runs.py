@@ -606,13 +606,19 @@ def child_run_directories(directory_fd: int) -> list[str]:
         return []
 
 
-def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: str):
+def read_child_run_metadata(
+    directory_fd: int, session_dir: Path, session_id: str, *, watch: Callable[[Path], None] | None = None,
+):
     """Yield every child slot with its lifecycle (None when missing, broken, or not this
     run's) and a nullable background flag from the parent marker."""
     def descend(parent_fd: int, parent_dir: Path, parent_id: str):
+        if watch is not None:
+            watch(parent_dir / "agents")
         children = child_run_directories(parent_fd)
         if not children:
             return
+        if watch is not None:
+            watch(parent_dir / "session_state.json")
         try:
             value = load_session_json(read_session_file(parent_fd, "session_state.json"))
             if type(value) is not dict:
@@ -629,6 +635,9 @@ def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: st
                 run_id = f"{parent_id}:{name}"
                 parse_child_run_id(session_id, run_id)
                 path = parent_dir / "agents" / name
+                if watch is not None:
+                    watch(path)
+                    watch(path / "agent_lifecycle.json")
                 with child_directory(agents_fd, name) as child_fd:
                     loaded = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
                     lifecycle = None

@@ -213,9 +213,13 @@ def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout
         return read_session_metadata(sessions_dir, session_id, directory_fd=directory_fd)
 
 
-def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
+def list_session_metadata_read_only(
+    sessions_dir: Path, *, watch: Callable[[Path], None] | None = None,
+) -> list[SessionMetadata]:
     """List valid sessions from metadata without opening conversation stores."""
     sessions: list[SessionMetadata] = []
+    if watch is not None:
+        watch(sessions_dir)
     with ExitStack() as root:
         try:
             root_fd = root.enter_context(session_root(sessions_dir))
@@ -224,6 +228,9 @@ def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]
         for name in os.listdir(root_fd):
             if name.startswith("."):
                 continue  # private staging and coordination are not session entries
+            if watch is not None:
+                watch(sessions_dir / name)
+                watch(sessions_dir / name / "meta.json")
             with ExitStack() as child:
                 try:
                     fd = child.enter_context(child_directory(root_fd, name))

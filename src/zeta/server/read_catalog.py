@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -11,8 +12,9 @@ from .. import storage_format
 from ..core.slash import home_slash_registry
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from ..skills.agent_catalog import discover_session_agents
-from ..skills.catalog import discover_session_skills
+from ..skills.catalog import _PACKAGED_SKILLS_DIR, discover_session_skills
 from .handlers import project_state
+from .page_snapshot import Dependencies, PageSnapshots, Snapshot, SortedRows
 from .protocol import ErrorDescriptor, ProtocolError
 
 _ORDER = (Key("name", str), Key("source", str))
@@ -103,9 +105,32 @@ def validated_state_read[T](
         ) from None
 
 
-def _snapshot(home: Path, kind: str) -> list[dict[str, str]]:
-    rows = validated_state_read(home, kind, lambda: _generation(home, kind), lambda _epoch: _owner_rows(home, kind))
-    return sorted(rows, key=_position)[:_MAX_ITEMS]
+def _dependencies(home: Path, kind: str) -> Dependencies:
+    deps = Dependencies()
+    deps.watch(home)
+    deps.watch(home / "storage-format.json")
+    roots = [home / _DIRECTORIES[kind]]
+    if kind == "skills":
+        roots.append(_PACKAGED_SKILLS_DIR)
+    try:
+        for root in roots:
+            deps.watch(root)
+            for path in root.glob("*.md"):
+                deps.watch(path)
+            if kind == "skills" and root.is_dir():
+                for entry in root.iterdir():
+                    if entry.is_dir() or entry.is_symlink():
+                        deps.watch(entry)
+                        deps.watch(entry / "SKILL.md")
+    except OSError:
+        deps.versions = None
+    # Discovery resolves links and checks containment. Use its normal read path
+    # for these homes rather than caching an incomplete symlink dependency graph.
+    if deps.versions is not None and any(
+        version is not None and stat.S_ISLNK(version[2]) for version in deps.versions.values()
+    ):
+        deps.versions = None
+    return deps
 
 
 def _position(row: dict[str, str]) -> tuple[str, str]:
@@ -118,9 +143,11 @@ class ReadCatalog:
     def __init__(self, run: Callable[[Callable[[], Any]], Awaitable[Any]]) -> None:
         self._run = run
         self._slot = asyncio.Lock()
+        self.snapshots = PageSnapshots()
         self._pending: dict[tuple, asyncio.Task[Any]] = {}
 
     def close(self) -> None:
+        self.snapshots.close()
         for task in self._pending.values():
             task.cancel()
 
@@ -137,13 +164,31 @@ class ReadCatalog:
             raise InvalidParams("invalid catalog params")
         start = resume(params.get("cursor"), ("state_catalog", kind), (), _ORDER)
         room = page_room(start, limit, _MAX_ITEMS)
-        rows = await self._rows(home, kind)
+        key = home, start.scope
+
+        def snapshot() -> SortedRows:
+            cached = self.snapshots.get(key) if start.position is not None else None
+            if cached is not None and cached.dependencies.unchanged():
+                # Dependencies include the home and the previously validated manifest.
+                return cached.rows
+
+            def read(_epoch: int) -> Snapshot:
+                deps = _dependencies(home, kind)
+                rows = SortedRows(_owner_rows(home, kind), _position, cap=_MAX_ITEMS)
+                return Snapshot(rows, None, deps)
+
+            fresh = validated_state_read(home, kind, lambda: _generation(home, kind), read)
+            if fresh.dependencies.unchanged():
+                self.snapshots.put(key, fresh)
+            return fresh.rows
+
+        rows = await self._share(key, snapshot)
 
         def page() -> dict[str, Any]:
-            after = [row for row in rows if start.position is None or _position(row) > start.position]
+            after, more = rows.after(start.position, room)
             return page_result(
-                after[:room], lambda index: _position(after[index]), start,
-                more=len(after) > room, total=_MAX_ITEMS, fits=fits,
+                after, lambda index: _position(after[index]), start,
+                more=more, total=_MAX_ITEMS, fits=fits,
                 shape=lambda items, cursor: {"kind": kind, "items": items, "next_cursor": cursor},
             )
 
@@ -161,9 +206,6 @@ class ReadCatalog:
         )
         async with self._slot:
             return await self._run(lambda: project_state.page(collection, rows, start, limit, fits))
-
-    async def _rows(self, home: Path, kind: str) -> list[dict[str, str]]:
-        return await self._share((home, kind), lambda: _snapshot(home, kind))
 
     async def _share(self, key: tuple, snapshot: Callable[[], Any]) -> Any:
         task = self._pending.get(key)
