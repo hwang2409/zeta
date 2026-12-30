@@ -289,14 +289,19 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
     from zeta.protocol.types import ErrorInfo, Message, MessageRole
     from zeta.providers.completion import owned_completion
 
-    class FailOnce(FakeBackend):
-        attempts = 0
+    dispatched: list[list[tuple[str, tuple[str, ...]]]] = []
 
+    class FailOnce(FakeBackend):
         @owned_completion
         async def complete(self, messages, tool_schemas):
-            del messages, tool_schemas
-            self.attempts += 1
-            if self.attempts == 1 and not mixed_input:
+            del tool_schemas
+            # The live delivery suffix is last; prior batches can also be in history.
+            notifications = next(
+                (m.metadata["notifications"] for m in reversed(messages) if "notifications" in m.metadata),
+                [],
+            )
+            dispatched.append([(item["kind"], tuple(item.get("message_ids", ()))) for item in notifications])
+            if len(dispatched) == 1 and not mixed_input:
                 yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
                     "http_error", "unauthorized", status_code=401,
                 ))
@@ -347,7 +352,9 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
                 nonlocal first
                 if first:
                     first = False
-                    assert task_entry.id in loop.store.delivery_fold.active_notifications
+                    pending = loop.store.delivery_fold.active_notifications
+                    assert task_entry.id in pending
+                    assert any(e.data.get("message_ids") == [old] for e in pending.values())
                     raise OSError("synthetic pre-provider failure")
                 return await prepare(**kwargs)
 
@@ -358,7 +365,7 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="failed wake ends")
         assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
         assert old not in loop.store.delivery_fold.completed_inbox_message_ids
-        assert backend.attempts == (0 if mixed_input else 1)
+        assert dispatched == ([] if mixed_input else [[("project_inbox", (old,))]])
         # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
         loop._inbox_scanner.rescan_pending = True
         await loop._poll_project_inbox_once()
@@ -372,10 +379,17 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
 
         await publish(new)
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")
+        if mixed_input:
+            # The wake cause lists all pending input. Dispatch first reuses the
+            # surviving task from the staged receipt; inbox IDs belong to its successor.
+            assert dispatched[0] == [("task_exited", ())]
+            frames += await await_or_fail(
+                frames_until_event(reader, "agent_end"), what="inbox successor ends",
+            )
         assert not any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        assert dispatched[1:] == [[("project_inbox", (old, new))]]
         assert loop.store.delivery_fold.completed_inbox_message_ids == {old, new}
         if mixed_input:
-            assert backend.attempts == 1
             assert task_entry.id not in loop.store.delivery_fold.active_notifications
     finally:
         try:
