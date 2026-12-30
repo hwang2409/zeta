@@ -78,7 +78,8 @@ async def test_role_switch_validates_joined_original(tmp_path, monkeypatch, surf
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:
-            return claim.switch(expected=None, switch_id="b" * 32, new_root=source, refs=(), permit=permit)
+            claim.switch(expected=None, switch_id="b" * 32, new_root=source, refs=(), permit=permit)
+            return claim.read()
 
     def pointer():
         with claim_role(registry, project, ROLE) as claim:

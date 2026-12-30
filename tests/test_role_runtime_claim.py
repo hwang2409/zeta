@@ -125,7 +125,8 @@ async def test_frontend_role_claim(tmp_path, monkeypatch, surface, outcome):
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:
-            return claim.switch(expected=None, switch_id="b" * 32, new_root=source, refs=(ref,), permit=permit)
+            claim.switch(expected=None, switch_id="b" * 32, new_root=source, refs=(ref,), permit=permit)
+            return claim.read()
 
     old = await asyncio.to_thread(adopt)
     binding = RoleResume(project, ROLE, root, permit, RoleSwitch(old, "c" * 32, (ref,)))
@@ -279,7 +280,8 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:
-            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            return claim.read()
 
     committed = await asyncio.to_thread(adopt)
     binding = RoleResume(project, ROLE, root, permit)
@@ -582,7 +584,8 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:
-            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            return claim.read()
 
     committed = await asyncio.to_thread(adopt)
     binding = RoleResume(project, ROLE, root, permit)
@@ -819,7 +822,8 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:
-            return claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=permit)
+            return claim.read()
 
     committed = await asyncio.to_thread(adopt)
     binding = RoleResume(project, ROLE, root, permit)
