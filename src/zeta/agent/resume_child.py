@@ -107,6 +107,30 @@ async def resume_agent_children(
             await await_joined_offload(leases.close)
 
 
+async def _rollback_child_installation(
+    parent: AgentLoop,
+    run_id: str,
+    store: ConversationStore,
+    child: AgentLoop | None,
+    retained: set[ConversationStore],
+) -> None:
+    tree = parent._background_owner
+    tree.unregister(run_id)
+    if store not in retained:
+        return  # The recovery subtree still owns this store.
+
+    async def release() -> None:
+        try:
+            if child is not None:
+                await child.close(background_task_cause="child recovery was not installed")
+        finally:
+            tree.finish_store(store)
+            await tree.wait_for_store_closes()
+
+    if await _complete_despite_cancellation(asyncio.create_task(release())):
+        raise asyncio.CancelledError
+
+
 async def _resume_child(
     parent: AgentLoop, marker: dict[str, Any], store: ConversationStore,
     stores: dict[Path, ConversationStore], retained: set[ConversationStore],
@@ -195,6 +219,9 @@ async def _resume_child(
                 await owner.block_recovery(str(exc))
                 return
         store.bind_owner_thread()
+        # From construction onward, the tree owns store and task-directory rollback.
+        tree.track_store(store, visible=False)
+        retained.add(store)
         try:
             with parent.tool_registry.delivery_turn(binding):
                 child, policy = await _build_child_loop(
@@ -220,8 +247,6 @@ async def _resume_child(
         held = control is not None and control.exhausted and (await owner.hold_at_limit() or owner.settlement_due())
         # No await until `installed`: a cancel cannot retain the store without its runtime.
         tree.attach_loop(child)
-        tree.track_store(store)
-        retained.add(store)
         parent._agent_child_stores[tool_call.id] = store
         parent._agent_child_turns[tool_call.id] = turns
         parent._agent_child_types[tool_call.id] = preset.name
@@ -253,11 +278,7 @@ async def _resume_child(
         activation.set()
     finally:
         if not installed:
-            tree.unregister(run_id)
-            if child is not None and await _complete_despite_cancellation(asyncio.create_task(
-                child.close(background_task_cause="child recovery was not installed")
-            )):
-                raise asyncio.CancelledError
+            await _rollback_child_installation(parent, run_id, store, child, retained)
         elif not activation.is_set():
             await owner.suspend()
             await tree.wait_for_descendant_watchers(run_id)
@@ -315,6 +336,7 @@ async def _resume_external_child(
     flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes, deferred_policies=tree.deferred_policies)
     activation = asyncio.Event()
     installed = False
+    child: AgentLoop | None = None
     try:
         if child_policy_bounds(saved):
             await flow.initialize()
@@ -375,6 +397,8 @@ async def _resume_external_child(
             await tree.conversation_channel.unregister_delivery_flow(run_id)
             store.cwd = saved["cwd"]
             store.bind_owner_thread()
+            tree.track_store(store, visible=False)
+            retained.add(store)
             child, policy = await _build_child_loop(
                 parent, child_backend=None, child_store=store, child_instance_id=run_id,
                 child_depth=saved["depth"], preset=preset, model=identity.model, cwd_override=Path(saved["cwd"]),
@@ -388,8 +412,6 @@ async def _resume_external_child(
             return
         child.agent_background = True
         tree.attach_loop(child)
-        tree.track_store(store)
-        retained.add(store)
         parent._agent_child_stores[call.id] = store
         parent._agent_child_turns[call.id] = turns
         parent._agent_child_types[call.id] = preset.name
@@ -411,7 +433,7 @@ async def _resume_external_child(
         activation.set()
     finally:
         if not installed:
-            tree.unregister(run_id)
+            await _rollback_child_installation(parent, run_id, store, child, retained)
         elif not activation.is_set() and tree.owns_running(run_id):
             await owner.suspend()
             await tree.wait_for_descendant_watchers(run_id)
