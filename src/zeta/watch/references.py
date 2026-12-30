@@ -26,7 +26,7 @@ from ..core.store._child_runs import child_run_segments, verify_child_run_direct
 from ..core.store._log import PREFIX_FINGERPRINT_BYTES
 from ..locking import domain_authority
 from ..session_incarnation import SessionOwner, current_owner
-from ..storage_format import WriterLease
+from ..storage_format import ACCEPTED_KEY_SETS, WriterLease
 from .ledger import Ledger, Record
 
 _NAME = "watch-refs.json"
@@ -144,7 +144,7 @@ def _read(fd: int) -> dict[str, list[str | None]]:
         row = json.loads(read_session_file(fd, _NAME, limit=_MAX_BYTES))
     except FileNotFoundError:
         return {}
-    if type(row) is not dict or set(row) != {"version", "watches"} or row["version"] != 1:
+    if type(row) is not dict or set(row) != ACCEPTED_KEY_SETS["watch_references"] or row["version"] != 1:
         raise ValueError("invalid watch reference record")
     refs = row["watches"]
     if type(refs) is not dict or len(refs) > _MAX_REFS:

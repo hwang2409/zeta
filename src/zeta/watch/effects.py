@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..storage_format import ACCEPTED_KEY_SETS
 from .authority import (
     GitHubAppIssuer,
     GitHubGrant,
@@ -35,9 +36,9 @@ class ReferenceAudience:
 
 
 def external_selector(raw: Mapping[str, Any]) -> Selector:
-    if raw.get("selector") == "gh_run" and set(raw) == {"selector", "repo", "run_id", "attempt"}:
+    if raw.get("selector") == "gh_run" and set(raw) == ACCEPTED_KEY_SETS["watch_spec.gh_run"]:
         return RunAttempt(raw["repo"], raw["run_id"], raw["attempt"])
-    if raw.get("selector") == "pr_checks" and set(raw) == {"selector", "repo", "pr", "head"}:
+    if raw.get("selector") == "pr_checks" and set(raw) == ACCEPTED_KEY_SETS["watch_spec.pr_checks"]:
         return PullRequestChecks(raw["repo"], raw["pr"], raw["head"])
     raise WatchAccessRefused("invalid external watch selector")
 

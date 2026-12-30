@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from ..core.store._child_runs import child_run_segments
-from ..storage_format import WriterLease
+from ..storage_format import ACCEPTED_KEY_SETS, WriterLease
 from .authority import GitHubGrant, GitHubProof, WatchAccessRefused
 from .effects import WatchEffects, external_selector
 from .github import RequiredContextsUnknown, verify_selector
@@ -20,7 +20,7 @@ T = TypeVar("T")
 
 
 def _selector(raw: Mapping[str, Any]) -> tuple[dict[str, Any], Repository | None]:
-    if raw.get("selector") == "child" and set(raw) == {"selector", "handle"}:
+    if raw.get("selector") == "child" and set(raw) == ACCEPTED_KEY_SETS["watch_spec.child"]:
         handle = raw["handle"]
         if type(handle) is str and 1 <= len(handle) <= 256:
             return {"selector": "child", "handle": handle}, None

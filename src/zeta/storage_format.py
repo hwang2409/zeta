@@ -402,6 +402,17 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "sent_message_ledger.from": frozenset({"project", "session"}),
     "sent_message_ledger.recipient_body_ref": frozenset({"file"}),
     "sent_message_ledger.sender_spill_ref": frozenset({"file", "length", "sha256"}),
+    "watch_result": frozenset({"kind", "origin", "result_id", "owner", "scope", "result"}),
+    "watch_result.owner": frozenset({"session_id", "incarnation_id", "run_id"}),
+    "watch_input_row": frozenset({"message", "watch_input", "watch_route"}),
+    "watch_ledger": frozenset({"version", "owner", "watches", "operations"}),
+    "watch_ledger.operation": frozenset({"watches", "fingerprint"}),
+    "watch_ledger.record": frozenset({"state", "spec", "binding", "result", "admission", "destination"}),
+    "watch_cadence": frozenset({"v", "cursor", "next_allowed", "in_flight"}),
+    "watch_references": frozenset({"version", "watches"}),
+    "watch_spec.child": frozenset({"selector", "handle"}),
+    "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
+    "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
 }
 
 

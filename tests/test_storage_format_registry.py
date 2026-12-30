@@ -2040,6 +2040,7 @@ def test_strict_production_validators_are_bound_to_registry(
             },
             frozenset({"schema_version", "records"}),
         ),
+        *_watch_shape_cases(tmp_path),
     ]
 
     try:
@@ -2072,6 +2073,66 @@ def test_strict_production_validators_are_bound_to_registry(
     finally:
         os.close(account_fd)
         store.close()
+
+
+def _watch_shape_cases(tmp_path: Path) -> list[ShapeCase]:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.checkpoints import ConversationEntry as Entry
+    from zeta.core.store._validation import validate_watch_result_data
+    from zeta.watch.effects import external_selector
+    from zeta.watch.input import result_message, validate_committed_input
+    from zeta.watch.ledger import Record, _Rows
+    from zeta.watch.polling import _Cadence
+    from zeta.watch.references import _NAME as REFS_NAME
+    from zeta.watch.references import _read as read_refs
+    from zeta.watch.service import _selector
+
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+
+    def stored(name: str, reader: Callable[[int], object]) -> Validator:
+        def validate(payload: dict[str, object]) -> object:
+            (watch_dir / name).write_text(json.dumps(payload))
+            fd = os.open(watch_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return reader(fd)
+            finally:
+                os.close(fd)
+
+        return validate
+
+    result = dict(notification_payloads()["watch_result"])
+    watch_id = "c" * 32
+    external = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+    watch_input = {**result, "result_id": watch_id, "result": {**external, "conclusion": "success"}}
+    message = result_message(watch_id, watch_input["result"])
+    record = {"state": "pending", "spec": {"selector": "child", "handle": "root:1"},
+              "binding": {"principal": "owner"}, "result": None}
+    ledger = {"version": 1, "owner": "owner", "watches": {watch_id: record}, "operations": {}}
+    operation = {"watches": [watch_id], "fingerprint": "d" * 64}
+    pr_checks = {"selector": "pr_checks", "repo": "owner/repo", "pr": 1, "head": "a" * 40}
+    return [
+        ShapeCase("watch_result", validate_watch_result_data, result, frozenset(result)),
+        ShapeCase("watch_result.owner", lambda owner: validate_watch_result_data({**result, "owner": owner}),
+                  result["owner"], frozenset(result["owner"])),
+        ShapeCase("watch_input_row",
+                  lambda row: validate_committed_input(Entry(1, watch_id, None, "main", "watch_input", row), message),
+                  {"message": message.to_dict(), "watch_input": watch_input, "watch_route": ["role", "switch"]},
+                  frozenset({"message", "watch_input", "watch_route"})),
+        ShapeCase("watch_ledger", lambda raw: _Rows("owner", raw), ledger, frozenset(ledger)),
+        ShapeCase("watch_ledger.operation", lambda raw: _Rows("owner", {**ledger, "operations": {"1." + "e" * 32: raw}}),
+                  operation, frozenset(operation)),
+        ShapeCase("watch_ledger.record", lambda raw: Record.load(watch_id, raw), record, frozenset(record)),
+        ShapeCase("watch_cadence", stored("cadence.json", lambda fd: _Cadence.load(fd, "cadence.json")),
+                  {"v": 1, "cursor": "", "next_allowed": 0, "in_flight": False},
+                  frozenset({"v", "cursor", "next_allowed", "in_flight"})),
+        ShapeCase("watch_references", stored(REFS_NAME, read_refs), {"version": 1, "watches": {watch_id: [None, None]}},
+                  frozenset({"version", "watches"})),
+        ShapeCase("watch_spec.child", _selector, {"selector": "child", "handle": "root:1"},
+                  frozenset({"selector", "handle"})),
+        ShapeCase("watch_spec.gh_run", external_selector, external, frozenset(external)),
+        ShapeCase("watch_spec.pr_checks", external_selector, pr_checks, frozenset(pr_checks)),
+    ]
 
 
 def test_registry_delta_requires_epoch_and_names_the_fix() -> None:

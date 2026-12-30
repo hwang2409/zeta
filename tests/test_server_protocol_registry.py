@@ -302,6 +302,7 @@ _OWNER_FAILURE_CASES = {
     "session_compact": (
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
+    "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
 }
 
 
@@ -345,6 +346,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             loop=SimpleNamespace(
                 _mcp_project_dir_value=tmp_path, tool_registry=None,
                 idle_compaction=IdleCompaction.__new__(IdleCompaction),
+                store=SimpleNamespace(session_id="test-session"),
             ),
         ),
         control=SimpleNamespace(
