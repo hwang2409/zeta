@@ -152,7 +152,7 @@ class LoopNestedToolExecutor:
             definition = self.loop.tool_registry.definition_reference(call.name)
             refusal = f"tool {call.name!r} is not exposed to code mode"
             if (call.name in CODE_MODE_ALLOWED_NAMES and definition is not None
-                    and definition.origin is not ToolOrigin.PACKAGED_BUILTIN and expected is None):
+                    and definition.origin is not ToolOrigin.PACKAGED_BUILTIN):
                 return ToolResult(call.id, f"{refusal}: active definition is not a packaged built-in", True)
             if expected is None or not self._in_scope(call):
                 return ToolResult(call.id, refusal, True)

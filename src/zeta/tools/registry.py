@@ -1146,11 +1146,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
     ) -> StructuredToolResult:
         signal_state = abort_signal or self.abort_signal
 
-        expected = _expected_definition
-
         def execution_scope_changed() -> bool:
-            return expected is not None and (
-                not self.code_definition_is_live(tool_call.name, expected)
+            return _expected_definition is not None and (
+                not self.code_definition_is_live(tool_call.name, _expected_definition)
                 or (_code_scope is not None and not _code_scope())
             )
 
@@ -1198,8 +1196,6 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             await self.abort_approval(tool_call)
             return await finalize(current)
         definition, capability, arguments = current
-        if definition.origin is ToolOrigin.MCP:
-            expected = expected or definition
         if _signal_is_set(signal_state):
             signal_state, abort_result = await self._arbitrate_abort(
                 tool_call, signal_state, _scope_signal

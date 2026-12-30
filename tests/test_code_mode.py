@@ -626,7 +626,7 @@ async def test_builtin_origin_check(tmp_path, monkeypatch, inject_snapshot):
         registry.register("bash", replacement)
 
     if inject_snapshot:
-        monkeypatch.setattr(nested_tools, "authority_snapshot", lambda registry, _: {
+        monkeypatch.setattr(nested_tools, "authority_snapshot", lambda registry, _, **__: {
             "bash": registry.definition_reference("bash"),
         })
     result, events, _ = await run_script(tmp_path, '''

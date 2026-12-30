@@ -964,7 +964,7 @@ class AgentLoop(
                                 if isinstance(result, StreamEvent):
                                     yield result
                                 else:
-                                    prepared_delivery, prepared_code_authority = result
+                                    prepared_delivery = result
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
@@ -1025,7 +1025,7 @@ class AgentLoop(
                         active_names = {schema["name"] for schema in self._active_tool_schemas()}
                         code_authority = authority_snapshot(
                             self.tool_registry, [schema for schema in schemas if schema["name"] in active_names],
-                            headless=self.one_shot, ceiling=prepared_code_authority,
+                            headless=self.one_shot, ceiling=prepared_delivery.code_authority,
                         )
                         schemas = tuple(describe_code(self.tool_registry, schemas, code_authority))
                     admitted_request = replace(admitted_request, tool_schemas=schemas)
