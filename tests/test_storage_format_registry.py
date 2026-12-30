@@ -14,11 +14,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
 
 from zeta import storage_format
+from zeta.accounts import model_listings
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.receipt import encode_json
@@ -70,6 +72,7 @@ from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
 from zeta.memory.entry_sync import parse_resolution_candidates
+from zeta.models.catalog import CatalogRoute, HomeIdentity
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
@@ -453,6 +456,15 @@ def test_strict_production_validators_are_bound_to_registry(
     account_dir = tmp_path / "account"
     account_dir.mkdir()
     account_fd = os.open(account_dir, os.O_RDONLY | os.O_DIRECTORY)
+
+    listing_route = CatalogRoute(HomeIdentity(1, 2, "/home"), "codex", "codex:work1", "a" * 32)
+    listing: dict[str, Any] = {
+        "version": 1, "account": "codex:work1", "login_id": "a" * 32,
+        "home": {"device": 1, "inode": 2, "path": "/home"}, "source": "b" * 64, "complete": True,
+        "checked_at": 1.0, "expires_at": 2.0, "etag": None,
+        "models": [{"id": "gpt-a", "rank": 1, "listed": True}],
+        "attempt": {"started_at": 1.0, "outcome": "succeeded", "error": None},
+    }
 
     def publication(payload: dict[str, object]) -> object:
         (account_dir / "publish-pending.json").write_text(json.dumps(payload))
@@ -939,6 +951,21 @@ def test_strict_production_validators_are_bound_to_registry(
             publication,
             {"provider": "codex", "name": "default", "sha256": "a" * 64},
             frozenset({"provider", "name", "sha256"}),
+        ),
+        ShapeCase(
+            "account_model_listing",
+            lambda row: model_listings._decode(row, listing_route, 1.0),
+            listing,
+            frozenset(listing),
+        ),
+        ShapeCase("account_model_listing.home", model_listings._home, listing["home"], frozenset(listing["home"])),
+        ShapeCase(
+            "account_model_listing.model", model_listings._model, listing["models"][0],
+            frozenset(listing["models"][0]),
+        ),
+        ShapeCase(
+            "account_model_listing.attempt", model_listings._attempt, listing["attempt"],
+            frozenset(listing["attempt"]),
         ),
         ShapeCase(
             "memory_history_provenance",

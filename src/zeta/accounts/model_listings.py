@@ -50,7 +50,6 @@ _FUTURE_SKEW_SECONDS = 60.0
 HYDRATED_WINDOW_SECONDS = 30.0
 _SOURCE = re.compile(r"[0-9a-f]{64}")
 _MAX_ETAG_CHARS = 512
-_SHAPE = "account_model_listing"
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,17 +283,12 @@ def _time(value: object) -> float:
 
 
 def _decode(value: dict[str, Any], route: CatalogRoute, now: float) -> CachedListing:
-    reject_unknown_keys(value, _SHAPE)
-    require_closed_variant(f"{_SHAPE}.version", value["version"])
-    home = value["home"]
-    if type(home) is not dict:
-        raise ValueError("invalid listing home")
-    reject_unknown_keys(home, f"{_SHAPE}.home")
+    reject_unknown_keys(value, "account_model_listing")
+    require_closed_variant("account_model_listing.version", value["version"])
     if (
         value["account"] != route.account
         or value["login_id"] != route.login_id
-        or (home["device"], home["inode"], home["path"])
-        != (route.home.device, route.home.inode, route.home.path)
+        or _home(value["home"]) != (route.home.device, route.home.inode, route.home.path)
     ):
         raise ValueError("listing is for another route")
     source, complete, etag = value["source"], value["complete"], value["etag"]
@@ -317,10 +311,20 @@ def _decode(value: dict[str, Any], route: CatalogRoute, now: float) -> CachedLis
     return cached
 
 
+def _home(value: object) -> tuple[int, int, str]:
+    if type(value) is not dict:
+        raise ValueError("invalid listing home")
+    reject_unknown_keys(value, "account_model_listing.home")
+    device, inode, path = value["device"], value["inode"], value["path"]
+    if type(device) is not int or type(inode) is not int or type(path) is not str:
+        raise ValueError("invalid listing home")
+    return device, inode, path
+
+
 def _model(entry: object) -> ListedModel:
     if type(entry) is not dict:
         raise ValueError("invalid listed model")
-    reject_unknown_keys(entry, f"{_SHAPE}.model")
+    reject_unknown_keys(entry, "account_model_listing.model")
     model_id, rank, listed = entry["id"], entry["rank"], entry["listed"]
     if type(model_id) is not str or (rank is not None and (type(rank) is not int or rank < 0)) or type(listed) is not bool:
         raise ValueError("invalid listed model")
@@ -332,9 +336,9 @@ def _attempt(value: object) -> ListingAttempt | None:
         return None
     if type(value) is not dict:
         raise ValueError("invalid listing attempt")
-    reject_unknown_keys(value, f"{_SHAPE}.attempt")
-    outcome = require_closed_variant(f"{_SHAPE}.attempt_outcome", value["outcome"])
+    reject_unknown_keys(value, "account_model_listing.attempt")
+    outcome = require_closed_variant("account_model_listing.attempt_outcome", value["outcome"])
     error = value["error"]
     if error is not None:
-        require_closed_variant(f"{_SHAPE}.attempt_error", error)
+        require_closed_variant("account_model_listing.attempt_error", error)
     return ListingAttempt(_time(value["started_at"]), str(outcome), error)
