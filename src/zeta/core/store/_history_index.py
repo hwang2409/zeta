@@ -673,8 +673,6 @@ class HistoryIndex:
     ) -> None:
         if not entries:
             return
-        if any(association_history.affects_ownership(entry) for entry in entries):
-            raise HistoryIndexUnavailableError("association ownership requires a rebuild")
         expected_seq = int(
             connection.execute("SELECT COALESCE(MAX(seq),0) + 1 FROM entries").fetchone()[0]
         )
@@ -683,6 +681,8 @@ class HistoryIndex:
         stored = history_status.stored_facts(connection) or {}
         if stored.get("schema_version") != self.SCHEMA_VERSION:
             raise HistoryIndexUnavailableError("outdated history index schema")
+        if association_history.requires_rebuild(connection, entries):
+            raise HistoryIndexUnavailableError("association ownership requires a rebuild")
         projected, total, tui_total = self._project_entries(
             entries,
             int(stored.get("history_groups", 0)),

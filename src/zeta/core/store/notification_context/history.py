@@ -26,6 +26,22 @@ def affects_ownership(entry: ConversationEntry) -> bool:
     )
 
 
+def requires_rebuild(
+    connection: sqlite3.Connection, entries: Iterable[ConversationEntry],
+) -> bool:
+    has_ack = False
+    for entry in entries:
+        if entry.type == 'notification_ack':
+            has_ack = True
+        elif affects_ownership(entry):
+            return True
+    # An ack can consume an existing registration, but it cannot create one.
+    # The index retains every physical registration, even on inactive branches.
+    return has_ack and connection.execute(
+        'SELECT 1 FROM entries WHERE type=? LIMIT 1', (_ROW,),
+    ).fetchone() is not None
+
+
 def public_entry_data(kind: str, data: dict) -> dict:
     if kind == _ROW:
         return {}  # Registry rows never render their private receipt data.
