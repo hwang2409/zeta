@@ -384,7 +384,7 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
             entry_seq=None,
             title="status",
             why="inform",
-            kind="answer",
+            kind="deferred",
         )
         real_dismiss = AttentionReplies.dismiss
         injected = False
@@ -588,7 +588,7 @@ async def test_serve_checks_recovery_outcome_before_unexpected_operation_error(
         project_id = opened.metadata.project_id
         store = AttentionStore(opened.store.session_dir, writer_epoch=5)
         sealed = await _seed_attention_record(store, session_id, project_id, "sealed")
-        target = await _seed_attention_record(store, session_id, project_id, "target")
+        target = await asyncio.to_thread(_seed_attention, opened, project_id, "target", kind="deferred")
         _leave_sealed_reply(tmp_path / "home", session_id, sealed.id, monkeypatch)
 
         real_record = AttentionReplies._record
@@ -749,6 +749,7 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
 @pytest.mark.parametrize("surface", ["tui", "serve"])
 async def test_dismiss_requires_an_unowned_decision_session(tmp_path: Path, surface: str) -> None:
     project = _seed_slash_fixtures(tmp_path)
