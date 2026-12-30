@@ -402,25 +402,34 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scheduled", [False, True], ids=["eviction", "scheduled-retry"])
+@pytest.mark.parametrize("mode", ["eviction", "scheduled-retry", "scheduled-retry-cas-conflict"])
 async def test_login_pause_resumes_unfinished_chunks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheduled: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
+    scheduled = mode != "eviction"
+    conflict = mode == "scheduled-retry-cas-conflict"
     # Force one row per scan chunk without replacing the scanner or extraction.
     # test-contract: seam force multiple chunks with a small transcript
     monkeypatch.setattr(auto_memory, "_MAX_TRANSCRIPT_CHUNK_BYTES", 1)
     now = [1_000.0]
     credential = ["initial"]
     calls: list[int] = []
+    receipts_at_call: list[list[dict]] = []
+    cas_calls: list[tuple[str, int, int] | None] = []
+    publications: list[tuple[list[dict], list[dict]]] = []
 
     def invoke(prompt: str, budget=None) -> str:
         rows = json.loads(prompt.split("Completed transcript rows:", 1)[1])
         assert len(rows) == 1
         seq = rows[0]["seq"]
         calls.append(seq)
+        if conflict:
+            receipts_at_call.append(failures())
         if seq == 2:
             if credential[0] == "initial":
                 raise ProviderLoginRequiredError("not logged in")
+            if conflict and not cas_calls:
+                return _proposal(prompt)
             if scheduled:
                 raise RuntimeError("retry failed after login")
         return _no_op_proposal(prompt)
@@ -444,6 +453,24 @@ async def test_login_pause_resumes_unfinished_chunks(
                 occurred_at="2026-10-08T00:00:00+00:00",
             )
             original_failures = failures()
+            if conflict:
+                real_cas = registry._compare_and_swap_entries
+                real_publish = runner.state._publish_bytes
+
+                def cas_with_stale_digest(*args, **kwargs):
+                    cas_calls.append(kwargs["evidence"])
+                    kwargs["expected_digest"] = "0" * 64
+                    return real_cas(*args, **kwargs)
+
+                def observe_publish(directory_fd: int, name: str, payload: bytes) -> None:
+                    before = failures()
+                    real_publish(directory_fd, name, payload)
+                    publications.append((before, failures()))
+
+                # test-contract: seam force the real entry CAS to reject the stale snapshot
+                monkeypatch.setattr(registry, "_compare_and_swap_entries", cas_with_stale_digest)
+                # test-contract: seam observe the real atomic position publication
+                monkeypatch.setattr(runner.state, "_publish_bytes", observe_publish)
             now[0] += 60
         else:
             runner.before_eviction(1, 3)
@@ -457,7 +484,13 @@ async def test_login_pause_resumes_unfinished_chunks(
         credential[0] = "rotated"
         runner.activity(3)
         await await_or_fail(runner.drain(), what="resume unfinished chunks after login")
-        assert calls == [1, 2, 2, 3], "relogin must not replay the paid no-op chunk"
+        if conflict:
+            assert calls == [1, 2, 2, 2, 3], "entry CAS conflict must retry only the unfinished suffix"
+            assert cas_calls == [(SESSION, 2, 2)]
+            assert receipts_at_call == [original_failures] * len(calls)
+            assert publications == [(original_failures, failures())], "replace the original receipt in one write"
+        else:
+            assert calls == [1, 2, 2, 3], "relogin must not replay the paid no-op chunk"
         assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
         if scheduled:
             (tail,) = failures()

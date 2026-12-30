@@ -10,7 +10,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -159,7 +159,7 @@ class _PendingRange:
     end: int
     reasons: set[str]
     key: str | None = None
-    retry_prefix: tuple[ReconciliationOutcome, ...] = ()
+    retry_prefix: list[ReconciliationOutcome] = field(default_factory=list)
 
 
 class AutoMemoryReconciler:
@@ -631,10 +631,12 @@ class AutoMemoryReconciler:
                 # queued retries and evictions must not extract rows the skip closed
                 cursor = self.last_reconciled_seq
                 self._pending = [
-                    _PendingRange(max(item.start, cursor + 1), item.end, item.reasons, item.key)
-                    for item in self._pending
+                    item for item in self._pending
                     if item.end > cursor and (item.key is None or item.start > cursor)
                 ]
+                for item in self._pending:
+                    if item.key is None:
+                        item.start = max(item.start, cursor + 1)
                 self._add_pending(cursor + 1, latest_seq, "resume")
             self._resume_catch_up = False
         generation = self._activity_generation
@@ -685,7 +687,7 @@ class AutoMemoryReconciler:
                 await asyncio.sleep(delay)
             if self._closing:
                 self._in_flight = None
-                self._add_pending(item.start, item.end, *item.reasons)
+                self._pending.insert(0, item)
                 self._drained.set()
                 return True
             self._busy = True
@@ -829,12 +831,10 @@ class AutoMemoryReconciler:
         # the one read position for this item: each chunk resumes where the last ended.
         after = self.state.position_before(cursor)
         reason = "+".join(sorted(item.reasons))
-        # A keyed retry must replace its entire original receipt atomically.
-        # Resume from its staged outcomes without changing that durable owner.
-        retry_outcomes = list(item.retry_prefix)
-        item.retry_prefix = ()
-        if retry_outcomes:
-            last = retry_outcomes[-1]
+        # Keep completed outcomes on the keyed item across requeues. The original
+        # receipt still owns the whole range until one atomic position write.
+        if item.retry_prefix:
+            last = item.retry_prefix[-1]
             cursor = last.seq_end + 1
             after = (last.seq_end, last.end_offset, last.end_tokens)
         while cursor <= item.end:
@@ -850,7 +850,7 @@ class AutoMemoryReconciler:
                     break
                 end_offset, end_tokens = positions[scanned_end]
                 if item.key is not None:
-                    retry_outcomes.append(
+                    item.retry_prefix.append(
                         ReconciliationOutcome(
                             seq_start=cursor,
                             seq_end=scanned_end,
@@ -920,10 +920,7 @@ class AutoMemoryReconciler:
                             "reasons": dict(sorted(reasons.items())),
                         },
                     )
-            except ProviderLoginRequiredError:
-                item.retry_prefix = tuple(retry_outcomes)
-                raise
-            except _ConcurrentMemoryUpdate:
+            except (ProviderLoginRequiredError, _ConcurrentMemoryUpdate):
                 raise
             except Exception as unit_error:  # noqa: BLE001 - durable failure receipt
                 failure = unit_error
@@ -934,7 +931,7 @@ class AutoMemoryReconciler:
             if failure is not None:
                 summary = _failure_summary(failure)
                 if item.key is not None:
-                    retry_outcomes.append(
+                    item.retry_prefix.append(
                         ReconciliationOutcome(
                             seq_start=cursor,
                             seq_end=selected_end,
@@ -964,7 +961,7 @@ class AutoMemoryReconciler:
                     self._publish_failure_notice()
             else:
                 if item.key is not None:
-                    retry_outcomes.append(
+                    item.retry_prefix.append(
                         ReconciliationOutcome(
                             seq_start=cursor,
                             seq_end=selected_end,
@@ -991,11 +988,11 @@ class AutoMemoryReconciler:
                 item.start = cursor
             after = (selected_end, end_offset, end_tokens)
 
-        if item.key is not None and retry_outcomes:
+        if item.key is not None and item.retry_prefix:
             failures = await self._storage.run(
                 self.state.record_retry_outcomes,
                 item.key,
-                tuple(retry_outcomes),
+                tuple(item.retry_prefix),
                 reason=reason,
                 retry_backoff_seconds=self.config.retry_backoff_seconds,
                 now=self._retry_clock(),
