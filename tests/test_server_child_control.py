@@ -903,7 +903,8 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
         assert "Inspection reached the artifact." in child["final_result"]
         assert str(tmp_path) in child["final_result"]
         listed = await client.request(5, "child_run_list", scope)
-        assert listed["result"]["runs"][0]["final_result"] == child["final_result"]
+        [row] = listed["result"]["runs"]
+        assert (row["run_id"], row["status"]) == (run_id, "failed")
         parent_history = await client.request(6, "session_history", scope)
         receipt = _completion(parent_history, run_id)
         assert "report_status" not in receipt
