@@ -48,12 +48,33 @@ class ManualDeadlineClock(DeadlineClock):
     def now(self) -> float:
         return self.current
 
-    async def wait_until(self, deadline: float) -> None:
-        if deadline <= self.current:
-            return
+    def add_waiter(self, deadline: float) -> asyncio.Future[None]:
         future = asyncio.get_running_loop().create_future()
         self.waiters.append((deadline, future))
         self.waiter_added.set()
+        return future
+
+    def call_at(self, deadline: float, callback: Callable[[], None]) -> Callable[[], None]:
+        future = self.add_waiter(deadline)
+        if deadline <= self.current:
+            future.set_result(None)
+
+        def disarm() -> None:
+            self.waiters.remove((deadline, future))
+            future.remove_done_callback(on_ready)
+            future.cancel()
+
+        def on_ready(_ready: asyncio.Future[None]) -> None:
+            if (deadline, future) in self.waiters:
+                callback()
+
+        future.add_done_callback(on_ready)
+        return disarm
+
+    async def wait_until(self, deadline: float) -> None:
+        if deadline <= self.current:
+            return
+        future = self.add_waiter(deadline)
         try:
             await await_or_fail(future, what="future")
         finally:
