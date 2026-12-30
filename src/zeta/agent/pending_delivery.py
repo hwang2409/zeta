@@ -90,6 +90,7 @@ def delivery_preview(text: str) -> str:
 RequestCause = Literal["after_tools", "terminal_fallback", "idle_start", "retry"]
 NotificationMatch = Callable[[ConversationEntry], bool]
 WaitOutcome = Literal["notification", "input", "timeout"]
+WakeInputs = frozenset[tuple[str, str]]
 # the consumer wake a running turn could not take: owed, or taken by a claim that may end unsent
 OwedWake = Literal["none", "pending", "claimed"]
 
@@ -167,7 +168,7 @@ class StepDeliveryFlow:
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
-        self._stalled_inbox_wake: frozenset[str] = frozenset()
+        self._stalled_wake: WakeInputs | None = None
         self._low_capacity_notice_emitted = False
         self._initialize_lock = asyncio.Lock()
         self._input_admission_lock = asyncio.Lock()
@@ -834,38 +835,36 @@ class StepDeliveryFlow:
         ):
             self._edges.add("notification")
 
-    def inbox_only_wake(self) -> frozenset[str]:
-        """Message identities, not notification rows or expiring wake claims."""
+    def wake_inputs(self) -> WakeInputs:
+        """Snapshot the live model inputs; inbox rescan rows retain the same message IDs."""
         fold = self.store.delivery_fold
-        # Terminal admission can arm both edges even for a notification-only batch.
-        if self.has_prompt_edge and fold.active_prompts:
-            return frozenset()
-        ids: set[str] = set()
-        for entry in fold.active_notifications.values():
-            if entry.data.get("display_only") is True:
-                continue
-            if entry.data.get("kind") != "project_inbox":
-                return frozenset()
-            ids.update(entry.data.get("message_ids", ()))
-        return frozenset(ids)
+        inputs = {
+            ("prompt", item_id) for item_id in fold.active_prompts
+            if item_id not in self._suppressed_ids
+        }
+        if not self._low_capacity_notifications:
+            for item_id, entry in fold.active_notifications.items():
+                if item_id in self._suppressed_ids or entry.data.get("display_only") is True:
+                    continue
+                messages = entry.data.get("message_ids") if entry.data.get("kind") == "project_inbox" else None
+                if messages:
+                    inputs.update(("inbox", mid) for mid in messages)
+                else:
+                    inputs.add(("notification", item_id))
+        return frozenset(inputs)
 
     def admits_wake(self, *, history_retry: bool) -> bool:
-        if not self.has_pending_edge:
-            return False
-        if history_retry:
-            return True
-        inbox = self.inbox_only_wake()
-        return not inbox or not inbox <= self._stalled_inbox_wake
+        return self.has_pending_edge and (history_retry or self.wake_inputs() != self._stalled_wake)
 
-    def settle_inbox_wake(self, attempted: frozenset[str], *, retryable: bool) -> None:
-        """Only block automatic wake admission; leave normal delivery and claims intact."""
-        self._stalled_inbox_wake = frozenset() if retryable else attempted
+    def settle_wake(self, attempted: WakeInputs, *, retryable: bool) -> None:
+        """Block only an automatic wake for the exact same attempted inputs."""
+        self._stalled_wake = attempted if attempted and not retryable else None
 
     def capacity_changed(self) -> None:
         """Recheck deferred notifications after a model or account change."""
 
         self._require_owner_loop()
-        self._stalled_inbox_wake = frozenset()
+        self._stalled_wake = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
         if any(

@@ -313,11 +313,11 @@ class AgentNotificationMixin:
         self._notification_turn_scheduled = False
         self._turn_active = True
         flow = self.step_delivery
-        inbox_wake = (
-            flow.inbox_only_wake()
+        attempted_wake = (
+            flow.wake_inputs()
             if notification_turn and self.agent_instance_id is None
             and before_dispatch is None and flow is not None
-            else frozenset()
+            else None
         )
         # an idle compaction never runs beside a turn: cancel it before the turn reads context
         try:
@@ -427,9 +427,9 @@ class AgentNotificationMixin:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
-                    if inbox_wake and flow is not None:
-                        flow.settle_inbox_wake(
-                            inbox_wake, retryable=bool(receipt) or self.notification_gated,
+                    if attempted_wake is not None and flow is not None:
+                        flow.settle_wake(
+                            attempted_wake, retryable=bool(receipt) or self.notification_gated,
                         )
                     if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()

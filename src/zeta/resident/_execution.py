@@ -13,6 +13,7 @@ from ..agent.pending_delivery import (
     NotificationInput,
     PreparedRequest,
     StepDeliveryFlow,
+    WakeInputs,
 )
 from ..core.checkpoints import ConversationEntry
 from ..core.session import SessionError, SessionMetadata
@@ -147,7 +148,6 @@ class _TurnBarrierState:
     revoked_ids: set[str] = field(default_factory=set)
     completed_existing: bool = False
     retry_pass: bool = False
-    blocking_notifications: frozenset[str] = frozenset()
     fatal_error: BaseException | None = None
     transient_error: BaseException | None = None
 
@@ -414,7 +414,7 @@ class ResidentExecutionOwner:
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._started_reconciliation_done = False
-        self._stalled_assignments: dict[str, frozenset[str]] = {}
+        self._stalled_assignments: dict[str, WakeInputs] = {}
         self._wake_account: tuple[str, str | None, int] | None = None
         # Trusted assignments the last admission batch deferred for ledger capacity (health only).
         self.deferred_assignments = 0
@@ -816,10 +816,9 @@ class ResidentExecutionOwner:
         if decision != "run" or state is None or self._stopping():
             return False
 
-        # Recheck only when the receipt that blocked this assignment has changed.
         loop = self._session.loop
-        blockers = self._stalled_assignments.get(aid)
-        if blockers is not None and blockers <= loop.store.delivery_fold.active_notifications.keys():
+        flow = await loop._ensure_step_delivery()
+        if self._stalled_assignments.get(aid) == flow.wake_inputs():
             return False
 
         # Publish ordinary durable inbox notification (deduped if already present from prior boot).
@@ -832,9 +831,14 @@ class ResidentExecutionOwner:
         self._stalled_assignments.pop(aid, None)
         self._session._set_inbox_turn_state("scheduled")
         barrier_state = _TurnBarrierState()
+        attempted = flow.wake_inputs()
         progressed = await self._execute_notification_turn(barrier_state)
-        if not progressed and not loop.notification_gated and not self._stopping():
-            self._stalled_assignments[aid] = barrier_state.blocking_notifications
+        # A changed receipt or rejected authority proof is not a stalled attempt.
+        if (
+            not progressed and attempted and attempted == flow.wake_inputs()
+            and not barrier_state.revoked_ids and not loop.notification_gated and not self._stopping()
+        ):
+            self._stalled_assignments[aid] = attempted
         return progressed
 
     async def _preflight_reserved(
@@ -862,6 +866,7 @@ class ResidentExecutionOwner:
             await self._finish_and_ack((aid,))
             return "progressed", None
         if verdict == "revoked" or state is None:
+            self._stalled_assignments.pop(aid, None)
             await self._ack_stale_inbox_notifications({aid})
             return "skip", None
 
@@ -952,8 +957,6 @@ class ResidentExecutionOwner:
         if not pending_ids:
             # A receipt can contain only non-inbox notifications. Only an
             # already-started turn may dispatch without a new assignment.
-            if not barrier_state.started_set and not selected_entries:
-                barrier_state.blocking_notifications = frozenset(prepared.notification_ids)
             return bool(barrier_state.started_set)
 
         candidates = await self._validate_barrier_candidates(pending_ids)
