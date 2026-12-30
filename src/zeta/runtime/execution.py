@@ -6,10 +6,11 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovedExecution, ApprovedPathExecution, canceled_result
@@ -20,6 +21,9 @@ from ..protocol.types import (
     ToolCall,
     ToolResult,
 )
+
+if TYPE_CHECKING:
+    from ..mcp.forms import SessionForms
 
 ToolStream = Literal["stdout", "stderr"]
 ToolHandlerResult = str | StructuredToolResult | ToolResult
@@ -47,6 +51,9 @@ class NestedToolParent:
     wall_left: Callable[[], float] | None = None
 
 
+NESTED_TOOL_PARENT: ContextVar[NestedToolParent | None] = ContextVar("nested_tool_parent", default=None)
+
+
 class NestedToolExecutor(Protocol):
     exposed_names: frozenset[str]
 
@@ -65,6 +72,9 @@ class ToolExecutionContext:
     path_binding_consumed: bool = False
     nested_tool_executor: NestedToolExecutor | None = None
     code_frame: bool = False  # an inner call of `code`: its result goes to the script
+
+    mcp_forms: SessionForms | None = None
+    form_binding_live: Callable[[], bool] | None = None
 
     def consume_path_binding(self, raw_path: str) -> ApprovedPathExecution | None:
         """Consume this call's path binding exactly once through the shared opener."""

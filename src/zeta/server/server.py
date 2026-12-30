@@ -43,6 +43,7 @@ from . import control as control_module
 from .accounts import AccountOperations
 from .approval_settlement import RequestSettlement, request_settlement
 from .approval_settlement.owner import ExcInfo, queue_traceback
+from .attention_forms import bind_attention_forms, detach_attention_forms
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
@@ -678,6 +679,7 @@ class _Client:
         self.connections = server.connections
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
+        self._attention_forms = None
         self.handshaken = False
         # sticky: a legacy hello, the controller role, or a subscription exempts it from the unattached idle deadline
         self._attached = False
@@ -836,7 +838,11 @@ class _Client:
             except ProtocolError as exc:
                 request = exc
             descriptor = MethodDescriptor.for_wire(request["method"]) if isinstance(request, dict) else None
-            if descriptor is not None and descriptor.control_lane:
+            decisions_read = (
+                isinstance(request, dict) and request["method"] == "slash_run"
+                and request["params"].get("text") in ("/decisions", "/decisions action")
+            )
+            if descriptor is not None and (descriptor.control_lane or decisions_read):
                 task = asyncio.create_task(self._handle(request))
                 self._control.add(task)
                 task.add_done_callback(self._control.discard)
@@ -847,6 +853,7 @@ class _Client:
         """Peer EOF while a request runs: start no new request, hold the slot
         until the handler and the control requests sent before EOF end, and
         cancel them only once another controller contends for the slot."""
+        detach_attention_forms(self)
         if self.connections.frozen:
             return
         if self._local_close:
@@ -1133,6 +1140,7 @@ class _Client:
         )
 
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
+        detach_attention_forms(self)
         if self._controller_release is not None:
             return self._controller_release
         if (
@@ -1362,6 +1370,9 @@ class _Client:
         if reconnect_bindings is not None:
             await controller.control.reattach_mcp_bindings(*reconnect_bindings)
         self.connections.activate_controller(self)
+        if "attention_form_v1" in self.features:
+            with self.server.controllers.owned(self) as use:
+                bind_attention_forms(self, use)
         if not reconnect:
             if self.server.controllers.controller_mode == "multi":
                 await controller.control.controller_ready()

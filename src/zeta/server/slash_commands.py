@@ -190,7 +190,7 @@ class ServerSlashSession:
         return "usage: /retention [arm|disarm]"
 
     async def slash_decisions(self, args: str) -> str:
-        _loop, opened = self._active_loop_and_session()
+        loop, opened = self._active_loop_and_session()
         command, _, remainder = args.strip().partition(" ")
         registry_state = self._runtime.manager.project_registry_state
         if command == "batch":
@@ -222,7 +222,8 @@ class ServerSlashSession:
             registry_state,
         )
         fyi = {"action": False, "fyi": True}.get(command)
-        return format_open_decisions(items, fyi=fyi)
+        forms = loop.tool_registry.mcp_forms.list() if command != "fyi" else ()
+        return format_open_decisions(items, fyi=fyi, forms=forms)
 
     def _active_loop_and_session(self):
         loop = self._runtime.loop

@@ -11,6 +11,7 @@ from ...mcp import MCPManagementError, MCPToolRefreshError
 from ...relay.address import canonical_relay_assignment_senders
 from ...storage_format import StorageFeature, StorageFormatError, storage_upgrade
 from .. import abort_scope, accounts, model_selection, slash_commands
+from ..attention_forms import bind_attention_forms
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
@@ -99,6 +100,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.SEND: _O,
     _M.STEER: _O,
     _M.APPROVE: _F,
+    ("attention_form_v1", "attention_form"): _O,
     _M.DENY: _F,
     _M.ABORT: _F,
     _M.STATUS: _V,
@@ -927,6 +929,7 @@ async def dispatch(
     use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
 
     async def invoke(controller: SessionUse) -> object:
+        bind_attention_forms(client, controller)
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()
@@ -943,7 +946,11 @@ async def dispatch(
         with use as controller:
             return await invoke(controller)
     with client.server.controllers.owned(client) as controller:
-        return await invoke(controller)
+        result = await invoke(controller)
+    if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
+        with client.server.controllers.owned(client) as current:
+            bind_attention_forms(client, current)
+    return result
 
 
 def _require_negotiated(client: object, descriptor: MethodDescriptor | ResourceDescriptor) -> None:

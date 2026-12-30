@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import struct
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import BinaryIO
+
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from ..core.thread_call import run_owned_thread_call
 from ..tools._spill import SpillStore
@@ -16,6 +19,44 @@ from .blocking_io import mcp_blocking_io
 
 _SPILL_WRITE_SIZE = 64 * 1024
 _MEBIBYTE = 1024 * 1024
+
+
+def _strict_object(pairs: list[tuple[str, object]]) -> dict:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate MCP JSON member")
+        result[key] = value
+    return result
+
+
+def _load_json(data: bytes) -> object:
+    return json.loads(data, object_pairs_hook=_strict_object)
+
+
+class _FrameSeal:
+    """An unclassified frame may contain a form even if method is last."""
+
+    def __init__(self) -> None:
+        self._aead = ChaCha20Poly1305(ChaCha20Poly1305.generate_key())
+        self._count = 0
+
+    def write(self, handle: BinaryIO, chunk: bytes) -> None:
+        if not chunk:
+            return
+        nonce = self._count.to_bytes(12, "big")
+        self._count += 1
+        ciphertext = self._aead.encrypt(nonce, chunk, None)
+        handle.write(struct.pack(">I", len(ciphertext)))
+        handle.write(ciphertext)
+
+    def read(self, handle: BinaryIO) -> bytes:
+        handle.seek(0)
+        plaintext = bytearray()
+        for index in range(self._count):
+            length, = struct.unpack(">I", handle.read(4))
+            plaintext.extend(self._aead.decrypt(index.to_bytes(12, "big"), handle.read(length), None))
+        return bytes(plaintext)
 
 
 def _format_wire_limit(size: int) -> str:
@@ -67,6 +108,7 @@ class MCPCallEnvelope:
         self._handle: BinaryIO | None = None
         self._spill_buffer = bytearray()
         self._reserved = 0
+        self._seal: _FrameSeal | None = None
 
     async def append(self, chunk: bytes) -> None:
         if self.total + len(chunk) > self.limits.max_wire_bytes:
@@ -91,6 +133,7 @@ class MCPCallEnvelope:
                     close_is_thread_safe=True,
                 )
                 self._temporary = temporary
+            self._seal = _FrameSeal()
             self._spill_buffer.extend(b"".join(self._parts))
             self._parts.clear()
         extra = self.total - self._reserved
@@ -128,7 +171,8 @@ class MCPCallEnvelope:
         self._spill_buffer.clear()
         # Close can join a reader that flushes an exit-eligible frame; avoid the default executor.
         run_blocking = mcp_blocking_io if self._join_spill else asyncio.to_thread
-        await run_blocking(partial(self._handle.write, chunk))
+        assert self._seal is not None
+        await run_blocking(partial(self._seal.write, self._handle, chunk))
 
     async def finish_json(
         self, run_blocking: Callable[[Callable[[], object]], Awaitable[object]] = asyncio.to_thread
@@ -138,15 +182,16 @@ class MCPCallEnvelope:
         The caller still owns close(), so it can publish the value before disposal.
         """
         if self._handle is None:
-            return await run_blocking(partial(json.loads, b"".join(self._parts)))
+            return await run_blocking(partial(_load_json, b"".join(self._parts)))
         handle = self._handle
+        seal = self._seal
+        assert seal is not None
         tail = bytes(self._spill_buffer)
         self._spill_buffer.clear()
 
         def load() -> object:
-            handle.write(tail)
-            handle.seek(0)
-            return json.load(handle)
+            seal.write(handle, tail)
+            return _load_json(seal.read(handle))
 
         return await run_blocking(load)
 
@@ -155,6 +200,7 @@ class MCPCallEnvelope:
         reserved = self._reserved
         self._temporary = None
         self._handle = None
+        self._seal = None
         self._reserved = 0
         self._parts.clear()
         self._spill_buffer.clear()

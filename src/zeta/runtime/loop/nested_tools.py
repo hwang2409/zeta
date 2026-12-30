@@ -21,7 +21,7 @@ from ...protocol.types import (
 )
 from ...tools.registry import ToolOrigin
 from ...tools.wait import DEFAULT_TIMEOUT_SECONDS
-from ..execution import NestedToolParent
+from ..execution import NESTED_TOOL_PARENT, NestedToolParent
 
 if TYPE_CHECKING:
     from ...tools.registry import ToolDefinition, ToolRegistry
@@ -206,6 +206,7 @@ class LoopNestedToolExecutor:
             return result
 
         canceled = False
+        owner = NESTED_TOOL_PARENT.set(parent)
         try:
             result = await execute_owned_tool(
                 loop, call, validated_tool_result, abort_signal=self.abort, _scope_signal=self.abort,
@@ -216,6 +217,8 @@ class LoopNestedToolExecutor:
         except asyncio.CancelledError:
             canceled = True
             result = ToolResult(call.id, "tool execution canceled", True, is_canceled=True)
+        finally:
+            NESTED_TOOL_PARENT.reset(owner)
         settlement = asyncio.create_task(settle(result))
         while not settlement.done():
             try:
