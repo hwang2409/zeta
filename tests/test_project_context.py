@@ -1479,7 +1479,7 @@ async def test_root_instruction_presence_reaches_tui_and_serve(
                 {"protocol_version": "1.2", "features": ["session_cwd"]},
             )
         )[-1]
-        assert "session_cwd" in hello["result"]["features"]
+        assert "session_cwd" in hello["result"]["capabilities"]["features"]
         created = (
             await _request(
                 reader,
