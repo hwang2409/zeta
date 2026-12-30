@@ -280,8 +280,9 @@ async def test_inbox_arrival_while_finalizing_does_not_repeat_consumed_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mixed_input", [False, True], ids=["inbox-only", "mixed-input"])
 async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed_input: bool,
 ) -> None:
     import zeta.project_inbox as project_inbox_module
     from tests.support.branch_reads import resident_entries
@@ -289,13 +290,13 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
     from zeta.providers.completion import owned_completion
 
     class FailOnce(FakeBackend):
-        failed = False
+        attempts = 0
 
         @owned_completion
         async def complete(self, messages, tool_schemas):
             del messages, tool_schemas
-            if not self.failed:
-                self.failed = True
+            self.attempts += 1
+            if self.attempts == 1 and not mixed_input:
                 yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
                     "http_error", "unauthorized", status_code=401,
                 ))
@@ -335,10 +336,29 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
             )
             loop.notify_project_inbox_publication()
 
+        if mixed_input:
+            task_entry = await asyncio.to_thread(
+                loop.store.append_task_notification, task_id="mixed-task", command="synthetic", exit_code=1,
+            )
+            prepare = loop.context_assembler.prepare_context
+            first = True
+
+            async def fail_first_preparation(**kwargs):
+                nonlocal first
+                if first:
+                    first = False
+                    assert task_entry.id in loop.store.delivery_fold.active_notifications
+                    raise OSError("synthetic pre-provider failure")
+                return await prepare(**kwargs)
+
+            # test-contract: seam fail before provider dispatch with the mixed receipt pending.
+            monkeypatch.setattr(loop.context_assembler, "prepare_context", fail_first_preparation)
+
         await publish(old)
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="failed wake ends")
         assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
         assert old not in loop.store.delivery_fold.completed_inbox_message_ids
+        assert backend.attempts == (0 if mixed_input else 1)
         # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
         loop._inbox_scanner.rescan_pending = True
         await loop._poll_project_inbox_once()
@@ -354,6 +374,9 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")
         assert not any(frame.get("params", {}).get("event") == "error" for frame in frames)
         assert loop.store.delivery_fold.completed_inbox_message_ids == {old, new}
+        if mixed_input:
+            assert backend.attempts == 1
+            assert task_entry.id not in loop.store.delivery_fold.active_notifications
     finally:
         try:
             await close_serve(server, *([writer] if writer is not None else []))

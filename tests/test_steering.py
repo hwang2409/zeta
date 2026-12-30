@@ -2262,9 +2262,9 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history_retry", [False, True], ids=["new-work", "history-retry"])
+@pytest.mark.parametrize("failure", ["new-work", "history-retry", "mixed-input"])
 async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history_retry: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     import zeta.project_inbox as project_inbox_module
     from zeta.project_inbox import ProjectInbox
@@ -2276,9 +2276,11 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
     registry = ProjectRegistry(tmp_path / "projects")
     store = ConversationStore(tmp_path / "sessions")
     old, new = "1" * 32, "2" * 32
-    backend = _NotificationBackend(errors={} if history_retry else {
+    history_retry = failure == "history-retry"
+    mixed_input = failure == "mixed-input"
+    backend = _NotificationBackend(errors={
         0: ErrorInfo("http_error", "unauthorized", status_code=401),
-    })
+    } if failure == "new-work" else None)
     timers, captured = _capture_notification_timers(monkeypatch)
     try:
         project = await asyncio.to_thread(registry.create_project, "demo", "tui", tmp_path)
@@ -2306,19 +2308,27 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
             async def prepare_turn() -> None:
                 nonlocal preparations
                 preparations += 1
-                if history_retry and preparations == 1:
-                    raise OSError(errno.EMFILE, "synthetic pre-provider failure")
+                if preparations == 1:
+                    if history_retry:
+                        raise OSError(errno.EMFILE, "synthetic pre-provider failure")
+                    if mixed_input:
+                        assert task.id in store.delivery_fold.active_notifications
+                        raise PermissionError(errno.EACCES, "synthetic pre-provider failure")
                 await prepare()
 
             # test-contract: seam fail during real turn preparation, before provider dispatch.
             monkeypatch.setattr(loop, "prepare_session_tree_budget", prepare_turn)
+            if mixed_input:
+                task = await asyncio.to_thread(
+                    store.append_task_notification, task_id="mixed-task", command="synthetic", exit_code=1,
+                )
             await publish(old)
             if history_retry:
                 timer = await await_or_fail(captured.get(), what="TUI history retry timer")
                 assert not backend.calls
             else:
                 await _rendered(app, "automatic retry stopped")
-                assert len(backend.calls) == 1
+                assert len(backend.calls) == (0 if mixed_input else 1)
                 assert timers == []
             # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
             loop._inbox_scanner.rescan_pending = True
@@ -2341,6 +2351,9 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
                 lambda: store.delivery_fold.completed_inbox_message_ids == {old, new},
                 "new TUI inbox batch completes",
             )
+            if mixed_input:
+                assert len(backend.calls) == 1
+                assert task.id not in store.delivery_fold.active_notifications
         finally:
             await app.close()
             await loop.close()

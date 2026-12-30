@@ -2528,6 +2528,16 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         assert aid_c in resident.loop.store.delivery_fold.completed_inbox_message_ids
         assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
         assert aid_b not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+
+        # Reauthorize the same reserved assignment, without changing model or account.
+        await resident.loop.set_relay_assignment_senders((sender_b,))
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="reauthorized aid_b settled")
+        assert aid_b in resident.loop.store.delivery_fold.completed_inbox_message_ids, (
+            "reauthorized reservation did not dispatch"
+        )
+        assert model_calls == 2
+        assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
     finally:
         release_after_a.set()
         release_lock_b.set()
