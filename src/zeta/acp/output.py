@@ -1,5 +1,6 @@
 """Bounded ACP reply display and independent closing-report input."""
 
+import json
 from dataclasses import dataclass
 
 from ..memory.safety import redact_secrets
@@ -7,6 +8,8 @@ from ..memory.safety import redact_secrets
 OUTPUT_BYTES = 10_000
 # A valid report can include 8,000 Unicode characters plus framing and fields.
 _REPORT_BYTES = 33_000
+# The receipt stores the text more than once in ASCII-escaped JSON. Charge
+# the escaped size here so non-ASCII output cannot crowd out the failure reason.
 _PARTIAL_BYTES = 1_200
 _TRUNCATION = "\n[ACP reply truncated]"
 
@@ -64,8 +67,17 @@ class PromptOutput:
         # If the prefix ended mid-line, omit that line before redaction. Never
         # copy a partly retained secret-bearing line into the owner's receipt.
         prefix = self._prefix.rpartition(b"\n")[0] if self._truncated else self._prefix
-        safe = redact_secrets(prefix.decode()).strip()
-        data = safe.encode()
-        if len(data) > _PARTIAL_BYTES:
-            return data[:_PARTIAL_BYTES].decode(errors="ignore") + "…"
-        return safe
+        safe = redact_secrets(prefix.decode())
+        # A failed prompt or the prefix boundary can cut off a multiline key
+        # before its closing marker, so omit any remaining PEM block.
+        if (begin := safe.lower().find("-----begin ")) != -1:
+            safe = safe[:begin]
+        safe = safe.strip()
+        if len(json.dumps(safe)) <= _PARTIAL_BYTES:
+            return safe
+        budget = _PARTIAL_BYTES - len(json.dumps("…"))
+        for index, char in enumerate(safe):
+            budget -= len(json.dumps(char)) - 2
+            if budget < 0:
+                return safe[:index] + "…"
+        raise AssertionError("over-budget excerpt did not truncate")
