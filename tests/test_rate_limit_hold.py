@@ -301,7 +301,7 @@ async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and
         if block_next_check and threading.get_ident() != loop_thread:
             block_next_check = False
             event_loop.call_soon_threadsafe(check_entered.set)
-            assert release_check.wait(10), "hold fingerprint barrier timed out"
+            assert release_check.wait(hang_guard(10)), "hold fingerprint barrier timed out"
         return credential_fingerprint(token_store)
 
     monkeypatch.setattr(completion_module, "credential_fingerprint", observed_fingerprint)

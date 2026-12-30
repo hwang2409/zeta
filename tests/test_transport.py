@@ -13,6 +13,7 @@ import pytest
 from rich.console import Console
 
 import zeta.providers.stream_diagnostics as stream_diagnostics_module
+from tests.support.owned import hang_guard
 from zeta.codex import CodexHTTPError, CodexStreamError
 from zeta.protocol.types import (
     ErrorInfo,
@@ -569,7 +570,7 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
     def held_write(*, fail: bool = False) -> str:
         loop.call_soon_threadsafe(entered.set)
         try:
-            assert release.wait(10), "local effect barrier timed out"
+            assert release.wait(hang_guard(10)), "local effect barrier timed out"
             if fail:
                 raise OSError("disk full")
             return "committed"
@@ -578,9 +579,9 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
 
     try:
         if case == "success":
-            assert await asyncio.wait_for(owner.run(lambda: "ok"), 10) == "ok"
+            assert await asyncio.wait_for(owner.run(lambda: "ok"), hang_guard(10)) == "ok"
             assert owner.active_count == 0
-            await asyncio.wait_for(owner.close(), 10)
+            await asyncio.wait_for(owner.close(), hang_guard(10))
             assert owner.sealed
             return
 
@@ -589,13 +590,13 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
                 raise OSError("disk full")
 
             with pytest.raises(OSError, match="disk full"):
-                await asyncio.wait_for(owner.run(boom), 10)
+                await asyncio.wait_for(owner.run(boom), hang_guard(10))
             assert owner.active_count == 0
             return
 
         fail = case in {"caller-cancelled-then-error", "close-joins-failing-write"}
         run_task = asyncio.create_task(owner.run(held_write, fail=fail))
-        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(entered.wait(), hang_guard(10))
         assert owner.active_count == 1
 
         if case in {"caller-cancelled-twice", "caller-cancelled-then-error"}:
@@ -607,7 +608,7 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
             assert not exited.is_set()
             release.set()
             with pytest.raises(asyncio.CancelledError) as raised:
-                await asyncio.wait_for(run_task, 10)
+                await asyncio.wait_for(run_task, hang_guard(10))
             assert exited.is_set()
             assert owner.active_count == 0
             if case == "caller-cancelled-then-error":
@@ -634,10 +635,10 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
                 await owner.run(late)
             assert not invoked
             release.set()
-            await asyncio.wait_for(asyncio.gather(close_first, close_second), 10)
+            await asyncio.wait_for(asyncio.gather(close_first, close_second), hang_guard(10))
             assert exited.is_set()
-            assert await asyncio.wait_for(run_task, 10) == "committed"
-            await asyncio.wait_for(owner.close(), 10)
+            assert await asyncio.wait_for(run_task, hang_guard(10)) == "committed"
+            await asyncio.wait_for(owner.close(), hang_guard(10))
             return
 
         if case == "close-caller-cancelled":
@@ -649,18 +650,18 @@ async def test_provider_local_effects_lifecycle(case: str) -> None:
             assert not exited.is_set()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(close_first, 10)
+                await asyncio.wait_for(close_first, hang_guard(10))
             assert exited.is_set()
-            await asyncio.wait_for(close_second, 10)
-            assert await asyncio.wait_for(run_task, 10) == "committed"
+            await asyncio.wait_for(close_second, hang_guard(10))
+            assert await asyncio.wait_for(run_task, hang_guard(10)) == "committed"
             return
 
         # close-joins-failing-write
         release.set()
-        await asyncio.wait_for(asyncio.gather(close_first, close_second), 10)
+        await asyncio.wait_for(asyncio.gather(close_first, close_second), hang_guard(10))
         assert exited.is_set()
         with pytest.raises(OSError, match="disk full"):
-            await asyncio.wait_for(run_task, 10)
+            await asyncio.wait_for(run_task, hang_guard(10))
     finally:
         release.set()
 
@@ -704,7 +705,7 @@ async def test_openai_compat_401_local_rejection_lifecycle(
                 raise OSError("disk full")
             loop.call_soon_threadsafe(entered.set)
             try:
-                assert release.wait(10), "rejection barrier timed out"
+                assert release.wait(hang_guard(10)), "rejection barrier timed out"
             finally:
                 exited.set()
 
@@ -729,31 +730,31 @@ async def test_openai_compat_401_local_rejection_lifecycle(
                 attempt = service.create_attempt([], [])
                 try:
                     with pytest.raises(OpenAICompatError, match="unavailable") as raised:
-                        await asyncio.wait_for(attempt.__anext__(), 10)
+                        await asyncio.wait_for(attempt.__anext__(), hang_guard(10))
                     assert raised.value.code == "auth_error"
                     assert raised.value.status_code == 401
                     assert reject_calls == []
                 finally:
-                    await asyncio.wait_for(attempt.aclose(), 10)
+                    await asyncio.wait_for(attempt.aclose(), hang_guard(10))
                 return
 
             if case == "reject-oserror-preserves-401":
                 attempt = service.create_attempt([], [])
                 try:
                     with pytest.raises(OpenAICompatError, match="unavailable") as raised:
-                        await asyncio.wait_for(attempt.__anext__(), 10)
+                        await asyncio.wait_for(attempt.__anext__(), hang_guard(10))
                     assert raised.value.code == "auth_error"
                     assert raised.value.status_code == 401
                     assert reject_calls == ["fixture-key"]
                 finally:
-                    await asyncio.wait_for(attempt.aclose(), 10)
+                    await asyncio.wait_for(attempt.aclose(), hang_guard(10))
                 return
 
             # past-attempt-bound-joined-by-backend-close
             attempt = service.create_attempt([], [])
             reader = asyncio.create_task(attempt.__anext__())
             try:
-                await asyncio.wait_for(entered.wait(), 10)
+                await asyncio.wait_for(entered.wait(), hang_guard(10))
                 # HTTP borrow was released before the local rejection write began.
                 assert service._lease._active_borrows == 0
                 attempt_close = asyncio.create_task(attempt.aclose())
@@ -763,7 +764,7 @@ async def test_openai_compat_401_local_rejection_lifecycle(
                 # Attempt close still respects its own 20 s bound without extending grace.
                 clock.advance(clock.now() + completion_module.ATTEMPT_CLOSE_BOUND)
                 with pytest.raises(RuntimeError, match="did not finish within 20 s"):
-                    await asyncio.wait_for(attempt_close, 10)
+                    await asyncio.wait_for(attempt_close, hang_guard(10))
                 assert not exited.is_set()
                 # Backend close must still hold until the started local write exits.
                 backend_close = asyncio.create_task(service.aclose())
@@ -772,19 +773,19 @@ async def test_openai_compat_401_local_rejection_lifecycle(
                 assert not backend_close.done()
                 assert not exited.is_set()
                 release.set()
-                outcome = await asyncio.wait_for(backend_close, 10)
+                outcome = await asyncio.wait_for(backend_close, hang_guard(10))
                 assert outcome.failures == ()
                 assert exited.is_set()
-                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), hang_guard(10))
                 assert reject_calls == ["fixture-key"]
             finally:
                 release.set()
                 if not reader.done():
                     reader.cancel()
-                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), hang_guard(10))
         finally:
             release.set()
-            await asyncio.wait_for(service.aclose(), 10)
+            await asyncio.wait_for(service.aclose(), hang_guard(10))
 
 
 @pytest.mark.asyncio
@@ -797,7 +798,7 @@ async def test_http_client_lease_aclose_owner_joins_local_effect_when_cancelled(
     def held() -> None:
         loop.call_soon_threadsafe(entered.set)
         try:
-            assert release.wait(10), "lease local effect barrier timed out"
+            assert release.wait(hang_guard(10)), "lease local effect barrier timed out"
         finally:
             exited.set()
 
@@ -807,7 +808,7 @@ async def test_http_client_lease_aclose_owner_joins_local_effect_when_cancelled(
         lease = HTTPClientLease(client)
         effect = asyncio.create_task(lease.run_local_effect(held))
         try:
-            await asyncio.wait_for(entered.wait(), 10)
+            await asyncio.wait_for(entered.wait(), hang_guard(10))
             closing = asyncio.create_task(lease.aclose_owner())
             await asyncio.sleep(0)
             await asyncio.sleep(0)
@@ -820,13 +821,13 @@ async def test_http_client_lease_aclose_owner_joins_local_effect_when_cancelled(
             assert not exited.is_set()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(closing, 10)
+                await asyncio.wait_for(closing, hang_guard(10))
             assert exited.is_set()
-            await asyncio.wait_for(effect, 10)
+            await asyncio.wait_for(effect, hang_guard(10))
         finally:
             release.set()
-            await asyncio.wait_for(asyncio.gather(effect, return_exceptions=True), 10)
-            await asyncio.wait_for(lease.aclose_owner(), 10)
+            await asyncio.wait_for(asyncio.gather(effect, return_exceptions=True), hang_guard(10))
+            await asyncio.wait_for(lease.aclose_owner(), hang_guard(10))
 
 
 @pytest.mark.parametrize(
@@ -876,7 +877,7 @@ async def test_provider_cleanup_diagnostic_lifecycle(
             if case == "successful-report":
                 yield b'{"message":{"role":"assistant","content":"ok"},"done":true}\n'
                 return
-            await asyncio.wait_for(asyncio.Event().wait(), 10)
+            await asyncio.wait_for(asyncio.Event().wait(), hang_guard(10))
 
         async def aclose(self) -> None:
             close_entered.set()
@@ -885,12 +886,12 @@ async def test_provider_cleanup_diagnostic_lifecycle(
             if case == "sealed-admission":
                 while not release_stream_close.is_set():
                     try:
-                        await asyncio.wait_for(release_stream_close.wait(), 10)
+                        await asyncio.wait_for(release_stream_close.wait(), hang_guard(10))
                     except asyncio.CancelledError:
                         continue
                 raise RuntimeError("stream-close-secret-canary")
             try:
-                await asyncio.wait_for(asyncio.Event().wait(), 10)
+                await asyncio.wait_for(asyncio.Event().wait(), hang_guard(10))
             except asyncio.CancelledError:
                 await asyncio.sleep(0)
                 raise RuntimeError("stream-close-secret-canary") from None
@@ -900,7 +901,7 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         if case in {"cancel-held-write", "close-failure", "repeated-close"}:
             loop.call_soon_threadsafe(write_entered.set)
             try:
-                assert release_write.wait(10), "diagnostic write barrier timed out"
+                assert release_write.wait(hang_guard(10)), "diagnostic write barrier timed out"
                 return real_write(path, record, **kwargs)  # type: ignore[arg-type]
             finally:
                 write_exited.set()
@@ -941,7 +942,7 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         for _ in range(10):
             flushed = loop.create_future()
             loop.call_soon(flushed.set_result, None)
-            await asyncio.wait_for(flushed, 10)
+            await asyncio.wait_for(flushed, hang_guard(10))
 
     reader: asyncio.Task[object] | None = None
     attempt = backend.create_attempt([], [])
@@ -950,10 +951,10 @@ async def test_provider_cleanup_diagnostic_lifecycle(
             events = []
             while True:
                 try:
-                    events.append(await asyncio.wait_for(attempt.__anext__(), 10))
+                    events.append(await asyncio.wait_for(attempt.__anext__(), hang_guard(10)))
                 except StopAsyncIteration:
                     break
-            outcome = await asyncio.wait_for(backend.aclose(), 10)
+            outcome = await asyncio.wait_for(backend.aclose(), hang_guard(10))
             assert outcome.failures == ()
             assert len(write_calls) == 1
             raw = diagnostics_path.read_text(encoding="utf-8")
@@ -966,20 +967,20 @@ async def test_provider_cleanup_diagnostic_lifecycle(
             return
 
         reader = asyncio.create_task(attempt.__anext__())
-        await asyncio.wait_for(stream_started.wait(), 10)
+        await asyncio.wait_for(stream_started.wait(), hang_guard(10))
         attempt_close = asyncio.create_task(attempt.aclose())
-        await asyncio.wait_for(close_entered.wait(), 10)
+        await asyncio.wait_for(close_entered.wait(), hang_guard(10))
         attempt_close.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(attempt_close, 10)
+            await asyncio.wait_for(attempt_close, hang_guard(10))
         reader.cancel()
-        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
+        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), hang_guard(10))
         await flush_callbacks()
         if case == "sealed-admission":
-            await asyncio.wait_for(backend._lease.close_local_effects(), 10)
+            await asyncio.wait_for(backend._lease.close_local_effects(), hang_guard(10))
             release_stream_close.set()
-            await asyncio.wait_for(flush_callbacks(), 10)
-            outcome = await asyncio.wait_for(backend.aclose(), 10)
+            await asyncio.wait_for(flush_callbacks(), hang_guard(10))
+            outcome = await asyncio.wait_for(backend.aclose(), hang_guard(10))
             assert outcome.failures == ()
             assert report_calls == [], (
                 "diagnostic write was admitted after provider lease sealed"
@@ -991,18 +992,19 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         assert backend._lease._active_borrows == 0
         assert not write_exited.is_set()
 
-        await asyncio.wait_for(write_entered.wait(), 10)
+        await asyncio.wait_for(write_entered.wait(), hang_guard(10))
         assert not write_exited.is_set()
 
         if case == "cancel-held-write":
             backend_close = asyncio.create_task(backend.aclose())
+            # test-contract: latency bounded negative window: close stays pending while the effect is held
             await asyncio.wait({backend_close}, timeout=0.2)
             assert not backend_close.done(), (
                 "backend close returned while cleanup diagnostic write was still held"
             )
             assert not write_exited.is_set()
             release_write.set()
-            outcome = await asyncio.wait_for(backend_close, 10)
+            outcome = await asyncio.wait_for(backend_close, hang_guard(10))
             assert outcome.failures == ()
             assert write_exited.is_set()
             raw = diagnostics_path.read_text(encoding="utf-8")
@@ -1014,13 +1016,14 @@ async def test_provider_cleanup_diagnostic_lifecycle(
 
         if case == "close-failure":
             backend_close = asyncio.create_task(backend.aclose())
+            # test-contract: latency bounded negative window: close stays pending while the effect is held
             await asyncio.wait({backend_close}, timeout=0.2)
             assert not backend_close.done(), (
                 "backend close with failing client returned before held diagnostic write drained"
             )
             assert not write_exited.is_set()
             release_write.set()
-            outcome = await asyncio.wait_for(backend_close, 10)
+            outcome = await asyncio.wait_for(backend_close, hang_guard(10))
             assert write_exited.is_set()
             assert len(outcome.failures) == 1
             assert isinstance(outcome.failures[0].error, RuntimeError)
@@ -1033,6 +1036,7 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         # repeated-close
         close_first = asyncio.create_task(backend.aclose())
         close_second = asyncio.create_task(backend.aclose())
+        # test-contract: latency bounded negative window: close stays pending while the effect is held
         await asyncio.wait({close_first, close_second}, timeout=0.2)
         close_first.cancel()
         await asyncio.sleep(0)
@@ -1047,10 +1051,10 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         assert not write_exited.is_set()
         release_write.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(close_first, 10)
+            await asyncio.wait_for(close_first, hang_guard(10))
         assert write_exited.is_set()
-        assert (await asyncio.wait_for(close_second, 10)).failures == ()
-        assert (await asyncio.wait_for(backend.aclose(), 10)).failures == ()
+        assert (await asyncio.wait_for(close_second, hang_guard(10))).failures == ()
+        assert (await asyncio.wait_for(backend.aclose(), hang_guard(10))).failures == ()
         assert len(write_calls) == 1
     finally:
         release_stream_close.set()
@@ -1058,8 +1062,8 @@ async def test_provider_cleanup_diagnostic_lifecycle(
         if reader is not None and not reader.done():
             reader.cancel()
         if reader is not None:
-            await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 10)
-        await asyncio.wait_for(attempt.aclose(), 10)
-        await asyncio.wait_for(backend.aclose(), 10)
+            await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), hang_guard(10))
+        await asyncio.wait_for(attempt.aclose(), hang_guard(10))
+        await asyncio.wait_for(backend.aclose(), hang_guard(10))
         if client is not None:
-            await asyncio.wait_for(client.aclose(), 10)
+            await asyncio.wait_for(client.aclose(), hang_guard(10))

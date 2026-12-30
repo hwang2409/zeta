@@ -636,6 +636,7 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
         assert worker is not None
         # Observe actual cancellation at the end of memory grace, not start of close.
         await await_or_fail(wait_cancelled(worker), what="memory grace expires")
+        # test-contract: latency bounded negative window: close stays pending while the effect is held
         await asyncio.wait({close_task}, timeout=1.0)
         assert not writer_exited.is_set()
         try:
@@ -699,7 +700,9 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
                 )
 
         assert await asyncio.to_thread(read) == committed
-        assert await asyncio.to_thread(StaticCredentials(AccountStore(home), mem_account).read) is None
+        assert await asyncio.wait_for(
+            asyncio.to_thread(StaticCredentials(AccountStore(home), mem_account).read), hang_guard(),
+        ) is None
         # Cold reopen on the same frontend must succeed cleanly after release.
         async with AsyncExitStack() as frontend:
             if surface == "tui":
@@ -862,6 +865,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
     monkeypatch.setattr(stream_diagnostics_module, "write_stream_diagnostic", gated_write)
 
     async def assert_shutdown_excludes(close_task):
+        # test-contract: latency bounded negative window: close stays pending while the effect is held
         await asyncio.wait({close_task}, timeout=0.5)
         assert not writer_exited.is_set()
         try:

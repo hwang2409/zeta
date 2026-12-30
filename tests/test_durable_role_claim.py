@@ -811,6 +811,7 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
         claim.mutate_lane(**_mutation(claim.read(), CreateLane(replace(_lane(), queue=queue))))
         created = claim.read()
 
+    # test-contract: seam observe the real project-domain lock at directory fsync.
     monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
     monkeypatch.setattr(os, "fsync", tracked_fsync)
 

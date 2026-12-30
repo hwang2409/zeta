@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.test_watch_authority import ATTEMPT, PR, PR_GRANT, RUN_GRANT, Provider
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.session import SessionManager
@@ -334,7 +335,7 @@ async def test_denied_pending_watch_keeps_child_parked(tmp_path, failure):
     finally:
         if consumer_task is not None and not consumer_task.done():
             consumer_task.cancel()
-            await asyncio.gather(consumer_task, return_exceptions=True)
+            await asyncio.wait_for(asyncio.gather(consumer_task, return_exceptions=True), hang_guard())
         await asyncio.to_thread(collector.close)
         if watches is not None:
             await watches.close()

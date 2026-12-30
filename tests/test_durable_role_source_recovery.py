@@ -257,7 +257,7 @@ async def _spawn_and_suspend_external_child(home: Path, manager: SessionManager,
             assert run_id
             folder = store.session_dir / "agents" / run_id.split(":")[-1]
             log = folder / "conversation.jsonl"
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(hang_guard(10)):
                 while not log.exists() or len(log.read_bytes().splitlines()) < 3:
                     await asyncio.sleep(0.01)  # test-contract: latency poll the durable fake ACP turn
         finally:

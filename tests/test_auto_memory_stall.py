@@ -572,7 +572,7 @@ async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_r
         if block_next_check and threading.get_ident() != loop_thread:
             block_next_check = False
             event_loop.call_soon_threadsafe(check_entered.set)
-            assert release_check.wait(10), "credential fingerprint barrier timed out"
+            assert release_check.wait(hang_guard(10)), "credential fingerprint barrier timed out"
         return sampled
 
     runner._credential_generation = observed_fingerprint
