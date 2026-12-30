@@ -16224,7 +16224,7 @@ async def test_unknown_slash_command_is_rendered_without_model_request(
         model="offline",
         console=Console(file=output, force_terminal=False),
     )
-    try:
+    async with owned_app(app):
         app._submissions.wake()
         app._submissions.submit(text, steer=False)
         await wait_until(lambda: not app._submissions.active)
@@ -16236,10 +16236,6 @@ async def test_unknown_slash_command_is_rendered_without_model_request(
         else:
             assert "did you mean" in output.getvalue()
             assert hint in output.getvalue()
-    finally:
-        await app._submissions.close()
-        await app.loop.close()
-        store.close()
 
 
 @pytest.mark.asyncio
