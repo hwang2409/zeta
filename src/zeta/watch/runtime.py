@@ -19,6 +19,7 @@ from .service import WatchAccess, WatchService
 
 if TYPE_CHECKING:
     from ..agent.pending_delivery import StepDeliveryFlow
+    from ..durable_roles.watch_handoff import IncomingWatch
 
 _LOG = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class RuntimeWatches:
         self, flow: StepDeliveryFlow, session_id: str, run_id: str | None,
         refresh: Callable[[], None],
         on_change: Callable[[], None], *, effects: WatchEffects | None = None,
+        incoming: IncomingWatch | None = None,
     ) -> None:
         self.flow = flow
         self.session_id = session_id
@@ -41,9 +43,11 @@ class RuntimeWatches:
         self._refresh = refresh
         self._on_change = on_change
         self._effects = effects
+        self._incoming = incoming
         self.service: WatchService | None = None
         self.pending_count = 0
         self._stop = asyncio.Event()
+        self._settled = asyncio.Event()
         self._tasks: tuple[asyncio.Task[None], ...] = ()
 
     async def start(self) -> None:
@@ -54,13 +58,21 @@ class RuntimeWatches:
         owner = WatchOwner(root, self.run_id)
         access = WatchAccess.for_owner(self.session_id, self.run_id)
         self.service = WatchService(lease, owner, access, self._effects)
-        dispatch = WatchDispatch(owner, lease, self.flow, self.service.prepare, on_change=self._notify_change)
+        dispatch = WatchDispatch(owner, lease, self.flow, self.service.prepare,
+                                 on_change=self._notify_change, incoming=self._incoming)
         await self._reconcile(dispatch)
         if self._stop.is_set():
             return
         self._tasks = (asyncio.create_task(self._deliver(dispatch)),)
         if self.run_id is None:
-            self._tasks += (asyncio.create_task(self._collect(WatchCollector(lease, effects=self._effects))),)
+            loop = asyncio.get_running_loop()
+
+            def hint(target: WatchOwner) -> None:
+                if target == owner:
+                    loop.call_soon_threadsafe(self._settled.set)
+
+            collector = WatchCollector(lease, hint, self._effects, incoming=self._incoming)
+            self._tasks += (asyncio.create_task(self._collect(collector)),)
 
     async def _notify_change(self) -> None:
         self._on_change()
@@ -122,8 +134,15 @@ class RuntimeWatches:
         return False
 
     async def _deliver(self, dispatch: WatchDispatch) -> None:
-        while await self._tick(RECONCILE_SECONDS):
-            await self._reconcile(dispatch)
+        while not self._stop.is_set():
+            try:
+                async with asyncio.timeout(RECONCILE_SECONDS):
+                    await self._settled.wait()
+            except TimeoutError:
+                pass
+            self._settled.clear()
+            if not self._stop.is_set():
+                await self._reconcile(dispatch)
 
     async def _collect(self, collector: WatchCollector) -> None:
         try:
@@ -138,4 +157,5 @@ class RuntimeWatches:
 
     async def close(self) -> None:
         self._stop.set()
+        self._settled.set()
         await asyncio.gather(*self._tasks)

@@ -6,7 +6,7 @@ import itertools
 import os
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core.session_files import session_root
 from ..storage_format import WriterLease
@@ -16,6 +16,9 @@ from .ledger import Record
 from .polling import Repository, poll_repo
 from .references import WatchOwner, pending_watches
 from .service import _selector, bound_grant
+
+if TYPE_CHECKING:
+    from ..durable_roles.watch_handoff import IncomingWatch
 
 _ROOTS_PER_STEP = 16
 _MAX_CANDIDATES = 256
@@ -32,6 +35,7 @@ class WatchCollector:
     lease: WriterLease
     hint: Callable[[WatchOwner], None] = lambda _: None
     effects: WatchEffects | None = None
+    incoming: IncomingWatch | None = None
     _roots: Generator[str, None, None] | None = None
     _carry: dict[str, tuple[WatchOwner, Record, Repository | None]] = field(default_factory=dict)
     _offset: int = 0
@@ -66,6 +70,16 @@ class WatchCollector:
                 continue
 
     def step(self, **poll_options: Any) -> None:
+        if self.incoming is not None:
+            try:
+                row = self.incoming.row()
+                if row.state == "pending":
+                    selector = external_selector(row.spec)
+                    repo = Repository("github.com", selector.repo)
+                    if poll_repo(self.lease, repo, {row.watch_id: row}, self._collect_incoming, **poll_options):
+                        return
+            except (OSError, ValueError):
+                pass
         # Carry discoveries for a repo through its enforced backoff. When the
         # bounded map is full, leave older work first in line for polling.
         for key, candidate in self._discover():
@@ -101,6 +115,20 @@ class WatchCollector:
                 if poll_repo(self.lease, repo, candidates, collect, **poll_options):
                     self._offset = index + 1
                     break
+
+    def _collect_incoming(self, row: Record) -> None:
+        incoming = self.incoming
+        assert incoming is not None
+        selector = external_selector(row.spec)
+        with incoming.handoff.effects.open_reference(incoming.audience(), selector, expected=bound_grant(row)) as (_, evidence):
+            result = collect_run_attempt(selector, evidence) if isinstance(selector, RunAttempt) else collect_pr_checks(selector, evidence)
+        if result is None:
+            return
+        proof = incoming.proof(row, result)
+        with incoming.open() as ledger:
+            settled = ledger.settle(row, result, effect=incoming.collection_effect(proof, evidence))
+        if settled:
+            self.hint(incoming.audience().owner)
 
     def _collect(self, owner: WatchOwner, record: Record) -> None:
         if record.spec["selector"] == "child":

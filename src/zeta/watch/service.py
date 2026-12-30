@@ -100,6 +100,8 @@ class WatchService:
     def prepare(self, row: Record) -> AbstractContextManager[None] | None:
         """Revalidate off-loop; return a local-only guard for the next effect."""
         try:
+            if row.destination is not None:
+                return None
             if row.spec["selector"] == "child":
                 return nullcontext() if self._child_allowed(row) else None
             with self._read(row) as (_, proof):
@@ -110,7 +112,7 @@ class WatchService:
 
     def project(self, render: Callable[[Record, str | None], T]) -> tuple[T, ...]:
         with self.owner.open(self.lease) as ledger:
-            rows = ledger.records(lambda row: True)
+            rows = ledger.records(lambda row: row.destination is None)
         projected = []
         for row in rows:
             try:
@@ -134,7 +136,7 @@ class WatchService:
     def cancel(self, watch_id: str) -> Record | None:
         with self.owner.open(self.lease) as ledger:
             candidate = next(iter(ledger.records(lambda row: row.watch_id == watch_id)), None)
-        if candidate is None:
+        if candidate is None or candidate.destination is not None:
             return None
         if candidate.spec["selector"] == "child":
             allowed = self._child_allowed(candidate)

@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -98,6 +98,27 @@ def _operation_time(operation_id: str, now: float) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class TransferDestination:
+    """One irreversible route on the original ledger, activated by role CAS."""
+
+    project: str
+    role: str
+    source_generation: int
+    switch: str
+    root: str
+    incarnation: str
+
+    def __post_init__(self) -> None:
+        from ..project_schema import validate_project_id
+
+        validate_project_id(self.project)
+        if (any(type(value) is not str or _UUID.fullmatch(value) is None
+                for value in (self.role, self.switch, self.root, self.incarnation))
+            or type(self.source_generation) is not int or not 1 <= self.source_generation < (1 << 63) - 1):
+            raise ValueError("invalid watch transfer destination")
+
+
+@dataclass(frozen=True, slots=True)
 class Record:
     watch_id: str
     state: WatchState
@@ -106,6 +127,7 @@ class Record:
     result: dict[str, Any] | None = None
 
     admission: AdmissionStatus | None = None
+    destination: TransferDestination | None = None
 
     @property
     def result_id(self) -> str | None:
@@ -115,7 +137,8 @@ class Record:
     def load(cls, watch_id: str, row: Any) -> Record:
         if not _UUID.fullmatch(watch_id) or type(row) is not dict:
             raise ValueError("invalid watch record")
-        if set(row) not in ({"state", "spec", "binding", "result"}, {"state", "spec", "binding", "result", "admission"}):
+        required = {"state", "spec", "binding", "result"}
+        if not required <= set(row) <= required | {"admission", "destination"}:
             raise ValueError("invalid watch record fields")
         state, spec, binding, result = row["state"], row["spec"], row["binding"], row["result"]
         if (state not in {"pending", "settled", "canceled"} or type(spec) is not dict or not spec
@@ -130,7 +153,13 @@ class Record:
             or (admission != "watch_evidence_too_large" if result is None else admission not in WATCH_RETRY_HINTS)
         ):
             raise ValueError("invalid watch admission status")
-        return cls(watch_id, state, spec, binding, result, admission)
+        try:
+            destination = TransferDestination(**row["destination"]) if "destination" in row else None
+        except TypeError as exc:
+            raise ValueError("invalid watch transfer destination") from exc
+        if destination is not None and (spec.get("selector") not in {"gh_run", "pr_checks"} or state == "canceled"):
+            raise ValueError("invalid transferred watch")
+        return cls(watch_id, state, spec, binding, result, admission, destination)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +207,7 @@ class _Rows:
                 del self.operations[key]
         retained = {key for op in self.operations.values() for key in op["watches"]}
         for key, row in list(self.watches.items()):
-            if key not in retained and row["state"] != "pending" and row["result"] is None:
+            if key not in retained and "destination" not in row and row["state"] != "pending" and row["result"] is None:
                 del self.watches[key]
                 del self.records[key]
 
@@ -192,6 +221,14 @@ class Ledger:
     durably protect owner and sources before the pending rows are published;
     an interrupted publication can retry the same planned IDs.
     """
+
+    @staticmethod
+    def present(directory_fd: int) -> bool:
+        try:
+            os.stat(_NAME, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
 
     def __init__(self, lease: WriterLease, directory_fd: int, owner: str) -> None:
         if not owner or len(owner.encode("utf-8")) > 512 or not owner.isprintable():
@@ -247,7 +284,7 @@ class Ledger:
                 if prior.fingerprint != fingerprint:
                     raise ValueError("watch operation ID conflicts with an earlier registration")
                 return tuple(rows.records[key] for key in prior.watch_ids)
-            active = {(_encode(row.spec), _encode(row.binding)): row for row in rows.records.values() if row.state == "pending"}
+            active = {(_encode(row.spec), _encode(row.binding)): row for row in rows.records.values() if row.state == "pending" and row.destination is None}
             watches = []
             new = []
             for spec in spec_rows:
@@ -272,6 +309,20 @@ class Ledger:
             rows.operations[operation_id] = {"watches": [r.watch_id for r in watches], "fingerprint": fingerprint}
             rows.save(self._fd)
             return tuple(watches)
+
+    def transfer(self, record: Record, destination: TransferDestination) -> None:
+        """CAS ownership, retaining identity, evidence authority and operation history."""
+        with self._mutation() as rows:
+            current = rows.records.get(record.watch_id)
+            if current != record or current.state != "pending" or current.result is not None:
+                raise ValueError("watch transfer unavailable")
+            if current.destination == destination:
+                os.fsync(self._fd)
+                return
+            if current.destination is not None or current.spec.get("selector") not in {"gh_run", "pr_checks"}:
+                raise ValueError("watch transfer unavailable")
+            rows.watches[record.watch_id]["destination"] = asdict(destination)
+            rows.save(self._fd)
 
     def settle(
         self, record: Record, result: Mapping[str, Any], *, effect: AbstractContextManager[None] | None = None,
@@ -300,7 +351,7 @@ class Ledger:
             raise WatchResultTooLarge("child watch result exceeds reserved space")
         with self._mutation() as rows:
             current = rows.records.get(record.watch_id)
-            if current != record or current.state != "pending":
+            if current != record or current.state != "pending" or (current.destination is not None and effect is None):
                 return False
             with effect if effect is not None else nullcontext():
                 saved = rows.watches[record.watch_id]
@@ -314,7 +365,7 @@ class Ledger:
         """Do not reveal an unauthorized watch or replace a terminal result."""
         with self._mutation() as rows:
             row = rows.records.get(watch_id)
-            if row is None or not authorize(row):
+            if row is None or row.destination is not None or not authorize(row):
                 return None
             if row.state == "pending":
                 rows.watches[watch_id]["state"] = "canceled"
@@ -339,7 +390,7 @@ class Ledger:
         """Drop only a result already materialized in the destination history."""
         with self._mutation() as rows:
             current = rows.records.get(record.watch_id)
-            if current != record or current.state != "settled" or current.result is None:
+            if current != record or current.destination is not None or current.state != "settled" or current.result is None:
                 return False
             if not dispatch_settled(record.watch_id):
                 return False

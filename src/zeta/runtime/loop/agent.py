@@ -1099,9 +1099,14 @@ class AgentLoop(
                             # the provider accepted the staged inputs: show their cards before its answer
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True
-                                for publication in self._delivery_publication_events(
-                                    step_delivery.active_publications
-                                ):
+                                publications = self._delivery_publication_events(step_delivery.active_publications)
+                                if prepared_delivery.watch is not None:
+                                    # Start evidence retires this exact committed singleton,
+                                    # even if the provider later errors or the stream is closed.
+                                    await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+                                    has_active_delivery = False
+                                    wake_acknowledged = True
+                                for publication in publications:
                                     yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
                             await owner.provider_replay_progress()

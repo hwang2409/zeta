@@ -1282,6 +1282,9 @@ class AgentRunCommandMixin:
                     store, store.session_id, run,
                     owner=getattr(self.loop, "_background_owner", None),
                 )
+                opened = getattr(self.loop, "_role_opened", None)
+                if run is None and opened is not None:
+                    rows += await opened.watch_receipts()
             else:
                 loop = self.loop._background_owner.loop_for_run(run) if run is not None else self.loop
                 if loop is None:
@@ -1296,6 +1299,9 @@ class AgentRunCommandMixin:
         lines = []
         for row in rows:
             state = row["state"]
+            if state == "dispatched":
+                lines.append("watch dispatched by previous role owner")
+                continue
             guidance = WATCH_STATUS_HINTS.get(state)
             hint = f" · {guidance}" if guidance else ""
             lines.append(f"{row['watch_id']}  {state}  " + json.dumps(row["spec"], ensure_ascii=True) + hint)

@@ -38,6 +38,7 @@ from .protocol import ErrorDescriptor, ProtocolError, resource_error
 if TYPE_CHECKING:
     from ..core.session import SessionManager
     from ..core.session_metadata import SessionMetadata
+    from ..runtime.role_resume import RoleOpenedSession
     from .runtime import ServerRuntime
     from .server import ZetaServer
 
@@ -263,6 +264,22 @@ async def require_stored_visible(
     still holds a cwd or a registered project_id is checked by them, and a missing meta.json,
     an unreadable directory, or a newer metadata version is refused."""
     await _require_stored(read_scope(runtime), runtime.manager, session_id, resident=resident, corrupt_ok=corrupt_ok)
+
+
+async def read_watch_references(
+    runtime: ServerRuntime, opened: RoleOpenedSession, *, local: bool,
+) -> tuple[dict[str, str], ...]:
+    """Exact attached role only. Never grant ordinary read access to an original."""
+    if not local or runtime.opened is not opened or runtime.session_id != opened.record.current_root:
+        return ()
+    if opened.watches is None or not opened.record.handoff.refs:
+        return ()
+    try:
+        await require_stored_visible(runtime, opened.record.current_root)
+    except ProtocolError:
+        return ()
+    rows = await opened.watch_receipts()
+    return rows if runtime.opened is opened else ()
 
 
 async def require_session_visible(server: ZetaServer, session_id: str) -> None:

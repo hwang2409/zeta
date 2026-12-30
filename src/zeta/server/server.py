@@ -144,6 +144,12 @@ class ZetaServer:
     ) -> None:
         if runtime is not None and role_resume is not None:
             raise ValueError("role resume must be bound by the owning runtime")
+        binding = role_resume if runtime is None else runtime._role_resume
+        if binding is not None and binding.watch_effects is not None and (
+            port is not None or ws_port is not None
+            or prebound_socket is not None and prebound_socket.family != socket.AF_UNIX
+        ):
+            raise ValueError("protected role watches require a local Unix listener")
         if socket_path is not None and port is not None:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:

@@ -23,6 +23,8 @@ from .references import WatchOwner
 
 if TYPE_CHECKING:
     from ..agent.pending_delivery import StepDeliveryFlow
+    from ..durable_roles.watch_handoff import IncomingWatch
+    from .ledger import Ledger
 
 RECONCILE_SECONDS = 15
 _BATCH = 16
@@ -55,6 +57,7 @@ class WatchDispatch:
     flow: StepDeliveryFlow
     prepare: Callable[[Record], AbstractContextManager[None] | None]
     on_change: Callable[[], Awaitable[None]] | None = None
+    incoming: IncomingWatch | None = None
     cursor: str = ""
     _admission: _AdmissionOwner = field(default_factory=_AdmissionOwner)
     _refresh_input: bool = False
@@ -71,28 +74,40 @@ class WatchDispatch:
         if self.on_change is not None:
             await self.on_change()
 
+    def _ledger(self, row: Record) -> AbstractContextManager[Ledger]:
+        if row.destination is None:
+            return self.owner.open(self.lease)
+        if self.incoming is None:
+            raise WatchAccessRefused("watch destination unavailable")
+        return self.incoming.open()
+
+    def _prepare(self, row: Record) -> AbstractContextManager[None] | None:
+        if row.destination is None:
+            return self.prepare(row)
+        return None if self.incoming is None else self.incoming.prepare(row)
+
     def _candidate(self, row: Record) -> AbstractContextManager[None] | None:
-        guard = self.prepare(row)
+        guard = self._prepare(row)
         if guard is not None:
-            with self.owner.open(self.lease) as ledger:
+            with self._ledger(row) as ledger:
                 if ledger.records(lambda item: item.watch_id == row.watch_id) == (row,):
                     return guard
         return None
 
     @contextmanager
     def _effect(self, row: Record, guard: AbstractContextManager[None]) -> Iterator[None]:
-        with self.owner.open(self.lease) as ledger, guard:
+        with self._ledger(row) as ledger, guard:
             if ledger.records(lambda item: item.watch_id == row.watch_id) != (row,):
                 raise WatchAccessRefused("watch candidate changed")
             yield
 
     async def settle(self, claim: WatchClaim, status: AdmissionStatus) -> bool:
         def update() -> bool:
-            guard = self.prepare(claim.row)
+            guard = self._prepare(claim.row)
             if guard is None:
                 return False
             try:
-                with self.owner.open(self.lease) as ledger, guard:
+                with self._ledger(claim.row) as ledger, guard:
                     return ledger.set_admission(claim.row, status) is not None
             except WatchAccessRefused:
                 return False
@@ -110,10 +125,12 @@ class WatchDispatch:
         def reopen() -> Record:
             with self.owner.open(self.lease) as ledger:
                 row = next(iter(ledger.records(lambda item: item.watch_id == watch_id)), None)
+            if row is None and self.incoming is not None and self.incoming.ref.item_id == watch_id:
+                row = self.incoming.row()
             if row is not None and row.admission in WATCH_RETRY_HINTS:
-                guard = self.prepare(row)
+                guard = self._prepare(row)
                 if guard is not None:
-                    with self.owner.open(self.lease) as ledger, guard:
+                    with self._ledger(row) as ledger, guard:
                         updated = ledger.set_admission(row, None)
                         if updated is not None:
                             return updated
@@ -145,6 +162,9 @@ class WatchDispatch:
     def _confirm_ledger(self) -> None:
         with self.owner.open(self.lease) as ledger:
             ledger.confirm_publication()
+        if self.incoming is not None:
+            with self.incoming.open() as ledger:
+                ledger.confirm_publication()
 
     async def _refresh_if_needed(self) -> None:
         if self._confirm_admission:
@@ -231,7 +251,12 @@ class WatchDispatch:
 
     def _read(self) -> tuple[tuple[Record, ...], int]:
         with self.owner.open(self.lease) as ledger:
-            rows = ledger.records(lambda row: row.state == "pending" or row.result is not None)
+            rows = ledger.records(lambda row: row.destination is None and (row.state == "pending" or row.result is not None))
+        if self.incoming is not None:
+            try:
+                rows += (self.incoming.row(),)
+            except (OSError, ValueError):
+                pass
         return rows, sum(row.state == "pending" for row in rows)
 
     async def reconcile(self) -> int:

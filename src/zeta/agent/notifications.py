@@ -247,9 +247,13 @@ class AgentNotificationMixin:
             return
         instance_id = self.agent_instance_id
         session_id = run_row_identity(instance_id)[0] if instance_id else self.store.session_id
+        opened = getattr(self, "_role_opened", None) if instance_id is None else None
+        role_watches = opened.watches if opened is not None else None
         watches = RuntimeWatches(
             flow, session_id, instance_id, self._wake_consumer,
             on_change=self._background_owner.watch_changed,
+            effects=role_watches.effects if role_watches is not None else None,
+            incoming=role_watches.incoming() if role_watches is not None else None,
         )
         self._runtime_watches = watches
         await watches.start()

@@ -88,6 +88,8 @@ def resolve_refs(
 ) -> tuple[RefFact, ...]:
     facts = []
     for ref in refs:
+        if ref.kind in {"watch_receipt", "watch_transfer"}:
+            continue  # RoleWatches is the only reader of protected watch references.
         try:
             fd = fds[ref.source_root]
             if ref.kind == "attention":

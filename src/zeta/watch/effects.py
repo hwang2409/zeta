@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .authority import (
     GitHubAppIssuer,
@@ -18,7 +18,20 @@ from .github import PullRequestChecks, RunAttempt
 from .polling import Repository
 from .references import WatchOwner
 
+if TYPE_CHECKING:
+    from ..durable_roles.records import RoleRef
+
 Selector = RunAttempt | PullRequestChecks
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceAudience:
+    project: str
+    role: str
+    generation: int
+    owner: WatchOwner
+    ref: RoleRef
+    action: Literal["receipt", "transfer", "dispatch"]
 
 
 def external_selector(raw: Mapping[str, Any]) -> Selector:
@@ -42,12 +55,24 @@ class WatchEffects:
     """
 
     resolve: Callable[[WatchOwner, Selector], GitHubAppIssuer | None]
+    resolve_reference: Callable[[ReferenceAudience, Selector], GitHubAppIssuer | None] | None = None
 
     @contextmanager
     def open(
         self, owner: WatchOwner, selector: Selector, *, expected: Mapping[str, Any] | None = None,
     ) -> Iterator[tuple[GitHubGrant, GitHubProof]]:
         issuer = self.resolve(owner, selector)
+        with github_authority(Repository("github.com", selector.repo), host_owner=True,
+                              issuer=issuer, selector=selector, expected=expected) as authority:
+            yield authority
+
+    @contextmanager
+    def open_reference(
+        self, audience: ReferenceAudience, selector: Selector, *, expected: Mapping[str, Any],
+    ) -> Iterator[tuple[GitHubGrant, GitHubProof]]:
+        """Ask the host for an independently admitted exact-role proof. Never fall back to resolve."""
+        resolver = self.resolve_reference
+        issuer = resolver(audience, selector) if resolver is not None else None
         with github_authority(Repository("github.com", selector.repo), host_owner=True,
                               issuer=issuer, selector=selector, expected=expected) as authority:
             yield authority

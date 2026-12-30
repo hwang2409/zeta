@@ -180,7 +180,7 @@ def _open_run(root_fd: int, session_id: str, run_id: str | None) -> Iterator[int
 
 
 def _is_protected(row: Record) -> bool:
-    return row.state == "pending" or row.state == "settled" and row.result is not None
+    return row.destination is not None or row.state == "pending" or row.state == "settled" and row.result is not None
 
 
 def _matching_refs(
@@ -226,7 +226,7 @@ class WatchOwner:
     def pending_count(self, lease: WriterLease) -> int:
         """Count durable pending watches owned by this exact owner without provider calls."""
         with self.open(lease) as ledger:
-            return len(ledger.records(lambda row: row.state == "pending"))
+            return len(ledger.records(lambda row: row.state == "pending" and row.destination is None))
 
     @contextmanager
     def _open(self, lease: WriterLease) -> Iterator[tuple[Ledger, int]]:
@@ -241,6 +241,22 @@ class WatchOwner:
                 raise ValueError("watch owner is unavailable")
             with _open_run(root_fd, session_id, self.run) as fd:
                 yield fd, root_fd
+
+    def pin_handoff(self, lease: WriterLease, row: Record) -> None:
+        """Store a retention pin in the existing watch index, under reference publication."""
+        session_id = self.root.source_session_id
+        with (self._open(lease) as (ledger, root_fd),
+              domain_authority(lease.home, session_id, "watch-refs", exclusive=True, leaf=True)):
+            if ledger.records(lambda candidate: candidate.watch_id == row.watch_id) != (row,) or not _is_protected(row):
+                raise ValueError("watch reference unavailable")
+            refs = _read(root_fd)
+            refs[row.watch_id] = [self.run, None]
+            _write(root_fd, refs)
+
+    def require_handoff_pin(self, lease: WriterLease, row: Record) -> None:
+        with self._directories(lease) as (_, root_fd):
+            if _read(root_fd).get(row.watch_id) != [self.run, None] or not _is_protected(row):
+                raise ValueError("watch reference unavailable")
 
     def accepted_watch_ids(
         self,
@@ -372,7 +388,7 @@ def pending_watches(lease: WriterLease, session_id: str) -> Iterator[tuple[Watch
         for run, ids in by_run.items():
             with _open_run(fd, session_id, run) as directory:
                 ledger = Ledger(lease, directory, _owner_key(root, run))
-                rows = ledger.records(lambda row, ids=ids: row.watch_id in ids and row.state == "pending")
+                rows = ledger.records(lambda row, ids=ids: row.watch_id in ids and row.state == "pending" and row.destination is None)
             owner = WatchOwner(root, run)
             for row in rows:
                 yield owner, row

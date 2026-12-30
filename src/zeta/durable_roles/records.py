@@ -33,12 +33,25 @@ def check_id(value: str) -> None:
 
 @dataclass(frozen=True, order=True, slots=True)
 class RoleRef:
-    kind: Literal["attention", "child"]
+    kind: Literal["attention", "child", "watch_receipt", "watch_transfer"]
     source_root: str
     item_id: str
+    incarnation: str | None = None
+    row_seq: int | None = None
 
     def __post_init__(self) -> None:
         check_id(self.source_root)
+        if self.kind in {"watch_receipt", "watch_transfer"}:
+            check_id(self.item_id)
+            check_id(self.incarnation)
+            if self.kind == "watch_receipt":
+                if type(self.row_seq) is not int or not 1 <= self.row_seq <= MAX_GENERATION:
+                    raise RoleError("invalid watch row coordinate")
+            elif self.row_seq is not None:
+                raise RoleError("pending watch has no row coordinate")
+            return
+        if self.incarnation is not None or self.row_seq is not None:
+            raise RoleError("invalid role reference coordinate")
         if self.kind == "attention":
             check_id(self.item_id)
         elif self.kind == "child":
@@ -52,6 +65,8 @@ def canonical_refs(refs: tuple[RoleRef, ...]) -> tuple[RoleRef, ...]:
         raise RoleError("invalid role reference count")
     if any(type(ref) is not RoleRef for ref in refs) or len(set(refs)) != len(refs):
         raise RoleError("invalid or duplicate role reference")
+    if len({(ref.kind, ref.source_root, ref.item_id) for ref in refs}) != len(refs):
+        raise RoleError("conflicting role reference coordinate")
     return tuple(sorted(refs))
 
 
@@ -104,10 +119,17 @@ def encode(project_id: str, roles: dict[str, RoleRecord]) -> bytes:
         raise RoleError("stored role identity mismatch")
     if len({role.current_root for role in roles.values()}) != len(roles):
         raise RoleConflict("current root already belongs to a role")
+    records = {key: asdict(role) for key, role in roles.items()}
+    for record in records.values():
+        for ref in record["handoff"]["refs"]:
+            if ref["incarnation"] is None:
+                del ref["incarnation"]
+            if ref["row_seq"] is None:
+                del ref["row_seq"]
     raw = (json.dumps({
         "version": _VERSION,
         "project_id": project_id,
-        "roles": {key: asdict(role) for key, role in roles.items()},
+        "roles": records,
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     if len(raw) > MAX_RECORD_BYTES:
         raise RoleError("role document limit reached")

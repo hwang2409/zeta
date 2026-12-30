@@ -18,8 +18,10 @@ from ..core.session import OpenedSession, account_home
 from ..core.session_links import ChildLineagePublisher
 from ..core.session_tree_budget import SessionTreeBudget
 from ..core.store import ConversationStore
+from ..core.thread_call import run_must_complete_thread_call
 from ..durable_roles import RoleConflict, RoleError, claim_role
 from ..durable_roles.references import Permit
+from ..durable_roles.watch_handoff import RoleWatches
 from ..skills import discover_session_skills
 from ..skills.agent_catalog import discover_session_agents
 from ..tools.registry import ToolRegistry
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from ..core.session_execution import SessionExecutionLease
     from ..durable_roles import RoleRecord, RoleRef
     from ..project_registry import ProjectRegistry
+    from ..watch.effects import WatchEffects
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +55,7 @@ class RoleResume:
     root_id: str
     permit: Permit = field(repr=False)
     switch: RoleSwitch | None = None
+    watch_effects: WatchEffects | None = field(default=None, repr=False, compare=False)
 
     def open(self, manager: SessionManager, homes: AccountHomes | None) -> RoleOpenedSession:
         if self.permit(self.root_id, None) is not True:
@@ -72,13 +76,14 @@ class RoleResume:
                 switch_from = (switch.expected,)
             leases = claim.bind(
                 lifetime, record, self.permit, surface=manager._owner_surface, switch_from=switch_from,
+                watch_effects=self.watch_effects,
             )
             refs = frozenset(ref for ref in record.handoff.refs if ref.kind == "child")
             sources = []
             live = True
 
             def source_permit(root: str, ref: RoleRef | None) -> bool:
-                if not live or ref is not None and ref not in refs:
+                if not live or ref is not None and ref not in record.handoff.refs:
                     return False
                 leases[record.current_root].assert_owned()
                 return self.permit(record.current_root, None) is True and self.permit(root, ref) is True
@@ -94,16 +99,24 @@ class RoleResume:
                 sources.append(_open_source(lifetime, manager, registry, root, leases[root], homes, source_permit))
             opened = manager.open(self.root_id, _execution_lease=leases[self.root_id])
             lifetime.callback(opened.store.close)
+            watches = None if self.watch_effects is None else RoleWatches(
+                self.project_id, record, source_permit, self.watch_effects, opened.store._storage_lease,
+            )
             lifetime.callback(revoke)
-            return RoleOpenedSession(opened.metadata, opened.store, record, tuple(sources), owned_homes, lifetime.pop_all())
+            return RoleOpenedSession(opened.metadata, opened.store, record, tuple(sources), watches,
+                                     owned_homes, lifetime.pop_all())
 
 
 @dataclass(frozen=True, slots=True)
 class RoleOpenedSession(OpenedSession):
     record: RoleRecord
     sources: tuple[Callable[[], SourceRecovery], ...]
+    watches: RoleWatches | None = field(repr=False, compare=False)
     owned_homes: AccountHomes | None = field(repr=False, compare=False)
     _lifetime: ExitStack = field(repr=False, compare=False)
+
+    async def watch_receipts(self) -> tuple[dict[str, str], ...]:
+        return () if self.watches is None else await run_must_complete_thread_call(self.watches.receipts)
 
     def close(self) -> None:
         # Called only for uncomposed setup or after the scheduler joined all writers.

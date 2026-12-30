@@ -28,11 +28,12 @@ from ..core.session_files import (
     read_session_file,
     require_off_loop_lock,
 )
-from ..core.store import ConversationStore
 from ..locking import execution_lock, format_lock
 from ..project_registry import ProjectRegistry
 from ..project_schema import validate_project_id
 from ..storage_format import StorageFeature, feature_enabled
+from ..watch.effects import WatchEffects
+from ..watch.polling import RateLimited
 from .records import (
     MAX_RECORD_BYTES,
     Handoff,
@@ -52,6 +53,12 @@ from .references import (
     open_roots,
     render_brief,
     resolve_refs,
+)
+from .watch_handoff import (
+    RoleWatches,
+    require_transfer_continuity,
+    strict_store,
+    watch_refs,
 )
 
 __all__ = ["RoleBusy", "RoleClaim", "RoleConflict", "RoleError", "RoleRecord", "RoleRef", "claim_role"]
@@ -224,7 +231,7 @@ class RoleClaim:
 
     def bind(
         self, lifetime: ExitStack, record: RoleRecord, permit: Permit, *, surface: OwnerSurface,
-        switch_from: tuple[RoleRecord | None] | None = None,
+        switch_from: tuple[RoleRecord | None] | None = None, watch_effects: WatchEffects | None = None,
     ) -> dict[str, SessionExecutionLease]:
         """Pin the exact generation's roots before CAS; the caller owns all leases.
 
@@ -263,37 +270,40 @@ class RoleClaim:
             lifetime.callback(lease.close)
             leases[root] = lease
         resolve_refs(fds, refs, self._project_id)
-        if current is not None and current != record:
-            root = current.current_root
-            self._require_settled_old_input(root, fds[root], leases[root])
-        authorize_roots(anchors, refs, permit)
-        for lease in leases.values():
-            lease.assert_owned()
-        with self._document(exclusive=True) as (fd, roles):
-            if roles.get(self._role_id) != current:
-                raise RoleConflict("role CAS conflict")
-            if current != record:
-                roles[self._role_id] = record
-                atomic_publish_file(fd, _NAME, encode(self._project_id, roles), sync_directory=True)
-            else:
-                os.fsync(fd)
+        protected = watch_refs(record)
+        if protected and (watch_effects is None or watch_effects.resolve_reference is None or current is None):
+            raise RoleError("role reference unavailable")
+        with ExitStack() as publication:
+            if current is not None and current != record:
+                root = current.current_root
+                leases[root].assert_owned()
+                try:
+                    original = publication.enter_context(strict_store(self._registry._storage_lease, root, fds[root]))
+                except (OSError, ValueError):
+                    raise RoleBusy("role_busy") from None
+                if original.delivery_fold.staged_watch_inputs:
+                    raise RoleBusy("role_busy")
+                lease = self._registry._storage_lease
+                try:
+                    require_transfer_continuity(lease, self._project_id, current, record, original)
+                    if protected:
+                        assert watch_effects is not None
+                        watches = RoleWatches(self._project_id, record, permit, watch_effects, lease)
+                        publication.enter_context(watches.publish(current, original, fds))
+                except (OSError, ValueError, RateLimited, TypeError, RecursionError):
+                    raise RoleError("role reference unavailable") from None
+            authorize_roots(anchors, refs, permit)
+            for lease in leases.values():
+                lease.assert_owned()
+            with self._document(exclusive=True) as (fd, roles):
+                if roles.get(self._role_id) != current:
+                    raise RoleConflict("role CAS conflict")
+                if current != record:
+                    roles[self._role_id] = record
+                    atomic_publish_file(fd, _NAME, encode(self._project_id, roles), sync_directory=True)
+                else:
+                    os.fsync(fd)
         return leases
-
-    def _require_settled_old_input(self, root: str, root_fd: int, lease: SessionExecutionLease) -> None:
-        # Read every byte under the joined owner's private execution fence. A
-        # switch may neither repair this transcript nor decide from a prefix.
-        lease.assert_owned()
-        try:
-            with ConversationStore(
-                self._home / "sessions", session_id=root, _must_exist=True,
-                _read_only=True, _strict_snapshot=True, _expected_directory=os.fstat(root_fd),
-                _storage_lease=self._registry._storage_lease,
-            ) as store:
-                staged = bool(store.delivery_fold.staged_watch_inputs)
-        except (OSError, ValueError):
-            raise RoleBusy("role_busy") from None
-        if staged:
-            raise RoleBusy("role_busy")
 
     def brief(self, permit: Permit) -> RoleBrief:
         record = self.read()
