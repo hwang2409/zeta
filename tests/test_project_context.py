@@ -304,9 +304,10 @@ def test_project_context_falls_back_when_home_identity_seed_fails(
         catalog=SkillCatalog.empty(),
     )
 
-    assert context.system_prompt == _with_runtime_guidance(
-        load_identity(catalog=SkillCatalog.empty())
+    assert context.system_prompt.startswith(
+        _with_runtime_guidance(load_identity(catalog=SkillCatalog.empty()))
     )
+    assert "<zeta-root-instructions " in context.system_prompt
     assert any(message in notice for notice in context.notices)
     assert not (zeta_home / "AGENTS.md").exists()
     assert not list(zeta_home.glob(f".{project_context.AGENTS_FILENAME}.*"))
@@ -341,9 +342,10 @@ def test_project_context_reports_home_identity_cleanup_failure(
         catalog=SkillCatalog.empty(),
     )
 
-    assert context.system_prompt == _with_runtime_guidance(
-        load_identity(catalog=SkillCatalog.empty())
+    assert context.system_prompt.startswith(
+        _with_runtime_guidance(load_identity(catalog=SkillCatalog.empty()))
     )
+    assert "<zeta-root-instructions " in context.system_prompt
     assert any("publish failed" in notice for notice in context.notices)
     assert len(context.notices) == 1
     assert not (zeta_home / "AGENTS.md").exists()
@@ -1232,3 +1234,271 @@ def test_project_memory_envelope_boundary(tmp_path: Path, cap_kind: str) -> None
         assert context.memory_length is None
         assert context.memory_digest is None
         assert empty_envelope not in context.system_prompt
+
+
+def test_injected_context_names_instruction_file_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    home = tmp_path / "zeta-home"
+    home.mkdir()
+
+    # 1. Neither present at root; nested AGENTS.md exists in an unwalked subtree.
+    repo_none = tmp_path / "repo-none"
+    unwalked = repo_none / "unwalked-pkg"
+    unwalked.mkdir(parents=True)
+    (unwalked / "AGENTS.md").write_text("nested secret", encoding="utf-8")
+    ctx_none = load_project_context(
+        cwd=repo_none, repo_root=repo_none, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    resolved_none = repo_none.resolve()
+    assert f'<zeta-root-instructions root="{resolved_none}">' in ctx_none.system_prompt
+    assert f"Checked root: {resolved_none}" in ctx_none.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_none.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_none.system_prompt
+    assert "unwalked-pkg" not in ctx_none.system_prompt
+    assert str(unwalked.resolve()) not in ctx_none.system_prompt
+    assert "nested secret" not in ctx_none.system_prompt
+    assert "uncovered subtree" in ctx_none.system_prompt
+    assert "switching roots" in ctx_none.system_prompt
+
+    # 2. Only AGENTS.md present and loaded.
+    repo_agents = tmp_path / "repo-agents"
+    repo_agents.mkdir()
+    (repo_agents / "AGENTS.md").write_text("agents rules", encoding="utf-8")
+    ctx_agents = load_project_context(
+        cwd=repo_agents,
+        repo_root=repo_agents,
+        zeta_home=home,
+        catalog=SkillCatalog.empty(),
+    )
+    assert f"Checked root: {repo_agents.resolve()}" in ctx_agents.system_prompt
+    assert "- AGENTS.md: present=yes, loaded=yes" in ctx_agents.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_agents.system_prompt
+    assert "agents rules" in ctx_agents.system_prompt
+
+    # 3. Only CLAUDE.md present (fallback loaded).
+    repo_claude = tmp_path / "repo-claude"
+    repo_claude.mkdir()
+    (repo_claude / "CLAUDE.md").write_text("claude fallback rules", encoding="utf-8")
+    ctx_claude = load_project_context(
+        cwd=repo_claude,
+        repo_root=repo_claude,
+        zeta_home=home,
+        catalog=SkillCatalog.empty(),
+    )
+    assert f"Checked root: {repo_claude.resolve()}" in ctx_claude.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_claude.system_prompt
+    assert "- CLAUDE.md: present=yes, loaded=yes" in ctx_claude.system_prompt
+    assert "claude fallback rules" in ctx_claude.system_prompt
+
+    # 4. Both present: AGENTS.md takes precedence, CLAUDE.md is present but not loaded or read.
+    repo_both = tmp_path / "repo-both"
+    repo_both.mkdir()
+    (repo_both / "AGENTS.md").write_text("both agents rules", encoding="utf-8")
+    claude_both = repo_both / "CLAUDE.md"
+    claude_both.write_text("both claude hidden", encoding="utf-8")
+    read_paths: list[Path] = []
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        read_paths.append(self.resolve())
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    ctx_both = load_project_context(
+        cwd=repo_both, repo_root=repo_both, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert "- AGENTS.md: present=yes, loaded=yes" in ctx_both.system_prompt
+    assert (
+        "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)"
+        in ctx_both.system_prompt
+    )
+    assert "both agents rules" in ctx_both.system_prompt
+    assert "both claude hidden" not in ctx_both.system_prompt
+    assert claude_both.resolve() not in read_paths
+
+    # 5. Ignored by project settings: present=yes, loaded=no, neither read nor injected.
+    repo_ignored = tmp_path / "repo-ignored"
+    repo_ignored.mkdir()
+    ign_agents = repo_ignored / "AGENTS.md"
+    ign_claude = repo_ignored / "CLAUDE.md"
+    ign_agents.write_text("ignored agents secret", encoding="utf-8")
+    ign_claude.write_text("ignored claude secret", encoding="utf-8")
+    ign_root = tmp_path / "ign"
+    ign_root.mkdir()
+    ign_home, project_id = _private_project(ign_root, repo_ignored)
+    record = ign_home / "projects" / project_id / "project.json"
+    value = json.loads(record.read_text(encoding="utf-8"))
+    value["repo_agents"] = "ignore"
+    record.write_text(json.dumps(value) + "\n", encoding="utf-8")
+    project = ProjectRegistry(ign_home / "projects").show_project(project_id)
+    read_paths.clear()
+    ctx_ignored = load_project_context(
+        cwd=repo_ignored,
+        repo_root=repo_ignored,
+        zeta_home=ign_home,
+        session_project=project,
+        cwd_project=project,
+        catalog=SkillCatalog.empty(),
+    )
+    assert (
+        "- AGENTS.md: present=yes, loaded=no (ignored by project settings)"
+        in ctx_ignored.system_prompt
+    )
+    assert (
+        "- CLAUDE.md: present=yes, loaded=no (ignored by project settings)"
+        in ctx_ignored.system_prompt
+    )
+    assert "ignored agents secret" not in ctx_ignored.system_prompt
+    assert "ignored claude secret" not in ctx_ignored.system_prompt
+    assert ign_agents.resolve() not in read_paths
+    assert ign_claude.resolve() not in read_paths
+    monkeypatch.undo()
+
+    # 6. Byte-capped root AGENTS.md: present=yes, loaded=no (skipped: byte cap).
+    repo_capped = tmp_path / "repo-capped"
+    repo_capped.mkdir()
+    (repo_capped / "AGENTS.md").write_text("z" * 200, encoding="utf-8")
+    ctx_capped = load_project_context(
+        cwd=repo_capped,
+        repo_root=repo_capped,
+        zeta_home=home,
+        byte_cap=50,
+        catalog=SkillCatalog.empty(),
+    )
+    assert (
+        "- AGENTS.md: present=yes, loaded=no (skipped: byte cap)"
+        in ctx_capped.system_prompt
+    )
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_capped.system_prompt
+    assert "z" * 200 not in ctx_capped.system_prompt
+
+    # 7. Directory named AGENTS.md is not present; CLAUDE.md fallback loads.
+    repo_dir = tmp_path / "repo-dir"
+    (repo_dir / "AGENTS.md").mkdir(parents=True)
+    (repo_dir / "CLAUDE.md").write_text("dir fallback", encoding="utf-8")
+    ctx_dir = load_project_context(
+        cwd=repo_dir, repo_root=repo_dir, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_dir.system_prompt
+    assert "- CLAUDE.md: present=yes, loaded=yes" in ctx_dir.system_prompt
+    assert "dir fallback" in ctx_dir.system_prompt
+
+    # 8. Nested cwd inside repo_root reports root path and does not fabricate sibling paths.
+    repo_nested = tmp_path / "repo-nested"
+    inner = repo_nested / "sub" / "pkg"
+    sibling = repo_nested / "other"
+    inner.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    (inner / "AGENTS.md").write_text("inner pkg rules", encoding="utf-8")
+    (sibling / "AGENTS.md").write_text("sibling hidden", encoding="utf-8")
+    ctx_nested = load_project_context(
+        cwd=inner, repo_root=repo_nested, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert f"Checked root: {repo_nested.resolve()}" in ctx_nested.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_nested.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_nested.system_prompt
+    assert "inner pkg rules" in ctx_nested.system_prompt
+    assert "sibling hidden" not in ctx_nested.system_prompt
+    assert str(sibling) not in ctx_nested.system_prompt
+
+    # 9. Explicit system_override suppresses root instruction presence injection.
+    ctx_override = load_project_context(
+        cwd=repo_agents,
+        repo_root=repo_agents,
+        zeta_home=home,
+        system_override="custom override",
+        catalog=SkillCatalog.empty(),
+    )
+    assert "<zeta-root-instructions" not in ctx_override.system_prompt
+
+
+@pytest.mark.asyncio
+async def test_root_instruction_presence_reaches_tui_and_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import owned_app
+    from tests.support.serve_close import close_serve
+    from tests.support.sockets import short_socket_path
+    from tests.test_server import _connect, _request
+    from zeta.cli.main import build_parser
+    from zeta.server import ZetaServer
+    from zeta.tui.app import create_app
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("repo agents content", encoding="utf-8")
+    (repo / "CLAUDE.md").write_text("repo claude shadowed", encoding="utf-8")
+    await asyncio.to_thread(
+        subprocess.run, ["git", "init", str(repo)], check=True, capture_output=True
+    )
+
+    # Real TUI path via create_app
+    monkeypatch.chdir(repo)
+    args = build_parser().parse_args(["--provider", "codex"])
+    app = await asyncio.to_thread(create_app, args)
+    resolved_repo = repo.resolve()
+    async with owned_app(app):
+        tui_prompt = app.loop.context_assembler.system_prompt.content[0].text
+        assert f"Checked root: {resolved_repo}" in tui_prompt
+        assert "- AGENTS.md: present=yes, loaded=yes" in tui_prompt
+        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in tui_prompt
+        assert "repo claude shadowed" not in tui_prompt
+        tui_status = _format_status(
+            SlashStatus(
+                session_id=app.session_id,
+                provider=app.provider,
+                model=app.model,
+                retained_tail=8,
+                tokens_used_this_session=0,
+                tokens_in_current_context=None,
+                compaction_marker_count=0,
+                pending_approvals=(),
+                context_files=app._context_files,
+            )
+        )
+        assert str((repo / "AGENTS.md").resolve()) in tui_status
+        assert str((repo / "CLAUDE.md").resolve()) not in tui_status
+
+    # Real zeta serve path via ZetaServer
+    serve_home = tmp_path / "serve-home"
+    serve_home.mkdir(mode=0o700)
+    server = ZetaServer(
+        provider="codex",
+        home=serve_home,
+        socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(
+            reader,
+            writer,
+            "hello",
+            "hello",
+            {"protocol_version": "1.2", "features": ["serve_observers"]},
+        )
+        created = (
+            await _request(
+                reader,
+                writer,
+                "new",
+                "new_session",
+                {"provider": "codex", "cwd": str(repo)},
+            )
+        )[-1]
+        assert "result" in created, created
+        state = server.controllers.attached().runtime.state
+        assert state is not None
+        serve_prompt = state.loop.context_assembler.system_prompt.content[0].text
+        assert f"Checked root: {resolved_repo}" in serve_prompt
+        assert "- AGENTS.md: present=yes, loaded=yes" in serve_prompt
+        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in serve_prompt
+        assert "repo claude shadowed" not in serve_prompt
+    finally:
+        await close_serve(server, writer)

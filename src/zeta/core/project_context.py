@@ -918,34 +918,77 @@ def project_instructions_editor_command(path: Path) -> tuple[str, ...]:
 REPO_AGENTS_IGNORED_NOTICE = "warning: repository AGENTS.md files were ignored by project settings"
 
 
+@dataclass(frozen=True, slots=True)
+class _RootInstructionPresence:
+    """Root instruction-file presence captured during discovery without extra reads."""
+
+    root: Path
+    entries: tuple[tuple[str, Path | None, str | None], ...]
+
+
+def _format_root_instruction_presence(
+    presence: _RootInstructionPresence,
+    loaded: set[Path],
+    skipped: set[Path],
+) -> str:
+    lines: list[str] = []
+    for filename, resolved, reason in presence.entries:
+        if resolved is None:
+            lines.append(f"- {filename}: present=no, loaded=no")
+        elif resolved in loaded:
+            lines.append(f"- {filename}: present=yes, loaded=yes")
+        else:
+            detail = reason or ("skipped: byte cap" if resolved in skipped else None)
+            suffix = f" ({detail})" if detail else ""
+            lines.append(f"- {filename}: present=yes, loaded=no{suffix}")
+    root_escaped = escape(str(presence.root), quote=True)
+    body = "\n".join(lines)
+    return (
+        f'<zeta-root-instructions root="{root_escaped}">\n'
+        f"Checked root: {root_escaped}\n"
+        f"{body}\n"
+        "Use this injected result for this root instead of probing root AGENTS.md or CLAUDE.md. "
+        "Check nested instruction files when entering an uncovered subtree, and do not assume "
+        "this snapshot holds after switching roots.\n"
+        "</zeta-root-instructions>"
+    )
+
+
 def _instruction_files(
     working_dir: Path,
     stop_at: Path,
     home: Path,
     private_project: Project | None,
-) -> tuple[list[Path], bool]:
-    """Return the instruction files and whether project settings dropped any."""
+) -> tuple[list[Path], bool, _RootInstructionPresence]:
+    """Return the instruction files, whether project settings dropped any, and root presence."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
-    if _instruction_file(stop_agents):
+    stop_claude = stop_at / CLAUDE_FILENAME
+    agents_present = _instruction_file(stop_agents)
+    claude_present = _instruction_file(stop_claude)
+    agents_resolved = stop_agents.resolve() if agents_present else None
+    claude_resolved = stop_claude.resolve() if claude_present else None
+    if agents_present:
         candidates.append(stop_agents)
-    else:
-        claude = stop_at / CLAUDE_FILENAME
-        if _instruction_file(claude):
-            candidates.append(claude)
+    elif claude_present:
+        candidates.append(stop_claude)
 
     seen: set[Path] = set()
     files: list[Path] = []
     home_agents = (home / AGENTS_FILENAME).resolve()
     ignored: dict[Path, bool] = {}
+
+    def _is_ignored(directory: Path) -> bool:
+        if directory not in ignored:
+            ignored[directory] = repo_agents_ignored_at(private_project, directory)
+        return ignored[directory]
+
     dropped = False
     for path in candidates:
         resolved = path.resolve()
         if resolved == home_agents or resolved in seen:
             continue
-        if resolved.parent not in ignored:
-            ignored[resolved.parent] = repo_agents_ignored_at(private_project, resolved.parent)
-        if ignored[resolved.parent]:
+        if _is_ignored(resolved.parent):
             dropped = True
             continue
         seen.add(resolved)
@@ -956,7 +999,29 @@ def _instruction_files(
         )
         if _instruction_file(private_agents):
             files.append(private_agents.resolve())
-    return files, dropped
+    def _root_reason(resolved: Path | None, *, shadowed: bool = False) -> str | None:
+        if resolved is None:
+            return None
+        if resolved == home_agents:
+            return "already loaded as home identity"
+        if _is_ignored(resolved.parent):
+            return "ignored by project settings"
+        if shadowed:
+            return f"shadowed by {AGENTS_FILENAME}"
+        return None
+
+    root_presence = _RootInstructionPresence(
+        root=stop_at,
+        entries=(
+            (AGENTS_FILENAME, agents_resolved, _root_reason(agents_resolved)),
+            (
+                CLAUDE_FILENAME,
+                claude_resolved,
+                _root_reason(claude_resolved, shadowed=agents_resolved is not None),
+            ),
+        ),
+    )
+    return files, dropped, root_presence
 
 
 def compose_project_context(
@@ -1010,7 +1075,9 @@ def compose_project_context(
         sections = [identity_fragment.text, runtime_guidance]
         # A private per-project file is outside the repository and is loaded
         # after repository instructions, so it wins on conflicts.
-        deduped, dropped = _instruction_files(working_dir, stop_at, home, cwd_project)
+        deduped, dropped, root_presence = _instruction_files(
+            working_dir, stop_at, home, cwd_project
+        )
         if dropped and REPO_AGENTS_IGNORED_NOTICE not in notices:
             notices.append(REPO_AGENTS_IGNORED_NOTICE)
 
@@ -1033,6 +1100,12 @@ def compose_project_context(
         for path, section in reversed(kept):
             sections.append(section)
             loaded.append(path)
+        sections.insert(
+            2,
+            _format_root_instruction_presence(
+                root_presence, set(loaded), set(skipped)
+            ),
+        )
         if skipped:
             joined = ", ".join(str(path) for path in reversed(skipped))
             notices.append(
