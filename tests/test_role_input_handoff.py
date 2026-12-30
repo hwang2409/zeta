@@ -1,0 +1,193 @@
+"""Branch-only guard for accepted input until authorized handoff exists."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import AsyncExitStack, nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from tests.support.account_homes import build_account_home
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail, owned_app
+from tests.support.replay_transport import connect_replay, negotiate
+from tests.support.sockets import short_socket_path
+from tests.support.storage_homes import initialize_storage_home
+from tests.test_watch_authority import ATTEMPT, RUN_GRANT
+from zeta.accounts import AccountId
+from zeta.cli.main import build_parser
+from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
+from zeta.core.store._step_delivery import AdmittedWatchInput
+from zeta.durable_roles import RoleBusy, RoleError, claim_role
+from zeta.protocol.types import TextContent
+from zeta.runtime.role_resume import RoleResume, RoleSwitch
+from zeta.server.server import ZetaServer
+from zeta.session_incarnation import current_owner
+from zeta.tui.bootstrap import create_app
+from zeta.tui.loop_errors import start_prompt_during_activation
+from zeta.watch.input import result_message
+from zeta.watch.ledger import new_operation_id
+from zeta.watch.references import WatchOwner
+from zeta.watch.service import WatchService
+
+pytest_plugins = ("tests.support.socket_fixtures",)
+pytestmark = [pytest.mark.platform, pytest.mark.asyncio]
+MODEL = "gpt-5.6-sol"
+ROLE = "a" * 32
+
+
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypatch, surface):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    initialize_storage_home(home)
+    account = AccountId("codex", "fixture")
+    await asyncio.to_thread(build_account_home, home, [account], defaults=[account], available=[account])
+    manager = await asyncio.to_thread(SessionManager, home)
+    registry = manager.project_registry
+    assert registry is not None
+    project = (await asyncio.to_thread(registry.create_project, "role fixture", "runtime", tmp_path)).project_id
+
+    async def create():
+        opened = await asyncio.to_thread(manager.create, provider="codex", model=MODEL, cwd=tmp_path, project_id=project)
+        with opened.store:
+            return opened.metadata.session_id
+
+    source, target = await create(), await create()
+
+    def permit(root, item):
+        return root in (source, target) and item is None
+
+    def adopt():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.switch(expected=None, switch_id="b" * 32, new_root=source, refs=(), permit=permit)
+
+    def pointer():
+        with claim_role(registry, project, ROLE) as claim:
+            return claim.read()
+
+    old = await asyncio.to_thread(adopt)
+    switch = RoleSwitch(old, "c" * 32, ())
+    origin = RoleResume(project, ROLE, source, permit)
+    successor = RoleResume(project, ROLE, target, permit, switch)
+    owner = current_owner(home, source)
+    assert owner is not None
+    spec = {"selector": "gh_run", "repo": ATTEMPT.repo, "run_id": ATTEMPT.run_id, "attempt": ATTEMPT.attempt}
+    result = {**spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable", "jobs": []}
+    scope = {"principal": "host", "audience": "host_owner", "github": RUN_GRANT.binding()}
+
+    def stage_ledger(store):
+        with WatchOwner(owner, None).open(store._storage_lease) as ledger:
+            ids = []
+            for _ in range(2):
+                row, = ledger.register(new_operation_id(), (spec,), scope, publish_refs=lambda _: None)
+                assert ledger.settle(row, result)
+                ids.append(row.watch_id)
+            return ids
+
+    backends = []
+    acknowledged = asyncio.Event()
+    real_ack = ConversationStore.acknowledge_staged_delivery
+
+    def backend(*args, **kwargs):
+        fake = FakeBackend([ScriptedTurn(content=[TextContent("fixture complete")])])
+        fake.provider, fake.model = "codex", MODEL
+        backends.append(fake)
+        return fake, MODEL
+
+    # test-contract: seam offline provider with real request assembly and dispatch.
+    monkeypatch.setattr("zeta.tui.app.build_backend", backend)
+
+    async def resume(stack, binding, *, refusal=None):
+        if surface == "tui":
+            args = build_parser().parse_args(["--resume", binding.root_id, "--provider", "codex"])
+            if refusal is not None:
+                with pytest.raises(RoleError, match=refusal):
+                    await asyncio.to_thread(create_app, args, role_resume=binding)
+                return None
+            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            await stack.enter_async_context(owned_app(app))
+            await await_or_fail(start_prompt_during_activation(app, SimpleNamespace(), None), what="activate TUI role")
+            return app
+        server = await asyncio.to_thread(
+            ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
+            backend_factory=backend, role_resume=binding,
+        )
+        stack.push_async_callback(server.close)
+        await server.start()
+        client = await connect_replay(server, "unix")
+        stack.push_async_callback(client.close)
+        await negotiate(client)
+        reply = await await_or_fail(client.request(2, "resume", {"session_id": binding.root_id}), what="Unix role resume")
+        if refusal is not None:
+            assert "error" in reply and refusal in str(reply["error"]), reply
+        else:
+            assert "error" not in reply, reply
+        return None
+
+    writer = (await asyncio.to_thread(manager.open, source)).store
+    with writer:
+        accepted, unaccepted = await asyncio.to_thread(stage_ledger, writer)
+        data = {
+            "kind": "watch_result", "origin": "notification", "result_id": accepted,
+            "owner": {"session_id": source, "incarnation_id": owner.source_incarnation_id, "run_id": None},
+            "scope": scope, "result": result,
+        }
+        await writer.commit_delivery_input(AdmittedWatchInput(
+            data, result_message(accepted, result), ("codex", MODEL), writer.conversation_generation, nullcontext,
+        ))
+        # An independent activation may not read the fold until the old writer joins.
+        with pytest.raises(RoleBusy, match="role source or target is busy"):
+            await asyncio.to_thread(successor.open, manager, None)
+        assert await asyncio.to_thread(pointer) == old
+
+    async with AsyncExitStack() as stack:
+        await resume(stack, successor, refusal="role has accepted input awaiting provider dispatch")
+    assert await asyncio.to_thread(pointer) == old
+    denied = RoleResume(project, ROLE, target, lambda root, item: root == target and item is None, switch)
+    async with AsyncExitStack() as stack:
+        await resume(stack, denied, refusal="role reference unavailable")
+    assert await asyncio.to_thread(pointer) == old
+    assert not backends
+
+    def fixture_grant(service, row):
+        return nullcontext() if service.owner.root == owner and service.owner.run is None and row.watch_id == accepted else None
+
+    async def observe_ack(store, prompt_id, notification_ids):
+        publications = await real_ack(store, prompt_id, notification_ids)
+        if store.session_id == source and accepted in notification_ids:
+            acknowledged.set()
+        return publications
+
+    # test-contract: seam grant the original principal exactly one fixture result, without GitHub I/O.
+    monkeypatch.setattr(WatchService, "prepare", fixture_grant)
+    # test-contract: seam observe acknowledgment only after the real durable mutation.
+    monkeypatch.setattr(ConversationStore, "acknowledge_staged_delivery", observe_ack)
+    async with AsyncExitStack() as stack:
+        app = await resume(stack, origin)
+        if app is not None:
+            await await_or_fail(app._consume_turn("", notification=True), what="TUI dispatches original committed row")
+        await await_or_fail(acknowledged.wait(), what="provider evidence acknowledges original input")
+    assert [len(fake.calls) for fake in backends] == [1]
+    assert backends[0].request_bytes[0].count(b"<watch_result>") == 1
+
+    async with AsyncExitStack() as stack:
+        await resume(stack, origin)
+    assert [len(fake.calls) for fake in backends] == [1, 0]
+    for _ in range(2):
+        async with AsyncExitStack() as stack:
+            await resume(stack, successor)
+    current = await asyncio.to_thread(pointer)
+    assert current is not None and current.current_root == target and current.generation == 2
+    assert [len(fake.calls) for fake in backends] == [1, 0, 0, 0]
+
+    for root, expected in [(source, {accepted}), (target, set())]:
+        with (await asyncio.to_thread(manager.open, root)).store as store:
+            assert set(store.delivery_fold.watch_results) == expected
+            assert not store.delivery_fold.staged_watch_inputs
+            assert not store.delivery_fold.active_notifications.keys() & {accepted, unaccepted}
+    assert (home / "sessions" / source / "conversation.jsonl").read_bytes().count(b'"watch_input":') == 1
+    assert unaccepted.encode() not in (home / "sessions" / target / "conversation.jsonl").read_bytes()

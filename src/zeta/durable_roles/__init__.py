@@ -28,6 +28,7 @@ from ..core.session_files import (
     read_session_file,
     require_off_loop_lock,
 )
+from ..core.store import ConversationStore
 from ..locking import execution_lock, format_lock
 from ..project_registry import ProjectRegistry
 from ..project_schema import validate_project_id
@@ -262,6 +263,8 @@ class RoleClaim:
             lifetime.callback(lease.close)
             leases[root] = lease
         resolve_refs(fds, refs, self._project_id)
+        if current is not None and current != record:
+            self._settle_old_input(current.current_root, leases[current.current_root])
         authorize_roots(anchors, refs, permit)
         for lease in leases.values():
             lease.assert_owned()
@@ -274,6 +277,21 @@ class RoleClaim:
             else:
                 os.fsync(fd)
         return leases
+
+    def _settle_old_input(self, root: str, lease: SessionExecutionLease) -> None:
+        # Private acquisition excludes a resident runtime until its joined close
+        # releases the old execution lease. Read under that same fence before CAS.
+        with ConversationStore(
+            self._home / "sessions", session_id=root, _must_exist=True,
+            _execution_lease=lease, _storage_lease=self._registry._storage_lease,
+            _mutation_target=True,
+        ) as store:
+            # Acceptance inserts a staged singleton; provider-start ack removes
+            # it from this map, not from the accepted-result fold. Keep this
+            # owner retryable until a successor can consume the original row
+            # without either restaging it or widening its visibility.
+            if store.delivery_fold.staged_watch_inputs:
+                raise RoleBusy("role has accepted input awaiting provider dispatch")
 
     def brief(self, permit: Permit) -> RoleBrief:
         record = self.read()
