@@ -85,6 +85,7 @@ async def post[T](
     read: Callable[[httpx.Response], Awaitable[T]],
     timeout: float,
     deadline: float,
+    endpoint_class: Literal["websearch", "image_generation"],
     serializer_version: str,
     adapter: str,
     model: str,
@@ -126,10 +127,9 @@ async def post[T](
                             client, lock_timeout=credential_wait_timeout_seconds()
                         )
                 headers = {**store.auth_headers(token), "content-type": "application/json"}
-                # The body-only side-call class; no new receiver fact value.
                 observe_final_body(
                     body,
-                    endpoint_class="websearch",
+                    endpoint_class=endpoint_class,
                     serializer_version=serializer_version,
                     adapter=adapter, provider="codex", model=model,
                     on_body_only_attempt=bind_attempt,
