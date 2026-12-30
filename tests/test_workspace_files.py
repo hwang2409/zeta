@@ -11,6 +11,7 @@ from rich.console import Console
 
 from tests.support.owned import await_or_fail
 from zeta.core.approval import ApprovalPolicy
+from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.server.event_contract import tool_end
 from zeta.skills import SkillCatalog
@@ -157,13 +158,18 @@ async def test_edit_all_preconditions_then_rollback_and_publish(tmp_path, monkey
 async def test_every_batch_target_is_authorized(tmp_path):
     for filename in ("first", "second"):
         (tmp_path / filename).write_text("old\n")
-    policy = ApprovalPolicy(
-        always_allow=("edit(first)", "edit(second)", "read(first)"),
-        always_deny=("read(second)",), default="deny",
-    )
-    async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True) as registry:
-        read = await registry.execute(ToolCall("deny", "read", {"files": [{"path": "first"}, {"path": "second"}]}))
-        change = await registry.execute(ToolCall("allow", "edit", {"files": [edit("first", "old", "new"), edit("second", "old", "new")]}))
-    assert read["isError"]
-    assert not change["isError"], change
-    assert all((tmp_path / name).read_text() == "new\n" for name in ("first", "second"))
+    store = ConversationStore(tmp_path / "store", cwd=tmp_path)
+    try:
+        policy = ApprovalPolicy(
+            store=store,
+            always_allow=("edit(first)", "edit(second)", "read(first)"),
+            always_deny=("read(second)",), default="deny",
+        )
+        async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True) as registry:
+            read = await registry.execute(ToolCall("deny", "read", {"files": [{"path": "first"}, {"path": "second"}]}))
+            change = await registry.execute(ToolCall("allow", "edit", {"files": [edit("first", "old", "new"), edit("second", "old", "new")]}))
+        assert read["isError"] and "denied" in read["content"][0]["text"]
+        assert not change["isError"], change
+        assert all((tmp_path / name).read_text() == "new\n" for name in ("first", "second"))
+    finally:
+        store.close()

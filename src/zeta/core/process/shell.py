@@ -512,8 +512,8 @@ def _posix_spawn(
     pass_fds: Sequence[int],
     env: Mapping[str, str],
 ) -> _SpawnedProcess:
-    if stdin not in (subprocess.PIPE, subprocess.DEVNULL):
-        raise ValueError("tool subprocess stdin must be PIPE or DEVNULL")
+    if stdin < 0 and stdin not in (subprocess.PIPE, subprocess.DEVNULL):
+        raise ValueError("tool subprocess stdin must be a descriptor, PIPE or DEVNULL")
     if stdout not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdout must be PIPE or DEVNULL")
     if stderr not in (subprocess.PIPE, subprocess.STDOUT):

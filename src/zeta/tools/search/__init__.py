@@ -51,7 +51,7 @@ async def _read_stderr(reader: asyncio.StreamReader) -> str:
 
 async def _scan(
     argv: list[str], fd: int, path: Path, is_dir: bool, count: int, maximum: int,
-    output: _BoundedText, abort_signal: AbortSignal,
+    output: _BoundedText, abort_signal: AbortSignal, context: int,
 ) -> tuple[int, str | None]:
     executable = await create_tool_subprocess_exec(
         [*argv, "." if is_dir else "-"],
@@ -60,7 +60,7 @@ async def _scan(
     )
     assert executable.stdout is not None and executable.stderr is not None
     stderr = asyncio.create_task(_read_stderr(executable.stderr))
-    last_match_path = None
+    trailing_until = 0
     try:
         while True:
             if abort_signal.is_set():
@@ -73,23 +73,25 @@ async def _scan(
                 break
             record = json.loads(line)
             kind = record["type"]
+            if count == maximum and kind in {"match", "end"}:
+                return count, "match cap"
             if kind not in {"match", "context"}:
                 continue
             data = record["data"]
             current = str(path / _rg_text(data["path"])) if is_dir else str(path)
             if kind == "match":
-                if count == maximum:
-                    return count, "match cap"
                 count += 1
-                last_match_path = current
-            elif count == maximum and current != last_match_path:
-                continue
+                trailing_until = data["line_number"] + context
+            elif count == maximum and data["line_number"] > trailing_until:
+                return count, "match cap"
             separator = ":" if kind == "match" else "-"
             output.begin_line()
             output.append(f"{current}{separator}{data['line_number']}{separator}"
                           + _rg_text(data["lines"]).removesuffix("\n").removesuffix("\r"))
             if output.truncated:
                 return count, "output cap"
+            if count == maximum and data["line_number"] == trailing_until:
+                return count, "match cap"
         error = await stderr
         if (status := await executable.wait()) not in {0, 1}:
             raise ValueError(f"ripgrep failed (exit {status}): {error}")
@@ -114,8 +116,9 @@ async def _search(
     if rg is None:
         raise ValueError("search requires ripgrep (rg) on the host PATH")
     maximum = arguments.get("max", 200)
+    context = arguments.get("context", 0)
     argv = [os.path.abspath(rg), "--no-config", "--no-follow", "--no-ignore-global",
-            "--json", "--threads", "2", "--context", str(arguments.get("context", 0)),
+            "--json", "--threads", "2", "--context", str(context),
             "-e", arguments["pattern"], "--"]
     output = _BoundedText(max(1, output_budget(registry, execution_context) - 100))
     count = 0
@@ -127,7 +130,7 @@ async def _search(
         try:
             async with asyncio.timeout(_TIMEOUT):
                 for fd, path, is_dir in roots:
-                    count, stopped = await _scan(argv, fd, path, is_dir, count, maximum, output, abort_signal)
+                    count, stopped = await _scan(argv, fd, path, is_dir, count, maximum, output, abort_signal, context)
                     if stopped is not None:
                         break
         except TimeoutError:
