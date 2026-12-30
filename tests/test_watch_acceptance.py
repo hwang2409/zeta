@@ -1,5 +1,6 @@
 """A watch result is one committed input, not one per hint or owner activation."""
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from zeta.session_incarnation import current_owner
 async def test_watch_result_is_fenced_and_deduped_after_delivery_and_reopen(tmp_path: Path):
     home = tmp_path / "home"
     manager = SessionManager(home)
-    opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
     sid = opened.metadata.session_id
     owner = current_owner(home, sid)
     assert owner is not None
@@ -43,7 +44,7 @@ async def test_watch_result_is_fenced_and_deduped_after_delivery_and_reopen(tmp_
         await flow.acknowledge_active()
     finally:
         opened.store.close()
-    reopened = manager.open(sid)
+    reopened = await asyncio.to_thread(manager.open, sid)
     try:
         flow = StepDeliveryFlow(reopened.store, wake_sink=wakes.append)
         duplicate = await flow.produce(item)
