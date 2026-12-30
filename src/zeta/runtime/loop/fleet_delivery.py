@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...core.checkpoints.mutation import ConversationGenerationConflict
 from ...core.store._step_delivery import NotificationInput
 from ...fleet.provenance import (
     FLEET_NOTIFICATION_KIND,
@@ -45,12 +46,12 @@ class _FleetReceiver:
     async def poll(self) -> None:
         try:
             page = await asyncio.to_thread(pending_fleet_sends, self.home, self.owner, after=self.after)
-            self.after = page.next_after or 0
             for item in page.items:
                 await self._deliver(item)
-        except FleetSpoolError:
+            self.after = page.next_after or 0
+        except (FleetSpoolError, OSError, ConversationGenerationConflict):
             if not self.failed:
-                _LOGGER.warning("fleet delivery spool unavailable for %s", self.owner.source_session_id)
+                _LOGGER.warning("fleet delivery temporarily unavailable for %s", self.owner.source_session_id, exc_info=True)
                 self.failed = True
         else:
             self.failed = False
@@ -60,7 +61,16 @@ class _FleetReceiver:
         fold = self.flow.store.delivery_fold
         receipt = fold.fleet_notifications.get(event_id)
         if receipt is None:
-            await self.flow.produce(NotificationInput(FLEET_NOTIFICATION_KIND, _notification(item), dedupe_key=event_id))
+            result = await self.flow.produce(
+                NotificationInput(FLEET_NOTIFICATION_KIND, _notification(item), dedupe_key=event_id)
+            )
+            # A failed write can leave a complete row. A writer reload may
+            # recover it as an unchanged admission, without publishing a wake.
+            if not result.changed:
+                installed = self.flow.store.delivery_fold
+                recovered = installed.fleet_notifications.get(event_id)
+                if recovered is not None and recovered.row_id in installed.active_notifications:
+                    self.flow.wake("notification")
             return
         if receipt.row_id in fold.active_notifications:
             # Insertion isn't delivery. The flow still owns the pending/staged ID.
@@ -85,6 +95,7 @@ class _FleetReceiver:
 
 class FleetDeliveryMixin:
     _fleet_receiver_task: asyncio.Task[None] | None = None
+    _fleet_receiver_failed = False
 
     async def _activate_fleet_receiver(self, flow: StepDeliveryFlow) -> None:
         if self._closed or not feature_enabled(self.store._storage_lease.observed_epoch, StorageFeature.FLEET_DELIVERY):
@@ -94,12 +105,29 @@ class FleetDeliveryMixin:
             return
         home, _ = resolved
         owner = await asyncio.to_thread(current_owner, home, self.store.session_id)
-        if owner is None or self._closed:
+        if owner is None:
+            self._fleet_receiver_failed = True
+            return
+        if self._closed:
             return
         receiver = _FleetReceiver(home, owner, flow)
-        await receiver.poll()
+        try:
+            await receiver.poll()
+        except Exception:
+            self._fleet_receiver_failed = True
+            _LOGGER.exception("fleet receiver could not start for %s", owner.source_session_id)
+            return
         if not self._closed:
-            self._fleet_receiver_task = asyncio.create_task(receiver.run(), name="fleet-receiver")
+            self._fleet_receiver_task = asyncio.create_task(self._run_fleet_receiver(receiver), name="fleet-receiver")
+
+    async def _run_fleet_receiver(self, receiver: _FleetReceiver) -> None:
+        try:
+            await receiver.run()
+        except Exception:
+            _LOGGER.exception("fleet receiver stopped for %s", receiver.owner.source_session_id)
+        finally:
+            self._fleet_receiver_failed = True
+            await self._deactivate_fleet_presence()
 
     async def _close_fleet_receiver(self) -> None:
         task = self._fleet_receiver_task

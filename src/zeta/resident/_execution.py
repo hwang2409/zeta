@@ -705,17 +705,24 @@ class ResidentExecutionOwner:
             return False
 
         records = await self._session.budget.resident_reconciliation()
-        if records:
-            ordered = await self._order_reconciliation_records(records)
-            if await self._drain_terminal_records(ordered):
-                return True
-            if self._stopping():
-                return False
-            if await self._drain_reserved_records(ordered):
-                return True
+        try:
+            if records:
+                ordered = await self._order_reconciliation_records(records)
+                if await self._drain_terminal_records(ordered):
+                    return True
+                if self._stopping():
+                    return False
+                if await self._drain_reserved_records(ordered):
+                    return True
 
-        if await self._scan_and_admit():
-            return True
+            if await self._scan_and_admit():
+                return True
+        except (InboxError, ProjectRegistryError, OSError):
+            # Inbox recovery/admission and fleet input have different owners.
+            # The regular dispatch barrier still checks any selected inbox items.
+            self._mark_inbox_degraded()
+        if self._stopping():
+            return False
         loop = self._session.loop
         flow = loop.step_delivery
         # Fleet is an information-only wake, not an assignment reservation,
@@ -951,7 +958,11 @@ class ResidentExecutionOwner:
             snapshot = await self._session.verify_budget_integrity()
             if snapshot.limits.tokens is not None and snapshot.used.tokens >= snapshot.limits.tokens:
                 return False
-            barrier_state.fleet_started = True
+            if not barrier_state.fleet_started:
+                resolution = await self._session.backend_owner.prepare_for_turn()
+                if not resolution.ready or self._stopping():
+                    return False
+                barrier_state.fleet_started = True
             return True
 
         candidates = await self._validate_barrier_candidates(pending_ids)

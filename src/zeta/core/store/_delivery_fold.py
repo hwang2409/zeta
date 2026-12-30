@@ -2,8 +2,9 @@
 
 The fold answers every hot delivery read (active notifications, presentations,
 pending prompts, receipts, tool results, the terminal transition) in O(1) off
-one resident object, instead of the O(n) branch scans used before. It is branch-scoped: a branch switch or rewind rebuilds it from the
-selected branch, exactly where the store rebuilt the old per-field indexes.
+one resident object. On branch switch or rewind the fold replays the selected
+branch plus the fleet admission and settlement rows from all branches in
+physical order. Other input and staged model requests remain branch-local.
 
 Immutable after install
 -----------------------
@@ -27,7 +28,7 @@ from typing import TYPE_CHECKING
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
 from ..delivery_tool_policy import PolicyError, PolicyRevision
-from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
+from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND, FLEET_NOTIFICATION_KIND
 
 if TYPE_CHECKING:
     from ._incremental_validation import _ApprovalValidationOverlay
@@ -92,7 +93,7 @@ class FleetNotificationReceipt:
 
 
 class DeliveryFold:
-    """Resident notification/prompt/receipt relations for one active branch."""
+    """Resident delivery: branch-local prompts/notifications and root-owned fleet sends."""
 
     __slots__ = (
         "_delivery_policy",
@@ -108,7 +109,7 @@ class DeliveryFold:
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
-        "fleet_frontier",
+        "fleet_notification_ids",
         "fleet_notifications",
         "last_digest_at",
         "last_digested_update_by_child",
@@ -141,7 +142,7 @@ class DeliveryFold:
         self.agent_receipts: list[tuple[str, str]] = []
         self.notification_ids: set[str] = set()
         self.fleet_notifications: dict[str, FleetNotificationReceipt] = {}
-        self.fleet_frontier: tuple[str, int] | None = None
+        self.fleet_notification_ids: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
@@ -202,7 +203,7 @@ class DeliveryFold:
         new.agent_receipts = list(self.agent_receipts)
         new.notification_ids = set(self.notification_ids)
         new.fleet_notifications = dict(self.fleet_notifications)
-        new.fleet_frontier = self.fleet_frontier
+        new.fleet_notification_ids = set(self.fleet_notification_ids)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
@@ -227,6 +228,17 @@ class DeliveryFold:
         new._validated_message = None
         new._delivery_policy = self._delivery_policy
         return new
+
+    def apply_off_branch(self, entry: ConversationEntry) -> None:
+        """Only fleet delivery follows physical order instead of branch ancestry."""
+        if entry.type == "notification":
+            if entry.data.get("kind") == FLEET_NOTIFICATION_KIND:
+                self.apply(entry)
+        elif (
+            entry.type in {"notification_ack", "notification_tui_presented"}
+            and entry.data.get("notification_id") in self.fleet_notification_ids
+        ):
+            self.apply(entry)
 
     def apply(
         self,
@@ -273,8 +285,6 @@ class DeliveryFold:
                 raise ConversationIntegrityError(
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
-            if self.active_notifications[notification_id].data.get("kind") == "fleet_message":
-                self.fleet_frontier = (entry.id, entry.seq)
             del self.active_notifications[notification_id]
             self.staged_notification_batches = self.staged_notification_batches.acknowledged(
                 notification_id
@@ -403,13 +413,13 @@ class DeliveryFold:
         handle = entry.data.get("child_instance_id")
         child_path = entry.data.get("child_session_path")
         kind = entry.data.get("kind")
-        if kind == "fleet_message":
+        if kind == FLEET_NOTIFICATION_KIND:
             from ...fleet.provenance import fleet_notification_fingerprint
 
             event_id = entry.data["event_id"]
             if event_id in self.fleet_notifications:
                 raise ConversationIntegrityError("duplicate fleet notification event")
-            self.fleet_frontier = (entry.id, entry.seq)
+            self.fleet_notification_ids.add(entry.id)
             self.fleet_notifications[event_id] = FleetNotificationReceipt(
                 entry.id, fleet_notification_fingerprint(entry.data),
             )

@@ -2530,3 +2530,62 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         release_after_a.set()
         release_lock_b.set()
         await await_or_fail(resident.close("done"), what="drain sender replacement turn")
+
+
+@pytest.mark.asyncio
+async def test_fleet_only_dispatch_survives_inbox_scan_io(tmp_path, monkeypatch):
+    from zeta.fleet.provenance import FleetIngress, FleetSendRequest
+    from zeta.fleet.spool import accept_fleet_send
+    from zeta.resident import _execution
+    from zeta.runtime.loop import fleet_delivery
+
+    home, _, sid, project_id, _ = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    # test-contract: seam shorten the polling clock while keeping spool admission real.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 0.01)
+    scanned = asyncio.Event()
+    owner_loop = asyncio.get_running_loop()
+
+    def fail_scan(*_args):
+        owner_loop.call_soon_threadsafe(scanned.set)
+        raise OSError("project inbox unavailable")
+
+    async def handle_complete(step, messages, _tools, control):
+        assert step == 1
+        notice, = [msg for msg in messages if msg.metadata.get("zeta_event") == "agent_notifications"]
+        body, = notice.metadata["notifications"]
+        assert body["fleet"]["authority"] == "information"
+        lease = await control.session_tree_turn.admit_attempt()
+        usage = {"input_tokens": 12, "output_tokens": 3}
+        try:
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("noted")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    backends = []
+    resident = await ResidentSession.open(home, sid, project_id, backend_builder=_make_backend_builder(handle_complete, backends))
+    try:
+        # test-contract: seam fail only the inbox scan; keep the dispatch barrier active.
+        monkeypatch.setattr(_execution, "_scan_new_trusted_assignments_sync", fail_scan)
+        request = FleetSendRequest.from_wire({
+            "target": resident.loop.fleet_presence.address.to_wire(),
+            "operation_id": "resident-fleet-io", "text": "status only",
+        })
+        receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+        async with asyncio.timeout(hang_guard(20)):
+            while not resident.loop.store.delivery_fold.fleet_notifications.get(receipt.event_id):
+                await asyncio.sleep(0)
+        scanned.clear()
+        resident.wake_inbox()
+        await await_or_fail(scanned.wait(), what="degraded inbox scan")
+        await await_or_fail(resident.wait_until_idle(), what="resident settled after scan")
+        assert resident.backend_owner.dispatch_count == 1, ("inbox scan blocked the fleet-only dispatch", resident.health())
+        assert resident.health().assignments["used"] == 0
+        assert not resident.loop.store.agent_notifications()
+    finally:
+        await resident.close("sigterm")

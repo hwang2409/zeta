@@ -404,8 +404,14 @@ def history_projection(
             notifications[entry.id] = entry.data
             if entry.id in settling:
                 entry = replace(entry, data={**entry.data, "_settled": True})
-        elif (notification := notifications.get(shown_at.get(entry.id))) is not None:
-            entry = replace(entry, data={**entry.data, "_notification": notification})
+        elif (notification_id := shown_at.get(entry.id)) is not None:
+            notification = notifications.get(notification_id)
+            if notification is None and (
+                fleet := store.fleet_notification_dependency(notification_id, entry.seq)
+            ) is not None:
+                notification = fleet.data
+            if notification is not None:
+                entry = replace(entry, data={**entry.data, "_notification": notification})
         if entry.type == "child_run_started":
             if child_runs:
                 started = child_run_lifecycle.started_entry(store, entry, runs)

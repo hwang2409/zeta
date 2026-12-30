@@ -28,6 +28,7 @@ from ...protocol.types import (
 from ...storage_format import reject_unknown_keys
 from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
 from ._client_delivery import CLIENT_DELIVERY_METADATA
+from ._validation import FLEET_NOTIFICATION_KIND
 
 if TYPE_CHECKING:
     from ..checkpoints import ConversationEntry
@@ -43,6 +44,33 @@ WAKE_START = "wake_start"
 NOTIFICATION_MARKERS = frozenset({"notification_ack", "notification_tui_presented"})
 # Read-time keys a history page adds to an entry's data; never stored.
 _DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
+
+
+def history_for_new_session(
+    branch: Sequence[ConversationEntry], *, fleet_notification_ids: set[str],
+) -> Iterable[ConversationEntry]:
+    """Copy history, never the source's exact-root delivery journal.
+
+    Model inputs keep their original provenance. Notification rows and their
+    settlement markers are live journal records, even if the source's current
+    tip is already settled. A prefix can end before that settlement.
+    """
+    parent = None
+    seq = 0
+    for entry in branch:
+        if entry.id in fleet_notification_ids or (
+            entry.type in NOTIFICATION_MARKERS
+            and entry.data["notification_id"] in fleet_notification_ids
+        ):
+            continue
+        data = entry.data
+        if entry.type == "fork":
+            if parent is None:
+                continue
+            data = {**data, "from_entry_id": parent, "from_seq": seq}
+        seq += 1
+        yield replace(entry, seq=seq, parent_id=parent, data=data)
+        parent = entry.id
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
@@ -100,14 +128,15 @@ def _settling_for(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[st
 
 
 def _card_data(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, str]:
-    """The stored notification data for each id on the active branch."""
+    """Resolve active-branch cards, including fleet admissions on other branches."""
     if not ids:
         return {}
     return dict(connection.execute(
         # Unary plus keeps the planner on the unique id index, not a type scan.
-        "SELECT id,data FROM entries WHERE +type='notification' AND +history_group IS NOT NULL "
+        "SELECT id,data FROM entries WHERE +type='notification' "
+        "AND (+history_group IS NOT NULL OR json_extract(data,'$.kind')=?) "
         f"AND id IN ({','.join('?' for _ in ids)})",
-        tuple(ids),
+        (FLEET_NOTIFICATION_KIND, *ids),
     ).fetchall())
 
 

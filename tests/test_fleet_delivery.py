@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import read_pty_until, reap_process
 from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
+from zeta.attention_forks import create_discussion_fork
+from zeta.attention_records import AttentionStore
 from zeta.core.session import SessionManager
 from zeta.fleet import list_active_fleet_roots
 from zeta.fleet.provenance import FleetAttributionClaim, FleetIngress, FleetSendRequest
 from zeta.fleet.spool import FleetSpoolError, accept_fleet_send, pending_fleet_sends
 from zeta.protocol.harness_data import is_harness_notification
-from zeta.protocol.types import MessageRole, TextContent
+from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop, fleet_delivery
 from zeta.session_incarnation import current_owner
 from zeta.skills import SkillCatalog
@@ -92,8 +96,8 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
             assert not first.schedule_notification_turn()
         row, = first.store.agent_notifications()
         assert row.data["event_id"] == receipt.event_id
-        with pytest.raises(ValueError, match="last fleet delivery change"):
-            await first.store.append_fork_async("before-fleet")
+        await first.store.append_fork_async("before-fleet")
+        assert [entry.id for entry in first.store.agent_notifications()] == [row.id]
         assert (await asyncio.to_thread(pending_fleet_sends, home, owner)).items[0].receipt == receipt
         await close_latest()
 
@@ -132,10 +136,9 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
 
         third = await activate(await asyncio.to_thread(reopen_active), FakeBackend([]))
         assert not (await asyncio.to_thread(pending_fleet_sends, home, owner)).items
-        assert [entry.id for entry in third.store.agent_notifications(pending_only=False)] == [row.id]
         assert not third.schedule_notification_turn()
-        with pytest.raises(ValueError, match="last fleet delivery change"):
-            await third.store.append_fork_async("before-fleet")
+        await third.store.append_fork_async("before-fleet")
+        assert not third.store.agent_notifications()
         third.store.append_checkpoint("after-fleet")
         await third.store.append_fork_async("after-fleet")
         assert await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER) == receipt
@@ -162,6 +165,10 @@ async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
         sid = result["result"]["session"]["session_id"]
         listed = await _wait_for_fleet_list(ctrl, lambda page: any(item["session_id"] == sid for item in page["items"]), what="serve receiver")
         address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+        await ctrl.request("prompt", "send", {"text": "before fleet"})
+        await await_or_fail(ctrl.event("agent_end"), what="initial user turn")
+        history = await ctrl.request("before", "session_history", {"session_id": sid})
+        anchor, = [row for row in history["result"]["messages"] if row["role"] == "user"]
         request = _request(address)
         receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
         assert await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER) == receipt
@@ -179,7 +186,15 @@ async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
         assert row["role"] == "system"
         assert row["id"] == live["notification_id"]
         assert row["notification"]["fleet"] == live["fleet"]
-        assert all(message["role"] != "user" for message in rows)
+        original = (await ctrl.request("tree", "session_tree", {"session_id": sid}))["result"]["branches"][0]["id"]
+        fork = await ctrl.request("fork", "fork_message", {"session_id": sid, "message_id": anchor["id"]})
+        assert "result" in fork, fork
+        result = await ctrl.request("older", "session_history", {"session_id": sid})
+        assert not any(message.get("notification", {}).get("kind") == "fleet_message" for message in result["result"]["messages"])
+        switched = await ctrl.request("switch", "switch_branch", {"session_id": sid, "head_id": original})
+        assert "result" in switched, switched
+        restored = await ctrl.request("restored", "session_history", {"session_id": sid})
+        assert restored["result"]["messages"] == rows
     finally:
         try:
             if ctrl is not None:
@@ -188,26 +203,180 @@ async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
             await contract.close()
 
 
+async def _pty_token(proc, master, token, output):
+    await asyncio.to_thread(
+        read_pty_until, master, token, process=proc, output=output, timeout=hang_guard(30),
+    )
+
+
+async def _kill_pty(proc, master, slave):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        await asyncio.to_thread(reap_process, proc, timeout=hang_guard())
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 @pytest.mark.asyncio
-async def test_tui_pty_renders_fleet_provenance(tmp_path: Path):
+async def test_tui_pty_crash_recovers_pending_fleet_and_can_fork(tmp_path: Path):
     home = tmp_path / "home"
     await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
     proc, master, slave = _start_tui_pty(home, tmp_path)
     try:
         output = bytearray()
-        await asyncio.to_thread(read_pty_until, master, _PROMPT, process=proc, output=output, timeout=hang_guard(60))
+        await _pty_token(proc, master, _PROMPT, output)
+        os.write(master, b"/checkpoint before-fleet\r")
+        await _pty_token(proc, master, b"checkpoint 'before-fleet' at seq", output)
         async with asyncio.timeout(hang_guard(30)):
             while not (roots := await asyncio.to_thread(list_active_fleet_roots, home)).items:
                 await asyncio.sleep(0)
-        request = _request(roots.items[0].address.to_wire())
-        await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
-        for token in (b"external, information only", b"operator claim", request.text.encode()):
-            await asyncio.to_thread(read_pty_until, master, token, process=proc, output=output, timeout=hang_guard(30))
+        root, = roots.items
+        owner = await asyncio.to_thread(current_owner, home, root.session_id)
+        assert owner is not None
+        request = _request(root.address.to_wire())
+        # Freeze the recipient before acceptance, then kill it without graceful
+        # close. The exact-root lease stays live through the acceptance point.
+        proc.send_signal(signal.SIGSTOP)
+        receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+        pending = await asyncio.to_thread(pending_fleet_sends, home, owner)
+        assert [item.receipt for item in pending.items] == [receipt]
     finally:
+        await _kill_pty(proc, master, slave)
+    assert proc.returncode == -signal.SIGKILL
+
+    proc, master, slave = _start_tui_pty(home, tmp_path, "--resume", root.session_id)
+    try:
+        output = bytearray()
+        for token in (b"external, information only", b"operator claim", request.text.encode()):
+            await _pty_token(proc, master, token, output)
+        # Exercise a real provider request even if the TUI is still loading
+        # its startup view when the recovered background card first renders.
+        os.write(master, b"confirm restart\r")
+        await _pty_token(proc, master, b"you said: confirm restart", output)
+        async with asyncio.timeout(hang_guard(30)):
+            while (await asyncio.to_thread(pending_fleet_sends, home, owner)).items:
+                # test-contract: latency exercise the real receiver's spool ack poll.
+                await asyncio.sleep(0.05)
+        os.write(master, b"/fork before-fleet\r")
+        await _pty_token(proc, master, b"forked to checkpoint 'before-fleet'", output)
+        assert await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER) == receipt
+    finally:
+        await _kill_pty(proc, master, slave)
+
+
+@pytest.mark.asyncio
+async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "Demo")
+    source = await asyncio.to_thread(
+        manager.create, provider="codex", model="offline", cwd=tmp_path, project_id=project.project_id,
+    )
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")])])
+    loop = AgentLoop(backend, source.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = source.metadata
+    # test-contract: seam drive the real spool scan at an exact transcript cut.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 3600)
+    sid = source.metadata.session_id
+    try:
+        await loop.activate()
+        address = loop.fleet_presence.address.to_wire()
+        first = await asyncio.to_thread(
+            accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER,
+        )
+        owner = await asyncio.to_thread(current_owner, home, sid)
+        receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
+        await receiver.poll()
+        async with asyncio.timeout(hang_guard(30)):
+            async for _ in loop.run_notification_turn():
+                pass
+        assert not source.store.agent_notifications()
+        request = FleetSendRequest.from_wire({"target": address, "operation_id": "still-pending", "text": "not inherited"})
+        receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+        await receiver.poll()
+        assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
+        anchor = await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
+        record = await asyncio.to_thread(
+            AttentionStore(source.store.session_dir, writer_epoch=WRITER_EPOCH).request,
+            session_id=sid, project_id=project.project_id, entry_id=anchor.id, entry_seq=anchor.seq,
+            title="Pick one", why="Decide how to continue",
+        )
+        fork_id = await asyncio.to_thread(create_discussion_fork, home, sid, record.id)
+        fork = await asyncio.to_thread(manager.open, fork_id)
         try:
-            if proc.poll() is None:
-                proc.kill()
-            await asyncio.to_thread(reap_process, proc, timeout=hang_guard())
+            assert not fork.store.agent_notifications(), "discussion inherited the source root's live delivery"
+            notice, = [msg for msg in branch_messages(fork.store) if msg.metadata.get("zeta_event") == "agent_notifications"]
+            delivered, = notice.metadata["notifications"]
+            assert delivered["event_id"] == first.event_id
+            assert delivered["fleet"]["authority"] == "information"
+            assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
         finally:
-            os.close(master)
-            os.close(slave)
+            await asyncio.to_thread(fork.store.close)
+    finally:
+        await loop.close()
+        await asyncio.to_thread(source.store.close)
+        await asyncio.to_thread(manager.project_registry._storage_lease.close)
+        await asyncio.to_thread(manager._storage_lease.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["before_write", "after_write", "fatal"])
+async def test_fleet_receiver_handles_transcript_fault(tmp_path, monkeypatch, fault):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False)
+    loop = AgentLoop(FakeBackend([ScriptedTurn(content=[TextContent("noted")])]), opened.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = opened.metadata
+    # test-contract: seam shorten the polling clock; exercise the real spool and writer.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 0.01)
+    try:
+        await loop.activate()
+        original = type(opened.store)._write_line
+        failed = asyncio.Event()
+        wake = asyncio.Event()
+        owner_loop = asyncio.get_running_loop()
+
+        attempted = False
+
+        def write(store, line):
+            nonlocal attempted
+            if store.session_id != opened.store.session_id or b'"fleet_message"' not in line or attempted:
+                return original(store, line)
+            attempted = True
+            owner_loop.call_soon_threadsafe(failed.set)
+            if fault == "fatal":
+                from zeta.core.checkpoints import ConversationIntegrityError
+
+                raise ConversationIntegrityError("irrecoverable transcript integrity failure")
+            if fault == "after_write":
+                original(store, line)
+            raise OSError("transient transcript append failure")
+
+        # test-contract: seam fault the durable writer, not the resident reader.
+        monkeypatch.setattr(type(opened.store), "_write_line", write)
+        loop.set_background_wake_callback(wake.set)
+        receipt = await asyncio.to_thread(accept_fleet_send, home, _request(loop.fleet_presence.address.to_wire()), ingress=FleetIngress.FLEET_CONTROLLER)
+        await await_or_fail(failed.wait(), what="attempted transcript write")
+        if fault == "fatal":
+            await await_or_fail(loop._fleet_receiver_task, what="receiver shutdown")
+            assert loop.fleet_presence is None, "stopped receiver is still accepting sends"
+            assert not (await asyncio.to_thread(list_active_fleet_roots, home)).items
+            return
+        # Race the wake against receiver exit, so loss of the poll task fails
+        # at the behavior assertion rather than waiting for a timeout.
+        loop._fleet_receiver_task.add_done_callback(lambda _: wake.set())
+        await await_or_fail(wake.wait(), what="delivery on next poll or receiver exit")
+        assert not loop._fleet_receiver_task.done(), "transient transcript write stopped the receiver"
+        async with asyncio.timeout(hang_guard(30)):
+            events = [event async for event in loop.run_notification_turn()]
+        assert sum(event.data.get("event_id") == receipt.event_id for event in events) == 1
+        assert [entry.data["event_id"] for entry in opened.store.agent_notifications(pending_only=False)] == [receipt.event_id]
+    finally:
+        await loop.close()
+        await asyncio.to_thread(opened.store.close)
+        await asyncio.to_thread(manager.project_registry._storage_lease.close)
+        await asyncio.to_thread(manager._storage_lease.close)

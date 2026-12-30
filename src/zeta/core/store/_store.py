@@ -478,9 +478,7 @@ class ConversationStore(
         ids: set[str] = set()
         approval_requests: dict[str, ConversationEntry] = {}
         approval_resolutions: set[str] = set()
-        notifications: set[str] = set()
-        notification_acks: set[str] = set()
-        notification_tui_presentations: set[str] = set()
+        notifications = DeliveryFold()
         pending_prompts: set[str] = set()
         pending_prompt_acks: set[str] = set()
         by_id = {ref.id: ref for ref in self._resident_rows.rows}
@@ -511,6 +509,7 @@ class ConversationStore(
                     f"missing prior parent {entry.parent_id} for {entry.id}"
                 )
             if entry.id not in active_ids:
+                notifications.apply_off_branch(entry)
                 ids.add(entry.id)
                 continue
             if (
@@ -561,30 +560,8 @@ class ConversationStore(
                         f"duplicate approval resolution: {request_id}"
                     )
                 approval_resolutions.add(request_id)
-            elif entry.type == "notification":
-                notifications.add(entry.id)
-            elif entry.type == "notification_ack":
-                notification_id = entry.data.get("notification_id")
-                if notification_id not in notifications:
-                    raise ConversationIntegrityError(
-                        f"notification acknowledgement is not linked: {notification_id}"
-                    )
-                if notification_id in notification_acks:
-                    raise ConversationIntegrityError(
-                        f"duplicate notification acknowledgement: {notification_id}"
-                    )
-                notification_acks.add(notification_id)
-            elif entry.type == "notification_tui_presented":
-                notification_id = entry.data.get("notification_id")
-                if notification_id not in notifications:
-                    raise ConversationIntegrityError(
-                        f"notification TUI presentation is not linked: {notification_id}"
-                    )
-                if notification_id in notification_tui_presentations:
-                    raise ConversationIntegrityError(
-                        f"duplicate notification TUI presentation: {notification_id}"
-                    )
-                notification_tui_presentations.add(notification_id)
+            elif entry.type in {"notification", "notification_ack", "notification_tui_presented"}:
+                notifications.apply(entry)
             elif entry.type == "pending_prompt":
                 pending_prompts.add(entry.id)
             elif entry.type == "pending_prompt_ack":
@@ -852,7 +829,6 @@ class ConversationStore(
             else:
                 fold.apply_validated(entry, approvals, validated_message)
         else:
-            self._require_fleet_frontier(entry.parent_id)
             # A fork re-selects the active branch, so the active-branch
             # index cannot seed a sibling branch. Validate the whole
             # candidate branch before any bytes reach disk.
@@ -1168,22 +1144,6 @@ class ConversationStore(
                 append_data.pop("approval_requests", None)
             entry = self._append_row_unlocked("message", append_data, parent_id)
             return self._snapshot_entry(entry)
-
-    def _require_fleet_frontier(self, parent_id: str | None) -> None:
-        # The spool addresses the session, not a branch. Re-anchoring may not
-        # hide a pending receipt or resurrect one whose ack already committed.
-        frontier = self._delivery_fold.fleet_frontier
-        if frontier is None:
-            return
-        row_id, seq = frontier
-        while parent_id is not None:
-            if parent_id == row_id:
-                return
-            ref = self._resident_rows.row_by_id(parent_id)
-            if ref is None or ref.seq <= seq:
-                break
-            parent_id = ref.parent_id
-        raise ValueError("cannot switch to a point before the session's last fleet delivery change")
 
     def _branch_to_parent(self, parent_id: str | None) -> list[ConversationEntry]:
         if parent_id is None:
