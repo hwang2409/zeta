@@ -17,10 +17,10 @@ from .._unix_permissions import Absent, private_dir
 from ..input_redaction import redact_oauth_callbacks
 from ..storage_format import (
     _LOCK,
-    WRITER_EPOCH,
     StorageFormatError,
     _read_manifest,
     drain_releases,
+    writer_epoch,
 )
 from .checkpoints import ConversationEntry, load_session_json
 from .session_execution import RUNTIME_LEASE_NAME
@@ -96,7 +96,7 @@ def _offline_maintenance(home: Path) -> Iterator[int]:
             ):
                 raise StorageFormatError("stored-format lock is not private")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if _read_manifest(home, directory.fd) > WRITER_EPOCH:
+            if _read_manifest(home, directory.fd) > writer_epoch():
                 raise StorageFormatError("stored format is newer than this writer")
             yield directory.fd
         finally:
