@@ -64,7 +64,7 @@ export function workspace(catalogChanged) {
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.model?.trimmed ? "Recent window · reload to recover omitted entries" : "Newest page";
     $("transcript-nav").hidden = !s.model;
-    $("older").disabled = busy || s.next == null || (s.mode === "live" && !s.live) || s.cursors.length >= 128;
+    $("older").disabled = busy || s.next == null || (s.mode === "live" && (!s.live || !has(link, "session_history"))) || s.cursors.length >= 128;
     $("newer").disabled = busy || !s.older;
     $("latest").disabled = !s.model;
     $("composer").hidden = !value || !(s.authority || s.interrupted || value.text || value.pending);
@@ -126,7 +126,8 @@ export function workspace(catalogChanged) {
     const response = await readStored(s);
     if (!active(s)) return;
     Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
-      note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." : "Stored history. Resume to work here."});
+      note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
+        action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
     paint(true);
   }
   async function join(s, target, kind, retry = true) {
@@ -138,6 +139,7 @@ export function workspace(catalogChanged) {
       if (installed) invalidate(s, target, kind, invalid);
     }, (frame, approvals) => {
       s.approvals = approvals;
+      s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.delegated) {
         if (["agent_start", "turn_start"].includes(frame.event)) s.turn = "running";
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) s.turn = "idle";
@@ -246,11 +248,16 @@ export function workspace(catalogChanged) {
       s.note = method === "new_session" ? "Opening a new session…" : "Acquiring the selected session…";
       paint();
       try { await connect(s, kind, method); }
-      catch (error) { close(); throw error; }
+      catch (error) {
+        close();
+        s.interrupted ||= s.authority === "owner";
+        s.authority = null;
+        throw error;
+      }
     });
   }
   async function older(s) {
-    if (s.next == null) return;
+    if (s.next == null || (s.mode === "live" && (!s.live || !has(link, "session_history")))) return;
     const target = link;
     const cursor = s.next;
     const response = s.mode === "stored" ? await readStored(s, cursor) : await target.rpc.call("session_history", {
@@ -305,13 +312,15 @@ export function workspace(catalogChanged) {
   function submit(method) {
     if ($(method).disabled || $("composer").hidden) return;
     const s = selected;
+    s.note = "";
     if (method === "send") s.turn = "running";
     const source = link;
     void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
       if (!active(s) || link !== source || !s.live || !has(source, "status")) return;
       try {
+        const revision = s.eventRevision;
         const status = await source.rpc.call("status", {session_id: s.session_id});
-        if (active(s) && link === source && s.live && ["idle", "tool", "running"].includes(status?.state)) {
+        if (active(s) && link === source && s.live && s.eventRevision === revision && ["idle", "tool", "running"].includes(status?.state)) {
           s.turn = status.state;
           paint();
         }
@@ -337,7 +346,10 @@ export function workspace(catalogChanged) {
     paint();
     try {
       const result = await source.rpc.call("abort", {});
-      if (active(s) && link === source) s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
+      if (active(s) && link === source) {
+        if (result?.aborted) s.turn = "idle";
+        s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
+      }
     } catch {
       if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
     } finally {

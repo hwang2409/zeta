@@ -39,6 +39,7 @@ function render(li, row) {
 export function transcriptView() {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
+  $("skip").addEventListener("click", () => { layout.dataset.pane = "catalog"; });
   const list = $("entries");
   const nodes = new Map();
   let visible;

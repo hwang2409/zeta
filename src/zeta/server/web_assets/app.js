@@ -187,25 +187,35 @@ function startConnection() {
     });
     return target;
   };
-  try {
-    state.rpc = openSocket(token, () => {
-      if (current === state && state.connected) {
-        offline("Connection lost. Paste a current token to reconnect.", document.activeElement !== document.body);
+  function openCatalog() {
+    const rpc = openSocket(token, () => {
+      if (current !== state || state.rpc !== rpc || !state.connected) return;
+      state.connected = false;
+      setConnection("Reconnecting…", "pending");
+      $("refresh").disabled = true;
+      try {
+        state.rpc = openCatalog();
+        void negotiate(state, role, true);
+      } catch {
+        offline("Connection lost. Paste a current token to reconnect.", true);
       }
     });
-  } catch {
+    return rpc;
+  }
+  try { state.rpc = openCatalog(); }
+  catch {
     offline("Could not open a connection. Reload the page and try again.", true);
     return;
   }
   current = state;
-  negotiate(state, role);
+  void negotiate(state, role);
 }
 
-async function negotiate(state, role) {
+async function negotiate(state, role, restoring = false) {
   setConnection("Connecting…", "pending");
   $("connection-error").textContent = "";
   $("disconnect").hidden = false;
-  $("disconnect").focus();
+  if (!restoring) $("disconnect").focus();
   $("connect-form").hidden = true;
   let stage = "upgrade";
   try {
@@ -228,7 +238,7 @@ async function negotiate(state, role) {
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
-    if (state === current && role === "controller" && requests.includes("list_projects")) {
+    if (!restoring && state === current && role === "controller" && requests.includes("list_projects")) {
       $("projects").hidden = false;
       loadProjects(state);
     }

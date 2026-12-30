@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -185,7 +186,8 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         page.get_by_role("button", name="Disconnect").click()
         expect(token).to_be_focused()
 
-        seed(home / "zeta", home)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(seed, home / "zeta", home).result(timeout=15)
         page.get_by_label("Connect as").select_option("controller")
         token.fill(tokens["controller_token"])
         token.press("Enter")
