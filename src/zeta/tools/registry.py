@@ -38,6 +38,7 @@ from ..core.approval import (
     ApprovalRule,
     ApprovedExecution,
     ApprovedPathExecution,
+    ApprovedPathsExecution,
     BashApprovalBatch,
     parse_approval_rule,
 )
@@ -187,7 +188,7 @@ class ToolDefinition:
     requires_approval: bool = True
     # Argument that ``tool(pattern)`` approval rules match against (ZETA-86).
     approval_subject: str | None = None
-    approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None
+    approval_subject_resolver: Callable[[Mapping[str, object]], str | tuple[str, ...] | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
     code_only: bool = False  # callable only inside `code`; never in the top-level tool list
@@ -265,6 +266,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             raise ValueError("enforced approvals require a policy")
         self.image_policy = image_policy
         self.account_context = account_context
+        from ..mcp.forms import SessionForms
+
+        self.mcp_forms = SessionForms()
         self.mcp_limits = mcp_limits
         self._delivery_policy: DeliveryPolicyBinding | None = None
         self.tool_policy = ToolPolicy.create(
@@ -471,7 +475,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         handler_factory: ToolHandlerFactory | None = None,
         binding: HandlerBinding = "loop",
         approval_subject: str | None = None,
-        approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
+        approval_subject_resolver: Callable[[Mapping[str, object]], str | tuple[str, ...] | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
         code_only: bool = False,
     ) -> ToolDefinition:
@@ -507,6 +511,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 isinstance(properties, Mapping)
                 and properties
                 and approval_subject not in properties
+                and approval_subject_resolver is None
             )
         ):
             raise ValueError(
@@ -643,35 +648,6 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self._mcp_owned[name] = (owner, generation)
         return True
 
-    def is_mcp_tool(self, name: str) -> bool:
-        """Return whether ``name`` is a mounted MCP tool."""
-        return name in self._mcp_owned
-
-    def is_mcp_owned(self, name: str, owner: object, generation: int) -> bool:
-        """Return whether an MCP definition has this exact owner and generation."""
-        return self._mcp_owned.get(name) == (owner, generation)
-
-    def mcp_owned_names(self, owner: object) -> set[str]:
-        """Return every registered name currently owned by ``owner``."""
-        return {
-            name
-            for name, (current_owner, _generation) in self._mcp_owned.items()
-            if current_owner is owner
-        }
-
-    def unregister_mcp_owner(self, owner: object) -> None:
-        """Remove only definitions currently owned by ``owner``."""
-        for name, (current_owner, _generation) in tuple(self._mcp_owned.items()):
-            if current_owner is owner:
-                self._tools.pop(name, None)
-                self._mcp_owned.pop(name, None)
-                self._mcp_hidden.discard(name)
-
-    def hide_mcp_owner(self, owner: object) -> None:
-        for name, (current_owner, _generation) in self._mcp_owned.items():
-            if current_owner is owner:
-                self._mcp_hidden.add(name)
-
     @property
     def agent_runner(self) -> Callable[..., Awaitable[ToolHandlerResult]] | None:
         return self._agent_runner
@@ -702,6 +678,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
+        clone.mcp_forms = self.mcp_forms.child(store.session_dir)
         clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
         clone._tool_starts = {}
@@ -865,6 +842,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         """
         if self._close_task is None:
             self._closed = True
+            self.mcp_forms.close()
             self._close_task = asyncio.create_task(self._close(background_task_cause))
         cancellation = DeferredCancellation()
         close_task = self._close_task
@@ -1334,7 +1312,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         )
         normalized = await _normalize_result_async(result, output_limit, spill=lambda texts: (
             self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
-        return _apply_error_governance(normalized, tool_call.name)
+        return _apply_error_governance(normalized, tool_call.name, copy_message=not code_frame)
 
     @staticmethod
     def _delivery_execution_denied() -> StructuredToolResult:
@@ -1369,6 +1347,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
             nested_tool_executor=_nested_tool_executor, code_frame=_code_frame,
+            mcp_forms=self.mcp_forms if definition.origin is ToolOrigin.MCP else None,
+            form_binding_live=self.mcp_form_binding(tool_call.name, definition)
+            if definition.origin is ToolOrigin.MCP else None,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(
@@ -1387,8 +1368,11 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             if start_check is not None else None,
         )
         if (
-            isinstance(approved_execution, ApprovedPathExecution)
+            isinstance(approved_execution, (ApprovedPathExecution, ApprovedPathsExecution))
             and not execution_context.path_binding_consumed
+            and not (isinstance(approved_execution, ApprovedPathsExecution)
+                     and (isinstance(result, ToolResult) and result.is_error
+                          or isinstance(result, Mapping) and result.get("isError")))
         ):
             result = ToolResult(
                 tool_call.id,

@@ -83,6 +83,8 @@ def _edit_change(arguments: dict[str, object]) -> tuple[dict[str, object], list[
         else {"edits"}
     )
     rest = {name: value for name, value in arguments.items() if name not in shown}
+    if isinstance(files := rest.pop("files", None), list):
+        rest["paths"] = [file["path"] for file in files if isinstance(file, dict) and "path" in file]
     # No fold opens on an approval card, so the hidden-rows count is plain text.
     return rest, [diff_preview(*edit_diff, hint_style=theme.DIM)[0]]
 

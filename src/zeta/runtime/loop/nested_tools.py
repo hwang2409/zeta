@@ -21,7 +21,7 @@ from ...protocol.types import (
 )
 from ...tools.registry import ToolOrigin
 from ...tools.wait import DEFAULT_TIMEOUT_SECONDS
-from ..execution import NestedToolParent
+from ..execution import NESTED_TOOL_PARENT, NestedToolParent
 
 if TYPE_CHECKING:
     from ...tools.registry import ToolDefinition, ToolRegistry
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
-    "read", "write", "edit", "bash", "fetch", "websearch", "project",
+    "read", "write", "edit", "search", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "task_input", "task_kill",
     "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
     "resolve_attention", "todo", "skill", "inbox", "wait", "agent",
@@ -96,7 +96,7 @@ def describe_code(
     description = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
-        f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
+        f"Use `await tools.<name>(args)` with {names}; call `output(value)`."
         + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
         + (WAIT_SIGNATURE if "wait" in exposed else "")
         + (SPAWN_SIGNATURE if "agent" in exposed else "")
@@ -206,6 +206,7 @@ class LoopNestedToolExecutor:
             return result
 
         canceled = False
+        owner = NESTED_TOOL_PARENT.set(parent)
         try:
             result = await execute_owned_tool(
                 loop, call, validated_tool_result, abort_signal=self.abort, _scope_signal=self.abort,
@@ -216,6 +217,8 @@ class LoopNestedToolExecutor:
         except asyncio.CancelledError:
             canceled = True
             result = ToolResult(call.id, "tool execution canceled", True, is_canceled=True)
+        finally:
+            NESTED_TOOL_PARENT.reset(owner)
         settlement = asyncio.create_task(settle(result))
         while not settlement.done():
             try:

@@ -405,7 +405,7 @@ class TUIApp(
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))
         )
-        self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
+        self._agent_navigation._on_view_change = lambda: app._decisions_viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
             root_path=self.loop.store.session_dir,
             root_source=self._history_source,
@@ -585,7 +585,7 @@ class TUIApp(
             tasks_active=lambda: app.tasks_panel_active,
             on_tasks_key=lambda key: app._tasks_key(key),
             decisions_active=lambda: app.decisions_panel_active,
-            decisions_answering=lambda: app._decisions_panel.mode == "answer",
+            decisions_answering=lambda: app._decisions_panel.mode in {"answer", "form"},
             on_decisions_open=lambda: app.open_decisions_panel(),
             on_decisions_key=lambda key: app._decisions_key(key),
             telemetry_active=lambda: app.telemetry_panel_active,

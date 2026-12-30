@@ -16,6 +16,7 @@ from tests.support.owned import await_or_fail
 from zeta.accounts.home import AccountHomes
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from zeta.core.store import ConversationStore
+from zeta.mcp.forms import SessionForms
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.runtime.foreground_events import ForegroundEventPublisher
 from zeta.runtime.loop import AgentLoop
@@ -186,6 +187,7 @@ def test_tui_run_replays_transcript_only_on_initial_start(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass
@@ -284,6 +286,7 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass
@@ -355,6 +358,7 @@ def test_fork_suspend_continues_after_failed_draft_save(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass
