@@ -194,6 +194,7 @@ def _edit_target(
         execution_context=execution_context,
     ) as (file_descriptor, _resolved_path):
         path = _path_from_fd(file_descriptor)
+        state = os.fstat(file_descriptor)
         with os.fdopen(file_descriptor, "rb", closefd=False) as handle:
             content_bytes = handle.read()
         try:
@@ -220,6 +221,7 @@ def _edit_target(
                 abort_signal,
                 publication,
                 expected_digest=expected_digest,
+                expected_state=state,
             )
         except ConcurrentFileChangeError as exc:
             raise ValueError(

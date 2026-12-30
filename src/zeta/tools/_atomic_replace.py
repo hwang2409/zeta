@@ -229,10 +229,13 @@ def atomic_replace(
     publication: PublicationGuard,
     *,
     expected_digest: bytes | None = None,
+    expected_state: os.stat_result | None = None,
 ) -> None:
     """Replace an opened regular file after rechecking its path identity."""
 
     target_stat = os.fstat(file_descriptor)
+    if expected_state is not None and file_version(target_stat) != file_version(expected_state):
+        raise ConcurrentFileChangeError("target changed while operation was in progress")
     if not stat.S_ISREG(target_stat.st_mode):
         raise ValueError(f"not a file: {path}")
     if target_stat.st_nlink > 1:
@@ -274,6 +277,8 @@ def atomic_replace(
         final_fd = _open_current(parent_fd, target.name)
         try:
             _verify_current(final_fd, expected_identity, None)
+            if file_version(os.fstat(final_fd)) != file_version(target_stat):
+                raise ConcurrentFileChangeError("target changed while operation was in progress")
         finally:
             os.close(final_fd)
         if abort_signal.is_set():
@@ -300,8 +305,9 @@ def atomic_replace(
 
 
 class BatchRollbackError(RuntimeError):
-    def __init__(self, failure: BaseException, unrestored: list[str]) -> None:
+    def __init__(self, failure: BaseException, unrestored: list[str], backups: list[str]) -> None:
         self.unrestored = unrestored
+        self.backups = backups
         super().__init__(f"edit had a partial outcome; rollback incomplete ({failure}); check: {', '.join(unrestored)}")
 
 
@@ -379,6 +385,8 @@ class _StagedReplacement:
 
     def verify(self, *, rollback: bool = False) -> None:
         expected = self.published_version if rollback else self.original_version
+        if expected is None:
+            raise ConcurrentFileChangeError(f"publication state is unknown: {self.path}")
         digest = self.replacement_digest if rollback else self.original_digest
         fd = _open_current(self.parent, self.name)
         try:
@@ -435,7 +443,5 @@ def publish_replacements(staged: list[_StagedReplacement], check_cancel: Callabl
                     entry.keep_backup = True
                     backups.append(str(Path(entry.path).with_name(entry.backup)))
         if failed:
-            error = BatchRollbackError(exc, failed)
-            error.backups = backups
-            raise error from exc
+            raise BatchRollbackError(exc, failed, backups) from exc
         raise

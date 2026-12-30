@@ -125,12 +125,17 @@ def restrictive_search_overlap(pattern: str, target: str, rule_cwd: str | None) 
     else:
         candidate = pattern[:pattern.rfind(os.sep, 0, magic) + 1] or "."
     try:
-        prefix = _canonical_path(candidate, rule_cwd).casefold()
+        canonical = _canonical_path(candidate, rule_cwd)
+        lexical = os.path.abspath(os.path.join(rule_cwd or os.getcwd(), os.path.expanduser(candidate)))
     except (OSError, ValueError, RecursionError):
         return True
     target = target.casefold()
-    return (target == prefix or prefix.startswith(target.rstrip(os.sep) + os.sep)
-            or (magic < len(pattern) and target.startswith(prefix.rstrip(os.sep) + os.sep)))
+    for candidate in (canonical, lexical):
+        prefix = candidate.casefold()
+        if (target == prefix or prefix.startswith(target.rstrip(os.sep) + os.sep)
+                or (magic < len(pattern) and target.startswith(prefix.rstrip(os.sep) + os.sep))):
+            return True
+    return False
 
 
 def _bind_approved_path(target: str, *, pin_target: bool = False) -> ApprovedPathExecution | None:
