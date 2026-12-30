@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 
@@ -10,12 +11,18 @@ import pytest
 
 from tests.support.owned import hang_guard
 from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
 from zeta.fleet_board import (
     BoardPage,
     BoardStatus,
+    CiCheck,
+    CiCheckState,
+    CiScope,
     _maintenance,
     _projection,
+    publish_ci,
     read_board,
+    reserve_ci,
 )
 
 pytestmark = pytest.mark.platform
@@ -133,5 +140,90 @@ async def test_restart_republishes_after_history_loss(
         page = await _current(root, row.seq, ready)
         assert [child.child_instance_id for child in page.children] == [f'{root.name}:1']
         assert page.watermark is not None and page.watermark.row_id == row.id
+    finally:
+        await asyncio.to_thread(reopened.store.close)
+
+
+def _lifecycle(root: Path, child_id: str) -> Path:
+    path = root
+    for segment in child_id.split(':')[1:]:
+        path = path / 'agents' / segment
+    path.mkdir(parents=True, exist_ok=True)
+    (path / 'agent_lifecycle.json').write_text(json.dumps({'handle': child_id, 'state': 'running'}))
+    return path
+
+
+async def _board_until(root: Path, ready: threading.Event, done) -> BoardPage:
+    page = await asyncio.to_thread(read_board, root)
+    for _ in range(20):
+        if page.status is BoardStatus.CURRENT and done(page):
+            return page
+        # Each wait is bounded; the projection signals only when it reaches every tip.
+        await asyncio.to_thread(ready.wait, hang_guard(0.5))
+        ready.clear()
+        page = await asyncio.to_thread(read_board, root)
+    return page
+
+
+async def test_live_lead_commits_reach_the_root_board_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready = threading.Event()
+    advance = _maintenance.advance_board
+
+    # test-contract: seam signal once the board reaches every transcript tip.
+    def observe_advance(path, identity):
+        outcome = advance(path, identity)
+        if outcome is True:
+            ready.set()
+        return outcome
+
+    monkeypatch.setattr(_maintenance, 'advance_board', observe_advance)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store = opened.store
+    root = store.session_dir
+    lead_id, grandchild = f'{root.name}:1', f'{root.name}:1:2'
+    scope = CiScope(root.name, grandchild, 'owner/repo', 3, 'c' * 40)
+
+    def has_question(page: BoardPage) -> bool:
+        entry = {e.child_instance_id: e for e in page.children}.get(grandchild)
+        return entry is not None and [(q.question_id, q.pending) for q in entry.questions] == [('q1', True)] \
+            and bool(entry.ci)
+
+    lead = None
+    try:
+        _lifecycle(root, lead_id)
+        await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+        lead = await asyncio.to_thread(
+            ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+            _storage_lease=store._storage_lease, _owner_surface='child',
+        )
+        _lifecycle(root, grandchild)  # The lead opened its child's store.
+        await lead.append_child_run_started_async(grandchild, lead_id, None, 'offline', NOW)
+        # An on-loop commit defers the lead's history index to the board worker.
+        lead.append_many((('notification', {
+            'origin': 'notification', 'kind': 'child_question', 'child_instance_id': grandchild,
+            'question_id': 'q1', 'status': 'pending', 'question': 'private', 'description': 'question',
+            'text': 'private'}),))
+        home = root.parent.parent
+        await asyncio.to_thread(lambda: publish_ci(
+            home, reserve_ci(home, scope), observed_head='c' * 40,
+            checks=(CiCheck('actions/build', 1, CiCheckState.PENDING),)))
+        page = await _board_until(root, ready, has_question)
+        assert page.status is BoardStatus.CURRENT and has_question(page), \
+            'a live grandchild question is missing from a CURRENT root board'
+    finally:
+        if lead is not None:
+            await asyncio.to_thread(lead.close)
+        await asyncio.to_thread(store.close)
+
+    (root / 'fleet-board-v1.sqlite3').unlink()
+    ready.clear()
+    reopened = await asyncio.to_thread(manager.open, root.name)
+    try:
+        page = await _board_until(root, ready, has_question)
+        assert page.status is BoardStatus.CURRENT and has_question(page), \
+            'restart replay lost the grandchild question'
     finally:
         await asyncio.to_thread(reopened.store.close)

@@ -16,12 +16,17 @@ from ..core.store._history_index import HistoryIndexError
 from ._ci import CiSnapshot, child_components, snapshots
 from ._projection import (
     PROJECTION_VERSION,
+    SOURCE_LIMIT,
     SourceNotCurrent,
     SourceWatermark,
     checkpoint,
     committed_history,
     database,
+    leads,
+    open_sources,
     projection_version,
+    transcript_directory,
+    unindexed_live_children,
 )
 
 BOARD_PAGE_LIMIT = 32
@@ -207,6 +212,27 @@ def _matches_committed_history(path: Path, fd: int, expected: SourceWatermark) -
         return False
 
 
+def _descendants_current(db: sqlite3.Connection, root: str, root_fd: int) -> bool:
+    """Every open lead transcript is indexed to its file, and no live child has an unindexed one.
+
+    Bounded by the projection's own tables: one stat per open lead and live child.
+    """
+    sources = open_sources(db)
+    unindexed = unindexed_live_children(db)
+    if len(sources) > SOURCE_LIMIT or len(unindexed) > SOURCE_LIMIT:
+        return False
+    for transcript, mark in sources:
+        if mark is None or mark[1] != mark[0].sequence:
+            return False
+        try:
+            with transcript_directory(root_fd, root, transcript) as fd:
+                if not mark[0].current(fd):
+                    return False
+        except (OSError, ValueError):
+            return False
+    return not any(leads(root_fd, root, child) for child in unindexed)
+
+
 def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT) -> BoardPage:
     """Off-loop, read-only. Never loads a conversation or tries to rebuild a cache.
 
@@ -232,7 +258,8 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
                 rows = db.execute('SELECT child_id,lifecycle,hold,issue FROM child WHERE child_id>? '
                                   'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
                 children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
-                if not _matches_committed_history(root_path, fd, watermark):
+                if (not _matches_committed_history(root_path, fd, watermark)
+                        or not _descendants_current(db, root, fd)):
                     return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
                 next_cursor = BoardCursor(watermark, rows[limit - 1][0]) if len(rows) > limit else None
                 return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)

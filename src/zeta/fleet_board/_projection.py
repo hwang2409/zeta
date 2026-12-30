@@ -5,17 +5,22 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+import stat
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from pathlib import Path
+from typing import Literal
 
 from ..core import session_files
 from ..core.store._child_runs import child_run_segments
 from ..core.store._history_index import HistoryIndex, HistoryIndexError
+from ._ci import child_components
 
 _NAME = 'fleet-board-v1.sqlite3'
-PROJECTION_VERSION = 2
+PROJECTION_VERSION = 3
+ROOT_TRANSCRIPT = ''
+SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
 _RELEVANT = ('child_run_started', 'notification', 'notification_ack')
 _IDLE_ISSUES = frozenset({'decision', 'blocker', 'scheduler_stall', 'repository_stall'})
@@ -86,23 +91,45 @@ def database(path: Path, fd: int, *, write: bool = False) -> Iterator[sqlite3.Co
 
 
 def _prepare(db: sqlite3.Connection) -> None:
-    db.execute('CREATE TABLE IF NOT EXISTS source (singleton INTEGER PRIMARY KEY CHECK(singleton=1), '
-               'watermark TEXT NOT NULL, through INTEGER NOT NULL)')
+    if projection_version(db) != PROJECTION_VERSION:
+        for table in ('source', 'child', 'question'):
+            db.execute(f'DROP TABLE IF EXISTS {table}')
+    # One checkpoint per indexed transcript: '' is the root, otherwise the full
+    # ID of a descendant lead whose transcript holds its own children's facts.
+    db.execute('CREATE TABLE IF NOT EXISTS source (transcript TEXT PRIMARY KEY, '
+               'watermark TEXT, through INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0)')
     db.execute('CREATE TABLE IF NOT EXISTS child (child_id TEXT PRIMARY KEY, '
                'lifecycle TEXT, hold TEXT, issue TEXT, terminal INTEGER NOT NULL DEFAULT 0)')
     db.execute('CREATE TABLE IF NOT EXISTS question (child_id TEXT NOT NULL, question_id TEXT NOT NULL, '
                'row_id TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL, acknowledged INTEGER NOT NULL, '
                'PRIMARY KEY(child_id,question_id))')
     db.execute('CREATE INDEX IF NOT EXISTS question_latest ON question(child_id,seq DESC)')
+    db.execute(f'PRAGMA user_version = {PROJECTION_VERSION}')
+    db.execute("INSERT OR IGNORE INTO source(transcript) VALUES('')")
 
 
 def projection_version(db: sqlite3.Connection) -> int:
     return int(db.execute('PRAGMA user_version').fetchone()[0])
 
 
-def checkpoint(db: sqlite3.Connection) -> tuple[SourceWatermark, int] | None:
-    row = db.execute('SELECT watermark,through FROM source WHERE singleton=1').fetchone()
-    return (SourceWatermark(*json.loads(row[0])), row[1]) if row is not None else None
+def checkpoint(db: sqlite3.Connection, transcript: str = ROOT_TRANSCRIPT) -> tuple[SourceWatermark, int] | None:
+    row = db.execute('SELECT watermark,through FROM source WHERE transcript=?', (transcript,)).fetchone()
+    return (SourceWatermark(*json.loads(row[0])), row[1]) if row is not None and row[0] is not None else None
+
+
+def open_sources(db: sqlite3.Connection) -> list[tuple[str, tuple[SourceWatermark, int] | None]]:
+    """Unsealed descendant transcripts, deepest first, at most one over the limit."""
+    rows = db.execute("SELECT transcript,watermark,through FROM source WHERE transcript<>'' AND sealed=0 "
+                      'ORDER BY length(transcript) DESC, transcript LIMIT ?', (SOURCE_LIMIT + 1,)).fetchall()
+    return [(t, (SourceWatermark(*json.loads(w)), n) if w is not None else None) for t, w, n in rows]
+
+
+def has_children(directory_fd: int) -> bool:
+    """A session that ever opened a child store has an ``agents`` directory."""
+    try:
+        return stat.S_ISDIR(os.stat('agents', dir_fd=directory_fd, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _latest(db: sqlite3.Connection, child: str, column: str, value: tuple | None) -> None:
@@ -110,7 +137,10 @@ def _latest(db: sqlite3.Connection, child: str, column: str, value: tuple | None
                (json.dumps(value) if value is not None else None, child))
 
 
-def _fold(db: sqlite3.Connection, root: str, seq: int, row_id: str, kind: str, data: dict) -> None:
+def _fold(
+    db: sqlite3.Connection, root: str, transcript: str, seq: int, row_id: str, kind: str, data: dict,
+    leads: Callable[[str], bool],
+) -> None:
     if kind == 'notification_ack':
         # A delivery acknowledgement consumes model input, not the open card.
         db.execute('UPDATE question SET acknowledged=1 WHERE row_id=?', (data.get('notification_id'),))
@@ -123,10 +153,14 @@ def _fold(db: sqlite3.Connection, root: str, seq: int, row_id: str, kind: str, d
         return
     child = data.get('run_id' if kind == 'child_run_started' else 'child_instance_id')
     try:
-        child_run_segments(root, child)
+        child_run_segments(transcript or root, child)
     except ValueError:
-        return  # Forked ancestry and non-descendant notifications aren't this root's facts.
+        # Forked ancestry and non-descendant notifications aren't this root's
+        # facts; a lead's transcript speaks only for its own descendants.
+        return
     db.execute('INSERT OR IGNORE INTO child(child_id) VALUES(?)', (child,))
+    if notice == 'child_run_started' and leads(child):
+        db.execute('INSERT OR IGNORE INTO source(transcript) VALUES(?)', (child,))
     if db.execute('SELECT terminal FROM child WHERE child_id=?', (child,)).fetchone()[0]:
         return  # A run ID is never reused or revived after a terminal receipt.
     source = (seq, row_id)
@@ -212,34 +246,113 @@ def _batch(
     return reset, end, rows
 
 
-def _apply(path: Path, fd: int) -> bool:
+def _reset(db: sqlite3.Connection) -> None:
+    # Facts from every transcript share rows, so any rewritten prefix replays all.
+    for table in ('child', 'question', 'source'):
+        db.execute(f'DELETE FROM {table}')
+    db.execute("INSERT INTO source(transcript) VALUES('')")
+
+
+@contextmanager
+def transcript_directory(root_fd: int, root: str, transcript: str) -> Iterator[int]:
+    if transcript == ROOT_TRANSCRIPT:
+        yield root_fd
+        return
+    with session_files.descend_directory(root_fd, child_components(root, transcript)) as fd:
+        yield fd
+
+
+def _seal_if_settled(db: sqlite3.Connection, transcript: str) -> None:
+    # A terminal lead's store is drained: later facts about its children land at
+    # a live ancestor, so its fully indexed transcript needs no further checks.
+    if transcript != ROOT_TRANSCRIPT and db.execute(
+        'SELECT terminal FROM child WHERE child_id=?', (transcript,),
+    ).fetchone() == (1,):
+        db.execute('UPDATE source SET sealed=1 WHERE transcript=?', (transcript,))
+
+
+def leads(root_fd: int, root: str, child: str) -> bool:
+    try:
+        with transcript_directory(root_fd, root, child) as fd:
+            return has_children(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def unindexed_live_children(db: sqlite3.Connection) -> list[str]:
+    """Nonterminal children whose transcript isn't a source yet, at most one over the limit."""
+    return [child for (child,) in db.execute(
+        'SELECT child_id FROM child WHERE terminal=0 AND child_id NOT IN (SELECT transcript FROM source) '
+        'ORDER BY child_id LIMIT ?', (SOURCE_LIMIT + 1,),
+    )]
+
+
+def _advance(
+    db: sqlite3.Connection, path: Path, root_fd: int, transcript: str,
+    previous: tuple[SourceWatermark, int] | None,
+) -> bool | None | Literal['reset']:
+    """One batch of one transcript: True at its tip, False after progress, None unavailable."""
+    root = path.name
+    try:
+        with transcript_directory(root_fd, root, transcript) as fd:
+            if previous is not None and previous[1] == previous[0].sequence and previous[0].current(fd):
+                _seal_if_settled(db, transcript)
+                return True
+            source_path = path.joinpath(*child_components(root, transcript)) if transcript else path
+            # Release the shared history snapshot before folding or committing the
+            # board. A history writer need not wait for the projection's own writes.
+            with committed_history(source_path, fd) as (history, target):
+                reset, end, rows = _batch(history, target, previous)
+            if reset:
+                _reset(db)
+                return 'reset'
+            db.execute('SAVEPOINT fold')
+            for seq, row_id, kind, payload in rows:
+                _fold(db, root, transcript, seq, row_id, kind, json.loads(payload),
+                      lambda child: leads(root_fd, root, child))
+            if not target.current(fd):
+                # Don't replace a newer projection with stale work.
+                db.execute('ROLLBACK TO fold')
+                db.execute('RELEASE fold')
+                return None
+            db.execute('UPDATE source SET watermark=?,through=? WHERE transcript=?',
+                       (json.dumps(astuple(target)), end, transcript))
+            db.execute('RELEASE fold')
+    except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, SourceNotCurrent):
+        return None
+    if end == target.sequence:
+        _seal_if_settled(db, transcript)
+        return True
+    return False
+
+
+def _apply(path: Path, fd: int) -> bool | None:
+    """One batch of every open transcript, deepest lead first, then the root."""
     with database(path, fd, write=True) as db:
         _prepare(db)
-        previous = checkpoint(db)
-        version_ok = projection_version(db) == PROJECTION_VERSION
-        # Release the shared history snapshot before folding or committing the
-        # board. A history writer need not wait for the projection's own writes.
-        with committed_history(path, fd) as (history, target):
-            reset, end, rows = _batch(history, target, previous if version_ok else None)
-        if reset or not version_ok:
-            for table in ('child', 'question'):
-                db.execute(f'DELETE FROM {table}')
-        for seq, row_id, kind, payload in rows:
-            _fold(db, path.name, seq, row_id, kind, json.loads(payload))
-        if not target.current(fd):
-            # Roll the transaction back; don't replace a newer projection with stale work.
-            raise SourceNotCurrent
-        db.execute(f'PRAGMA user_version = {PROJECTION_VERSION}')
-        db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?)', (json.dumps(astuple(target)), end))
-        return end == target.sequence
+        unindexed = unindexed_live_children(db)
+        for child in unindexed[:SOURCE_LIMIT]:
+            if leads(fd, path.name, child):
+                db.execute('INSERT OR IGNORE INTO source(transcript) VALUES(?)', (child,))
+        sources = open_sources(db)
+        outcomes = []
+        for transcript, previous in [*sources[:SOURCE_LIMIT], (ROOT_TRANSCRIPT, checkpoint(db))]:
+            outcome = _advance(db, path, fd, transcript, previous)
+            if outcome == 'reset':
+                return False  # A rewritten prefix replays every transcript.
+            outcomes.append(outcome)
+        if False in outcomes or len(open_sources(db)) > len(sources):
+            return False  # Progress, or a newly started lead to index.
+        complete = len(sources) <= SOURCE_LIMIT and len(unindexed) <= SOURCE_LIMIT
+        return True if complete and all(outcomes) else None
 
 
 def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None:
-    """One batch: True at the tip, False after progress, None on an unavailable source."""
+    """One batch per transcript: True at every tip, False after progress, None on an unavailable source."""
     try:
         with session_files.session_directory(root_path.parent, root_path.name, lifetime=True) as (_, fd):
-            stat = os.fstat(fd)
-            if identity is not None and identity != (stat.st_dev, stat.st_ino):
+            stat_ = os.fstat(fd)
+            if identity is not None and identity != (stat_.st_dev, stat_.st_ino):
                 return None
             return _apply(root_path, fd)
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
@@ -247,9 +360,9 @@ def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> b
 
 
 def refresh_board(root_path: Path) -> bool:
-    """Off-loop only. Advance at most one batch from the verified history index.
+    """Off-loop only. Advance at most one batch per indexed transcript.
 
-    False means more batches or newer/unavailable history; never rebuild the
+    False means more batches or newer/unavailable history; never rebuild a
     transcript here. Published writable roots maintain this projection automatically.
     """
     return advance_board(root_path) is True

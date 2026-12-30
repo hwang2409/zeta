@@ -359,3 +359,77 @@ def test_board_rebuilds_stale_projection_version(
         rebuilt = read_board(root)
         assert rebuilt.status is BoardStatus.CURRENT
         assert rebuilt.children[0].issue == Issue('blocker', RowSource(row.seq, row.id))
+
+
+def _ask(child: str, question: str) -> tuple[str, dict]:
+    return ('notification', {'origin': 'notification', 'kind': 'child_question', 'child_instance_id': child,
+                             'question_id': question, 'status': 'pending', 'question': 'private question',
+                             'description': 'question', 'text': 'private message'})
+
+
+def _refreshed(root: Path) -> None:
+    for _ in range(4):  # Root, then each newly found lead transcript.
+        if refresh_board(root):
+            return
+    raise AssertionError('board did not reach every transcript tip')
+
+
+def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    lead_id, grandchild = 'root:1', 'root:1:2'
+    _child(root, lead_id)
+    path = _child(root, grandchild, account_status={'held': True})
+    scope = CiScope(root.name, grandchild, 'owner/repo', 7, A)
+    with (
+        ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store,
+        ConversationStore(root / 'agents', session_id='1', cwd=tmp_path) as lead,
+    ):
+        store.append_child_run_started(lead_id, None, None, 'private task', NOW)
+        lead.append_child_run_started(grandchild, lead_id, None, 'private task', NOW)
+        question, hold = lead.append_many((
+            _ask(grandchild, 'q1'),
+            ('notification', {'origin': 'notification', 'kind': 'child_hold', 'status': 'held',
+                              'child_instance_id': grandchild, 'child_session_path': str(path),
+                              'description': 'private task', 'until': NOW, 'provider': 'test',
+                              'reason': 'rate_limit', 'retry_after': 120, 'text': 'private hold details'}),
+        ))
+        lead._sync_history_index(())
+        publish_ci(tmp_path, reserve_ci(tmp_path, scope), observed_head=A,
+                   checks=(CiCheck('actions/build', 1, CiCheckState.FAILED),))
+        _refreshed(root)
+        page = read_board(root)
+        assert page.status is BoardStatus.CURRENT
+        board = {entry.child_instance_id: entry for entry in page.children}
+        assert set(board) == {lead_id, grandchild}, 'an active grandchild is missing from the root board'
+        entry = board[grandchild]
+        assert [(q.question_id, q.pending, q.source.row_id) for q in entry.questions] == [('q1', True, question.id)]
+        assert entry.hold is not None and entry.hold.active is True and entry.hold.source is not None
+        assert entry.hold.source.row_id == hold.id
+        assert entry.ci[0].checks[0].state is CiCheckState.FAILED
+        assert 'private' not in repr(page)
+
+        # A lead commit the board has not indexed is partial, never CURRENT.
+        lead.append_many((('notification', {'origin': 'notification', 'kind': 'child_question_withdrawn',
+                                            'child_instance_id': grandchild, 'question_id': 'q1',
+                                            'status': 'withdrawn', 'description': 'question',
+                                            'text': 'private withdrawal'}),))
+        lead._sync_history_index(())
+        assert read_board(root).status is BoardStatus.PARTIAL
+        _refreshed(root)
+        (entry,) = [e for e in read_board(root).children if e.child_instance_id == grandchild]
+        assert entry.questions == ()
+
+        # Replay from committed history alone rebuilds the same nested facts.
+        (root / 'fleet-board-v1.sqlite3').unlink()
+        _refreshed(root)
+        page = read_board(root)
+        assert page.status is BoardStatus.CURRENT
+        board = {entry.child_instance_id: entry for entry in page.children}
+        assert board[grandchild].hold is not None and board[grandchild].questions == ()
+        assert board[grandchild].ci[0].checks[0].state is CiCheckState.FAILED
+
+        # A live child that opened its own child store but isn't indexed yet is partial.
+        store.append_child_run_started('root:3', None, None, 'private task', NOW)
+        _refreshed(root)
+        _child(root, 'root:3:1')
+        assert read_board(root).status is BoardStatus.PARTIAL

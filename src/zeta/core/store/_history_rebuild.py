@@ -248,15 +248,18 @@ class HistoryPageStoreMixin:
             self._keep_decoded_for_index = False
             self._resident_rows.drop_decoded()
 
-    def start_board_maintenance(self: ConversationStore) -> None:
-        """Called once at shared writable root create/resume, not by readers."""
+    def _board_history_ready(self: ConversationStore) -> Callable[[], bool]:
         resident = weakref.ref(self)
 
         def history_ready() -> bool:
             store = resident()
             return store is not None and join_history_index(store)
 
-        self._history_index.start_board_maintenance(history_ready)
+        return history_ready
+
+    def start_board_maintenance(self: ConversationStore) -> None:
+        """Called once at shared writable root create/resume, not by readers."""
+        self._history_index.start_board_maintenance(self._board_history_ready())
 
     def _defer_history_index_for_board(self: ConversationStore) -> None:
         self._history_index._mark_unavailable()

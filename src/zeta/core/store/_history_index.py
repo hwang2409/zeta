@@ -22,7 +22,7 @@ from .notification_context import history as association_history
 from .notification_context.fold import AssociationFold
 
 if TYPE_CHECKING:
-    from ...fleet_board._maintenance import BoardMaintenance
+    from ...fleet_board._maintenance import BoardMaintenance, BoardSource
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ class HistoryIndex:
         self._generation = 0
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
         self._warm_active_ids: tuple[str, ...] | None = None
-        self._board: BoardMaintenance | None = None
+        self._board: BoardMaintenance | BoardSource | None = None
 
     def start_board_maintenance(self, history_ready: Callable[[], bool]) -> None:
         """Enroll only a published, writable root. Shared writers use this same index."""
@@ -138,6 +138,18 @@ class HistoryIndex:
             stat = os.fstat(self._directory_fd)
             self._board = BoardMaintenance(self.path.parent, (stat.st_dev, stat.st_ino), history_ready)
             self.request_board_maintenance(catch_up=True)
+
+    def start_board_source(self, history_ready: Callable[[], bool]) -> None:
+        """Enroll a writable descendant store; it signals its root's board once it leads."""
+        from ...fleet_board._maintenance import board_source
+
+        if self._board is None and not self._observer:
+            self._board = board_source(self.path.parent, self._directory_fd, history_ready)
+
+    def mark_board_source(self) -> None:
+        """This store started a child, so its transcript now holds board facts."""
+        if self._board is not None:
+            self._board.mark_source()
 
     def request_board_maintenance(self, *, catch_up: bool = False) -> None:
         if self._board is not None:
