@@ -151,11 +151,100 @@ def check_replay(browser, base, tokens, release, artifacts):
         expect(page.locator("#send")).to_be_enabled()
         expect(page.locator("#delivery-status")).not_to_contain_text("queued", ignore_case=True)
         assert draft_after_steer == ""
+        check_participant_steer(browser, page, base, tokens, root, release)
         page.screenshot(path=artifacts / "04-live-light.png")
         page.set_viewport_size({"width": 390, "height": 820})
         page.emulate_media(color_scheme="dark")
         assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
         page.screenshot(path=artifacts / "05-live-narrow-dark.png")
+
+
+def check_participant_steer(browser, owner_page, base, tokens, root, release):
+    from playwright.sync_api import expect
+
+    release.clear()
+    owner_draft = owner_page.get_by_role("textbox", name="Message")
+    owner_draft.fill("Participant base turn")
+    owner_page.get_by_role("button", name="Send").click()
+    expect(owner_page.get_by_text("Participant base turn", exact=True)).to_have_count(1)
+    expect(owner_page.get_by_text("Fixture reply:", exact=True)).to_be_visible()
+
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
+        peer = context.new_page()
+        dropped_steer = False
+
+        def peer_route(client):
+            nonlocal dropped_steer
+            upstream = client.connect_to_server()
+            steer_id = None
+
+            def request(raw):
+                nonlocal steer_id
+                frame = json.loads(raw)
+                if frame["method"] == "steer" and not dropped_steer:
+                    steer_id = frame["id"]
+                upstream.send(raw)
+
+            def response(raw):
+                nonlocal dropped_steer
+                frame = json.loads(raw)
+                if steer_id is not None and not dropped_steer and frame.get("method") == "event" and (
+                    frame["params"]["event"] == "user_message"
+                ):
+                    return  # participant misses the live steer echo
+                if steer_id is not None and not dropped_steer and frame.get("id") == steer_id:
+                    dropped_steer = True
+                    upstream.close()
+                    client.close()
+                    return
+                client.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(response)
+
+        peer.route_web_socket("**/web/socket", peer_route)
+        peer.goto(base)
+        token = peer.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        peer.locator(f'.session-select[data-session="{root}"]').click()
+        peer.get_by_role("button", name="Join live work").click()
+        expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
+        expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+
+        peer.evaluate("""() => {
+          window.__deliveryHistory = [];
+          const el = document.getElementById("delivery-status");
+          const record = () => window.__deliveryHistory.push(el.textContent);
+          record();
+          new MutationObserver(record).observe(el, {childList: true, characterData: true, subtree: true});
+        }""")
+
+        peer_draft = peer.get_by_role("textbox", name="Message")
+        peer_draft.fill("Participant steer")
+        peer.get_by_role("button", name="Steer").click()
+        expect(peer.get_by_role("button", name="Join live work")).to_be_visible(timeout=15000)
+        assert dropped_steer
+
+        peer.get_by_role("button", name="Join live work").click()
+        expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
+        expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+        unresolved_notice = peer.locator("#delivery-status").inner_text()
+        unresolved_draft = peer_draft.input_value()
+        steer_unlocked = peer.locator("#steer").is_enabled()
+
+        release.set()
+        expect(peer.get_by_text("Fixture reply: complete", exact=True)).to_have_count(5, timeout=15000)
+        expect(peer.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        history = peer.evaluate("window.__deliveryHistory")
+        assert not any("resend" in item.lower() or "delivery not confirmed." in item.lower() for item in history), history
+        expect(peer.get_by_text("Participant steer", exact=True)).to_have_count(1, timeout=15000)
+        expect(peer.locator("#delivery-status")).to_have_text("Steer delivered.", timeout=15000)
+        expect(peer.locator("#delivery-status")).not_to_contain_text("not confirmed", ignore_case=True)
+        expect(peer_draft).to_have_value("")
+        assert unresolved_notice == "Delivery not confirmed yet; it will show in the transcript if it was delivered."
+        assert unresolved_draft == "Participant steer"
+        assert steer_unlocked
 
 
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:

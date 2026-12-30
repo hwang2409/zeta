@@ -18,6 +18,16 @@ export function deliveries(refresh) {
     value.steers.set(record.id, record.text);
     while (value.steers.size > limit) value.steers.delete(value.steers.keys().next().value);
   }
+  function rowText(row) {
+    if (typeof row?.text === "string") return row.text;
+    if (!Array.isArray(row?.content)) return "";
+    return row.content.filter((block) => block?.type === "text" && typeof block.text === "string")
+      .map((block) => block.text).join("");
+  }
+  function matchesPending(row, record) {
+    if (typeof row.delivery_id === "string") return row.delivery_id === record.id;
+    return Boolean(record.text) && rowText(row) === record.text;
+  }
   function restoreIfEmpty(value, text) {
     if (!value.text && text) {
       value.text = text;
@@ -52,7 +62,9 @@ export function deliveries(refresh) {
       value.notice = "Delivery not confirmed. Draft kept; resend if still needed.";
     } else {
       record.state = "uncertain";
-      value.notice = "Delivery could not be confirmed. No message was resent.";
+      value.notice = record.owner ?
+        "Delivery could not be confirmed. No message was resent." :
+        "Delivery not confirmed yet; it will show in the transcript if it was delivered.";
     }
     refresh();
   }
@@ -67,14 +79,19 @@ export function deliveries(refresh) {
     draft,
     event(id, frame) {
       const value = drafts.get(id);
-      if (!value || typeof frame.delivery_id !== "string") return;
+      if (!value) return;
       const record = value.pending;
-      if (record && frame.delivery_id === record.id) {
+      if (record && typeof frame.delivery_id === "string" && frame.delivery_id === record.id) {
         if (frame.event === "delivery_status") settle(value, record, frame.status);
         else if (frame.event === "user_message") settle(value, record, record.method === "send" ? "delivered" : "queued");
         return;
       }
-      if (frame.event === "delivery_status" && value.steers.has(frame.delivery_id)) {
+      if (record && !record.owner && record.state === "uncertain" && frame.event === "user_message" &&
+          typeof frame.delivery_id !== "string" && record.text && frame.text === record.text) {
+        settle(value, record, record.method === "send" ? "delivered" : "queued");
+        return;
+      }
+      if (typeof frame.delivery_id === "string" && frame.event === "delivery_status" && value.steers.has(frame.delivery_id)) {
         if (frame.status === "dropped") dropRemembered(value, frame.delivery_id);
         else if (frame.status === "delivered") value.steers.delete(frame.delivery_id);
       }
@@ -83,13 +100,13 @@ export function deliveries(refresh) {
       const value = drafts.get(id);
       if (!value || !Array.isArray(messages)) return;
       for (const row of messages) {
-        if (!row || row.agent_instance_id || typeof row.delivery_id !== "string") continue;
-        if (checkPending && value.pending?.state === "uncertain" && row.delivery_id === value.pending.id) {
+        if (!row || row.agent_instance_id) continue;
+        if (checkPending && value.pending?.state === "uncertain" && matchesPending(row, value.pending)) {
           if (row.role === "user") settle(value, value.pending, "delivered");
           else if (row.event === "delivery_status" && ["delivered", "dropped"].includes(row.status)) {
             settle(value, value.pending, row.status);
           }
-        } else if (value.steers.has(row.delivery_id)) {
+        } else if (typeof row.delivery_id === "string" && value.steers.has(row.delivery_id)) {
           if (row.role === "user" || (row.event === "delivery_status" && row.status === "delivered")) {
             value.steers.delete(row.delivery_id);
           } else if (row.event === "delivery_status" && row.status === "dropped") {
@@ -99,12 +116,17 @@ export function deliveries(refresh) {
       }
       if (checkPending && idle && value.pending?.state === "uncertain") settle(value, value.pending, "unconfirmed");
     },
-    turnEnd(id) {
+    conclude(id, record) {
       const value = drafts.get(id);
-      if (value?.pending?.state === "uncertain") settle(value, value.pending, "unconfirmed");
+      if (value?.pending && value.pending === record && record.state === "uncertain") {
+        settle(value, record, "unconfirmed");
+      }
     },
     async submit(target, value, method) {
-      const record = {id: crypto.randomUUID(), revision: value.revision, method, text: value.text, state: "sending"};
+      const record = {
+        id: crypto.randomUUID(), revision: value.revision, method, text: value.text,
+        state: "sending", owner: target.owner !== false,
+      };
       value.pending = record;
       value.notice = method === "send" ? "Sending…" : "Submitting steer…";
       refresh();
