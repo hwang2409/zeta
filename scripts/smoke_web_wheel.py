@@ -61,7 +61,7 @@ def offline_model():
                     newest_inputs.append(item.get("content", ""))
             prompt = next((marker for marker in (
                 "Start child fixture", "First child fixture", "Nested child fixture",
-            ) if any(marker in text for text in newest_inputs)), None)
+            ) if any(marker == text.strip() for text in newest_inputs)), None)
             tools = {entry["function"]["name"] for entry in request.get("tools", [])}
             try:
                 if prompt in {"Start child fixture", "First child fixture"}:
@@ -203,11 +203,11 @@ def check_children(browser, base, tokens, child_release, artifacts):
         nested = owner.get_by_role("button", name="Nested child fixture", exact=True)
         expect(nested).to_be_visible(timeout=15000)
         toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
+        assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), owner.locator("#child-tree").inner_text()
         toggle.press("Space")
         expect(nested).to_be_hidden()
         toggle.press("Enter")
         expect(nested).to_be_visible()
-        assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))")
         nested.press("Enter")
         expect(owner.locator("#child-title")).to_be_focused()
         expect(owner.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
