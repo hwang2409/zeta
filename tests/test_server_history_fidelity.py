@@ -13,7 +13,7 @@ import pytest
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_client import approve_and_collect_grant, event, request
 from tests.support.sockets import short_socket_path as _socket_path
@@ -1375,3 +1375,57 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
         for b in fid_tr_unmarked_norm["content_blocks"]
     ]
     assert fid_tr_marked_no_summary == fid_tr_unmarked_norm
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_task_output_fidelity_socket_continuation_is_lossless(tmp_path: Path) -> None:
+    launch = ToolCall("launch-page", "run_background", {
+        "command": "printf '\\377\\360\\237\\230\\200%.0s' {1..3800}; printf sentinel",
+        "max_output": 10000,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
+    server, reader, writer, session_id = await _open(tmp_path, backend)
+    try:
+        runtime = server.controllers.attached().runtime
+        runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
+        await request(reader, writer, 101, "send", {"text": "launch"})
+        start = (await event(reader, "tool_end"))["params"]["tool_result"]
+        assert start["is_error"] is not True, "the provider must be able to start with a page limit"
+        task_id = start["structured_content"]["task_id"]
+        await event(reader, "agent_end")
+        # Wait for the short process; tool execution and all projection remain real.
+        await asyncio.wait_for(runtime.loop.tool_registry.background_tasks.wait(task_id), hang_guard())
+        expected = "�😀" * 3800 + "sentinel"
+        cursor = 0
+        text = ""
+        pages = []
+        for index in range(10):
+            backend.turns.extend([
+                ScriptedTurn(tool_calls=[ToolCall(f"page-{index}", "task_output", {
+                    "task_id": task_id, "since": cursor,
+                })]), ScriptedTurn(),
+            ])
+            await request(reader, writer, 102 + index, "send", {"text": "page"})
+            result = (await event(reader, "tool_end"))["params"]["tool_result"]
+            data = result["structured_content"]
+            page = data["output"]
+            assert result.get("structured_content_truncated") is not True
+            assert len(result["output"].encode()) <= 8000 and page in result["output"]
+            assert "[truncated" not in result["output"]
+            assert data["cursor"] - cursor == len(page.encode()) - 2 * page.count("�")
+            if data["has_more"]:
+                assert f"next_cursor: {data['cursor']}" in result["output"]
+            pages.append(data)
+            text += page
+            cursor = data["cursor"]
+            await event(reader, "agent_end")
+            if not data["has_more"]:
+                break
+        assert text == expected
+        assert len(pages) > 1
+        rows = await _history(reader, writer, session_id)
+        assert [row["tool_result"]["structured_content"] for row in rows
+                if (row.get("tool_result") or {}).get("tool_call_id", "").startswith("page-")] == pages
+    finally:
+        await close_serve(server, writer)

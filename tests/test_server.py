@@ -14209,3 +14209,37 @@ async def test_orphaned_notice_field_in_live_event_and_history(
         assert "orphaned_from" in receipt_variants[0]["properties"]
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("version", ["1.2", "1.1"])
+async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path, version: str) -> None:
+    launch = ToolCall("deadline-launch", "run_background", {
+        "command": "trap 'exit 0' TERM; while :; do read -r line; done",
+        "timeout": 2, "max_output": 4,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn(), ScriptedTurn()])
+    server = ZetaServer(home=tmp_path, port=0, provider="codex",
+                        backend_factory=lambda provider, model, home: (backend, model or "offline"))
+    reader, writer, session_id = await _ready_extensions(server)
+    writer.close()
+    await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
+    reader, writer = await asyncio.wait_for(open_serve_tcp(server), TIMEOUT)
+    try:
+        await _request(reader, writer, 10, "hello", {"protocol_version": version})
+        server.controllers.attached().runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
+        await _request(reader, writer, 11, "send", {"text": "start a deadline"})
+        started = (await _event(reader, "tool_end"))["params"]["tool_result"]
+        assert started.get("is_error") is not True, "the live tool must accept limits"
+        event_name = "task_exit_notification" if version == "1.2" else "sub_agent_receipt"
+        terminal = (await _event(reader, event_name))["params"]["data"]
+        assert terminal["background_phase"] == "task_timeout"
+        assert terminal["exit_code"] == 0
+        assert terminal["note"] == "timed out after 2s"
+        rows = (await _request(reader, writer, 12, "session_history", {"session_id": session_id}))[-1]["result"]["messages"]
+        exits = [row for row in rows if row.get("notification", {}).get("kind") == "task_exited"]
+        assert len(exits) == 1
+        assert "timed out" in exits[0]["content"][0]["text"]
+    finally:
+        await close_serve(server, writer)

@@ -36,6 +36,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+
+from tests.support.owned import hang_guard
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import create_app_session, set_app
@@ -20349,3 +20351,59 @@ def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
     assert "visible response delivered" not in replayed_open
     assert "auto-memory excluded: 1 span" in replayed_folded
     assert "delivered reply receipt" in replayed_open
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path) -> None:
+    from zeta.core.approval import ApprovalDecision
+
+    launch = ToolCall("tui-launch", "run_background", {
+        "command": "trap 'exit 0' TERM; printf abcdef; while :; do read -r line; done",
+        "timeout": 3, "max_output": 4,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session", cwd=tmp_path)
+    app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+                 provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+    app.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
+
+    def tool_result(call_id):
+        return next((msg.tool_result for msg in branch_messages(store)
+                     if msg.tool_result and msg.tool_result.tool_call_id == call_id), None)
+
+    try:
+        with create_pipe_input() as pipe:
+            running = asyncio.create_task(app.run(app_session(app, pipe)))
+            try:
+                pipe.send_text("launch with limits\r")
+                await wait_until(lambda: tool_result("tui-launch") is not None and len(backend.calls) >= 2)
+                started = tool_result("tui-launch")
+                assert not started.is_error, "the tui provider must be able to launch with limits"
+                task_id = started.structured_content["task_id"]
+                tasks = app.loop.tool_registry.background_tasks
+                await wait_until(lambda: tasks._records[task_id].total_bytes == 6)
+                cursor = 0
+                for index, expected in enumerate(("abcd", "ef")):
+                    call_id = f"tui-page-{index}"
+                    backend.turns.extend([ScriptedTurn(tool_calls=[ToolCall(call_id, "task_output", {
+                        "task_id": task_id, "since": cursor,
+                    })]), ScriptedTurn()])
+                    pipe.send_text(f"page {index}\r")
+                    await wait_until(lambda: tool_result(call_id) is not None and len(backend.calls) >= 4 + index * 2)
+                    page = tool_result(call_id)
+                    assert page.structured_content["output"] == expected
+                    assert any(msg.tool_result == page for msg in backend.calls[-1][0])
+                    cursor = page.structured_content["cursor"]
+                backend.turns.append(ScriptedTurn())
+                await asyncio.wait_for(tasks.wait(task_id), hang_guard())
+                await wait_until(lambda: "timed out" in output.getvalue())
+                assert "next_cursor: 4" in output.getvalue()
+            finally:
+                app.request_exit()
+                await asyncio.wait_for(running, hang_guard())
+    finally:
+        await app.close()
+        store.close()
