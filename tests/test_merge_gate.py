@@ -1002,7 +1002,7 @@ def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) 
 def test_403_text_in_urls_or_a_plain_forbidden_is_not_a_rate_limit(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12))
-    green = runs_reply(*[(name, "completed", "success") for name in REQUIRED])
+    green = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]])
     for run in green["body"]["check_runs"]:
         run["details_url"] = "https://github.com/o/r/actions/runs/403/job/4031?status=403"
         run["output"] = {"summary": "HTTP 403 rate limit text in a log"}
