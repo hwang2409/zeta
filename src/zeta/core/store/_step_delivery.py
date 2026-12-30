@@ -12,6 +12,7 @@ from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
+from ._delivery_fold import is_waking_notification
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -466,7 +467,7 @@ def _stage_delivery_request(
                     break
         priority = [
             entry for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
             store, pending_prompts
@@ -495,7 +496,7 @@ def _stage_delivery_request(
         represented_ids = tuple(entry.id for entry in notification_entries)
         published = tuple(
             store._snapshot_entry(entry) for entry in notification_entries
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         )
         return StagedDelivery(
             notification_message,
@@ -530,7 +531,7 @@ def _acknowledge_staged_delivery(
         notifications = tuple(
             store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
             for entry_id in live_ids
-            if store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
+            if is_waking_notification(store._delivery_fold.active_notifications[entry_id].data)
         )
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
