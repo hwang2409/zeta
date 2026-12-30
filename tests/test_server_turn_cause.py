@@ -337,8 +337,8 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
             loop.notify_project_inbox_publication()
 
         if mixed_input:
-            task_entry = await asyncio.to_thread(
-                loop.store.append_task_notification, task_id="mixed-task", command="synthetic", exit_code=1,
+            task_entry = loop.store.append_task_notification(
+                task_id="mixed-task", command="synthetic", exit_code=1,
             )
             prepare = loop.context_assembler.prepare_context
             first = True

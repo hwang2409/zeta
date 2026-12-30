@@ -2319,8 +2319,8 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
             # test-contract: seam fail during real turn preparation, before provider dispatch.
             monkeypatch.setattr(loop, "prepare_session_tree_budget", prepare_turn)
             if mixed_input:
-                task = await asyncio.to_thread(
-                    store.append_task_notification, task_id="mixed-task", command="synthetic", exit_code=1,
+                task = store.append_task_notification(
+                    task_id="mixed-task", command="synthetic", exit_code=1,
                 )
             await publish(old)
             if history_retry:
