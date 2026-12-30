@@ -3202,3 +3202,385 @@ async def test_p03a_runtime_health_event_reaches_tui_and_serve(tmp_path, monkeyp
         notification_wire_event("project_inbox_health", "1.0")
         is not EventDescriptor.PROJECT_INBOX_HEALTH
     )
+
+
+def test_reply_auto_closes_inbox_message_and_enforces_provenance_and_target_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    from zeta.attention_records import AttentionStore
+    from zeta.project_inbox_replies.hook import AttentionReplyHook
+    from zeta.runtime.project_registry_state import ProjectRegistryState
+
+    home = tmp_path / ".zeta"
+    manager = SessionManager(home)
+    registry = manager.project_registry
+    alpha = registry.create_project("alpha", "alpha work")
+    beta = registry.create_project("beta", "beta work")
+    gamma = registry.create_project("gamma", "gamma work")
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    sender_session = "a" * 32
+    recipient_session = "b" * 32
+    other_live_session = "c" * 32
+    dead_claimer_session = "d" * 32
+
+    recipient_dir = home / "sessions" / recipient_session
+    recipient_dir.mkdir(parents=True)
+    recipient_lock_fd = os.open(recipient_dir, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(recipient_lock_fd, fcntl.LOCK_SH)
+    other_live_dir = home / "sessions" / other_live_session
+    other_live_dir.mkdir(parents=True)
+    live_lock_fd = os.open(other_live_dir, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(live_lock_fd, fcntl.LOCK_SH)
+    alpha_opened = manager.create(
+        provider="codex", model="fake", cwd=home, project_id=alpha.project_id, auto_project=False
+    )
+    try:
+        # 1. Agent reply closes a claimed message owned by the authenticated claimer (preserving spilled body).
+        big_body = "question details\n" * 5_000
+        claimed_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="claimed question",
+            body=big_body,
+        )
+        assert inbox.claim(beta.project_id, claimed_q, recipient_session) is not None
+        reply_for_claimed = inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="Re: claimed question",
+            body="here is the answer",
+            in_reply_to=claimed_q,
+        )
+        beta_state = inbox.list(beta.project_id)
+        assert [row["id"] for row in beta_state["claimed"]] == []
+        done_by_id = {row["id"]: row for row in beta_state["done"]}
+        assert claimed_q in done_by_id
+        assert done_by_id[claimed_q]["reply_id"] == reply_for_claimed
+        assert done_by_id[claimed_q]["reply"] == "here is the answer"
+        assert done_by_id[claimed_q]["claimer_session"] == recipient_session
+        assert done_by_id[claimed_q]["body"] == big_body
+        raw_done = json.loads(
+            (registry.root / beta.project_id / "inbox" / "done" / f"{claimed_q}.json").read_text()
+        )
+        assert raw_done["body"] == {"file": f"bodies/{claimed_q}.txt"}
+
+        # 2. Agent reply closes an unclaimed new message addressed to its project/session.
+        new_q = inbox.send_agent(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="unclaimed question",
+            body="what port?",
+        )
+        # Non-reply kind must NOT close it.
+        inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="question",
+            title="clarifying",
+            body="which env?",
+            in_reply_to=new_q,
+        )
+        assert [row["id"] for row in inbox.list(beta.project_id)["new"]] == [new_q]
+        # Reply sent to an unrelated third project gamma must NOT close it.
+        inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=gamma.project_id,
+            kind="reply",
+            title="wrong target",
+            body="not for alpha",
+            in_reply_to=new_q,
+        )
+        assert [row["id"] for row in inbox.list(beta.project_id)["new"]] == [new_q]
+        # Real reply back to alpha closes new_q.
+        reply_for_new = inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="Re: unclaimed question",
+            body="port 8080",
+            in_reply_to=new_q,
+        )
+        beta_state = inbox.list(beta.project_id)
+        assert [row["id"] for row in beta_state["new"]] == []
+        done_new = next(row for row in beta_state["done"] if row["id"] == new_q)
+        assert done_new["reply_id"] == reply_for_new
+        assert done_new["claimer_session"] == recipient_session
+        assert done_new["reply"] == "port 8080"
+
+        # 3. Live claimer guard: a message claimed by another live session MUST NOT close on B's reply.
+        other_claimed_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="claimed by other",
+            body="who owns this?",
+        )
+        assert inbox.claim(beta.project_id, other_claimed_q, other_live_session) is not None
+        inbox.send_user(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="bystander reply",
+            body="trying to close",
+            in_reply_to=other_claimed_q,
+        )
+        assert [row["id"] for row in inbox.list(beta.project_id)["claimed"]] == [other_claimed_q]
+
+        # 4. Addressed-session guard: a message addressed to other_live_session MUST NOT close on B's reply.
+        addressed_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            to_session=other_live_session,
+            kind="question",
+            title="for other only",
+            body="private",
+        )
+        inbox.send_user(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="wrong session reply",
+            body="not mine",
+            in_reply_to=addressed_q,
+        )
+        assert [row["id"] for row in inbox.list(beta.project_id)["new"]] == [addressed_q]
+
+        # 5. Stale dead-claimer recovery: a message claimed by a dead session recovers and closes on reply.
+        dead_claimed_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="dead claimer",
+            body="recover me",
+        )
+        assert inbox.claim(beta.project_id, dead_claimed_q, dead_claimer_session) is not None
+        reply_for_dead = inbox.send_user(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="Re: dead claimer",
+            body="recovered answer",
+            in_reply_to=dead_claimed_q,
+        )
+        done_dead = next(row for row in inbox.list(beta.project_id)["done"] if row["id"] == dead_claimed_q)
+        assert done_dead["reply_id"] == reply_for_dead
+        assert done_dead["claimer_session"] == recipient_session
+
+        # 6. Attention distinction: an agent reply naming an attention item stays unverified and leaves it open.
+        epoch = storage_format_module.verify(home).writer_epoch
+        attention_id = AttentionStore(alpha_opened.store.session_dir, writer_epoch=epoch).request(
+            session_id=alpha_opened.store.session_id,
+            project_id=alpha.project_id,
+            entry_id=None,
+            entry_seq=None,
+            title="operator decision",
+            why="only operator may close",
+        ).id
+        inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="agent attempt",
+            body="agent says yes",
+            in_reply_to=attention_id,
+        )
+        scanner = ProjectInboxScanner(
+            registry,
+            alpha.project_id,
+            sessions_root=home / "sessions",
+            session_id=alpha_opened.store.session_id,
+            reply_hook=AttentionReplyHook(
+                home,
+                alpha.project_id,
+                alpha_opened.store.session_id,
+                registry_state=ProjectRegistryState(registry),
+            ),
+        )
+        scanner.poll()
+        attn = AttentionStore(alpha_opened.store.session_dir, writer_epoch=epoch).get(attention_id)
+        assert attn.status == "open"
+        assert len(attn.unverified_replies) == 1
+
+        # 7. Relay guard: local reply must not close a relay-origin message.
+        from tests.test_relay_inbox import _message as relay_message
+
+        relay_record = relay_message("remote", beta.project_id) | {
+            "to": f"local/{beta.project_id}/receiver",
+            "to_session_id": recipient_session,
+            "kind": "question",
+        }
+        inbox.publish_relay_information(
+            relay_record, recipient_project=beta.project_id, recipient_session=recipient_session
+        )
+        inbox.send_user(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="local reply to relay",
+            body="must not close relay",
+            in_reply_to=relay_record["id"],
+        )
+        assert any(row["id"] == relay_record["id"] for row in inbox.list(beta.project_id)["new"])
+
+        # 8. Durable-intent retry: if initial reply publish fails, original stays open until recovery delivers it.
+        retry_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="retry question",
+            body="will recover",
+        )
+        tracker = SentMessageTracker(home / "sessions", recipient_session, observed_epoch=registry.observed_storage_epoch)
+        tracked_inbox = ProjectInbox(registry, sessions_root=home / "sessions", sent_tracker=tracker)
+
+        def fail_publish(*_args, **_kwargs):
+            raise OSError("temporary failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ProjectInbox, "_publish_outgoing", fail_publish)
+            with pytest.raises(project_inbox_module.InboxDeliveryPendingError):
+                tracked_inbox.send_user_with_outcome(
+                    from_project=beta.project_id,
+                    from_session=recipient_session,
+                    to_project=alpha.project_id,
+                    kind="reply",
+                    title="Re: retry question",
+                    body="delayed answer",
+                    in_reply_to=retry_q,
+                )
+        # Not yet published -> original message must remain in new/.
+        assert retry_q in [row["id"] for row in inbox.list(beta.project_id)["new"]]
+        assert tracked_inbox.delivery.recover_sent_intents(tracker) == []
+        # Now published -> original message is auto-closed in done/.
+        assert retry_q not in [row["id"] for row in inbox.list(beta.project_id)["new"]]
+        assert any(row["id"] == retry_q and row["reply"] == "delayed answer" for row in inbox.list(beta.project_id)["done"])
+
+        # 9. Large reply body (> BODY_SPILL_BYTES) spills in alpha and sets reply=None while preserving reply_id.
+        spill_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session=sender_session,
+            to_project=beta.project_id,
+            kind="question",
+            title="large reply test",
+            body="send big payload",
+        )
+        large_reply = "r" * (project_inbox_module.BODY_SPILL_BYTES + 1024)
+        large_reply_id = inbox.send_agent(
+            from_project=beta.project_id,
+            from_session=recipient_session,
+            to_project=alpha.project_id,
+            kind="reply",
+            title="Re: large reply test",
+            body=large_reply,
+            in_reply_to=spill_q,
+        )
+        done_spill = next(row for row in inbox.list(beta.project_id)["done"] if row["id"] == spill_q)
+        assert done_spill["reply_id"] == large_reply_id
+        assert done_spill["reply"] is None
+        alpha_reply = next(row for row in inbox.list(alpha.project_id)["new"] if row["id"] == large_reply_id)
+        assert alpha_reply["body"] == large_reply
+    finally:
+        fcntl.flock(recipient_lock_fd, fcntl.LOCK_UN)
+        os.close(recipient_lock_fd)
+        fcntl.flock(live_lock_fd, fcntl.LOCK_UN)
+        os.close(live_lock_fd)
+        alpha_opened.store.close()
+        registry._storage_lease.close()
+        manager._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_inbox_send_in_reply_to_auto_closes_inbox_message(tmp_path: Path) -> None:
+    from zeta.tui.app import TUIApp
+
+    def _setup():
+        home = tmp_path / ".zeta"
+        manager = SessionManager(home)
+        registry = manager.project_registry
+        alpha = registry.create_project("alpha", "alpha work")
+        beta = registry.create_project("beta", "beta work")
+        gamma = registry.create_project("gamma", "gamma work")
+        beta_session = manager.create(
+            provider="codex", model="fake", cwd=home, project_id=beta.project_id, auto_project=False
+        )
+        inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+        first_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session="a" * 32,
+            to_project=beta.project_id,
+            kind="question",
+            title="deploy target",
+            body="staging or prod?",
+        )
+        second_q = inbox.send_user(
+            from_project=alpha.project_id,
+            from_session="a" * 32,
+            to_project=beta.project_id,
+            kind="question",
+            title="keep open on wrong target",
+            body="still waiting",
+        )
+        return home, manager, registry, alpha, beta, gamma, beta_session, first_q, second_q
+
+    home, manager, registry, alpha, beta, gamma, beta_session, first_q, second_q = await asyncio.to_thread(_setup)
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            beta_session.store,
+            skill_catalog=SkillCatalog.empty(),
+            root_project_id=beta.project_id,
+            project_registry=registry,
+        ),
+        provider="codex",
+        model="fake",
+        zeta_home=home,
+        console=Console(file=io.StringIO(), force_terminal=True, width=200),
+    )
+    app.loop.session_metadata = beta_session.metadata
+    try:
+        before = json.loads(await app.slash_inbox(""))
+        assert sorted(row["id"] for row in before["new"]) == sorted([first_q, second_q])
+
+        sent = await app.slash_inbox(
+            f"send --in-reply-to {first_q} {alpha.project_id} reply 'Re: deploy target' -- staging"
+        )
+        assert sent.startswith("inbox message sent: "), sent
+        reply_id = sent.removeprefix("inbox message sent: ")
+
+        # Unrelated target project must not close second_q.
+        unrelated = await app.slash_inbox(
+            f"send --in-reply-to {second_q} {gamma.project_id} reply 'wrong' -- nope"
+        )
+        assert unrelated.startswith("inbox message sent: "), unrelated
+
+        after = json.loads(await app.slash_inbox(""))
+        assert [row["id"] for row in after["new"]] == [second_q]
+        assert [row["id"] for row in after["done"]] == [first_q]
+        assert after["done"][0]["reply_id"] == reply_id
+        assert after["done"][0]["reply"] == "staging"
+        assert after["done"][0]["claimer_session"] == beta_session.store.session_id
+    finally:
+        await app.close()
+        await asyncio.to_thread(beta_session.store.close)
+        await asyncio.to_thread(registry._storage_lease.close)
+        await asyncio.to_thread(manager._storage_lease.close)

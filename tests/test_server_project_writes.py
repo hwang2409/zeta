@@ -640,3 +640,120 @@ async def test_inbox_send_names_an_attention_item_only_with_inbox_reply_to(tmp_p
         assert malformed[-1]["error"]["code"] == -32602, malformed
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_idempotency(tmp_path: Path) -> None:
+    alpha, beta = await _off_loop(_projects, tmp_path)
+
+    def _setup_messages() -> tuple[str, str, str]:
+        registry = ProjectRegistry(tmp_path / "home" / "projects")
+        try:
+            gamma = registry.create_project("gamma", "other").project_id
+            inbox = ProjectInbox(registry, sessions_root=tmp_path / "home" / "sessions")
+            first_q = inbox.send_user(
+                from_project=beta,
+                from_session="b" * 32,
+                to_project=alpha,
+                kind="question",
+                title="serve question",
+                body="should we ship?",
+            )
+            second_q = inbox.send_user(
+                from_project=beta,
+                from_session="b" * 32,
+                to_project=alpha,
+                kind="question",
+                title="slash question",
+                body="also check this",
+            )
+            return gamma, first_q, second_q
+        finally:
+            registry._storage_lease.close()
+
+    server = _server(tmp_path)
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd", "inbox_reply_to_v1"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        session_id = created[-1]["result"]["session"]["session_id"]
+        # test-contract: seam keep the session idle so inbox wakes do not race with slash_run
+        server.controllers.attached().runtime.set_background_wake_sink(lambda _sid: None)
+        gamma, first_q, second_q = await _off_loop(_setup_messages)
+
+        before_new = (await _request(reader, writer, "new-before", "project_inbox", {
+            "project_id": alpha, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert sorted(row["id"] for row in before_new) == sorted([first_q, second_q])
+
+        # Unrelated reply to gamma must NOT close first_q.
+        wrong_target = await _request(reader, writer, "wrong-target", "project_inbox_send", {
+            "project_id": gamma,
+            "mutation": {
+                "kind": "reply", "title": "wrong target", "body": "not beta",
+                "delivery_id": "web-wrong-target", "in_reply_to": first_q,
+            },
+        })
+        assert "result" in wrong_target[-1], wrong_target
+        still_new = (await _request(reader, writer, "still-new", "project_inbox", {
+            "project_id": alpha, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert sorted(row["id"] for row in still_new) == sorted([first_q, second_q])
+
+        # Real reply to beta auto-closes first_q in alpha's inbox.
+        reply_params = {
+            "project_id": beta,
+            "mutation": {
+                "kind": "reply", "title": "Re: serve question", "body": "yes, ship it",
+                "delivery_id": "web-close-1", "in_reply_to": first_q,
+            },
+        }
+        sent = await _request(reader, writer, "send-reply", "project_inbox_send", reply_params)
+        assert "result" in sent[-1], sent
+        reply_id = sent[-1]["result"]["data"]["message_id"]
+
+        after_new = (await _request(reader, writer, "new-after", "project_inbox", {
+            "project_id": alpha, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert [row["id"] for row in after_new] == [second_q]
+        after_done = (await _request(reader, writer, "done-after", "project_inbox", {
+            "project_id": alpha, "status": "done",
+        }))[-1]["result"]["messages"]
+        assert [row["id"] for row in after_done] == [first_q]
+        assert after_done[0]["reply_id"] == reply_id
+        assert after_done[0]["reply"] == "yes, ship it"
+        assert after_done[0]["claimer_session"] == session_id
+
+        # Retrying with the same delivery_id stays idempotent and creates no duplicate reply.
+        retry = await _request(reader, writer, "retry-reply", "project_inbox_send", reply_params)
+        assert retry[-1]["result"] == sent[-1]["result"]
+        beta_inbox = (await _request(reader, writer, "beta-inbox", "project_inbox", {
+            "project_id": beta, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert [(row["id"], row["in_reply_to"]) for row in beta_inbox] == [(reply_id, first_q)]
+
+        # Serve slash_run /inbox send --in-reply-to also auto-closes second_q.
+        slash = await _request(reader, writer, "slash-reply", "slash_run", {
+            "session_id": session_id,
+            "text": f"/inbox send --in-reply-to {second_q} {beta} reply 'Re: slash question' -- checked",
+        })
+        assert "result" in slash[-1], slash
+        slash_text = slash[-1]["result"]["text"]
+        assert slash_text.startswith("inbox message sent: "), slash_text
+        slash_reply_id = slash_text.removeprefix("inbox message sent: ")
+
+        final_new = (await _request(reader, writer, "new-final", "project_inbox", {
+            "project_id": alpha, "status": "new",
+        }))[-1]["result"]["messages"]
+        assert final_new == []
+        final_done = (await _request(reader, writer, "done-final", "project_inbox", {
+            "project_id": alpha, "status": "done",
+        }))[-1]["result"]["messages"]
+        done_by_id = {row["id"]: row for row in final_done}
+        assert done_by_id[second_q]["reply_id"] == slash_reply_id
+        assert done_by_id[second_q]["reply"] == "checked"
+        assert done_by_id[second_q]["claimer_session"] == session_id
+    finally:
+        await close_serve(server, writer)
