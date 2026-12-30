@@ -1,13 +1,14 @@
-"""First-screen resume rows: recent project sessions with running children.
+"""First-screen resume rows: recent project sessions with children a resume recovers.
 
-TUI-only presentation. A serve client gets the same choice from ``list_sessions``
-(``project_id``) and opens one with ``resume``; this view adds one key per row.
+The candidates come from ``zeta.core.resume_candidates``, the same projection serve
+returns from ``resume_candidates``; this module adds the rows and one key per row.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
 
 from prompt_toolkit.application import get_app
@@ -25,25 +26,37 @@ logger = logging.getLogger(__name__)
 # ctrl+x is the existing chord leader; a printable key alone would eat typing.
 RESUME_KEY_LABEL = "ctrl+x"
 
+Loader = Callable[[Callable[[], bool]], tuple[ResumeCandidate, ...]]
+
 
 class ResumeChoices:
-    """Load candidates off the event loop, show them while the composer is empty
-    and nothing was submitted, and record the one the user picks."""
+    """Load candidates off the event loop, show them while the composer is empty and
+    nothing was submitted, and open a picked session before the current one exits.
 
-    def __init__(self, loader: Callable[[], tuple[ResumeCandidate, ...]] | None = None) -> None:
+    ``opener`` builds the picked session's app through the ``--resume`` bootstrap; it
+    takes the target's execution lease, so a session another process claimed after the
+    rows were painted fails here and the current session keeps running.
+    """
+
+    def __init__(self, loader: Loader | None = None) -> None:
         self._loader = loader
         self._candidates: tuple[ResumeCandidate, ...] = ()
         self._dismissed = False
-        self.requested: str | None = None
+        self._stop = threading.Event()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self.opener: Callable[[str], object] | None = None
+        self.opening: str | None = None
+        self.opened: object | None = None
+        self._opening_task: asyncio.Task[None] | None = None
 
     def start(self, invalidate: Callable[[], None]) -> asyncio.Task[None] | None:
-        loader, self._loader = self._loader, None
-        if loader is None or self._dismissed:
+        if self._loader is None or self._dismissed:
             return None
+        loader = self._loader
 
         async def load() -> None:
             try:
-                candidates = await asyncio.to_thread(loader)
+                candidates = await asyncio.to_thread(loader, self._stop.is_set)
             except Exception as exc:  # noqa: BLE001 - optional view; never stops the TUI
                 logger.warning("resume choices unavailable: %s", exc)
                 return
@@ -51,22 +64,67 @@ class ResumeChoices:
                 self._candidates = candidates
                 invalidate()
 
-        return asyncio.create_task(load())
+        return self._track(load())
+
+    async def aclose(self) -> None:
+        """Stop a scan between sessions, and let an open in flight finish: a target app
+        nobody will run is closed so it releases the target's lease."""
+        self._stop.set()
+        for task in self._tasks:
+            if task is not self._opening_task:
+                task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
     def dismiss(self) -> None:
-        """Any submission retires the rows for this session."""
+        """The UI accepted a submission: retire the rows for this session."""
         self._dismissed = True
         self._candidates = ()
 
     def count(self, composer_empty: bool) -> int:
-        return len(self._candidates) if composer_empty and not self._dismissed else 0
+        if not composer_empty or self._dismissed or self.opening is not None:
+            return 0
+        return len(self._candidates)
 
-    def choose(self, index: int, request_exit: Callable[[], None]) -> None:
-        if not 0 <= index < len(self._candidates) or self._dismissed:
+    def choose(
+        self, index: int, *, request_exit: Callable[[], None], notice: Callable[[str], None],
+        invalidate: Callable[[], None],
+    ) -> None:
+        opener = self.opener
+        if opener is None or not 0 <= index < self.count(True):
             return
-        self.requested = self._candidates[index].session_id
-        self.dismiss()
-        request_exit()
+        target = self._candidates[index].session_id
+        self.opening = target
+        invalidate()
+
+        async def open_target() -> None:
+            try:
+                opened = await asyncio.to_thread(opener, target)
+            except Exception as exc:  # noqa: BLE001 - any failure keeps this session
+                self.opening = None
+                notice(f"resume {target[:8]} failed: {exc}")
+                self.start(invalidate)  # refresh: the row may be gone or owned now
+                invalidate()
+                return
+            if self._dismissed or self._stop.is_set():
+                # A submission or an exit won the race: drop the target.
+                self.opening = None
+                await opened.close()
+                return
+            self.opened = opened
+            self.dismiss()
+            request_exit()
+
+        self._opening_task = self._track(open_target())
+
+    def take_opened(self) -> object | None:
+        opened, self.opened = self.opened, None
+        return opened
+
+    def _track(self, coroutine) -> asyncio.Task[None]:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def lines(self, terminal_width: int) -> StyleAndTextTuples:
         indent = " " * CONTENT_MARGIN
@@ -74,8 +132,9 @@ class ResumeChoices:
         fragments: StyleAndTextTuples = [(f"fg:{theme.CHROME}", f"{indent}resume a session")]
         for number, candidate in enumerate(self._candidates, start=1):
             key = f"{RESUME_KEY_LABEL} {number}  "
+            children = candidate.resumable_children
             facts = (
-                f"  {candidate.running_children} running · "
+                f"  {children} child{'ren' if children != 1 else ''} to resume · "
                 f"{format_relative_age(candidate.updated_at)}"
             )
             label = candidate.name or candidate.session_id[:8]

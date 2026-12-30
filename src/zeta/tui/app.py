@@ -64,11 +64,7 @@ from .composer import (
 )
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
-from .layout import (
-    CONTENT_MARGIN,
-    content_width,
-    status_toolbar,
-)
+from .layout import CONTENT_MARGIN, content_width, status_toolbar
 from .models import MODEL_CATALOGS
 from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
@@ -661,7 +657,10 @@ class TUIApp(
             ),
             interaction_ready=lambda: app.interaction_ready(),
             resume_choice_count=lambda: app.resume_choices.count(app.composer_empty),
-            on_resume_choice=lambda index: app.resume_choices.choose(index, app.request_exit),
+            on_resume_choice=lambda index: app.resume_choices.choose(
+                index, request_exit=app.request_exit, notice=app._handle_background_notice,
+                invalidate=app._invalidate_prompt,
+            ),
             key_remap=self._key_remap,
         )
         session = FullScreenPromptSession(
@@ -1172,6 +1171,8 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
+        if not internal:  # an accepted submission retires the first-screen resume keys
+            self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):
             return True
         if self._startup_replay_active and self._input_loop_active:

@@ -627,6 +627,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4676,6 +4677,25 @@ I/O and the Git check run off the event loop.
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
 
+### resume candidates (`resume_candidates_v1` feature)
+
+`resume_candidates` takes `{}` and returns up to three sessions the TUI first screen
+offers to resume, newest first. It reads only compact state (session metadata, the
+runtime owner hint, child markers, child lifecycles, and cancel markers), never a
+transcript, off the event loop:
+
+```json
+{"sessions":[{"session_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","updated_at":"2026-12-30T08:00:00+00:00","resumable_children":2,"latest_child":"model-registry lead"}]}
+```
+
+A row is a session of serve's launch project (by the [session visibility](#session-visibility)
+project rule), or, for a project-less launch, a session stored at the attached session's
+cwd. No live process owns it, and at least one child, at any depth, is one the restart
+recovery keeps: a background child with a resume descriptor that was not canceled and has
+not finished or accepted its finish report. `resumable_children` counts them;
+`latest_child` is the newest one's description. A row is a hint, not a reservation:
+`resume` takes the execution lease, and another process may claim the session first.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -5946,6 +5966,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

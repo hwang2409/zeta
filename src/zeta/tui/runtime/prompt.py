@@ -174,7 +174,8 @@ class PromptRuntimeMixin:
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
         proxy_status = asyncio.create_task(self._watch_proxy_status())
-        resume_load = self.resume_choices.start(self._invalidate_prompt)
+        if not resume_ui:
+            self.resume_choices.start(self._invalidate_prompt)
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),
             zeta_home=self._zeta_home or env_home(),
@@ -288,10 +289,10 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
-            for task in (proxy_status, resume_load):
-                if task is not None:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            proxy_status.cancel()
+            await asyncio.gather(proxy_status, return_exceptions=True)
+            if not self._suspending_for_fork:
+                await self.resume_choices.aclose()
             if watchdog is not None:
                 await watchdog.close()
             if not self._suspending_for_fork:

@@ -907,7 +907,6 @@ class SubmissionMixin:
         # Any submission retires an open model picker: its card would otherwise
         # linger with keys that no longer do anything.
         self._dismiss_model_picker()
-        self.resume_choices.dismiss()
         text, passthrough = parse_submission(value)
         if passthrough is not None:
             self._draft.mark_submitted()

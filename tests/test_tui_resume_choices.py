@@ -1,9 +1,11 @@
-"""First-screen resume rows: which sessions qualify, the keys, and the real resume route."""
+"""First-screen resume rows: which sessions qualify, the keys, and the resume route."""
 
 from __future__ import annotations
 
 import asyncio
 import io
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,9 +20,13 @@ from rich.console import Console
 import zeta.cli.main as cli_main_module
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
-from zeta.core.resume_candidates import ResumeCandidate, resume_candidates
+from tests.support.serve_close import close_serve
+from tests.test_server_session_list_scope import connect
+from tests.test_server_session_read import Harness
+from zeta.core.resume_candidates import resume_candidates
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
+from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -44,61 +50,129 @@ def _resume(cwd: str, description: str) -> dict[str, object]:
     }
 
 
-def _running_child(store: ConversationStore, description: str, *, recoverable: bool = True) -> None:
-    index = store.allocate_agent_index()
-    store.register_agent_child(
-        ToolCall(f"call-{index}", "agent", {"prompt": description}),
-        child_session_path=f"agents/{index}",
-        description=description,
-        background=recoverable,
-        child_instance_id=f"{store.session_id}:{index}",
-        resume=_resume(str(store.cwd), description) if recoverable else None,
+def _child(parent: ConversationStore, description: str, state: str = "running", *, recoverable: bool = True):
+    """Register a child marker on ``parent`` and give the child the named lifecycle state;
+    return the open child store, or None for a child that never started."""
+    index = parent.allocate_agent_index()
+    handle = f"{parent.session_id}:{index}"
+    call = ToolCall(f"call-{index}", "agent", {"prompt": description})
+    child_dir = parent.session_dir / "agents" / str(index)
+    parent.register_agent_child(
+        call, child_session_path=str(child_dir), description=description, background=recoverable,
+        child_instance_id=handle, resume=_resume(str(parent.cwd), description) if recoverable else None,
     )
+    if state == "unstarted":
+        return None
+    child = ConversationStore(parent.session_dir / "agents", session_id=str(index), cwd=parent.cwd)
+    child.mark_agent_parent(call.id)
+    child.start_agent_lifecycle(
+        model="offline", handle=handle, started_at="2026-12-30T00:00:00+00:00", depth=1,
+        agent_type="general", description=description,
+    )
+    if state == "finishing":
+        child.persist_child_activity(state="finishing", turns=None, current_step="finishing")
+    elif state == "completed":
+        child.finish_agent_lifecycle("completed", final_result="done")
+    return child
 
 
-def _session(manager: SessionManager, cwd: Path, *children: str, name: str = "") -> str:
-    opened = manager.create(provider="codex", model="offline", cwd=cwd, name=name)
+def _session(manager: SessionManager, cwd: Path, name: str, *children: tuple[str, str], **create) -> str:
+    opened = manager.create(provider="codex", model="offline", cwd=cwd, name=name, **create)
     try:
-        for description in children:
-            _running_child(opened.store, description)
+        for description, state in children:
+            child = _child(opened.store, description, state)
+            if child is not None:
+                child.close()
     finally:
         opened.store.close()
     return opened.metadata.session_id
 
 
-def test_candidates_are_newest_idle_sessions_here_with_recoverable_children(tmp_path: Path) -> None:
-    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+async def _offered(app: TUIApp) -> str:
+    """The rows the real bootstrap loader paints, as text."""
+    await await_or_fail(app.resume_choices.start(lambda: None), what="resume candidates")
+    return fragment_list_to_text(app.resume_choices.lines(200))
+
+
+def _bootstrap(home: Path, cwd: Path, monkeypatch: pytest.MonkeyPatch) -> TUIApp:
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(cwd)
+    return create_app(cli_main_module.build_parser().parse_args(["--provider", "codex"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer_plain_sessions", [0, 25])
+async def test_rows_follow_the_recovery_rule_at_any_depth_past_many_newer_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newer_plain_sessions: int,
+) -> None:
+    home, here = tmp_path / "home", tmp_path / "here"
     here.mkdir()
-    elsewhere.mkdir()
-    manager = SessionManager(tmp_path / "home")
-    oldest = _session(manager, here, "old lead")
-    no_children = _session(manager, here)
-    foreground_only = manager.create(provider="codex", model="offline", cwd=here)
-    _running_child(foreground_only.store, "blocking child", recoverable=False)
-    foreground_only.store.close()
-    other_dir = _session(manager, elsewhere, "other lead")
-    newer = [_session(manager, here, f"lead {index}", "worker", name=f"orch {index}") for index in range(3)]
-    in_use = manager.open(_session(manager, here, "busy lead"))
-    current = _session(manager, here, "current lead")
-    # A transcript is never read: a broken one does not change the result.
-    for session_id in (*newer, oldest):
-        (manager.sessions_dir / session_id / "conversation.jsonl").write_bytes(b"\x00not json")
+    monkeypatch.setenv("ZETA_HOME", str(home))
+
+    def seed() -> None:
+        manager = SessionManager(home)
+        deep = manager.create(provider="codex", model="offline", cwd=here, name="deep-root")
+        settled = _child(deep.store, "blocking parent", recoverable=False)
+        _child(settled, "grandchild lead").close()  # recovery re-homes it under the root
+        settled.close()
+        deep.store.close()
+        _session(manager, here, "unstarted-root", ("queued lead", "unstarted"))
+        _session(manager, here, "stale-root", ("ended lead", "completed"))
+        _session(manager, here, "finishing-root", ("reporting lead", "finishing"))
+        for index in range(newer_plain_sessions):  # newer sessions with nothing to resume
+            _session(manager, here, f"plain-{index}")
+        # a transcript is never read: garbage in every one changes nothing
+        for path in (home / "sessions").glob("*/conversation.jsonl"):
+            path.write_bytes(b"\x00not json")
+
+    await asyncio.to_thread(seed)
+
+    app = await asyncio.to_thread(_bootstrap, home, here, monkeypatch)
     try:
-        found = resume_candidates(manager, project_id=None, cwd=str(here.resolve()), exclude=current)
+        rows = await _offered(app)
     finally:
-        in_use.store.close()
-
-    assert [item.session_id for item in found] == newer[::-1]
-    assert [(item.name, item.running_children, item.latest_child) for item in found] == [
-        ("orch 2", 2, "worker"), ("orch 1", 2, "worker"), ("orch 0", 2, "worker"),
-    ]
-    assert {oldest, no_children, foreground_only.metadata.session_id, other_dir}.isdisjoint(
-        item.session_id for item in found
-    )
+        await app.close()
+    assert "unstarted-root" in rows and "deep-root · grandchild lead" in rows
+    assert "stale-root" not in rows and "finishing-root" not in rows
+    assert rows.index("unstarted-root") < rows.index("deep-root")
 
 
-def _candidate(session_id: str) -> ResumeCandidate:
-    return ResumeCandidate(session_id, "", "2026-12-30T00:00:00+00:00", 1, f"lead {session_id}")
+@pytest.mark.asyncio
+async def test_rows_count_sessions_whose_cwd_lies_in_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, root = tmp_path / "home", tmp_path / "repo"
+    (root / "worktree").mkdir(parents=True)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+
+    def seed() -> str:
+        registry = ProjectRegistry(home / "projects")
+        project = registry.create_project("alpha", "repo", str(root.resolve())).project_id
+        other = registry.create_project("beta", "repo").project_id
+        manager = SessionManager(home)
+        _session(manager, root / "worktree", "untagged-root", ("lead", "running"), project_id=None, auto_project=False)
+        _session(manager, root, "other-root", ("lead", "running"), project_id=other, auto_project=False)
+        return project
+
+    project = await asyncio.to_thread(seed)
+
+    app = await asyncio.to_thread(_bootstrap, home, root, monkeypatch)
+    try:
+        metadata = await asyncio.to_thread(SessionManager(home).read_metadata, app.loop.store.session_id)
+        assert metadata.project_id == project
+        rows = await _offered(app)
+    finally:
+        await app.close()
+    assert "untagged-root" in rows
+    assert "other-root" not in rows
+
+
+# Holds one session's execution lease in another process until stdin closes.
+_HOLD = (
+    "import sys; from zeta.core.session import SessionManager; "
+    "opened = SessionManager(sys.argv[1]).open(sys.argv[2]); print('held', flush=True); "
+    "sys.stdin.read(); opened.store.close()"
+)
 
 
 def _rows_text(session: object) -> str:
@@ -111,78 +185,118 @@ def _rows_text(session: object) -> str:
     return ""
 
 
+async def _until(changed: asyncio.Event, predicate, what: str) -> None:
+    while not predicate():
+        changed.clear()
+        await await_or_fail(changed.wait(), what=what)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [EditingMode.EMACS, EditingMode.VI])
-async def test_ctrl_x_digit_resumes_the_row_and_digits_still_type(tmp_path: Path, mode: EditingMode) -> None:
-    app = TUIApp(
-        AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
-        provider="codex",
-        model="offline",
-        zeta_home=tmp_path / "home",
-        console=Console(file=io.StringIO(), force_terminal=False, width=120),
-    )
+@pytest.mark.parametrize("race", ["claimed", "removed", "none"])
+async def test_ctrl_x_digit_opens_the_row_first_and_keeps_this_session_when_it_cannot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: EditingMode, race: str,
+) -> None:
+    home, here = tmp_path / "home", tmp_path / "here"
+    here.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    target = await asyncio.to_thread(_session, SessionManager(home), here, "target-root", ("lead", "running"))
+    args = cli_main_module.build_parser().parse_args(["--provider", "codex"])
+    app = await asyncio.to_thread(_bootstrap, home, here, monkeypatch)
     app.vim_mode = mode is EditingMode.VI
+    app.resume_choices.opener = getattr(cli_main_module, "_resume_opener", lambda _args: None)(args)
     changed = asyncio.Event()
-    app.resume_choices = ResumeChoices(lambda: (_candidate("aaaa1111"), _candidate("bbbb2222")))
+    notices: list[str] = []
+    app._handle_background_notice = lambda text: (notices.append(text), changed.set())  # type: ignore[method-assign]
+    claim = None
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         session = app._make_session()
         app._invalidate_prompt = changed.set  # type: ignore[method-assign]
         running = asyncio.create_task(app.run(session))
+        running.add_done_callback(lambda _task: changed.set())
         try:
             buffer = session.default_buffer
-            while app.resume_choices.count(True) != 2:
-                changed.clear()
-                await await_or_fail(changed.wait(), what="resume rows loaded")
-            rows = _rows_text(session)
-            assert "ctrl+x 1" in rows and "lead aaaa1111" in rows and "ctrl+x 2" in rows
-
+            await _until(changed, lambda: app.resume_choices.count(True) == 1, "resume rows loaded")
+            assert "ctrl+x 1" in _rows_text(session) and "target-root" in _rows_text(session)
             buffer.on_text_changed += lambda _buffer: changed.set()
-            changed.clear()
             pipe.send_text("1")
-            await await_or_fail(changed.wait(), what="digit typed")
-            assert buffer.text == "1"  # a bare digit is typing, never a pick
-            assert app.resume_choices.count(app.composer_empty) == 0  # rows hide while typing
-            pipe.send_text("\x182")
-            changed.clear()
-            await await_or_fail(changed.wait(), what="chord typed")
-            assert app.resume_choices.requested is None  # no pick over a draft
+            await _until(changed, lambda: buffer.text == "1", "digit typed")  # a bare digit types
+            assert app.resume_choices.count(app.composer_empty) == 0
             buffer.reset()
 
-            pipe.send_text("\x182")  # ctrl+x 2
-            await await_or_fail(running, what="resume pick exits the runtime")
-            assert app.resume_choices.requested == "bbbb2222"
+            if race == "claimed":  # another process opened it after the rows were painted
+                claim = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c", _HOLD, str(home), target,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                )
+                assert await await_or_fail(claim.stdout.readline(), what="claim held") == b"held\n"
+            elif race == "removed":
+                await asyncio.to_thread(shutil.rmtree, home / "sessions" / target)
+            pipe.send_text("\x181")  # ctrl+x 1
+            if race == "none":
+                await await_or_fail(running, what="the pick exits this runtime")
+                opened = app.resume_choices.take_opened()
+                assert opened is not None and opened.loop.store.session_id == target
+                await opened.close()
+                return
+            await _until(changed, lambda: bool(notices) or running.done(), "resume failure notice")
+            assert not running.done(), "a failed pick closed the session it came from"
+            assert notices[0].startswith(f"resume {target[:8]} failed")
+            assert app.resume_choices.take_opened() is None
+            await _until(changed, lambda: app.resume_choices.count(True) == 0, "rows refreshed")
         finally:
             app.request_exit()
             await await_or_fail(asyncio.gather(running, return_exceptions=True), what="tui shutdown")
             await app.close()
+            if claim is not None:
+                claim.stdin.close()
+                await await_or_fail(claim.wait(), what="claim released")
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_submission_retires_the_keys_during_startup(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path / "home",
+        console=Console(file=io.StringIO(), force_terminal=False, width=120),
+    )
+    try:
+        app.resume_choices = ResumeChoices(lambda *_: ())
+        app.resume_choices._candidates = (object(),)  # one painted row
+        app._startup_replay_active = True
+        app._input_loop_active = True
+        assert app._submit_input("first prompt") is True  # queued behind startup replay
+        assert app.resume_choices.count(True) == 0, "a queued prompt left the resume keys live"
+    finally:
+        app._startup_replay_active = False
+        await app.close()
 
 
 def test_picked_row_reopens_through_the_resume_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    home = tmp_path / "zeta-home"
-    project = tmp_path / "project"
-    project.mkdir()
+    home, here = tmp_path / "home", tmp_path / "here"
+    here.mkdir()
     monkeypatch.setenv("ZETA_HOME", str(home))
-    monkeypatch.chdir(project)
-    parse = cli_main_module.build_parser().parse_args
-    earlier = create_app(parse(["--provider", "codex"]))
-    earlier_id = earlier.loop.store.session_id
-    _running_child(earlier.loop.store, "image lead")
-    asyncio.run(earlier.close())
-
-    opened: list[tuple[str, object]] = []
+    monkeypatch.chdir(here)
+    earlier = _session(SessionManager(home), here, "earlier", ("image lead", "running"))
+    opened: list[tuple[object, object]] = []
+    runs: list[str] = []
 
     def create(args: object) -> object:
         opened.append((args.resume, args.continue_session))
         return create_app(args)
 
-    async def run_tui(app: TUIApp, _args: object) -> tuple[bool, bool]:
-        if len(opened) == 1:
+    async def run_tui(app: TUIApp, args: object) -> tuple[bool, bool]:
+        runs.append(app.loop.store.session_id)
+        if len(runs) == 1:
+            exited = asyncio.Event()
+            app.resume_choices.opener = cli_main_module._resume_opener(args)
             await await_or_fail(app.resume_choices.start(lambda: None), what="candidates")
-            app.resume_choices.choose(0, app.request_exit)
+            app.resume_choices.choose(0, request_exit=exited.set, notice=print, invalidate=lambda: None)
+            await await_or_fail(exited.wait(), what="target opened")
         else:
-            assert app.loop.store.session_id == earlier_id
+            assert app.loop.store.session_id == earlier
             assert app.resume_choices.start(lambda: None) is None  # a resumed session offers none
         await app.close()
         return False, False
@@ -192,4 +306,45 @@ def test_picked_row_reopens_through_the_resume_route(
     # test-contract: seam run the real TUI entry without opening a terminal.
     monkeypatch.setattr(cli_main_module, "_run_tui", run_tui)
     assert cli_main_module.main(["--provider", "codex"]) == 0
-    assert opened == [(None, False), (earlier_id, False)]
+    assert opened == [(None, False)]  # the second app was opened by the pick, not created again
+    assert runs[1:] == [earlier]
+
+
+@pytest.mark.asyncio
+async def test_serve_returns_the_rows_the_tui_paints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch = harness.server.controllers.attached().runtime.cwd
+
+    def seed() -> None:
+        manager = SessionManager(harness.server.home)
+        _session(manager, launch / "sub", "untagged-root", ("lead", "running"), project_id=None, auto_project=False)
+        _session(manager, launch, "tagged-root", ("worker", "running"), project_id=harness.project, auto_project=False)
+        _session(manager, launch, "other-root", ("lead", "running"), project_id=harness.other_project, auto_project=False)
+
+    await asyncio.to_thread((launch / "sub").mkdir)
+    await asyncio.to_thread(seed)
+    monkeypatch.setenv("ZETA_HOME", str(harness.server.home))
+    try:
+        await harness.server.start()
+        client = await connect(harness, ["resume_candidates_v1"])
+        reply = await client.request("candidates", "resume_candidates", {})
+        assert "result" in reply, reply
+        served = [(row["name"], row["resumable_children"], row["latest_child"]) for row in reply["result"]["sessions"]]
+        assert served == [("tagged-root", 1, "worker"), ("untagged-root", 1, "lead")]
+        refused = await client.request("extra", "resume_candidates", {"limit": 3})
+        assert refused["error"]["code"] == -32602
+        tui = await asyncio.to_thread(_bootstrap, harness.server.home, launch, monkeypatch)
+        try:
+            rows = await _offered(tui)
+        finally:
+            await tui.close()
+        assert rows.index("tagged-root") < rows.index("untagged-root") and "other-root" not in rows
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+def test_a_cancelled_scan_stops_before_reading_any_session(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path / "home")
+    _session(manager, tmp_path, "root", ("lead", "running"))
+    assert resume_candidates(manager, project_id=None, cwd=str(tmp_path)) != ()
+    assert resume_candidates(manager, project_id=None, cwd=str(tmp_path), cancelled=lambda: True) == ()

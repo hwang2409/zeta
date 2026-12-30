@@ -11699,6 +11699,10 @@
       "implies": [],
       "requires": []
     },
+    "resume_candidates_v1": {
+      "implies": [],
+      "requires": []
+    },
     "run_work": {
       "implies": [],
       "requires": []
@@ -16534,6 +16538,56 @@
         },
         "required": [
           "session"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "resume_candidates": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "resume_candidates_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "sessions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "latest_child": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "resumable_children": {
+                  "type": "integer"
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "updated_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "latest_child",
+                "name",
+                "resumable_children",
+                "session_id",
+                "updated_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
         ],
         "type": "object"
       },

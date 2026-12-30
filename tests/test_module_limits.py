@@ -27,7 +27,8 @@ MAX_FILE_LINES = 1508
 # The ZETA-111 schema generator lives in its own server/protocol_schema/ package.
 # 26 for server/handlers/resources/: one module per negotiated feature family, and
 # openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602).
-MAX_FILES_PER_DIRECTORY = 26
+# 27 for resume_candidates_v1 (ZETA-619): the first-screen resume choice in serve.
+MAX_FILES_PER_DIRECTORY = 27
 
 
 def test_module_limits() -> None:

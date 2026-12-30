@@ -724,8 +724,9 @@ def _create_app_with_root(
         composition.memory_reconciler.notice = app._print_system
     subscribe_tui_update_notice(app)
     if not resuming and not ephemeral and getattr(args, "prompt", None) is None:
-        app.resume_choices = ResumeChoices(lambda: resume_candidates(
+        app.resume_choices = ResumeChoices(lambda cancelled: resume_candidates(
             manager, project_id=metadata.project_id, cwd=metadata.cwd, exclude=metadata.session_id,
+            cancelled=cancelled,
         ))
     return app
 
