@@ -3,15 +3,21 @@ from __future__ import annotations
 from zeta.skills import SkillCatalog
 
 import asyncio
+import hashlib
 import json
 import os
 import shlex
 import sys
 from collections.abc import AsyncIterator
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
+from tests.support.branch_reads import branch_messages
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.processes import wait_pid_exited
 from zeta.core.hooks import (
     HOOK_EVENT_PAYLOAD_LIMIT,
@@ -23,9 +29,18 @@ from zeta.core.hooks import (
     load_hooks,
 )
 from zeta.cli.main import build_parser
-from zeta.tui.app import create_app
+from zeta.core.store import ConversationStore
+from zeta.runtime.loop import AgentLoop
+from zeta.tui.app import TUIApp, create_app
 from zeta.tools import ToolRegistry
-from zeta.protocol.types import ToolCall
+from zeta.protocol.types import (
+    MESSAGE_ORIGIN_METADATA,
+    MessageOrigin,
+    MessageRole,
+    StreamEvent,
+    TextContent,
+    ToolCall,
+)
 
 
 def _python_command(source: str) -> str:
@@ -436,7 +451,7 @@ async def test_hook_subprocess_scrubs_credentials_and_keeps_session_env(
     )
 
     result = await HookManager((), session_id="session-1")._run(
-        Hook("session_start", command, timeout_seconds=60), {}
+        Hook("user_prompt_submit", command, timeout_seconds=60), {}
     )
     environment = json.loads(result.stderr)
 
@@ -710,3 +725,334 @@ def test_status_lists_hooks_and_fake_default_is_off(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "plain-home"))
     plain_app = create_app(build_parser().parse_args(["--provider", "codex"]))
     assert plain_app.slash_status().hooks == ()
+
+
+def _block(reason: str) -> str:
+    return json.dumps({"decision": "block", "reason": reason})
+
+
+def _printing_hook(event: str, stdout: str, *, exit_code: int = 0, extra: str = "") -> str:
+    """Print ``stdout``; a value starting with ``=`` is a Python expression run in the hook."""
+    value = stdout[1:] if stdout.startswith("=") else repr(stdout)
+    command = _python_command(f"import json, sys; sys.stdout.write({value}); sys.exit({exit_code})")
+    return f'[[hook]]\nevent = "{event}"\ncommand = {json.dumps(command)}\n{extra}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stdout", "exit_code", "expected", "notice"),
+    [
+        (_block("lint failed"), 0, [("edit", "lint failed")], None),
+        ("ordinary output", 0, [], None),
+        ('{"decision": "approve", "reason": "x"}', 0, [], "output ignored"),
+        ('{"decision": "block", "reason": "x", "continue": false}', 0, [], "output ignored"),
+        ('{"decision": "block", "reason": "   "}', 0, [], "output ignored"),
+        ("=json.dumps({'decision': 'block', 'reason': 'x' * 1024 * 1024})", 0, [], "over 16384 bytes"),
+        (_block("lint failed"), 1, [], "failed with exit 1"),
+    ],
+    ids=["block", "ordinary", "other-decision", "extra-key", "blank", "oversized", "exit-1"],
+)
+async def test_post_tool_feedback_accepts_only_exact_bounded_json(
+    tmp_path: Path, stdout: str, exit_code: int, expected: list[tuple[str, str]], notice: str | None
+) -> None:
+    _write_config(tmp_path, _printing_hook("post_tool", stdout, exit_code=exit_code))
+    notices: list[str] = []
+    manager = load_hooks(tmp_path)
+    manager.notice_sink = notices.append
+    try:
+        manager.post_tool("edit", "ok")
+        feedback = await await_or_fail(manager.take_post_tool_feedback(), what="post_tool feedback")
+    finally:
+        await manager.close()
+
+    assert list(feedback) == expected
+    assert (notice is None and notices == []) or (notice is not None and notice in notices[0]), notices
+
+
+@pytest.mark.asyncio
+async def test_feedback_text_is_bounded_and_sanitized(tmp_path: Path) -> None:
+    reason = "\x1b[31m" + "r" * 3000 + "\x00"
+    context = "c" * 9000
+    _write_config(
+        tmp_path,
+        _printing_hook("stop", _block(reason))
+        + _printing_hook("session_start", json.dumps({"additional_context": context})),
+    )
+    manager = load_hooks(tmp_path)
+    try:
+        manager.session_start()
+        stop_reason = await await_or_fail(manager.stop(retried=False), what="stop")
+        contexts = await await_or_fail(manager.begin_turn(), what="session context")
+        again = await await_or_fail(manager.begin_turn(), what="session context again")
+    finally:
+        await manager.close()
+
+    assert stop_reason is not None and len(stop_reason) == 2048
+    assert stop_reason.endswith("...[truncated]") and chr(27) not in stop_reason
+    assert [(source, len(text)) for source, text in contexts] == [("global hooks.toml", 8192)]
+    assert again == ()
+
+
+def _pin(home: Path, root: Path, content: bytes) -> None:
+    (home / "project-hooks.toml").write_text(
+        f'[[project]]\nroot = "{root}"\nsha256 = "{hashlib.sha256(content).hexdigest()}"\n',
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_project_hooks_run_only_for_the_pinned_root_and_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    root = (tmp_path / "repo").resolve()
+    (root / ".zeta").mkdir(parents=True)
+    marker = tmp_path / "seen.json"
+    command = _python_command(
+        "import json, os, pathlib; "
+        f"pathlib.Path({str(marker)!r}).write_text(json.dumps("
+        "[os.getcwd(), os.environ.get('OPENAI_API_KEY'), os.environ.get('ZETA_SESSION_ID')]))"
+    )
+    content = f'[[hook]]\nevent = "stop"\ncommand = {json.dumps(command)}\n'.encode()
+    hooks_file = root / ".zeta" / "hooks.toml"
+    hooks_file.write_bytes(content)
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-value")
+    monkeypatch.setattr("zeta.core.hooks.subprocess_env", lambda overrides: {**os.environ, **overrides})
+
+    untrusted = load_hooks(home, project_root=root)
+    assert untrusted.hooks == ()
+    digest = hashlib.sha256(content).hexdigest()
+    assert untrusted.status_entries == ((
+        f"project {hooks_file}: untrusted, not run; to run it, pin root = \"{root}\" and "
+        f"sha256 = \"{digest}\" in {home / 'project-hooks.toml'}"
+    ),)
+
+    _pin(home, root / "other", content)
+    assert load_hooks(home, project_root=root).hooks == ()
+
+    _pin(home, root, content)
+    manager = load_hooks(home, project_root=root)
+    manager.bind_session("session-1")
+    assert manager.status_entries == (f"project stop: {command} (on_error = \"allow\")",)
+    try:
+        await await_or_fail(manager.stop(retried=False), what="project stop hook")
+    finally:
+        await manager.close()
+    assert json.loads(marker.read_text(encoding="utf-8")) == [str(root), None, "session-1"]
+
+    hooks_file.write_bytes(content + b"\n")
+    assert load_hooks(home, project_root=root).hooks == ()
+
+    hooks_file.unlink()
+    (tmp_path / "elsewhere.toml").write_bytes(content)
+    hooks_file.symlink_to(tmp_path / "elsewhere.toml")
+    refused = load_hooks(home, project_root=root)
+    assert refused.hooks == ()
+    assert refused.status_entries == (f"project {hooks_file}: not run (hooks.toml is not a plain file)",)
+
+
+def test_project_hook_trust_file_fails_loudly_when_malformed(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    root = (tmp_path / "repo").resolve()
+    (root / ".zeta").mkdir(parents=True)
+    (root / ".zeta" / "hooks.toml").write_text("", encoding="utf-8")
+    (home / "project-hooks.toml").write_text(
+        f'[[project]]\nroot = "{root}"\nsha256 = "ABC"\n', encoding="utf-8"
+    )
+
+    with pytest.raises(HookConfigError, match="lowercase hex sha256"):
+        load_hooks(home, project_root=root)
+
+
+def _stop_hook_loop(tmp_path: Path, turns: list[ScriptedTurn], hooks: str, **kwargs: object) -> AgentLoop:
+    _write_config(tmp_path / "home", hooks)
+    return AgentLoop(
+        FakeBackend(turns),
+        ConversationStore(tmp_path / "session"),
+        hooks=load_hooks(tmp_path / "home"),
+        skill_catalog=SkillCatalog.empty(),
+        **kwargs,
+    )
+
+
+def _hook_notices(loop: AgentLoop) -> list[str]:
+    return [
+        message.content[0].text
+        for message in branch_messages(loop.store)
+        if message.role is MessageRole.SYSTEM
+        and message.metadata.get(MESSAGE_ORIGIN_METADATA) == MessageOrigin.HARNESS_NUDGE.value
+        and str(message.metadata.get("zeta_event", "")).startswith("hook_")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stop_block_continues_once_per_logical_turn(tmp_path: Path) -> None:
+    log = tmp_path / "stop.log"
+    stop = _python_command(
+        "import json, sys; event = json.load(sys.stdin); "
+        f"open({str(log)!r}, 'a').write(json.dumps(event['retried']) + '\\n'); "
+        f"print({_block('tests fail')!r})"
+    )
+    loop = _stop_hook_loop(
+        tmp_path,
+        [ScriptedTurn([TextContent(f"reply {n}")]) for n in range(4)],
+        f'[[hook]]\nevent = "stop"\ncommand = {json.dumps(stop)}\n',
+    )
+    notices: list[str] = []
+    assert loop.hooks is not None
+    loop.hooks.notice_sink = notices.append
+    try:
+        for prompt in ("one", "two"):
+            await await_or_fail(
+                _drain(loop.run_turn(prompt, origin=MessageOrigin.USER)), what=f"turn {prompt}"
+            )
+    finally:
+        await loop.close()
+        loop.store.close()
+
+    backend = loop.backend
+    assert isinstance(backend, FakeBackend)
+    assert len(backend.calls) == 4, "each prompt gets exactly one stop retry"
+    notice = "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail"
+    retry_request = backend.calls[1][0]
+    assert retry_request[-1].role is MessageRole.SYSTEM
+    assert retry_request[-1].content[0].text == notice
+    assert _hook_notices(loop) == [notice, notice]
+    assert log.read_text(encoding="utf-8").split() == ["false", "true", "false", "true"]
+    assert notices == ["stop hook blocked again; this turn already used its one stop-hook retry"] * 2
+
+
+@pytest.mark.asyncio
+async def test_post_tool_block_reaches_the_next_model_call_without_undoing_the_tool(
+    tmp_path: Path,
+) -> None:
+    ran: list[str] = []
+
+    async def echo(arguments: dict[str, str]) -> str:
+        ran.append(arguments["value"])
+        return arguments["value"]
+
+    loop = _stop_hook_loop(
+        tmp_path,
+        [
+            ScriptedTurn(tool_calls=[ToolCall("call-1", "echo", {"value": "edited"})]),
+            ScriptedTurn([TextContent("fixed")]),
+        ],
+        _printing_hook("post_tool", _block("lint failed"), extra='tools = ["echo"]\n'),
+        tools={"echo": echo},
+    )
+    try:
+        await await_or_fail(
+            _drain(loop.run_turn("edit it", origin=MessageOrigin.USER)), what="tool turn"
+        )
+    finally:
+        await loop.close()
+        loop.store.close()
+
+    backend = loop.backend
+    assert isinstance(backend, FakeBackend)
+    assert ran == ["edited"]
+    follow_up = backend.calls[1][0]
+    assert [message.role for message in follow_up[-2:]] == [MessageRole.TOOL_RESULT, MessageRole.SYSTEM]
+    assert follow_up[-2].tool_result is not None and follow_up[-2].tool_result.content == "edited"
+    assert follow_up[-1].content[0].text == (
+        "[zeta] post_tool hook: `echo` already ran and its result stands; this feedback does "
+        "not undo it. The hook reports: lint failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_start_context_enters_the_first_turn_once_as_zeta_text(tmp_path: Path) -> None:
+    loop = _stop_hook_loop(
+        tmp_path,
+        [ScriptedTurn([TextContent("a")]), ScriptedTurn([TextContent("b")])],
+        _printing_hook("session_start", json.dumps({"additional_context": "branch main is red"})),
+    )
+    try:
+        loop.session_start()
+        for prompt in ("one", "two"):
+            await await_or_fail(
+                _drain(loop.run_turn(prompt, origin=MessageOrigin.USER)), what=f"turn {prompt}"
+            )
+    finally:
+        await loop.close()
+        loop.store.close()
+
+    backend = loop.backend
+    assert isinstance(backend, FakeBackend)
+    first = backend.calls[0][0]
+    assert [message.role for message in first[-2:]] == [MessageRole.USER, MessageRole.SYSTEM]
+    context = "[zeta] session_start hook context from global hooks.toml: branch main is red"
+    assert first[-1].content[0].text == context
+    assert _hook_notices(loop) == [context]
+
+
+@pytest.mark.asyncio
+async def test_tui_shows_the_stop_hook_block_as_a_zeta_notice(tmp_path: Path) -> None:
+    loop = _stop_hook_loop(
+        tmp_path,
+        [ScriptedTurn([TextContent("first reply")]), ScriptedTurn([TextContent("second reply")])],
+        _printing_hook("stop", _block("tests fail")),
+    )
+    output = StringIO()
+    app = TUIApp(
+        loop, provider="codex", model="offline", zeta_home=tmp_path / "home",
+        project_dir=tmp_path, console=Console(file=output, force_terminal=False, width=200),
+    )
+    try:
+        await await_or_fail(app._handle_prompt_value("go"), what="submit")
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what="turn")
+        shown = output.getvalue()
+        notice = "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail"
+        assert shown.count(notice) == 1, shown
+        assert shown.index("first reply") < shown.index(notice) < shown.index("second reply"), shown
+    finally:
+        await app.close()
+        loop.store.close()
+        await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_client_sees_the_stop_hook_block_notice(tmp_path: Path) -> None:
+    from tests.support.serve_close import close_serve
+    from tests.support.server_backend import ServerFakeBackend
+    from tests.support.server_client import read_until, send
+    from tests.test_server import _connect, _request
+    from zeta.server.server import ZetaServer
+
+    home = tmp_path / "home"
+    _write_config(home, _printing_hook("stop", _block("tests fail")))
+    project = tmp_path / "project"
+    project.mkdir()
+    server = ZetaServer(
+        home=home, cwd=project, port=0, provider="codex", allow_hooks=True,
+        backend_factory=lambda *_args: (ServerFakeBackend(delay=0), "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
+        await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        await send(reader, writer, "go", "send", {"text": "go"})
+        frames = await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") == "agent_end",
+            what="stop-hook turn",
+        )
+        notices = [
+            frame["params"]["data"] for frame in frames
+            if frame.get("params", {}).get("event") == "sub_agent_receipt"
+        ]
+        assert [(notice["kind"], notice["text"]) for notice in notices] == [(
+            "harness_notice",
+            "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail",
+        )], frames
+    finally:
+        await close_serve(server, writer)
+
+
+async def _drain(events: AsyncIterator[StreamEvent]) -> None:
+    async for _event in events:
+        pass

@@ -17,6 +17,8 @@ from ...protocol.types import (
     ErrorInfo,
     Message,
     MessageRole,
+    StreamEvent,
+    StreamEventType,
     ThinkingContent,
     ToolCall,
     ToolResult,
@@ -67,6 +69,35 @@ class TurnPersistenceMixin:
         if self.hooks is not None:
             self.hooks.post_tool(call.name, result.content)
         self._publish_cwd_recovery()
+
+    async def _append_hook_notice(self: AgentLoop, label: str, text: str, event: str) -> None:
+        """Give hook feedback to the model as zeta guidance, never as user text, and show it."""
+        message = harness_notice(label, text, event=event)
+        entry = await self._append_turn_message(message)
+        self._publish_background_event(StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={"kind": "harness_notice", "notification_id": entry.id, "text": message.content[0].text},
+            row_seq=entry.seq,
+        ))
+
+    async def _begin_hook_turn(self: AgentLoop) -> None:
+        if self.hooks is None:
+            return
+        for source, context in await self.hooks.begin_turn():
+            await self._append_hook_notice(
+                f"session_start hook context from {source}", context, "hook_session_context"
+            )
+
+    async def _apply_post_tool_feedback(self: AgentLoop) -> None:
+        if self.hooks is None:
+            return
+        for tool, reason in await self.hooks.take_post_tool_feedback():
+            await self._append_hook_notice(
+                "post_tool hook",
+                f"`{tool[:128]}` already ran and its result stands; this feedback does not "
+                f"undo it. The hook reports: {reason}",
+                "hook_post_tool_block",
+            )
 
     def _publish_cwd_recovery(self: AgentLoop) -> None:
         for removed, fallback in self.tool_registry.take_cwd_recovery_notices():

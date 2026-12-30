@@ -34,6 +34,7 @@ EMPTY_TURN_NUDGE_TEXT = (
 )
 TOOL_LIMIT_RECOVERY_EVENT = "tool_call_output_limit_recovery"
 THINKING_LIMIT_RECOVERY_EVENT = "thinking_output_limit_recovery"
+STOP_HOOK_BLOCK_EVENT = "hook_stop_block"
 
 # Provider stop reasons are short; keep the persisted value bounded regardless.
 MAX_STOP_REASON_CHARS = 64
@@ -62,6 +63,8 @@ class EmptyTurnRecoveryState:
     last_tool_call: Any = None
     last_tool_result: Any = None
     last_successful_tool_visible_response: bool = False
+    # One stop-hook retry per logical turn: a second block only shows a notice.
+    stop_retried: bool = False
 
     def record_tool_result(self, tool_call: Any, tool_result: Any) -> None:
         self.last_tool_call = tool_call
@@ -111,21 +114,50 @@ async def toolless_transition(
         should_nudge=should_nudge,
         recovery_state=recovery_state,
     )
+    stop_reason = None
+    if not (should_nudge or consume_pending or notification_turn or error) and loop.hooks is not None:
+        stop_reason = await stop_hook_retry(loop, step_delivery, recovery_state)
     if should_nudge:
         await step_delivery.admit_terminal("nudge")
         await loop._append_turn_message(build_nudge_message())
+    elif stop_reason is not None:
+        await step_delivery.admit_terminal("nudge")
+        await loop._append_hook_notice(
+            "stop hook",
+            f"a stop hook asks you to continue before you end this turn: {stop_reason}",
+            STOP_HOOK_BLOCK_EVENT,
+        )
     elif not step_delivery.has_pending_edge and loop.agent_instance_id is None:
         await step_delivery.admit_terminal("foreground_end")
     if should_nudge:
         recovery_state.nudge_count += 1
         recovery_state.nudge_episode = recovery_state.tool_result_episode
+    retry = should_nudge or stop_reason is not None
     return ToollessTransition(
-        continue_turn=consume_pending or should_nudge,
+        continue_turn=consume_pending or retry,
         consuming_notifications=consume_pending,
-        nudge_turn_pending=should_nudge,
+        nudge_turn_pending=retry,
         recovery_state=recovery_state,
         error=error,
     )
+
+
+async def stop_hook_retry(
+    loop: Any, step_delivery: Any, recovery_state: EmptyTurnRecoveryState
+) -> str | None:
+    """Run stop hooks at the end of a reply; return a block reason only if it may retry.
+
+    The retry is one per logical turn, and it never competes with new input or a cancel.
+    """
+
+    reason = await loop.hooks.stop(retried=recovery_state.stop_retried)
+    if reason is None or loop._abort_admitted or step_delivery.has_pending_edge:
+        return None
+    if recovery_state.stop_retried:
+        loop.hooks.notice("stop hook blocked again; this turn already used its one stop-hook retry")
+        return None
+    recovery_state.stop_retried = True
+    return reason
 
 
 async def complete_empty_turn(
