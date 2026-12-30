@@ -427,8 +427,16 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     ("stage", "sig", "expected"),
     [
         ("success", None, 0),
+        ("leaked-grandchild", None, 1),
+        ("leaked-grandchild-primary-failure", None, 1),
         pytest.param(
             "success-with-pid-churn", None, 0,
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin", reason="Darwin uses a UID-wide PID scan"
+            ),
+        ),
+        pytest.param(
+            "leaked-grandchild-with-pid-churn", None, 1,
             marks=pytest.mark.skipif(
                 sys.platform != "darwin", reason="Darwin uses a UID-wide PID scan"
             ),
@@ -459,23 +467,45 @@ def test_runner_owns_lifecycle(
     launcher.write_text(
         "import os, signal, subprocess, sys, time\n"
         "from pathlib import Path\n"
-        "if sys.argv[1] == 'grandchild':\n"
+        "if sys.argv[1] in ('grandchild', 'grandchild-exit'):\n"
         "    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):\n"
         "        signal.signal(sig, signal.SIG_IGN)\n"
         "    assert os.getsid(0) == os.getpid()\n"
         f"    Path({str(escaped)!r}).write_text(str(os.getpid()))\n"
+        "    if sys.argv[1] == 'grandchild-exit':\n"
+        "        sys.exit(0)\n"
         "    while True: signal.pause()\n"
-        "elif sys.argv[1] == 'child':\n"
-        "    subprocess.Popen([sys.executable, '-I', '-S', __file__, 'grandchild'],\n"
+        "elif sys.argv[1] in ('child', 'child-exit'):\n"
+        "    mode = 'grandchild-exit' if sys.argv[1] == 'child-exit' else 'grandchild'\n"
+        "    subprocess.Popen([sys.executable, '-I', '-S', __file__, mode],\n"
         "                     start_new_session=True, stdin=subprocess.DEVNULL)\n"
         "else:\n"
-        "    subprocess.run([sys.executable, '-I', '-S', __file__, 'child'], check=True)\n"
+        "    child_mode = 'child-exit' if sys.argv[1] == 'clean' else 'child'\n"
+        "    subprocess.run([sys.executable, '-I', '-S', __file__, child_mode], check=True)\n"
         f"    marker = Path({str(escaped)!r})\n"
         "    while not marker.exists() or not marker.read_text(): time.sleep(0.01)\n"
+        "    if sys.argv[1] == 'clean':\n"
+        "        pid = int(marker.read_text())\n"
+        "        while True:\n"
+        "            if sys.platform == 'linux':\n"
+        "                try:\n"
+        "                    st = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[0]\n"
+        "                except OSError:\n"
+        "                    break\n"
+        "                if st in ('Z', 'X', 'x'):\n"
+        "                    break\n"
+        "            else:\n"
+        "                try:\n"
+        "                    os.kill(pid, 0)\n"
+        "                except ProcessLookupError:\n"
+        "                    break\n"
+        "            time.sleep(0.005)\n"
         "    print('READY', flush=True)\n"
         "    if sys.argv[1] == 'hold':\n"
         "        while True: signal.pause()\n"
         "    print('1 passed', flush=True)\n"
+        "    if sys.argv[1] == 'fail':\n"
+        "        sys.exit(7)\n"
     )
     def q(path):
         return shlex.quote(str(path))
@@ -488,7 +518,16 @@ def test_runner_owns_lifecycle(
     )
     good_import = "printf '%s\\n' \"$PWD/src/zeta/__init__.py\"\n"
     import_body = good_import
-    suite_body = f"{mark_scratch}exec {start} {'hold' if sig else 'exit'}\n"
+    suite_mode = (
+        "hold"
+        if sig
+        else "clean"
+        if stage in {"success", "success-with-pid-churn"}
+        else "fail"
+        if stage == "leaked-grandchild-primary-failure"
+        else "exit"
+    )
+    suite_body = f"{mark_scratch}exec {start} {suite_mode}\n"
     if stage == "sync-failure":
         (tmp_path / "uv").write_text(f"#!/bin/sh\n{start} exit\nexit 7\n")
     elif stage == "import-failure":
@@ -519,7 +558,7 @@ def test_runner_owns_lifecycle(
         ) as proc:
             try:
                 churners = []
-                if stage == "success-with-pid-churn":
+                if stage.endswith("-with-pid-churn"):
                     # Sibling processes keep the same-UID inventory changing
                     # without belonging to the runner's responsibility scope.
                     for _ in range(4):
@@ -550,21 +589,37 @@ def test_runner_owns_lifecycle(
                     proc.kill()
         assert proc.returncode == expected, (stdout, stderr)
         escaped_pid = int(escaped.read_text())
+        unrelated_pid = int(unrelated_file.read_text())
         with pytest.raises(ProcessLookupError):
             os.kill(escaped_pid, 0)
         if stage != "sync-failure":
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         if stage == "exec-failure":
             assert "pytest exit 127" in record.read_text()
+            assert "leaked live descendants" not in record.read_text()
         if stage in {"sync-failure", "import-failure", "plan-publication-failure"}:
             assert not record.exists()
         if stage in {"success", "success-with-pid-churn"}:
-            assert "pytest exit 0" in record.read_text()
+            contents = record.read_text()
+            assert "pytest exit 0" in contents
+            assert "leaked live descendants" not in contents
+            assert b"leaked" not in stderr
+        if stage in {"leaked-grandchild", "leaked-grandchild-with-pid-churn"}:
+            contents = record.read_text()
+            assert "pytest exit 0" in contents
+            assert f"leaked live descendants killed (1): {escaped_pid}\n" in contents
+            assert str(unrelated_pid) not in contents
+            assert f"leaked 1 live descendant(s) after pytest exit: {escaped_pid}".encode() in stderr
+        if stage == "leaked-grandchild-primary-failure":
+            contents = record.read_text()
+            assert "pytest exit 7" in contents
+            assert f"leaked live descendants killed (1): {escaped_pid}\n" in contents
+            assert b"(pytest exit 7)" in stderr
         if stage == "restart-after-duplicate-signal":
             # Reuse the same public record after an interrupted invocation;
             # neither old cleanup nor status may affect the restarted run.
             venv_python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then\n{good_import}exit 0\nfi\n'
-                                   f"{mark_scratch}exec {start} exit\n")
+                                   f"{mark_scratch}exec {start} clean\n")
             escaped.unlink()
             result = run_runner(runner_repo, env, record, target)
             assert result.returncode == 0, result.stdout + result.stderr
@@ -574,7 +629,7 @@ def test_runner_owns_lifecycle(
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         # The caller started this child before exec, in the public runner's
         # own group. It has no ownership relationship with the test worker.
-        os.kill(int(unrelated_file.read_text()), 0)
+        os.kill(unrelated_pid, 0)
     finally:
         for marker in (escaped, unrelated_file):
             try:

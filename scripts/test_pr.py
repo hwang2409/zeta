@@ -222,13 +222,24 @@ def run_isolated(owner, options, root, scratch, record):
             print(header, end="", flush=True)
             output_start = log.tell()
             code, _ = owner.run(cmd, env=env, log=log)
+            leaked = owner.leaked
             with record.open("rb") as output:
                 output.seek(output_start)
                 counts = "".join(f"{os.fsdecode(match)} " for line in output for match in COUNTS.findall(line))
-            write(f"\nrun: {label}\ncounts: {counts or 'not reported'}\npytest exit {code}\n")
+            footer = f"\nrun: {label}\ncounts: {counts or 'not reported'}\npytest exit {code}\n"
+            if leaked:
+                pids = ", ".join(map(str, leaked))
+                footer += f"leaked live descendants killed ({len(leaked)}): {pids}\n"
+            write(footer)
             remove_scratch(run_dir)
             if code:
                 print(f"test-pr: failed: {label} (pytest exit {code})", file=sys.stderr)
+                return 1
+            if leaked:
+                print(
+                    f"test-pr: failed: {label} (leaked {len(leaked)} live descendant(s) after pytest exit: {pids})",
+                    file=sys.stderr,
+                )
                 return 1
     print("test-pr: passed")
     return 0

@@ -31,11 +31,30 @@ class LinuxTree:
         pid = os.getpid()
         self.children = Path(f"/proc/{pid}/task/{pid}/children")
 
+    def _live(self, pid):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return False
+        _, sep, rest = stat.rpartition(")")
+        if not sep:
+            return False
+        fields = rest.split()
+        return bool(fields) and fields[0] not in ("Z", "X", "x")
+
     def clean(self):
+        leaked = set()
         while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                return tuple(sorted(leaked))
             for pid in map(int, self.children.read_text().split()):
                 # We alone reap, below: a listed child's PID cannot be recycled
                 # between reading it and sending the signal, even if it exits.
+                if pid not in leaked and self._live(pid):
+                    leaked.add(pid)
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -43,7 +62,7 @@ class LinuxTree:
             try:
                 waited, _ = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                return
+                return tuple(sorted(leaked))
             if not waited:
                 # A /proc scan can omit live children when another exits; waiting
                 # for a child exit could hang before we kill an omitted child.
@@ -120,11 +139,11 @@ class DarwinTree:
             if error != errno.ESRCH:
                 raise OSError(error, os.strerror(error))
 
-    def stopped(self, pid):
+    def state(self, pid):
         # PROC_PIDT_SHORTBSDINFO: the fourth uint32 is p_stat.
         status = (ctypes.c_uint32 * 16)()
         size = self.lib.proc_pidinfo(pid, self.PROC_PIDT_SHORTBSDINFO, ctypes.c_uint64(0), status, ctypes.sizeof(status))
-        return size == ctypes.sizeof(status) and status[3] in (4, 5)  # SSTOP, SZOMB
+        return status[3] if size == ctypes.sizeof(status) else None
 
     def clean(self):
         # The live responsibility anchor keeps ownership of naturally orphaned
@@ -133,8 +152,14 @@ class DarwinTree:
         # any parent: an inner scope's tag can disappear with its owner, so keep
         # the discovered identities and ensure nothing can fork in that scope.
         owned = {self.root}
+        leaked = {}
         previous = None
         while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
             found = {}
             for pid in self.pids():
                 if (ident := self.identity(pid)) is None:
@@ -156,14 +181,24 @@ class DarwinTree:
                     del found[pid]
                     owned.add(ident)
 
-            running = [(pid, version) for pid, (_, version) in batch.items() if not self.stopped(pid)]
+            running = []
+            for pid, (ident, version) in batch.items():
+                pstat = self.state(pid)
+                if pstat is None or pstat == 5:  # exited or SZOMB
+                    continue
+                cur = self.identity(pid)
+                if cur is None or cur[0] != ident or cur[2] != version:
+                    continue
+                leaked.setdefault(ident, pid)
+                if pstat != 4:  # SSTOP
+                    running.append((pid, version))
             for pid, version in running:
                 self.send(pid, version, signal.SIGSTOP)
             # Rescan after all discovered owners are stopped to catch forks
             # that raced discovery. Unrelated PIDs do not affect convergence.
             if not running and previous == batch:
                 if not batch:
-                    return
+                    return tuple(sorted(leaked.values()))
                 for pid, (_, version) in batch.items():
                     self.send(pid, version, signal.SIGKILL)
                 previous = None
@@ -229,6 +264,7 @@ class Owner:
         else:
             raise OSError(f"no safe test subprocess ownership on {sys.platform}")
         self.active = False
+        self.leaked = ()
 
     def on_signal(self, signum, _frame):
         if self.interrupted is None:
@@ -249,11 +285,14 @@ class Owner:
 
     def clean(self):
         if self.active:
-            self.tree.clean()
+            leaked = self.tree.clean()
             self.active = False
+            return leaked
+        return ()
 
     def run(self, cmd, *, env=None, capture=False, log=None):
         self.check()
+        self.leaked = ()
         output = bytearray()
         # Claim the launch before Popen: cleanup still owns a fork that fails
         # before its handle is published, and all later paths use this finally.
@@ -273,6 +312,7 @@ class Owner:
                     while proc.poll() is None:
                         self.check()
                         wait()
+                self.leaked = self.clean()
             else:
                 with proc.stdout, selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ)
@@ -286,7 +326,7 @@ class Owner:
                                 selector.unregister(proc.stdout)
                     # A detached descendant may still hold the pipe open. Clean
                     # the tree before draining it to EOF, not after.
-                    self.clean()
+                    self.leaked = self.clean()
                     while chunk := os.read(proc.stdout.fileno(), 65536):
                         self.emit(chunk, log, output if capture else None)
             self.check()
