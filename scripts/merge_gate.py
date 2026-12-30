@@ -460,7 +460,7 @@ class Gate:
 
     def fetch(self) -> None:
         pull = [f"refs/pull/{self.pr}/head"] if self.pr else []
-        code, _ = self.git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", *pull)
+        code, _ = self.git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", *pull)
         if code:
             raise GateExit(REFUSED, "git fetch origin failed")
 
@@ -1519,7 +1519,7 @@ def form_train(gate: Gate) -> tuple[str, str, list[dict]] | None:
     if not members:
         return None
     gate.fetch()
-    if gate.git("fetch", "-q", "origin", *[f"refs/pull/{m['pr']}/head" for m in members])[0]:
+    if gate.git("fetch", "-q", "--no-write-fetch-head", "origin", *[f"refs/pull/{m['pr']}/head" for m in members])[0]:
         raise GateExit(REFUSED, "git fetch of the train members failed")
     with gate.state.locked():
         branch = f"train/gate-{gate.state.next_train()}"
