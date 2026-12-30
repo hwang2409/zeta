@@ -603,9 +603,11 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_path):
     import threading
+    from contextlib import ExitStack
 
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from zeta.protocol.types import TextContent
+    from zeta.providers.completion import owned_completion
     from zeta.watch.dispatch import WatchClaim
     from zeta.watch.input import result_message
 
@@ -615,7 +617,26 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
     root = current_owner(home, opened.metadata.session_id)
     assert root is not None
     owner = WatchOwner(root)
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("delivered once")])])
+    in_flight_checked = False
+
+    class OverlapBackend(FakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            nonlocal in_flight_checked
+            # While the committed watch is in-flight, overlapping reconcile emits no wake
+            # and a duplicate commit for the same result_id is refused.
+            await dispatch.reconcile()
+            assert dispatch.ready is None and wakes == [watch_id, watch_id]
+            with owner.open(store._storage_lease) as ledger:
+                [row] = ledger.records(lambda item: item.watch_id == watch_id)
+            with pytest.raises(ValueError, match="already committed"):
+                await dispatch.commit(WatchClaim(row, result_message(watch_id, evidence)),
+                                      ("codex", "offline"), store.conversation_generation)
+            in_flight_checked = True
+            async for event in FakeBackend.complete.__wrapped__(self, messages, tool_schemas):
+                yield event
+
+    backend = OverlapBackend([ScriptedTurn(content=[TextContent("delivered once")])])
     loop, dispatch = await _fake_watch_loop(store, owner, backend)
     try:
         wakes = _record_watch_wakes(dispatch.flow)
@@ -671,17 +692,11 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
         block_auth = False
         release_auth.set()
         await second_turn
-        assert len(backend.calls) == 1
+        assert in_flight_checked and len(backend.calls) == 1
         assert dispatch.ready is None and not loop.schedule_notification_turn()
         await dispatch.reconcile()
-        assert dispatch.ready is None and wakes == [watch_id, watch_id] and not loop.schedule_notification_turn()
-
-        # Duplicate external commit for an already committed watch input is refused without duplicate rows or wakes.
-        with owner.open(store._storage_lease) as ledger:
-            [row] = ledger.records(lambda item: item.watch_id == watch_id)
-        with pytest.raises(ValueError, match="already committed"):
-            await dispatch.commit(WatchClaim(row, result_message(watch_id, evidence)),
-                                  ("codex", "offline"), store.conversation_generation)
+        with ExitStack() as scope:
+            assert await dispatch.claim(scope) is None
         assert [ref.id for ref in store.branch_refs() if ref.id == watch_id] == [watch_id]
         assert dispatch.ready is None and wakes == [watch_id, watch_id] and not loop.schedule_notification_turn()
     finally:

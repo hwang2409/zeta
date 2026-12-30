@@ -15,7 +15,6 @@ from ...core.context import BudgetExceeded
 from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
-from ...watch.input import MAX_INPUT_TOKENS
 from ._completion import ensure_context_reduced
 from .watch_input import request_route, request_stamp
 
@@ -194,7 +193,7 @@ async def _prepare_watch(
     suffix = (watch.message,)
     singleton_tokens = await asyncio.to_thread(assembler.estimate_messages, suffix)
     reserve = await flow.reserved_tool_tokens(schemas) + singleton_tokens
-    if singleton_tokens > MAX_INPUT_TOKENS or reserve >= assembler.estimator_token_budget:
+    if reserve >= assembler.estimator_token_budget:
         yield refused
         return
     args = {"backend": loop.backend, "reserved_estimator_tokens": reserve, "system_append": options.host_instruction}

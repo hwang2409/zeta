@@ -11,7 +11,6 @@ from .ledger import WatchResultTooLarge, _encode, encode_watch_json, encode_watc
 if TYPE_CHECKING:
     from ..core.checkpoints import ConversationEntry
 
-MAX_INPUT_TOKENS = 4096
 _MAX_MESSAGE_BYTES = 20 * 1024
 
 
