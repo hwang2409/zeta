@@ -26,10 +26,12 @@ from ._path import (
     ApprovedCwdExecution,
     ApprovedExecution,
     ApprovedPathExecution,
+    ApprovedPathsExecution,
     _bind_approved_cwd,
     _bind_approved_path,
     _canonical_path,
     _match_path_pattern,
+    restrictive_search_overlap,
 )
 from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
@@ -62,6 +64,7 @@ __all__ = [
     "ApprovedCwdExecution",
     "ApprovedExecution",
     "ApprovedPathExecution",
+    "ApprovedPathsExecution",
     "Authorization",
     "BashApprovalBatch",
     "PermissionSnapshot",
@@ -160,6 +163,15 @@ class ApprovalCapability(Protocol):
     binding: object
     arguments: Mapping[str, object]
     path_cwd: str | None
+
+
+def _path_decision(paths: list[tuple[object, ApprovalDecision, str | None, bool]]) -> ApprovalDecision:
+    decisions = {decision for _, decision, _, _ in paths}
+    if ApprovalDecision.DENY in decisions or not decisions:
+        return ApprovalDecision.DENY
+    if ApprovalDecision.ASK in decisions:
+        return ApprovalDecision.ASK
+    return ApprovalDecision.ALLOW
 
 
 class _AbortSignal(Protocol):
@@ -483,10 +495,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision
         if str(capability.binding) == "path":
             cwd = capability.path_cwd
-            decision, _, _ = self._decide_path(
+            decisions = self._decide_paths(
                 capability, rule_cwd=cwd, target_cwd=cwd, preserve_raw_restrictions=True
             )
-            return decision
+            return _path_decision(decisions)
         return self._decide_rule(capability)
 
     def _decide_rule(self, capability: ApprovalCapability) -> ApprovalDecision:
@@ -500,6 +512,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if rule := self._matching_rule(rules, capability, unreadable=value is not ApprovalDecision.ALLOW):
                 return self._observed_decision(trigger, value, binding=binding, scoped=rule.pattern is not None)
         return self._observed_decision("default_policy", self.default, binding=binding)
+
+    def search_root_refused(self, target: str, recursive: bool, rule_cwd: str) -> bool:
+        """Refuse scopes that could disclose a separately restricted path."""
+        for rule in self._always_deny | self._always_ask:
+            if rule.tool not in {"search", "read"} or rule.action is not None:
+                continue
+            if rule.pattern is None:
+                # Search's own tool-wide rules are handled by the approval gate.
+                if rule.tool == "read":
+                    return True
+                continue
+            if recursive and restrictive_search_overlap(rule.pattern, target, rule_cwd):
+                # A restriction matching exactly the root is handled by search's
+                # own gate; it does not cover descendants unless it is a glob.
+                if (rule.tool == "search" and not any(c in rule.pattern for c in "*?[")
+                        and _match_path_pattern(rule.pattern, target, rule_cwd, None, True) is True):
+                    continue
+                return True
+            if not recursive and rule.tool == "read" and _match_path_pattern(
+                rule.pattern, target, rule_cwd, None, True,
+            ) is not False:
+                return True
+        return False
 
     async def explicit_deny(
         self, capability: ApprovalCapability, *,
@@ -529,11 +564,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     (capability.path_cwd, capability.path_cwd) if delegated_cwd is None
                     else (delegated_cwd[0], delegated_cwd[1]())
                 )
-                decision, _, _ = self._decide_path(
+                decisions = self._decide_paths(
                     capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
                     preserve_raw_restrictions=delegated_cwd is None, deny_only=True,
                 )
-                return decision is ApprovalDecision.DENY
+                return _path_decision(decisions) is ApprovalDecision.DENY
 
             return await asyncio.to_thread(match_path)
         return self._matching_rule(self._always_deny, capability, unreadable=True) is not None
@@ -550,11 +585,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=kind),
                                  reason=SESSIONS_PROTECTED)
         if kind == "path":
-            decision, target, scoped = self._decide_path(
+            paths = self._decide_paths(
                 capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
                 preserve_raw_restrictions=not delegated,
             )
-            bind = _bind_approved_path
+            decision = _path_decision(paths)
+            if force_ask and decision is ApprovalDecision.ALLOW:
+                decision = ApprovalDecision.ASK
+            if decision is ApprovalDecision.ASK or (
+                decision is ApprovalDecision.ALLOW and (
+                    capability.tool == "search" or any(scoped for _, _, _, scoped in paths)
+                )
+            ):
+                bindings = []
+                for raw, _, target, _ in paths:
+                    binding = (_bind_approved_path(target, pin_target=True) if capability.tool == "search"
+                               else _bind_approved_path(target)) if target is not None else None
+                    if binding is None or not isinstance(raw, str):
+                        return Authorization(ApprovalDecision.DENY, reason="path cannot be resolved")
+                    bindings.append((raw, binding))
+                execution = (ApprovedPathsExecution(tuple(bindings))
+                             if isinstance(capability.subject_value, tuple) else bindings[0][1])
+                return Authorization(decision, execution)
+            return Authorization(decision)
         elif kind == "cwd" and delegated:
             same_cwd = (rule_cwd is not None and target_cwd is not None
                         and same_physical_path(rule_cwd, target_cwd))
@@ -691,9 +744,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             self, command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
         )
 
+    def _decide_paths(self, capability: ApprovalCapability, **kwargs):
+        value = capability.subject_value
+        values = value if isinstance(value, tuple) else (value,)
+        return [(raw, *self._decide_path(capability, raw, **kwargs)) for raw in values]
+
     def _decide_path(
         self,
         capability: ApprovalCapability,
+        value: object,
         *,
         rule_cwd: str | None,
         target_cwd: str | None,
@@ -702,7 +761,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> tuple[ApprovalDecision, str | None, bool]:
         """Keep the canonical target for both scoped and manual approval."""
 
-        value = capability.subject_value
         try:
             target = _canonical_path(value, target_cwd) if isinstance(value, str) else None
         except (OSError, ValueError, RecursionError):
