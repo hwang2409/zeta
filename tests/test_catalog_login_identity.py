@@ -15,11 +15,19 @@ import pytest
 
 from tests.support.account_homes import home_snapshot
 from tests.support.credentials import named_account_credentials
+from tests.support.owned import hang_guard
 from zeta.accounts import AccountId, AccountStore
 from zeta.accounts.registry import AccountRegistryBrokenError
 from zeta.accounts.static import StaticCredentials
 from zeta.models import catalog
-from zeta.models.catalog import CatalogRoute, EndpointSource, HomeIdentity, ModelListing, model_refusal, publish_listing
+from zeta.models.catalog import (
+    CatalogRoute,
+    EndpointSource,
+    HomeIdentity,
+    ModelListing,
+    model_refusal,
+    publish_listing,
+)
 from zeta.oauth import OAuthTokens
 from zeta.storage_format import advance
 
@@ -114,6 +122,7 @@ _OLD_EPOCH_LOGIN = """
 import json, sys
 from pathlib import Path
 from tests.support.credentials import named_account_credentials
+from tests.support.owned import hang_guard
 from zeta.accounts import AccountId, AccountStore
 from zeta.oauth import OAuthTokens
 from zeta.storage_format import advance
@@ -130,7 +139,7 @@ def test_old_epoch_writes_no_id_then_lazy_publication_tags_without_reading_crede
     # A separate process owns the epoch-27 writer, so this process can advance the idle home.
     result = subprocess.run(
         (sys.executable, "-c", _OLD_EPOCH_LOGIN, str(tmp_path)),
-        capture_output=True, text=True, timeout=60, cwd=Path(__file__).parents[1],
+        capture_output=True, text=True, timeout=hang_guard(60), cwd=Path(__file__).parents[1], check=False,
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [None, None], "an old-epoch home has no login identity"
