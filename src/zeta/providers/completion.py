@@ -419,6 +419,19 @@ def is_completion_sentinel(event: StreamEvent) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _AttemptUsage:
+    latest: Mapping[str, Any] | None = None
+
+    def record(self, event: StreamEvent) -> None:
+        usage = event.data.get("usage")
+        if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
+            self.latest = dict(usage)
+        elif is_completion_sentinel(event) and self.latest is None:
+            # A successful completion must have a complete observation.
+            self.latest = {}
+
+
 _ATTEMPT_END = object()
 _TRANSPORT_SIGNAL = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
 
@@ -434,6 +447,7 @@ class IteratorProviderAttempt:
 
     def __init__(self, source: AsyncIterator[StreamEvent]) -> None:
         self._source = source
+        self._usage: _AttemptUsage | None = None
         self._close = MustCompleteClose("provider attempt", ATTEMPT_CLOSE_BOUND)
         self._producer: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[AttemptSignal | BaseException | object] = (
@@ -470,6 +484,10 @@ class IteratorProviderAttempt:
                 await self._resume.wait()
                 self._resume.clear()
                 event = await self._source.__anext__()
+                if self._usage is not None:
+                    # Account before waking the owner: cancellation may keep it
+                    # from reading this event even after the queue has woken it.
+                    self._usage.record(event)
                 self._transport_pending = False
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
@@ -721,7 +739,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._model_idle = model_idle
         self._attempt: ProviderAttempt | None = None
         self._lease: AttemptLease | None = None
-        self._observed_usage: Mapping[str, Any] | None = None
+        self._usage: _AttemptUsage | None = None
         self._token: str | None = None
         self._refreshed = False
         self._committed = False
@@ -854,6 +872,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if turn is not None:
                 self._check_auth_replay_control()
                 self._lease = await turn.admit_attempt()
+                self._usage = _AttemptUsage()
                 self._check_auth_replay_control()
             if (call := self._logical_call) is not None:
                 self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
@@ -861,9 +880,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._rate_limit_hold = False
             self._attempt_salvaged = False
             with use_logical_call(self._logical_call):
-                self._attempt = self._adapter.create_attempt(
+                attempt = self._adapter.create_attempt(
                     self._messages, self._tool_schemas, self._token
                 )
+                if isinstance(attempt, IteratorProviderAttempt):
+                    attempt._usage = self._usage
+                self._attempt = attempt
         except BaseException as error:
             await self._terminate(error)
             raise
@@ -900,7 +922,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     disarm = self._clock.call_at(deadline, expire)
                     try:
                         # test-contract: seam the owner deadline bounds the queue read
-                        signal = await self._read_observed_signal(attempt) if self._lease is not None else await anext(attempt)
+                        signal = await anext(attempt)
+                        # Non-iterator adapters only expose the events they return.
+                        if (
+                            self._usage is not None
+                            and signal.event is not None
+                            and not isinstance(attempt, IteratorProviderAttempt)
+                        ):
+                            self._usage.record(signal.event)
                     except TimeoutError as error:
                         provider_timeout = error
                         raise
@@ -929,18 +958,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._model_deadline < self._transport_deadline:
             raise ProviderStallError("model progress", self._model_idle)
         raise ProviderStallError("transport", self._transport_idle)
-
-    async def _read_observed_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
-        signal = await anext(attempt)
-        event = signal.event
-        if event is not None:
-            usage = event.data.get("usage")
-            if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
-                self._observed_usage = dict(usage)
-            elif is_completion_sentinel(event) and self._observed_usage is None:
-                # A successful completion must have a complete observation.
-                self._observed_usage = {}
-        return signal
 
     def _observe(self, event: StreamEvent) -> None:
         public_output = (
@@ -1320,7 +1337,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     async def _finish_attempt(self, primary: BaseException | object | None = None) -> None:
         lease, self._lease = self._lease, None
-        usage, self._observed_usage = self._observed_usage, None
+        # Read the per-attempt observation after teardown, before settlement.
+        # The producer cannot update a later attempt's observation.
+        usage, self._usage = self._usage, None
         try:
             await self._finish_transport(primary)
         except BaseException as error:
@@ -1329,7 +1348,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         finally:
             if lease is not None:
                 try:
-                    await lease.settle(usage)
+                    await lease.settle(usage.latest if usage is not None else None)
                 except BudgetUsageError:
                     # An invalid observation must not replace a provider failure
                     # or cancellation that already owns the outcome.

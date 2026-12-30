@@ -5,9 +5,11 @@ import gc
 import sys
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextvars import copy_context
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,6 +18,7 @@ from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
 from zeta.accounts.exhaustion import SubscriptionLimit
 from zeta.core.abort import AbortSignal
+from zeta.core.session_tree_budget import AttemptLease, TurnLease
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -660,6 +663,52 @@ class _DrivenAttempt(ProviderAttempt):
 
 
 @pytest.mark.asyncio
+async def test_cancel_after_queue_wake_settles_terminal_usage_once() -> None:
+    clock = ManualDeadlineClock()
+    lease = AsyncMock(spec=AttemptLease)
+    turn = AsyncMock(spec=TurnLease)
+    turn.admit_attempt.return_value = lease
+    stale = {"input_tokens": 5, "output_tokens": 1}
+    terminal = {"input_tokens": 5, "output_tokens": 9}
+    buffered_at_cancel: list[int] = []
+    published: list[StreamEvent] = []
+
+    def cancel_owner() -> None:
+        buffered_at_cancel.append(attempt._queue.qsize())
+        owner.cancel()
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="first", data={"usage": stale})
+        # Run after the producer enqueues the end (and wakes the owner), but
+        # ahead of the owner's wake callback in the ready queue.
+        asyncio.get_running_loop().call_soon(cancel_owner)
+        yield StreamEvent(StreamEventType.MESSAGE_END, data={"usage": terminal})
+
+    attempt = IteratorProviderAttempt(source())
+    backend = _AttemptBackend([attempt], clock)
+    completion = backend.complete([], [], control=replace(_control(), session_tree_turn=turn))
+
+    async def consume() -> None:
+        async for event in completion:
+            published.append(event)
+
+    owner = asyncio.create_task(consume())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _within(owner)
+    finally:
+        await _within(completion.aclose())
+    assert buffered_at_cancel == [1]
+    assert [event.type for event in published] == [StreamEventType.MESSAGE_UPDATE]
+    # test-contract: seam the turn lease admits once through the accounting interface
+    turn.admit_attempt.assert_awaited_once()
+    # test-contract: seam retirement is visible at the turn lease, not in the stream
+    turn.retire.assert_awaited_once()
+    # test-contract: seam settlement is visible at the attempt lease, not in the stream
+    lease.settle.assert_awaited_once_with(terminal)
+
+
+@pytest.mark.asyncio
 async def test_transport_deadline_retries_attempt_through_public_completion() -> None:
     clock = ManualDeadlineClock()
     stalled = _DrivenAttempt()
@@ -694,21 +743,39 @@ async def test_transport_deadline_retries_attempt_through_public_completion() ->
 @pytest.mark.asyncio
 async def test_transport_only_activity_does_not_reset_model_progress_deadline() -> None:
     clock = ManualDeadlineClock()
-    stalled = _DrivenAttempt()
-    backend = _AttemptBackend([stalled, _DrivenAttempt(), _DrivenAttempt()], clock)
+    bursts: asyncio.Queue[None] = asyncio.Queue()
+    markers: list[int] = []
+    producer_closed = asyncio.Event()
+    contexts = []
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        contexts.append(copy_context())
+        try:
+            while True:
+                await _within(bursts.get())
+                for _ in range(256):
+                    report_transport_activity()
+                # No queue read can interleave with a burst. Count its actual
+                # enqueues, not tasks, to guard the coalescing independently.
+                markers.append(stalled._queue.qsize())
+        finally:
+            producer_closed.set()
+        yield StreamEvent(StreamEventType.MESSAGE_END)
+
+    stalled = IteratorProviderAttempt(source())
+    backend = _AttemptBackend([stalled], clock)
     completion = backend.complete([], [], control=_control())
     next_event = asyncio.create_task(completion.__anext__())
     try:
-        for index in range(10):
-            assert await _within(stalled.reads.get()) == index + 1
+        for index in range(11):
             await _within(clock.waiter_added.wait())
+            assert not next_event.done()
+            assert [deadline for deadline, _ in clock.waiters] == [min(90 + 89 * index, 900)]
+            if index == 10:
+                break
             clock.waiter_added.clear()
             clock.advance(float(89 * (index + 1)))
-            stalled.signals.put_nowait(
-                AttemptSignal(TransportActivity.TRANSPORT_ONLY)
-            )
-        assert await _within(stalled.reads.get()) == 11
-        await _within(clock.waiter_added.wait())
+            bursts.put_nowait(None)
         clock.advance(900.0)
         retry = await _within(next_event)
     finally:
@@ -718,7 +785,15 @@ async def test_transport_only_activity_does_not_reset_model_progress_deadline() 
         await _within(completion.aclose())
     assert retry.type is StreamEventType.RETRY
     assert retry.data["is_stall"] is True
-    assert stalled.read_cancelled is True
+    assert producer_closed.is_set()
+    assert markers == [1] * 10
+
+    # A callback can still hold the closed producer's context. Reports in it
+    # should not enqueue either kind of activity, even without a consumer.
+    pending = stalled._queue.qsize()
+    contexts[0].run(report_transport_activity)
+    contexts[0].run(report_transport_activity, TransportActivity.MODEL_PROGRESS)
+    assert stalled._queue.qsize() == pending
 
 
 class _BlockingCloseAttempt(_SequenceAttempt):
@@ -975,6 +1050,46 @@ async def test_outside_cancel_with_the_task_deadline_stays_a_cancel() -> None:
         attempt.release.set()
         await _within(completion.aclose())
     assert isinstance(outcome[0], asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_outside_cancel_after_inner_timeout_requests_cancel() -> None:
+    clock = ManualDeadlineClock()
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+    cancel_counts: list[int] = []
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        started.set()
+        await _within(unblock.wait())
+        yield StreamEvent(StreamEventType.MESSAGE_END)
+
+    backend = _AttemptBackend([IteratorProviderAttempt(source())], clock)
+    completion = backend.complete([], [], control=_deadline_control(30.0))
+    owner = asyncio.create_task(anext(completion))
+
+    def cancel_outside() -> None:
+        cancel_counts.append(owner.cancelling())
+        owner.cancel()
+
+    try:
+        await _within(started.wait())
+        clock.advance(30.0)
+        # Let the clock callback schedule the deferred timeout, then let the
+        # deferred callback arm the actual cancellation for the next loop turn.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # Run after the inner timeout requests cancel but before the owner wakes.
+        asyncio.get_running_loop().call_soon(cancel_outside)
+        with pytest.raises(asyncio.CancelledError):
+            await _within(owner)
+    finally:
+        unblock.set()
+        if not owner.done():
+            owner.cancel()
+        await _within(asyncio.gather(owner, return_exceptions=True))
+        await _within(completion.aclose())
+    assert cancel_counts == [1], "inner timeout must request cancellation first"
 
 
 def test_an_abandoned_attempt_producer_is_collected_without_a_context_error(
