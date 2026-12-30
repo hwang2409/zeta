@@ -5,6 +5,7 @@ import functools
 import inspect
 import io
 import json
+import os
 import re
 import sys
 from contextlib import asynccontextmanager
@@ -222,6 +223,26 @@ async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_rejec
     bash_canceled, = (event for event in canceled_events if event.type is StreamEventType.TOOL_EXECUTION_END
                       and event.tool_call.name == "bash")
     assert bash_canceled.tool_result.is_canceled
+
+
+@pytest.mark.platform
+async def test_bash_user_exit_and_exec_126_127_resolve_in_code_mode(tmp_path):
+    result, _, _ = await run_script(tmp_path, """
+        const calls = [];
+        for (const n of [126, 127]) {
+            for (const end of [`exit ${n}`, `exec /bin/sh -c 'exit ${n}'`]) {
+                const result = await tools.bash({command: `printf out; printf err >&2; ${end}`});
+                calls.push([result.exit_code, result.structuredContent.stdout, result.structuredContent.stderr]);
+            }
+        }
+        output(calls);
+    """)
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == [[126, "out", "err"]] * 2 + [[127, "out", "err"]] * 2
+    calls = result.structured_content["code_mode"]["calls"]
+    assert [(c["state"], c["exit_code"]) for c in calls] == [
+        ("completed", 126), ("completed", 126), ("completed", 127), ("completed", 127),
+    ]
 
 
 @pytest.mark.platform
@@ -1895,6 +1916,107 @@ async def test_code_bash_timeout_through_connected_serve_and_tui_replay(tmp_path
         else:
             assert outer.content.startswith("uncaught ToolError (line 1:13): [timed out after 1s")
             assert "Nested call 1: bash (timeout" in rendered
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("exit_code", [127, 126], ids=["missing-bash", "nonexecutable-bash"])
+async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, monkeypatch, exit_code):
+    from tests.support.serve_close import close_serve
+    from tests.test_server import _connect, _frames_until_event, _named_events, _request
+    from zeta.server import ZetaServer
+    from zeta.tools import bash
+    from zeta.tools._shared.tool_process_record import ToolProcessRecord
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if exit_code == 126:
+        executable = bin_dir / "bash"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o644)
+    env = bash.tool_subprocess_env
+    # test-contract: seam change only this tool's PATH; run the real POSIX exec.
+    monkeypatch.setattr(bash, "tool_subprocess_env", lambda overrides: {**env(overrides), "PATH": str(bin_dir)})
+    started = []
+    set_pgid = ToolProcessRecord.set_pgid
+
+    def record_owner(record, pgid):
+        started.append((pgid, record.path))
+        set_pgid(record, pgid)
+
+    # test-contract: seam observe owned pids and record paths before the real launch.
+    monkeypatch.setattr(ToolProcessRecord, "set_pgid", record_owner)
+    (tmp_path / "settings.toml").write_text("yolo = true\n[code_mode]\nenabled = true\n")
+    script = "await tools.bash({command: 'printf should-not-run'}); output('unexpected success');"
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(content=[TextContent("finished")]),
+    ])
+    server = ZetaServer(
+        home=tmp_path, port=0, provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": [
+            "session_history_fidelity", "session_history_backward", "session_cwd",
+        ]})
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
+        controller = server.controllers.attached()
+        store = controller.runtime.loop.store
+        forward = controller.control._event
+        events = []
+
+        async def observe(event, **kwargs):
+            events.append(event)
+            await forward(event, **kwargs)
+
+        # test-contract: seam tap the live TUI events without bypassing serve forwarding.
+        monkeypatch.setattr(controller.control, "_event", observe)
+        before = len(os.listdir("/dev/fd"))
+        frames = await _request(reader, writer, 3, "send", {"text": "run bash in code"})
+        assert frames[-1]["result"]["accepted"]
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
+        outer = store.tool_result("outer")
+        assert outer is not None and outer.is_error, f"Bash exec failure {exit_code} must reject, not resolve"
+        ends = {end["tool_result"]["tool_call_id"]: end for end in _named_events(frames, "tool_end")}
+        inner = ends["outer:code:1"]
+        assert inner["data"] == {"code_parent_id": "outer", "code_call_index": 1}
+        assert inner["tool_result"]["is_error"]
+        structured = inner["tool_result"]["structured_content"]
+        assert structured["exit_code"] == exit_code
+        diagnostic = structured["error"]["message"]
+        assert "could not launch Bash" in diagnostic
+        assert diagnostic in outer.content
+        assert "should-not-run" not in outer.content
+        note = f"Nested call 1: bash (launch, exit {exit_code})."
+        assert note in outer.content
+        page = (await _request(reader, writer, 4, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in page["messages"] if row.get("tool_result")}
+        assert "outer:code:1" not in results
+        for receipt in (outer.to_dict(), ends["outer"]["tool_result"], results["outer"]):
+            assert receipt["content"] == outer.content
+            call, = receipt["structured_content"]["code_mode"]["calls"]
+            assert call["state"] == "error"
+            assert call["error"] == {"class": "ToolError", "kind": "launch", "exit_code": exit_code}
+
+        console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+        live_widget = TranscriptWidget()
+        presenter = TranscriptPresenter(live_widget, console, lambda: True, console.print)
+        for event in events:
+            presenter.handle_tool_event(event, aborted=False)
+        for widget in (live_widget, _replay_store_to_widget(store, width=120)):
+            rendered = _plain_render(widget)
+            assert diagnostic in rendered
+            assert note in rendered
+
+        (pgid, record_path), = started
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pgid, os.WNOHANG)  # noqa: ASYNC222 - nonblocking reap probe
+        assert not record_path.exists()
+        assert len(os.listdir("/dev/fd")) == before, "Bash exec failure leaked a descriptor"
     finally:
         await close_serve(server, writer)
 

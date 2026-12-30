@@ -7,6 +7,9 @@
   const stringify = JSON.stringify, parse = JSON.parse, assign = Object.assign;
   const Bytes = Uint8Array, Err = Error, P = Promise, then = P.prototype.then, apply = Reflect.apply;
   const enqueue = then.bind(P.resolve());
+  const slice = String.prototype.slice, charCodeAt = String.prototype.charCodeAt, min = Math.min;
+  const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Bytes.prototype), 'length').get;
+  const text = (value, cap = 1024) => typeof value === 'string' ? apply(slice, value, [0, cap]) : '';
   const max = 65536, limit = 1048576;
   for (const name of ['Javy', 'console', 'Date', 'performance', 'Intl']) {
     if (!Reflect.deleteProperty(globalThis, name)) throw new Err(`cannot remove ${name}`);
@@ -27,16 +30,17 @@
   function send(frame) {
     // Control frames contain only primitives and must never use guest JSON hooks.
     const bytes = encode(stringify({__proto__: null, ...frame}) + '\n');
-    if (bytes.length > max) throw new Err('request frame too large');
-    if (write(1, bytes) !== bytes.length) throw new Err('short bridge write');
+    const length = apply(byteLength, bytes, []);
+    if (length > max) throw new Err('request frame too large');
+    if (write(1, bytes) !== length) throw new Err('short bridge write');
   }
   // Split text to keep each escaped transport frame bounded.
   function stream(op, text) {
     for (let i = 0; i < text.length;) {
-      let j = Math.min(i + 8192, text.length);
+      let j = min(i + 8192, text.length);
       // Never end a frame on a high surrogate: the host decodes each frame alone.
-      if (j < text.length && (text.charCodeAt(j - 1) & 0xFC00) === 0xD800) j -= 1;
-      send({op, text: text.slice(i, j), end: j === text.length});
+      if (j < text.length && (apply(charCodeAt, text, [j - 1]) & 0xFC00) === 0xD800) j -= 1;
+      send({op, text: apply(slice, text, [i, j]), end: j === text.length});
       i = j;
     }
   }
@@ -57,12 +61,13 @@
 
   let queue = [];
   const fromTool = new WeakMap();
-  const hasTool = fromTool.has.bind(fromTool), getTool = fromTool.get.bind(fromTool), setTool = fromTool.set.bind(fromTool);
+  const getTool = fromTool.get.bind(fromTool), setTool = fromTool.set.bind(fromTool);
   function settle(item, reply) {
     if (reply.ok) item.resolve(reply.value);
     else if (typeof reply.rejected === 'string') item.reject(assign(item.failure, {message: reply.rejected}));
     else {
-      setTool(item.failure, reply.error.callId);
+      const callId = reply.error.callId;
+      setTool(item.failure, {__proto__: null, callId: typeof callId === 'number' ? callId : 0, stack: item.stack});
       item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
     }
   }
@@ -100,7 +105,8 @@
     return new P((resolve, reject) => {
       const request = json({tool, args: args === undefined ? {} : args});
       // Created here so its stack names the script line of the call.
-      queue.push({request, resolve, reject, failure: new Err()});
+      const failure = new Err();
+      queue.push({request, resolve, reject, failure, stack: text(failure.stack)});
       if (queue.length === 1) enqueue(flush);
     });
   }
@@ -116,16 +122,23 @@
   });
   // The host formats the report and decides whether the message may reach the model.
   function report(error) {
-    const text = (value, cap = 1024) => typeof value === 'string' ? value.slice(0, cap) : '';
     const thrown = error !== null && (typeof error === 'object' || typeof error === 'function');
-    const tool = thrown && hasTool(error) ? getTool(error) : 0;
+    const tool = thrown ? getTool(error) : undefined;
+    if (tool) {
+      // No reads from the guest-visible Error after it has been returned to the script.
+      send({op: 'error', name: '', message: '', stack: tool.stack, tool: tool.callId});
+      return;
+    }
     // A thrown primitive is shown as its text; symbols have no implicit text.
     let name = '', message = thrown ? '' : text(typeof error === 'symbol' ? 'symbol' : `${error}`), stack = '';
     try {
-      if (tool) stack = text(error.stack);
-      else if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
+      if (thrown) {
+        name = text(error.name);
+        message = text(error.message);
+        stack = text(error.stack);
+      }
     } catch (_) { /* getters may throw; report what was read */ }
-    send({op: 'error', name, message, stack, tool});
+    send({op: 'error', name, message, stack, tool: 0});
   }
   // Captured `then`: the script cannot replace the handler that reports its failure.
   return main => { apply(then, main(), [undefined, report]); };

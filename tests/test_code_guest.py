@@ -249,6 +249,38 @@ async def test_guest_json_hook_cannot_see_the_control_error_report():
         ''', ["read"], dispatch), what="isolated control error report")
 
 
+async def test_guest_intrinsic_mutation_cannot_change_nested_diagnostic():
+    async def dispatch(name, args, index, approval_wait, wall_left):
+        return {"ok": False, "diagnostic": "safe tool diagnostic", "error": {
+            "name": "ToolError", "tool": name, "callId": index,
+            "content": "private retry payload", "structuredContent": None, "canceled": False,
+        }}
+
+    with pytest.raises(GuestError, match=r"uncaught ToolError \(line 2:.*\): safe tool diagnostic"):
+        await await_or_fail(run_guest('''
+            try { await tools.read({path: 'missing'}); }
+            catch (error) {
+                Object.defineProperty(error, 'stack', {get() { throw 'guest stack hook'; }});
+                String.prototype.slice = () => { throw 'guest slice hook'; };
+                Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), 'length', {
+                    get() { throw 'guest frame length hook'; },
+                });
+                throw error;
+            }
+        ''', ["read"], dispatch), what="isolated control error intrinsics")
+
+
+async def test_guest_string_hooks_cannot_replace_plain_error_report():
+    async def dispatch(name, args, index, approval_wait, wall_left):
+        pytest.fail(f"unexpected nested call: {name}")
+
+    with pytest.raises(GuestError, match="ordinary error diagnostic"):
+        await await_or_fail(run_guest('''
+            String.prototype.slice = () => { throw 'guest slice hook'; };
+            throw new Error('ordinary error diagnostic');
+        ''', [], dispatch), what="isolated plain error report")
+
+
 async def test_guest_mutated_tool_error_still_reports_original_tool_message():
     async def dispatch(name, args, index, approval_wait, wall_left):
         if args.get("fail"):

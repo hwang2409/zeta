@@ -17,7 +17,12 @@ from typing import Any, BinaryIO, TypedDict
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...core.delivery_tool_policy import current_policy_bounds
-from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
+from ...core.process.shell import (
+    ToolExecError,
+    ToolProcess,
+    create_tool_subprocess_argv,
+    create_tool_subprocess_shell,
+)
 from ...protocol.types import StructuredToolResult
 from ...telemetry.effects import (
     ProcessCancelled,
@@ -372,10 +377,8 @@ async def _bash(
         f'printf "%s\\t%s\\n" "{nonce}" "$PWD" >&3; '
         'exit "$status"'
     )
-    # Replace the launcher shell so wait reports bash's signal, not sh's synthetic 128+n exit.
-    command = "exec " + shlex.join(
-        ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
-    )
+    argv = ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
+    code_frame = execution_context is not None and execution_context.code_frame
     process: ToolProcess | None = None
     # Each stream saves at most a quarter of the spill size target, so one result
     # cannot fill the session spill budget or evict every older artifact.
@@ -404,23 +407,12 @@ async def _bash(
                 # Synchronous (about 0.1 ms), so a cancel cannot lose the returned fd and its lock.
                 record = tool_process_record.open_record(session_dir, execution_context.tool_call.id)
             spawn_kwargs = {
-                "stdin": asyncio.subprocess.DEVNULL,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
                 "pass_fds": (write_fd,) if record is None else (write_fd, record.fd),
                 "env": environment,
                 "niceness": registry.command_niceness,
                 # Record the group before the command runs, so a crash at any later point leaves it findable.
                 "on_spawn": None if record is None else record.set_pgid,
             }
-            if approved_cwd is not None:
-                spawn = create_subprocess_shell_in_fd(
-                    command, cwd_fd, **spawn_kwargs
-                )
-            else:
-                spawn = create_tool_subprocess_shell(
-                    command, cwd_fd=cwd_fd, **spawn_kwargs
-                )
             if current_effect_link() is not None:
                 effect = begin_current_effect(ProcessEffectSpec(
                     "process", "execute", "shell",
@@ -428,12 +420,22 @@ async def _bash(
                     tuple(sorted(environment)), False,
                 ))
                 effect_started = time.monotonic_ns()
-            process = await spawn_background(
-                spawn,
-                require_open=lambda: None,
-                term_grace=0.1,
-                cleanup_timeout=1.0,
-            )
+            if code_frame:
+                # The owned argv launcher reaps on failure or startup cancellation.
+                process = await create_tool_subprocess_argv(argv, cwd_fd=cwd_fd, **spawn_kwargs)
+            else:
+                # Replace sh so wait reports Bash's signal, not sh's synthetic 128+n exit.
+                command = "exec " + shlex.join(argv)
+                if approved_cwd is not None:
+                    spawn = create_subprocess_shell_in_fd(command, cwd_fd, **spawn_kwargs)
+                else:
+                    spawn = create_tool_subprocess_shell(command, cwd_fd=cwd_fd, **spawn_kwargs)
+                process = await spawn_background(
+                    spawn,
+                    require_open=lambda: None,
+                    term_grace=0.1,
+                    cleanup_timeout=1.0,
+                )
             if effect is not None:
                 effect.observe(ProcessStarted(process.pid))
         finally:
@@ -623,6 +625,23 @@ async def _bash(
             code, signal = _process_exit_facts(process.returncode if process is not None else None)
             effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
         raise
+    except ToolExecError as exc:
+        duration = time.monotonic_ns() - effect_started
+        if abort_signal.is_set():
+            if effect is not None:
+                effect.finish(ProcessCancelled("cancelled", None, None, duration))
+            return _error_result("tool execution canceled")
+        if effect is not None:
+            effect.finish(ProcessFailed("failed", "spawn", None, None, False, duration))
+        message = f"could not launch Bash: {exc}"
+        return {
+            "content": [text_block(message)],
+            "isError": True,
+            "structuredContent": {
+                "exit_code": exc.exit_code,
+                "error": {"kind": "launch", "message": message},
+            },
+        }
     except BaseException as exc:
         if effect is not None and not effect_finished:
             code, signal = _process_exit_facts(process.returncode if process is not None else None)

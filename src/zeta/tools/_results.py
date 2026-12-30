@@ -120,6 +120,7 @@ _ERROR_HINTS: dict[str, str] = {
     "timeout": "increase the timeout or use run_background for long-running work",
     "signal": "the process was terminated by a signal",
     "output_pipe": "the process output could not be captured",
+    "launch": "check that Bash is installed and executable on PATH",
     "exit_nonzero": "check stderr; the process ran but exited nonzero",
     "unknown_tool": "call one of the registered tools listed in the schemas",
     "invalid_tool_action": "use one of the actions listed in the tool schema",
