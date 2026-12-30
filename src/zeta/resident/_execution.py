@@ -24,6 +24,7 @@ from ..core.session_tree_budget import (
     ResidentReplyReason,
 )
 from ..core.thread_call import run_must_complete_thread_call
+from ..fleet.provenance import FLEET_NOTIFICATION_KIND
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
     RELAY_ORIGIN,
@@ -145,6 +146,7 @@ class _TurnBarrierState:
     started_set: set[str] = field(default_factory=set)
     states_by_id: dict[str, _InboxRecordState] = field(default_factory=dict)
     revoked_ids: set[str] = field(default_factory=set)
+    fleet_started: bool = False
     completed_existing: bool = False
     retry_pass: bool = False
     fatal_error: BaseException | None = None
@@ -703,16 +705,36 @@ class ResidentExecutionOwner:
             return False
 
         records = await self._session.budget.resident_reconciliation()
-        if records:
-            ordered = await self._order_reconciliation_records(records)
-            if await self._drain_terminal_records(ordered):
-                return True
-            if self._stopping():
-                return False
-            if await self._drain_reserved_records(ordered):
-                return True
+        try:
+            if records:
+                ordered = await self._order_reconciliation_records(records)
+                if await self._drain_terminal_records(ordered):
+                    return True
+                if self._stopping():
+                    return False
+                if await self._drain_reserved_records(ordered):
+                    return True
 
-        return await self._scan_and_admit()
+            if await self._scan_and_admit():
+                return True
+        except (InboxError, ProjectRegistryError, OSError):
+            # Inbox recovery/admission and fleet input have different owners.
+            # The regular dispatch barrier still checks any selected inbox items.
+            self._mark_inbox_degraded()
+        if self._stopping():
+            return False
+        loop = self._session.loop
+        flow = loop.step_delivery
+        # Fleet is an information-only wake, not an assignment reservation,
+        # charge or reply. Use the same account hold gate as other root wakes.
+        if (
+            flow is not None and flow.has_pending_edge
+            and any(entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                    for entry in loop.store.delivery_fold.active_notifications.values())
+            and loop.schedule_notification_turn()
+        ):
+            return await self._execute_notification_turn(fleet_only=True)
+        return False
 
     async def _drain_terminal_records(
         self, ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]]
@@ -923,9 +945,25 @@ class ResidentExecutionOwner:
             mid for mid in selected_ids if mid not in barrier_state.started_set
         )
         if not pending_ids:
-            # A receipt can contain only non-inbox notifications. Only an
-            # already-started turn may dispatch without a new assignment.
-            return bool(barrier_state.started_set)
+            if barrier_state.started_set:
+                return True
+            # Only explicit fleet input can open this non-assignment path.
+            # A selected inbox record must always pass the assignment barrier.
+            is_fleet_wake = prepared.prompt_id is None and not selected_entries and any(
+                entry.id in prepared.notification_ids and entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                for entry in flow.active_publications.notifications
+            )
+            if not (barrier_state.fleet_started or is_fleet_wake) or self._stopping():
+                return False
+            snapshot = await self._session.verify_budget_integrity()
+            if snapshot.limits.tokens is not None and snapshot.used.tokens >= snapshot.limits.tokens:
+                return False
+            if not barrier_state.fleet_started:
+                resolution = await self._session.backend_owner.prepare_for_turn()
+                if not resolution.ready or self._stopping():
+                    return False
+                barrier_state.fleet_started = True
+            return True
 
         candidates = await self._validate_barrier_candidates(pending_ids)
         await self._finish_already_done_barrier_ids(candidates.already_done_ids, barrier_state)
@@ -1080,7 +1118,7 @@ class ResidentExecutionOwner:
                 return await _run_commit()
         return await _run_commit()
 
-    async def _execute_notification_turn(self) -> bool:
+    async def _execute_notification_turn(self, *, fleet_only: bool = False) -> bool:
         loop = self._session.loop
         dispatch_before = self._session.backend_owner.dispatch_count
         barrier_state = _TurnBarrierState()
@@ -1089,10 +1127,17 @@ class ResidentExecutionOwner:
         async def before_dispatch(
             prepared: PreparedRequest, flow: StepDeliveryFlow
         ) -> bool:
+            if fleet_only:
+                fleet_ids = {
+                    entry.id for entry in flow.active_publications.notifications
+                    if entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                }
+                if prepared.prompt_id is not None or not fleet_ids.issuperset(prepared.notification_ids):
+                    return False
             return await self._admit_dispatch_barrier(prepared, flow, barrier_state)
 
         turn_task = asyncio.create_task(
-            self._consume_notification_turn(loop, observation, before_dispatch)
+            self._consume_notification_turn(loop, observation, before_dispatch, fleet_only=fleet_only)
         )
         cancelled_ordinarily, unhandled_error = await self._run_turn_task(
             turn_task, barrier_state
@@ -1144,8 +1189,10 @@ class ResidentExecutionOwner:
         loop: Any,
         observation: _TurnObservation,
         before_dispatch: Any,
+        *,
+        fleet_only: bool,
     ) -> _TurnObservation:
-        async for event in loop.run_notification_turn(before_dispatch=before_dispatch):
+        async for event in loop.run_notification_turn(before_dispatch=before_dispatch, fleet_only=fleet_only):
             if event.type is StreamEventType.TURN_START:
                 observation.turn_count += 1
             elif event.type in {

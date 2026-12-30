@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import threading
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -28,6 +29,7 @@ from ...protocol.types import (
 from ...storage_format import reject_unknown_keys
 from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
 from ._client_delivery import CLIENT_DELIVERY_METADATA
+from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND, FLEET_NOTIFICATION_KIND
 
 if TYPE_CHECKING:
     from ..checkpoints import ConversationEntry
@@ -43,6 +45,107 @@ WAKE_START = "wake_start"
 NOTIFICATION_MARKERS = frozenset({"notification_ack", "notification_tui_presented"})
 # Read-time keys a history page adds to an entry's data; never stored.
 _DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
+
+
+def history_for_new_session(
+    physical_prefix: Sequence[ConversationEntry], *, branch_ids: set[str],
+    fleet_notification_ids: set[str],
+) -> Iterable[ConversationEntry]:
+    """Copy a branch prefix at its original source coordinates, not its delivery journal."""
+    from ...context_eviction.notification_lanes import (
+        inherited_notification_history,
+        inherited_notification_sources,
+        is_notification_receipt,
+    )
+    from ._delivery_fold import staged_notification_ids
+    from .eviction_view import eviction_view_items, stored_eviction_view
+    from .notification_context import _ROW as CONTEXT_REGISTRATION_ROW
+    from .notification_context import STAGED_CONTEXT
+    from .notification_context.history import discussion_message
+
+    # Settlement makes history only on the receiving lineage. A sibling ACK
+    # retires the fleet send but does not make an abandoned stage into input.
+    acked = {
+        entry.data["notification_id"] for entry in physical_prefix
+        if entry.id in branch_ids and entry.type == "notification_ack"
+    }
+    registered_children = {
+        entry.data["work"]["id"] for entry in physical_prefix
+        if entry.type == CONTEXT_REGISTRATION_ROW and entry.data["work"]["kind"] == "child_run"
+    }
+    pending_child_completions = {
+        entry.id for entry in physical_prefix
+        if entry.type == "notification" and entry.id not in acked
+        and entry.data.get("kind") == AGENT_COMPLETION_NOTIFICATION_KIND
+        and entry.data.get("child_instance_id") in registered_children
+    }
+    omitted_notifications = fleet_notification_ids | pending_child_completions
+    source_markers: list[ConversationEntry] = []
+    copied_markers: list[ConversationEntry] = []
+    retained_receipt_seqs: list[int] = []
+    for entry in physical_prefix:
+        message = entry.data["message"] if entry.type == "message" else None
+        metadata = message.get("metadata", {}) if message is not None else {}
+        ids = staged_notification_ids(metadata)
+        fleet = not fleet_notification_ids.isdisjoint(ids)
+        receipt = fleet or STAGED_CONTEXT in metadata
+        excluded = (
+            entry.id not in branch_ids or entry.id in omitted_notifications
+            # Windows and registrations belong to the source root.
+            or entry.type in {"session_tree_budget_window_event", CONTEXT_REGISTRATION_ROW}
+            or (entry.type in NOTIFICATION_MARKERS and entry.data["notification_id"] in omitted_notifications)
+            or (receipt and not acked.issuperset(ids))
+        )
+        if excluded:
+            # Retain exact coordinates for branch links and compaction ranges.
+            entry = replace(entry, type="warning", data={"message": "Source row omitted from discussion"})
+        elif message is not None and receipt:
+            entry = replace(entry, data={**entry.data, "message": discussion_message(message, fleet=fleet)})
+        elif entry.type == "compaction" and entry.data.get("kind") == "evict":
+            # An eviction view can embed the original provider messages. Apply
+            # the same projection there, including items inherited from a delta.
+            # A notification pack keeps its text; its rebuild sources stay behind.
+            source_markers.append(entry)
+            if (view := eviction_view_items(entry, source_markers)) is not None:
+                decoded = [Message.from_dict(item["message"]) for item in view]
+                # Packing covers receipts from its first selected row through the
+                # marker end, except raw receipts still projected directly and
+                # receipts already represented by an older inherited notice.
+                represented = inherited_notification_sources(decoded)
+                represented.update(
+                    item["seq"] for item in view
+                    if staged_notification_ids(item["message"].get("metadata", {}))
+                )
+                projected = []
+                changed = False
+                for item, projected_message in zip(view, decoded, strict=True):
+                    message = item["message"]
+                    if is_notification_receipt(projected_message):
+                        start = bisect_left(retained_receipt_seqs, item["seq"])
+                        end = bisect_right(retained_receipt_seqs, entry.data["source_seq_end"])
+                        copy = inherited_notification_history(projected_message, (
+                            seq for seq in retained_receipt_seqs[start:end] if seq not in represented
+                        )).to_dict()
+                    else:
+                        ids = staged_notification_ids(message.get("metadata", {}))
+                        copy = discussion_message(message, fleet=not fleet_notification_ids.isdisjoint(ids))
+                    changed |= copy is not message
+                    projected.append({**item, "message": copy})
+                if changed:
+                    data = dict(entry.data)
+                    if "view_zlib" in data:
+                        stored = stored_eviction_view(projected, data["replaces"], copied_markers)
+                        data.pop("view_base", None)
+                        data["view_zlib"] = stored.view_zlib
+                        if stored.view_base is not None:
+                            data["view_base"] = stored.view_base
+                    else:
+                        data["view"] = projected
+                    entry = replace(entry, data=data)
+            copied_markers.append(entry)
+        elif ids:
+            retained_receipt_seqs.append(entry.seq)
+        yield entry
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
@@ -100,14 +203,15 @@ def _settling_for(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[st
 
 
 def _card_data(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, str]:
-    """The stored notification data for each id on the active branch."""
+    """Resolve active-branch cards, including fleet admissions on other branches."""
     if not ids:
         return {}
     return dict(connection.execute(
         # Unary plus keeps the planner on the unique id index, not a type scan.
-        "SELECT id,data FROM entries WHERE +type='notification' AND +history_group IS NOT NULL "
+        "SELECT id,data FROM entries WHERE +type='notification' "
+        "AND (+history_group IS NOT NULL OR json_extract(data,'$.kind')=?) "
         f"AND id IN ({','.join('?' for _ in ids)})",
-        tuple(ids),
+        (FLEET_NOTIFICATION_KIND, *ids),
     ).fetchall())
 
 

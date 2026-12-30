@@ -385,7 +385,7 @@ class SessionStartupMixin:
             ).recover()
 
         await asyncio.to_thread(recover_attention)
-        await self._ensure_step_delivery()
+        flow = await self._ensure_step_delivery()
         # a session restored on a held account arms its release before any wake
         self._notification_hold.refresh(self)
         for item in self._pending_task_recovery:
@@ -394,6 +394,7 @@ class SessionStartupMixin:
         await self._recover_nested_approvals()
         await recovery_lease.activate_agent_children(self)
         self._background_owner.notification_recovery_ready(self.store)
+        await self._activate_fleet_receiver(flow)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:

@@ -74,7 +74,7 @@ class FleetPresenceMixin:
         if self._closed:
             return
         async with self._fleet_lock():
-            if self._closed or self._fleet_presence is not None:
+            if self._closed or self._fleet_presence is not None or self._fleet_receiver_failed:
                 return
             resolved = self._fleet_home_and_lease()
             if resolved is None:

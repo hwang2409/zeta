@@ -27,6 +27,8 @@ from ..delivery_tool_policy import (
 )
 from .eviction_view import MAX_VIEW_ZLIB_BYTES
 
+FLEET_NOTIFICATION_KIND = "fleet_message"
+
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
@@ -341,7 +343,15 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child recovery notice")
 
 
+def _validate_fleet_notification(data: Mapping[str, Any]) -> None:
+    # Fleet also uses session publication helpers; defer that import until decode.
+    from ...fleet.provenance import validate_fleet_notification
+
+    validate_fleet_notification(data)
+
+
 NOTIFICATION_VALIDATORS = {
+    FLEET_NOTIFICATION_KIND: _validate_fleet_notification,
     "child_recovered": validate_child_recovered,
     "child_suspended": validate_child_recovered,
     AGENT_COMPLETION_NOTIFICATION_KIND: validate_agent_notification_data,
@@ -369,6 +379,9 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if kind == FLEET_NOTIFICATION_KIND:
+        validator(data)
+        return
     if DELIVERY_POLICY_BOUNDS in data:
         read_policy_bounds(data)
         data = public_notification_fields(data)

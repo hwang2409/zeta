@@ -486,10 +486,22 @@ class HistoryPageStoreMixin:
             before_seq,
         )
 
+    def fleet_notification_dependency(
+        self: ConversationStore, notification_id: str, before_seq: int
+    ) -> ConversationEntry | None:
+        """A branch-local delivery marker can refer to a root-scoped admission."""
+        if notification_id in self._delivery_fold.fleet_notification_ids:
+            ref = self._resident_rows.row_by_id(notification_id)
+            if ref is not None and ref.seq < before_seq:
+                return self.entry(ref)
+        return None
+
     def tui_notification_dependency(
         self: ConversationStore, notification_id: str, before_seq: int
     ) -> ConversationEntry | None:
         """The notification a delivery marker row settles, for its card."""
+        if fleet := self.fleet_notification_dependency(notification_id, before_seq):
+            return fleet
         return self._tui_dependency(
             lambda index, facts: index.notification_dependency(notification_id, before_seq, facts),
             lambda entry: entry if entry.id == notification_id else None,

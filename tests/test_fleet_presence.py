@@ -722,7 +722,9 @@ async def test_tui_slash_fleet_real_render_and_child_view_isolation(
             assert line in rendered
 
         assert await app.slash_fleet("list") == expected
-        assert await app.slash_fleet("unknown-subcmd") == "usage: /fleet [list [cursor]]"
+        assert await app.slash_fleet("unknown-subcmd") == (
+            "usage: /fleet [list [cursor]] | /fleet send <session-id>[@<activation-id>] <text>"
+        )
         assert await app.slash_fleet("list not-a-cursor") == (
             "fleet: invalid cursor\nusage: /fleet [list [cursor]]"
         )

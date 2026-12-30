@@ -124,6 +124,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health
         fleet_read_v1:fleet.list
+        fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -280,6 +281,19 @@ _OWNER_FAILURE_CASES = {
     "fleet.list": (
         "zeta.server.handlers.resources.fleet.read_fleet_list_page",
         {},
+    ),
+    "fleet.send": (
+        "zeta.server.handlers.resources.fleet.send.accept_fleet_send",
+        {
+            "target": {
+                "machine_id": "0" * 32,
+                "session_id": "0" * 32,
+                "activation_id": "1" * 32,
+                "execution_epoch": "2" * 32,
+            },
+            "operation_id": "op-1",
+            "text": "hello",
+        },
     ),
     "telemetry_operation_evidence": (
         "zeta.server.session_visibility.require_session_visible",
@@ -1761,6 +1775,24 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"session tree budget storage failure","data":{"code":"session_tree_budget_storage_error"}}}\n',
     ),
+    (
+        ErrorDescriptor.FLEET_TARGET_OFFLINE,
+        "exact fleet activation is offline or unavailable",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"exact fleet activation is offline or unavailable","data":{"code":"fleet_target_offline"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_OPERATION_CONFLICT,
+        "fleet send operation already has a different target or payload",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"fleet send operation already has a different target or payload","data":{"code":"fleet_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_SPOOL_FULL,
+        "fleet send spool capacity reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"fleet send spool capacity reached","data":{"code":"fleet_spool_full"}}}\n',
+    ),
 )
 
 
@@ -1962,6 +1994,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "fleet_send_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -1970,10 +2003,12 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "fleet_send_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
     assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == [
+        "fleet_send_v1",
         "openai_account_import_v1",
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
@@ -1981,34 +2016,50 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.FLEET_DELIVERY,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.FLEET_SEND_V1] is StorageFeature.FLEET_DELIVERY
     assert "openai_account_import_v1" in storage_gated_off(24)
     assert "openai_account_import_v1" not in storage_gated_off(25)
     assert "resident_budget_ceiling_v1" in storage_gated_off(25)
     assert "resident_budget_ceiling_v1" not in storage_gated_off(26)
+    assert "fleet_send_v1" in storage_gated_off(26)
+    assert "fleet_send_v1" in storage_gated_off(27)
+    assert "fleet_send_v1" not in storage_gated_off(28)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
-        StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.FLEET_DELIVERY,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert upgrade_25.features == (
-        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.FLEET_DELIVERY,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
+        "fleet_send_v1", "resident_budget_ceiling_v1",
+    ]
     upgrade_26 = storage_upgrade(26)
-    assert upgrade_26 is not None and upgrade_26.features == (StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,)
-    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
-    assert storage_upgrade(27) is None
+    assert upgrade_26 is not None
+    assert upgrade_26.features == (StorageFeature.FLEET_DELIVERY, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR)
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
+    upgrade_27 = storage_upgrade(27)
+    assert upgrade_27 is not None
+    assert upgrade_27.features == (StorageFeature.FLEET_DELIVERY,)
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["fleet_send_v1"]
+    assert storage_upgrade(28) is None

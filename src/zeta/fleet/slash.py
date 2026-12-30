@@ -42,16 +42,29 @@ def format_fleet_list(
     return "\n".join(lines)
 
 
+_FLEET_TUI_USAGE = "usage: /fleet [list [cursor]] | /fleet send <session-id>[@<activation-id>] <text>"
+
+
 def run_fleet_slash(
     home: Path,
     args: str,
     *,
     current_session_id: str | None = None,
+    allow_send: bool = False,
+    home_epoch: int | None = None,
 ) -> str:
-    """Shared off-loop handler for TUI and serve ``/fleet [list [cursor]]``."""
-    tokens = args.split()
+    """Shared off-loop handler for fleet list in TUI and serve, and fleet send in TUI."""
+    stripped = args.strip()
+    head, _, rest = stripped.partition(" ")
+    if head == "send":
+        if not allow_send:
+            return "fleet send is only available in the local TUI; use fleet.send over serve"
+        from .send_slash import run_fleet_send_slash
+
+        return run_fleet_send_slash(home, rest, home_epoch=home_epoch)
+    tokens = stripped.split()
     if tokens and (tokens[0] != "list" or len(tokens) > 2):
-        return _FLEET_USAGE
+        return _FLEET_TUI_USAGE if allow_send else _FLEET_USAGE
     try:
         snapshot = list_active_fleet_roots(home, cursor=tokens[1] if len(tokens) == 2 else None)
     except InvalidParams as exc:

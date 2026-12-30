@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 27
+WRITER_EPOCH: Final = 28
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -57,6 +57,7 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
     NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
+    FLEET_DELIVERY = "fleet_delivery"
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
@@ -92,6 +93,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.FLEET_DELIVERY: 28,  # provisional fleet branch epoch (main+1)
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,
@@ -110,8 +112,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
-    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids
-    # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
+    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
 }
@@ -222,6 +223,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "child_recovered_notification": frozenset({
         "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
+    "fleet_notification": frozenset({"kind", "origin", "event_id", "operation_id", "fleet"}),
+    "fleet_message_envelope": frozenset({"origin", "author", "authority", "from", "text", "on_behalf_of"}),
+    "fleet_attribution_claim": frozenset({"label"}),
     "child_resume": frozenset({
         "preset", "requested_model", "model", "provider", "requested_max_turns",
         "effective_max_turns", "depth", "cwd", "description", "background",
@@ -500,9 +504,7 @@ def reject_unknown_keys(payload: Mapping[str, object], shape: str) -> None:
         raise StorageFormatError(f"stored key shape is not registered: {shape}")
     unknown = set(payload) - accepted
     if unknown:
-        raise StorageFormatError(
-            f"unknown keys for {shape}: {sorted(unknown)!r}"
-        )
+        raise StorageFormatError(f"unknown keys for {shape}: {sorted(unknown)!r}")
 
 
 def require_closed_variant(shape: str, value: object) -> object:
@@ -675,9 +677,7 @@ def registry_dump() -> dict[str, object]:
     }
 
 
-def compare_registry_dumps(
-    predecessor: Mapping[str, object], candidate: Mapping[str, object]
-) -> None:
+def compare_registry_dumps(predecessor: Mapping[str, object], candidate: Mapping[str, object]) -> None:
     """Reject registry changes unless the candidate epoch is strictly newer."""
 
     previous_epoch = predecessor.get("writer_epoch")

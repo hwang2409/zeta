@@ -268,6 +268,53 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         }],
         "next_cursor": None,
     }),
+    # ZETA-628 slice 3: fleet_send_v1 fleet.send params, result, and errors
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX,
+            "session_id": _HEX,
+            "activation_id": _HEX,
+            "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "text": "hello fleet",
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX,
+            "session_id": _HEX,
+            "activation_id": _HEX,
+            "execution_epoch": _HEX,
+        },
+        "operation_id": "op-2",
+        "text": "hello fleet",
+        "on_behalf_of": {"label": "front door"},
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX,
+            "session_id": _HEX,
+            "activation_id": _HEX,
+            "execution_epoch": _HEX,
+        },
+        "operation_id": "op-3",
+        "text": "hello fleet",
+        "on_behalf_of": None,
+    }),
+    ("/methods/fleet.send/result", {
+        "state": "accepted",
+        "target": {
+            "machine_id": _HEX,
+            "session_id": _HEX,
+            "activation_id": _HEX,
+            "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "event_id": f"fleet:{_HEX}",
+    }),
+    ("/errors/fleet_target_offline/data", {"code": "fleet_target_offline"}),
+    ("/errors/fleet_operation_conflict/data", {"code": "fleet_operation_conflict"}),
+    ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full"}),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema
@@ -356,6 +403,67 @@ def test_resident_health_schema_rejects_invalid_params_and_redacted_results(
     }),
 ])
 def test_idempotent_child_run_spawn_schema_rejects_invalid_params(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "text": "hi",
+        "from": "local_tui",
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "text": "hi",
+        "author": "user",
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "text": "hi",
+        "authority": "trusted_assignment",
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+            "extra": "bad",
+        },
+        "operation_id": "op-1",
+        "text": "hi",
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+        },
+        "operation_id": "op-1",
+        "text": "hi",
+        "on_behalf_of": {"label": "x", "authority": "user"},
+    }),
+    ("/methods/fleet.send/params", {
+        "target": {
+            "machine_id": _HEX, "session_id": _HEX, "activation_id": _HEX, "execution_epoch": _HEX,
+        },
+        "operation_id": "",
+        "text": "hi",
+    }),
+    ("/errors/fleet_target_offline/data", {"code": "fleet_target_offline", "extra": "bad"}),
+    ("/errors/fleet_operation_conflict/data", {"code": "fleet_operation_conflict", "extra": "bad"}),
+    ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full", "extra": "bad"}),
+])
+def test_fleet_send_schema_rejects_invalid_params_and_open_error_data(
     pointer: str, value: dict[str, object],
 ) -> None:
     from tests.support.serve_contract import check_schema

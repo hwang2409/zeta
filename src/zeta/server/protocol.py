@@ -292,6 +292,13 @@ class ErrorDescriptor(Enum):
     )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
     SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
+    FLEET_TARGET_OFFLINE = (-32005, "fleet_target_offline", "exact fleet activation is offline or unavailable")
+    FLEET_OPERATION_CONFLICT = (
+        -32005,
+        "fleet_operation_conflict",
+        "fleet send operation already has a different target or payload",
+    )
+    FLEET_SPOOL_FULL = (-32005, "fleet_spool_full", "fleet send spool capacity reached")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -436,6 +443,7 @@ class FeatureDescriptor(StrEnum):
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
     FLEET_READ_V1 = "fleet_read_v1"
+    FLEET_SEND_V1 = "fleet_send_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -446,7 +454,10 @@ class FeatureDescriptor(StrEnum):
 
 
 FEATURES = tuple(item.value for item in FeatureDescriptor)
-FLEET_FEATURES = frozenset({FeatureDescriptor.FLEET_READ_V1.value})
+FLEET_FEATURES = frozenset({
+    FeatureDescriptor.FLEET_READ_V1.value,
+    FeatureDescriptor.FLEET_SEND_V1.value,
+})
 FLEET_CONTROLLER_FEATURES = FLEET_FEATURES | frozenset({FeatureDescriptor.PING.value})
 if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
     raise RuntimeError("feature requirements and implications must name declared features")
@@ -497,6 +508,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
+    FeatureDescriptor.FLEET_SEND_V1: StorageFeature.FLEET_DELIVERY,
 })
 
 
@@ -576,6 +588,7 @@ class EventDescriptor(StrEnum):
     CHILD_HOLD = "child_hold"
     CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
+    FLEET_MESSAGE = "fleet_message"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"
     CHILD_QUESTION = "child_question"
@@ -832,6 +845,7 @@ class MethodDescriptor(Enum):
             and (item.feature is None or item.feature in features)
             and (role != "observer" or item.access is Access.READ)
             and (role != "fleet_controller" or item.feature in FLEET_CONTROLLER_FEATURES)
+            and (item.access is not Access.FLEET_WRITE or role == "fleet_controller")
         ]
         return sorted(methods) if role in {"observer", "fleet_controller"} else methods
 

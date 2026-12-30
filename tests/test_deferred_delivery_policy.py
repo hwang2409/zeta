@@ -50,6 +50,11 @@ def test_notification_policy_is_private_and_validated(tmp_path, kind) -> None:
         request = PolicyRequest.from_wire({"tools": ["private-only"]})
         bound = PolicyRevision("0" * 32, store.session_id, 1, 0, request.admit_send(), request.digest())
         payload = {**notification_payloads()[kind], "delivery_policy_bounds": [bound.to_stored()]}
+        if kind == "fleet_message":
+            # A fleet message is not a delegated tool-policy input.
+            with pytest.raises(ConversationIntegrityError):
+                store._append_row("notification", payload)
+            return
         # test-contract: durability exercise each physical notification variant.
         entry = store._append_row("notification", payload)
         assert entry.data["delivery_policy_bounds"] == [bound.to_stored()]

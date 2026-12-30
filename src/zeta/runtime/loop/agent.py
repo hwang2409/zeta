@@ -139,6 +139,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .fleet_delivery import FleetDeliveryMixin
 from .fleet_presence import FleetPresenceMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
@@ -174,6 +175,7 @@ class AgentLoop(
     ProjectInboxNotificationMixin,
     RelayMixin,
     FleetPresenceMixin,
+    FleetDeliveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -593,6 +595,7 @@ class AgentLoop(
         self._closed = True
         killed: tuple[str, ...] = ()
         await self._deactivate_fleet_presence()
+        await self._close_fleet_receiver()
         await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
@@ -797,6 +800,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
@@ -956,7 +960,7 @@ class AgentLoop(
                                 host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
-                                retrying_context, overflow_context_tokens,
+                                retrying_context, overflow_context_tokens, fleet_only=fleet_only,
                             ),
                         )) as preparation:
                             async for result in preparation:
