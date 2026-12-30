@@ -15,6 +15,9 @@ from zeta.protocol.types import (
     MessageOrigin,
     MessageRole,
     TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
     with_message_origin,
 )
 from zeta.server.connections import ConnectionRegistry
@@ -857,6 +860,7 @@ def test_legacy_join_key_mismatch_fits_full_prefix(monkeypatch, small_history_fr
 
 
 def test_changed_generation_join_reads_only_appended_payloads(tmp_path, monkeypatch):
+    # test-contract: seam qualify a real store without writing a 32 MiB transcript
     monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
     store = ConversationStore(tmp_path)
     try:
@@ -866,7 +870,8 @@ def test_changed_generation_join_reads_only_appended_payloads(tmp_path, monkeypa
             ))
         _legacy_join(store)
         for role in (MessageRole.USER, MessageRole.ASSISTANT):
-            store.append_message(with_message_origin(Message(role, [TextContent("new")]), MessageOrigin.USER))
+            message = Message(role, [TextContent("new")])
+            store.append_message(with_message_origin(message, MessageOrigin.USER))
         reads = 0
         entry = store.entry
 
@@ -882,3 +887,82 @@ def test_changed_generation_join_reads_only_appended_payloads(tmp_path, monkeypa
         assert reads == 2, "changed-generation join must read only the two appended payloads"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("seed", [17, 89, 625])
+def test_changed_generation_join_matches_full_projection(tmp_path, monkeypatch, small_history_frame, seed):
+    # test-contract: seam force the same projection budget on the optimized read and oracle
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    # test-contract: seam prevent a retained forward projection from substituting for a rebuild
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    rng = random.Random(seed)
+    codec = FrameCodec()
+    options = {"approval_origin": True}
+    with ConversationStore(tmp_path) as store:
+        def text(role, *, size):
+            return store.append_message(with_message_origin(
+                Message(role, [TextContent(rng.choice(['x', '日', '"']) * size)]),
+                MessageOrigin.USER,
+            ))
+
+        def tool_call(call_id):
+            return store.append_message(Message(MessageRole.ASSISTANT, [
+                ToolUseContent(ToolCall(call_id, "read", {"path": "unit-test"})),
+            ]))
+
+        def tool_result(call_id):
+            return store.append_message(Message(
+                MessageRole.TOOL_RESULT, [], tool_result=ToolResult(call_id, "ok"),
+                metadata={"zeta.approval_origin": "user"},
+            ))
+
+        for _ in range(24):
+            text(MessageRole.USER, size=rng.randint(1, 8000))
+        note = store.append_task_notification(task_id="finished", command="true", exit_code=0)
+        start = text(MessageRole.USER, size=10)
+        store.append_compaction_marker("summary", start.seq, start.seq)
+        store.append_message_fork(start.id)
+        _legacy_join(store, **options)
+        rebuilds = 0
+        project = history.history_projection
+
+        def count(*args, **kwargs):
+            nonlocal rebuilds
+            rebuilds += 1
+            return project(*args, **kwargs)
+
+        # test-contract: complexity distinguish reuse from an accidental fallback with identical bytes
+        monkeypatch.setattr(history, "history_projection", count)
+
+        def compare(*, fallback):
+            nonlocal rebuilds
+            rebuilds = 0
+            result = _legacy_join(store, **options)
+            assert rebuilds == int(fallback)
+            oracle = _legacy_join(store, legacy_caller=None, **options)
+            assert codec.response(1, result[0]) == codec.response(1, oracle[0])
+            assert result[1:] == oracle[1:]
+            return result[0]["messages"]
+
+        for i in range(8):
+            for _ in range(rng.randint(1, 4)):
+                text(rng.choice([MessageRole.USER, MessageRole.ASSISTANT]), size=rng.randint(1, 7900))
+            compare(fallback=False)
+            call_id = f"call-{i}"
+            tool_call(call_id)
+            assert any(block["type"] == "tool_use" and "approval_origin" not in block["tool_call"]
+                       for row in compare(fallback=True) for block in row.get("content", ()))
+            tool_result(call_id)
+            assert any(block.get("tool_call", {}).get("approval_origin") == "user"
+                       for row in compare(fallback=True) for block in row.get("content", ()))
+            branchpoint = text(MessageRole.USER, size=1)
+            text(MessageRole.ASSISTANT, size=900)
+            compare(fallback=False)
+            if i % 2:
+                store.append_message_fork(branchpoint.id)
+            else:
+                store.append_compaction_marker("summary", branchpoint.seq, branchpoint.seq)
+            compare(fallback=True)
+
+        store.append_many([("notification_ack", {"notification_id": note.id})])
+        compare(fallback=True)
