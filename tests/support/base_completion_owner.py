@@ -7,15 +7,17 @@ from typing import Any
 from zeta.core.abort import AbortSignal
 from zeta.core.session_tree_budget import BudgetUsageError
 from zeta.providers.completion import (
-    AttemptSignal,
     CompletionRun,
-    IteratorProviderAttempt,
-    ProviderAttempt,
     ProviderStallError,
     TaskDeadlineExceeded,
-    TransportActivity,
     is_completion_sentinel,
     use_logical_call,
+)
+from zeta.providers.stream_attempt import (
+    AttemptSignal,
+    IteratorProviderAttempt,
+    ProviderAttempt,
+    TransportActivity,
 )
 
 

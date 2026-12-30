@@ -40,16 +40,18 @@ from .completion import (
     TRANSPORT_IDLE_SECONDS,
     CompletionControl,
     CompletionRun,
+)
+from .completion import (
+    complete as own_completion,
+)
+from .payload_common import provider_messages
+from .stream_attempt import (
     IteratorProviderAttempt,
     ProviderAttempt,
     TransportActivity,
     report_attempt_usage,
     report_transport_activity,
 )
-from .completion import (
-    complete as own_completion,
-)
-from .payload_common import provider_messages
 from .transport import (
     HTTPClientLease,
     cleanup_transport,

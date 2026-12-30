@@ -32,12 +32,11 @@ from zeta.protocol.usage import normalize_usage
 from zeta.providers.completion import (
     CompletionControl,
     CompletionRetryBudget,
-    IteratorProviderAttempt,
     ResetPolicy,
     complete,
     is_completion_sentinel,
-    report_attempt_usage,
 )
+from zeta.providers.stream_attempt import IteratorProviderAttempt, report_attempt_usage
 from zeta.storage_format import advance
 from zeta.telemetry import Telemetry
 

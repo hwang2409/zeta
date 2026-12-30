@@ -74,7 +74,8 @@ from ..protocol.types import (
     StreamEventType,
     TextContent,
 )
-from ..providers.completion import owned_completion, report_attempt_usage
+from ..providers.completion import owned_completion
+from ..providers.stream_attempt import report_attempt_usage
 from ..runtime import RuntimeComposition, compose_runtime
 from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session

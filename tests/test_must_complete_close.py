@@ -37,7 +37,7 @@ from tests.support.completion import ManualDeadlineClock
 from tests.support.credentials import anthropic_credentials, codex_credentials
 from tests.support.owned import await_or_fail
 from zeta.oauth import OAuthTokens
-from zeta.providers import completion, must_complete_close, transport
+from zeta.providers import must_complete_close, stream_attempt, transport
 from zeta.providers.anthropic import AnthropicBackend
 from zeta.providers.codex import CodexBackend
 from zeta.providers.ollama import OllamaBackend
@@ -498,9 +498,9 @@ def _attempt_bound_at(seam: str) -> Callable[[_Site, ManualDeadlineClock], Any]:
         attempt = site.attempt()
         await _first_event(attempt)
         closing, reader = await _park_attempt_close(seam, site, attempt)
-        clock.advance(clock.now() + completion.ATTEMPT_CLOSE_BOUND)
+        clock.advance(clock.now() + stream_attempt.ATTEMPT_CLOSE_BOUND)
         assert str(await _returned_at_bound(closing, "attempt close")) == ATTEMPT_BOUND_FAILURE
-        assert completion.ATTEMPT_CLOSE_BOUND == 20.0  # the production bound
+        assert stream_attempt.ATTEMPT_CLOSE_BOUND == 20.0  # the production bound
         error = await _owner_returns(attempt)
         assert str(error) == ATTEMPT_BOUND_FAILURE
         assert site.body.close_cancelled.is_set()
@@ -526,7 +526,7 @@ def _attempt_abort_swallowed_at(
         await await_or_fail(
             site.body.cancel_seen[abort_index].wait(), what="abort reached the stream"
         )
-        clock.advance(clock.now() + completion.ATTEMPT_CLOSE_BOUND)
+        clock.advance(clock.now() + stream_attempt.ATTEMPT_CLOSE_BOUND)
         error = await _owner_returns(attempt)
         assert str(error) == ATTEMPT_BOUND_FAILURE
         assert not site.body.release.is_set()
@@ -547,7 +547,7 @@ def _attempt_bound_swallowed_at(
         await _first_event(attempt)
         closing, reader = await _park_attempt_close(seam, site, attempt)
         site.body.swallow += 1
-        clock.advance(clock.now() + completion.ATTEMPT_CLOSE_BOUND)
+        clock.advance(clock.now() + stream_attempt.ATTEMPT_CLOSE_BOUND)
         assert str(await _returned_at_bound(closing, "attempt close")) == ATTEMPT_BOUND_FAILURE
         assert str(await _owner_returns(attempt)) == ATTEMPT_BOUND_FAILURE
         assert not site.body.release.is_set()
@@ -599,7 +599,7 @@ def _attempt_two_aborts_then_bound_at(
         assert isinstance(await _settle(server), asyncio.CancelledError)
         # test-contract: seam no public view of the owner task itself
         assert not attempt._close.task.done(), "the close ended before its bound"
-        clock.advance(clock.now() + completion.ATTEMPT_CLOSE_BOUND)
+        clock.advance(clock.now() + stream_attempt.ATTEMPT_CLOSE_BOUND)
         assert str(await _owner_returns(attempt)) == ATTEMPT_BOUND_FAILURE
         assert not site.body.release.is_set()
         backend_close = asyncio.create_task(site.backend.aclose())

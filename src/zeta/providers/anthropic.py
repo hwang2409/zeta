@@ -44,12 +44,14 @@ from .anthropic_errors import (
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
-    AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
-    ProviderAttempt,
     complete as own_completion,
     is_completion_sentinel,
+)
+from .stream_attempt import (
+    AuthIteratorProviderAttempt,
+    ProviderAttempt,
     report_attempt_usage,
     report_provider_record,
 )

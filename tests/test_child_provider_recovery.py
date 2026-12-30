@@ -14,7 +14,7 @@ from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import ErrorInfo, StreamEvent, StreamEventType, ToolCall
-from zeta.providers.completion import AttemptSignal, TransportActivity
+from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 

@@ -33,14 +33,16 @@ from .completion import (
     TRANSPORT_IDLE_SECONDS,
     CompletionControl,
     CompletionRun,
+)
+from .completion import complete as own_completion
+from .openai_errors import OpenAICompatError, response_error, upstream_error
+from .openai_payload import REASONING_FIELDS, chat_payload, reasoning_metadata
+from .stream_attempt import (
     IteratorProviderAttempt,
     TransportActivity,
     report_attempt_usage,
     report_transport_activity,
 )
-from .completion import complete as own_completion
-from .openai_errors import OpenAICompatError, response_error, upstream_error
-from .openai_payload import REASONING_FIELDS, chat_payload, reasoning_metadata
 from .transport import (
     HTTPClientLease,
     SSEEventAccumulator,

@@ -25,8 +25,10 @@ from zeta.providers.completion import (
     CompletionControl,
     CompletionRetryBudget,
     CompletionRun,
-    IteratorProviderAttempt,
     ResetPolicy,
+)
+from zeta.providers.stream_attempt import (
+    IteratorProviderAttempt,
     TransportActivity,
     report_attempt_usage,
     report_transport_activity,

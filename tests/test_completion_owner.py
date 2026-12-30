@@ -32,22 +32,24 @@ from zeta.protocol.types import (
 from zeta.providers.anthropic import AnthropicLoginRequiredError, _decode_response
 from zeta.providers.codex import _decode_response as _decode_codex_response
 from zeta.providers.completion import (
-    AttemptSignal,
     CompletionClock,
     CompletionControl,
     CompletionRetryBudget,
     CompletionRun,
-    IteratorProviderAttempt,
-    ProviderAttempt,
     ResetPolicy,
     TaskDeadlineExceeded,
+)
+from zeta.providers.ollama import OllamaBackend
+from zeta.providers.openai_compat import OpenAICompatBackend
+from zeta.providers.stream_attempt import (
+    AttemptSignal,
+    IteratorProviderAttempt,
+    ProviderAttempt,
     TransportActivity,
     report_attempt_usage,
     report_provider_record,
     report_transport_activity,
 )
-from zeta.providers.ollama import OllamaBackend
-from zeta.providers.openai_compat import OpenAICompatBackend
 from zeta.tui.render import render_event
 
 

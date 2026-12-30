@@ -403,12 +403,11 @@ async def test_retry_wait_source_mirror(source_projection, reason, event_kind):
     )
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ResetPolicy,
-        TransportActivity,
     )
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
@@ -655,14 +654,13 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     from zeta.accounts.store import AccountId
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ProviderAccountSwitched,
         ResetPolicy,
-        TransportActivity,
     )
     from zeta.providers.rate_limit_hold import caller_outwaited, credential_fingerprint
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
@@ -810,12 +808,11 @@ async def test_request_admission_and_dispatch_mirror(source_projection, branch):
         TextContent,
     )
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ResetPolicy,
-        TransportActivity,
     )
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
 
     recorder, rows = source_projection
     end = AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END))

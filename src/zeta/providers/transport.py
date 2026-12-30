@@ -44,8 +44,8 @@ from ..telemetry.attempt_output import (
     reject_sse_text,
 )
 from ..telemetry.final_body import observe_final_body
-from .completion import report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
+from .stream_attempt import report_transport_activity
 from .stream_diagnostics import StreamDiagnostics
 
 ErrorT = TypeVar("ErrorT", bound=RuntimeError)
