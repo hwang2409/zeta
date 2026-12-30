@@ -12,6 +12,7 @@ from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ...session_incarnation import SessionOwner, current_owner
 from ...storage_format import StorageFeature, feature_enabled
 from ..checkpoints import ConversationEntry
+from ..checkpoints.mutation import ConversationGenerationConflict
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
@@ -204,12 +205,15 @@ class AdmittedWatchInput:
     data: dict[str, Any]
     message: Message
     route: tuple[str, str]
+    generation: int
     authorize: Callable[[], bool]
 
 
 def _commit_watch_input(store: ConversationStore, item: AdmittedWatchInput) -> ProducerResult:
     data = item.data
     with store._append_lock():
+        if item.generation != store.conversation_generation:
+            raise ConversationGenerationConflict(item.generation, store.conversation_generation)
         _require_watch_owner(store, data)
         if store.pending_prompt_queue._queue_closed_unlocked():
             raise TerminalTargetSealedError("watch owner is terminal")

@@ -34,7 +34,7 @@ from .._pending_prompts import (
     PendingPromptsClosedError,
     PendingPromptWriterReloadedError,
 )
-from .._step_delivery import TerminalTargetSealedError
+from .._step_delivery import AdmittedWatchInput, TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
 from ._write_gate import _MutationCancellation
 
@@ -1284,7 +1284,9 @@ class AsyncDurableWritesMixin:
         try:
             delta = await self._commit_async_unlocked(command, resident_generation, effect)
         except ConversationGenerationConflict:
-            if command.accept_external_generation:
+            if command.accept_external_generation or (
+                isinstance(command, _CommitDeliveryInputCommand) and isinstance(command.item, AdmittedWatchInput)
+            ):
                 raise
             if effect is not None:
                 effect.retrying()

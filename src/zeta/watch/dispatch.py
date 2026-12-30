@@ -113,10 +113,10 @@ class WatchDispatch:
     async def authorize_claim(self, claim: WatchClaim) -> bool:
         return await asyncio.to_thread(self._current, claim.row)
 
-    async def commit(self, claim: WatchClaim, route: tuple[str, str]) -> None:
+    async def commit(self, claim: WatchClaim, route: tuple[str, str], generation: int) -> None:
         assert claim.message is not None
         await self.flow.store.commit_delivery_input(AdmittedWatchInput(
-            self._notice(claim.row), claim.message, route, lambda: self._current(claim.row),
+            self._notice(claim.row), claim.message, route, generation, lambda: self._current(claim.row),
         ))
 
     def _notice(self, row: Record) -> dict:
@@ -127,7 +127,6 @@ class WatchDispatch:
                       "incarnation_id": root.source_incarnation_id, "run_id": self.owner.run},
             "scope": row.binding, "result": row.result, "result_id": row.watch_id,
         }
-
 
     def _read(self) -> tuple[tuple[Record, ...], int]:
         with self.owner.open(self.lease) as ledger:

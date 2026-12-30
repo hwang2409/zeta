@@ -108,6 +108,7 @@ class PreparedRequest:
     admitted_request: AdmittedSessionRequest | None = None
     watch: WatchClaim | None = None
     watch_stamp: tuple | None = None
+    watch_generation: int | None = None
 
     @property
     def has_active_delivery(self) -> bool:

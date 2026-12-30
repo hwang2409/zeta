@@ -220,4 +220,5 @@ async def _prepare_watch(
     if loop._plan_mode:
         messages = plan_mode_messages(messages)
     yield PreparedRequest(tuple(loop._account_safe_context(messages)) + suffix,
-                          (watch.row.watch_id,), watch=watch, watch_stamp=stamp)
+                          (watch.row.watch_id,), watch=watch, watch_stamp=stamp,
+                          watch_generation=flow.store.conversation_generation)

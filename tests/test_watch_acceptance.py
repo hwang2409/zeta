@@ -182,10 +182,12 @@ def _fixture_result(store, owner):
 @pytest.mark.parametrize("refuse_first", [True, False])
 async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_first):
     import json
+    from types import SimpleNamespace
 
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from zeta.protocol.types import StreamEventType, TextContent
-    from zeta.watch.runtime import _public_row
+    from zeta.server.handlers.registry import watch as serve_watch
+    from zeta.tui.cards.agent import AgentRunCommandMixin
 
     home = tmp_path / "home"
     manager = SessionManager(home)
@@ -204,13 +206,19 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, refuse_
             events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
             assert [event.error.code for event in events if event.type == StreamEventType.ERROR] == ["watch_no_capacity"]
             assert not backend.calls and not store.delivery_fold.watch_results and not store.agent_notifications()
-            with owner.open(store._storage_lease) as ledger:
-                [row] = ledger.records(lambda _: True)
-                assert _public_row(row) == {"watch_id": watch_id, "state": "watch_no_capacity", "spec": row.spec}
+            runtime_watches = loop._runtime_watches
+            assert runtime_watches is not None
+            runtime_watches.service = WatchService(store._storage_lease, owner, SimpleNamespace(permits=lambda _: True))
+            projection = await serve_watch(None, None, {"action": "list"},
+                                           SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
+            assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
+                                                "spec": {k: evidence[k] for k in ("selector", "repo", "run_id", "attempt")}}]}
+            tui = SimpleNamespace(loop=loop, _agent_navigation=SimpleNamespace(child_instance_id=lambda: None))
+            assert "watch_no_capacity" in await AgentRunCommandMixin.slash_watch(tui, "list")
             await dispatch.reconcile()
             assert not loop.schedule_notification_turn()
             loop.set_token_budget(32_000)
-            await dispatch.retry(watch_id)
+            assert "awaiting_admission" in await AgentRunCommandMixin.slash_watch(tui, f"retry {watch_id}")
         events = [event async for event in loop.run_notification_turn(host_instruction="host instruction")]
         assert not [event.error for event in events if event.type == StreamEventType.ERROR]
         [(messages, _schemas)] = backend.calls

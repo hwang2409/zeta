@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ...agent.pending_delivery import PreparedRequest
+from ...core.checkpoints.mutation import ConversationGenerationConflict
 from ...core.context import BudgetExceeded
 from ...protocol.types import ErrorInfo
 from ._completion import account_generation
@@ -21,7 +22,7 @@ def request_route(loop: AgentLoop) -> tuple[str, str]:
 
 
 def request_stamp(loop: AgentLoop) -> tuple:
-    return (id(loop.backend), request_route(loop), account_generation(loop),
+    return (id(loop.backend), request_route(loop), account_generation(loop)(),
             loop.context_assembler.estimator_token_budget)
 
 
@@ -29,6 +30,8 @@ async def refuse(flow: StepDeliveryFlow, prepared: PreparedRequest) -> ErrorInfo
     claim = prepared.watch
     dispatch = flow.watch_dispatch
     assert claim is not None and dispatch is not None
+    if not await dispatch.authorize_claim(claim):
+        return ErrorInfo("watch_access_refused", "watch grant or candidate changed")
     if claim.route is not None or claim.row.watch_id in flow.store.delivery_fold.watch_results:
         await dispatch.settle(claim, "watch_delivery_blocked")
         return ErrorInfo("watch_delivery_blocked", "watch input retained; restore the provider route and retry the watch")
@@ -71,6 +74,10 @@ async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared:
     admission = prepared.admitted_request
     assert claim is not None and dispatch is not None and admission is not None
     stamp = prepared.watch_stamp
+    generation = prepared.watch_generation
+    assert generation is not None
+    if generation != flow.store.conversation_generation:
+        raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch request generation changed"))
     schemas = list(admission.tool_schemas)
     if stamp != request_stamp(loop) or schemas != loop._active_tool_schemas():
         raise WatchDispatchRefused(await refuse(flow, prepared))
@@ -78,9 +85,11 @@ async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared:
         raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch dispatch was interrupted"))
     try:
         if claim.route is None and claim.row.watch_id not in flow.store.delivery_fold.watch_results:
-            await dispatch.commit(claim, request_route(loop))
+            await dispatch.commit(claim, request_route(loop), generation)
         elif not await dispatch.authorize_claim(claim):
             raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch grant or candidate changed"))
+    except ConversationGenerationConflict as exc:
+        raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch request generation changed")) from exc
     except (LookupError, ValueError) as exc:
         raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch owner, grant, or candidate changed")) from exc
     # The off-loop fenced write may have raced a route/limit/authority change.
