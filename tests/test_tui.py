@@ -48,7 +48,7 @@ from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import HSplit, Layout
+from prompt_toolkit.layout import HSplit, Layout, VSplit
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.screen import Screen, WritePosition
@@ -1381,6 +1381,7 @@ async def test_resident_background_agent_card_shows_terminal_state_and_tail(
     settle(status, "background child stopped by user" if status == "canceled" else "result")
     await await_or_fail(transcript.drain_final_tails(), what="final child tail")
     final = Text.from_ansi(transcript.render(120)).plain
+    transcript.create_content(120, 40)
     if status == "completed":
         # A finished successful agent folds to its header line; failures stay open.
         assert len(final.splitlines()) == 1 and "native child tail" not in final
@@ -3054,11 +3055,13 @@ def test_per_tool_cards_start_folded_and_toggle_their_body() -> None:
 
     collapsed = Text.from_ansi(transcript.render(120)).plain
     assert collapsed == "⏺ read example.py · lines 1-3"
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert "line-0" in expanded
     assert "expand: ctrl+x ctrl+o" not in expanded
     assert "collapse: ctrl+x ctrl+o" not in expanded
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     assert "line-0" not in Text.from_ansi(transcript.render(120)).plain
 
@@ -3087,6 +3090,7 @@ def test_bash_and_unknown_cards_start_folded_and_toggle(
     collapsed = Text.from_ansi(transcript.render(120)).plain
     assert content not in collapsed
     assert len(collapsed.splitlines()) == 1
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert content in expanded
@@ -3107,6 +3111,7 @@ def test_short_read_card_toggles_to_a_highlighted_body() -> None:
     transcript.finish_tool(call.id, render_event(end), end)
 
     assert "return 1" not in Text.from_ansi(transcript.render(120)).plain
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert "return 1" in expanded
@@ -7347,6 +7352,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     assert "live tail" in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
     assert "expand: ctrl+x ctrl+o" not in transcript.render(120)
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     assert "live tail" not in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
@@ -7367,6 +7373,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
     assert "completed · 1 turn · 0.1s" in Text.from_ansi(transcript.render(120)).plain
+    transcript.create_content(120, 40)
     assert transcript.toggle_fold_in_view()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
@@ -7701,6 +7708,18 @@ async def test_code_cell_shortcut_reveals_source(tmp_path: Path, resume: bool) -
                 assert label in before
             assert "target-name" not in before
             assert script not in before, "code cell source must start collapsed"
+            def nested_receipts_painted() -> bool:
+                screen = session.app.renderer.last_rendered_screen
+                if screen is None:
+                    return False
+                rows = [
+                    "".join(cell.char for _, cell in sorted(row.items()))
+                    for row in screen.data_buffer.values()
+                ]
+                return all(any(label in row for row in rows) for label in ("read pointer", "⏺ grep"))
+
+            session.app.invalidate()
+            await wait_until(nested_receipts_painted)
             # The following character confirms the key processor consumed the chord.
             pipe.send_text("\x18\x0fx")
             await wait_until(lambda: session.default_buffer.text == "x")
@@ -12511,7 +12530,7 @@ def test_full_screen_layout_pins_composer_and_footer(tmp_path: Path) -> None:
     bottom = wheel_router.content
     assert bottom.__class__.__name__ == "HSplit"
     footer = bottom.children[-1]
-    assert footer.__class__.__name__ == "VSplit"
+    assert isinstance(footer, VSplit)
     assert footer.children[0].__class__.__name__ == "Window"
     assert footer.children[1].__class__.__name__ == "ConditionalContainer"
 

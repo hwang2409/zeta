@@ -23,7 +23,9 @@ python after an import check, and write a record under
 ${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH, select
 each test file under tests/ or src/**/tests/ that the branch changed (since the
 origin/main merge base, uncommitted, or untracked), run each alone, then all
-together. Explicit TEST_PATHs replace that selection and must exist.
+together. Explicit TEST_PATHs replace that selection, must exist, and run once
+together in a single pytest invocation (use separate invocations for standalone
+diagnostics).
 
 Every run writes a JSON plan next to the record (RECORD minus .txt plus
 .plan.json): {"head", "dirty", "dirty_tree_digest", "status",
@@ -210,7 +212,9 @@ def run_isolated(owner, options, root, scratch, record):
             return 3
 
         targets = [entry["path"] for entry in plan["targets"]]
-        if len(targets) == 1:
+        if options.targets:
+            runs = [("explicit tests", targets)]
+        elif len(targets) == 1:
             runs = [(f"file {targets[0]} (all changed tests)", targets)]
         else:
             runs = [(f"file {path}", [path]) for path in targets] + [("all changed tests", targets)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import socket
@@ -90,6 +91,7 @@ from zeta.telemetry.receiver.paths import MAX_BYTES, RAW_DAYS, database_path
 from zeta.telemetry.recorder import ObservationRecorder
 from zeta.tools import websearch
 from zeta.tools._web_clients import SessionWebClients
+from zeta.tools.generate_image import codex as codex_image
 from zeta.tools.registry import ToolRegistry
 from zeta.tools.websearch import codex as codex_websearch
 
@@ -884,6 +886,41 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
             assert spy.calls[2].facts.endpoint_class == "websearch"
             assert spy.wait_all() == ["available", "available", "available"]
 
+            # generate_image uses the same side-call helper under its own endpoint class.
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="
+            )
+            image_done = {"type": "image_generation_call", "status": "completed", "result": base64.b64encode(png).decode()}
+            image_sse = "".join(f"data: {json.dumps(ev)}\n\n" for ev in (
+                {"type": "response.output_item.done", "item": image_done},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            )).encode()
+            monkeypatch.setattr(
+                "zeta.tools._web_clients.httpx.AsyncClient",
+                lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(
+                    lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=image_sse)
+                )}),
+            )
+            with logical_call_scope(
+                recorder=ObservationRecorder.for_owner(env.home, ProjectOwner.for_project("img-direct")),
+                logical_owner_class="session",
+                socket_path=env.socket_path,
+            ):
+                image_clients = SessionWebClients()
+                resources.push_async_callback(image_clients.close)
+                image = await codex_image.generate(
+                    "a teal pixel", AbortSignal(), image_clients, home=env.home, account=account
+                )
+                assert image.data == png
+            assert len(spy.calls) == 4
+            image_cap = spy.calls[3]
+            assert image_cap.facts.endpoint_class == "image_generation"
+            assert image_cap.facts.logical_owner_class == "model_tool"
+            assert spy.wait_all() == ["available"] * 4
+            status, manifest = reader.attempt_manifest(env.home, image_cap.owner, image_cap.attempt_id)
+            assert status == "available" and manifest is not None
+            assert manifest.safe_facts["endpoint_class"] == "image_generation"
+
             # DuckDuckGo fallback never invokes capture, even in a recorded session.
             def ddg_handler(request: httpx.Request) -> httpx.Response:
                 html = '<a class="result__a" href="https://example.com/a">Example</a><a class="result__snippet">Snippet</a>'
@@ -902,7 +939,7 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
                 loops[0], ToolCall("call_ws_ddg", "websearch", {"query": "ddg fallback"}), validated_tool_result,
             )
             assert ddg_res.structured_content["backend"] == "duckduckgo"
-            assert len(spy.calls) == 3
+            assert len(spy.calls) == 4
 
 
 async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(
