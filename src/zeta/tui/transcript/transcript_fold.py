@@ -65,13 +65,6 @@ class TranscriptFoldMixin:
             output.truncate()
             console.print(renderable.taller)
 
-    def _visible_locations(self) -> list[tuple[Any, int]]:
-        if self._uses_virtual_history():
-            return self._virtual_locations[: self._viewport_height]
-        self._materialize_for_interaction()
-        start = self._scroll_offset
-        return self._line_locations[start : start + self._viewport_height]
-
     def shows_unit(self, unit: Any) -> bool:
         """Whether every row of ``unit`` is on the screen, reading no more than one screen of rows."""
 
@@ -119,9 +112,9 @@ class TranscriptFoldMixin:
     def toggle_fold_in_view(self) -> bool:
         """Toggle the lowest foldable unit on screen; a code call means its code cell."""
 
-        for unit, _offset in reversed(self._visible_locations()):
-            if (state := self._fold_state(unit)) is not None:
-                return self.toggle_fold(self._code_cell(state[0]) or unit)
+        for hit in reversed(self._painted_fold_rows.values()):
+            if self._valid_painted_fold(hit):
+                return self.toggle_fold(self._code_cell(hit.state[0]) or hit.unit)
         return False
 
     def toggle_all_folds(self) -> bool:
@@ -172,23 +165,20 @@ class TranscriptFoldMixin:
             )
         return unit.value, self._unit_revision(unit), state, header
 
-    def _clicked_fold(self, position: Point) -> Any:
-        if self._search_active or (hit := self._painted_fold_rows.get(position.y)) is None:
-            return None
+    def _valid_painted_fold(self, hit: PaintedFoldRow) -> bool:
         unit = hit.unit
-        if (
-            unit not in self._unit_set
-            or unit.value is not hit.value
-            or self._unit_revision(unit) != hit.revision
-            or self._fold_state(unit) != hit.state
-        ):
-            return None
-        return unit if not hit.state[1] or hit.local_row <= hit.header else None
+        return (
+            not self._search_active
+            and unit in self._unit_set
+            and unit.value is hit.value
+            and self._unit_revision(unit) == hit.revision
+            and self._fold_state(unit) == hit.state
+        )
 
     def _click_fold(self, position: Point) -> bool:
-        """Toggle the clicked card; a view at the tail keeps following it."""
+        """Toggle only the painted header; a view at the tail keeps following it."""
 
-        unit = self._clicked_fold(position)
-        if unit is None:
+        hit = self._painted_fold_rows.get(position.y)
+        if hit is None or (hit.state[1] and hit.local_row > hit.header):
             return False
-        return self.toggle_fold(unit)
+        return self._valid_painted_fold(hit) and self.toggle_fold(hit.unit)

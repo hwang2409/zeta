@@ -39,6 +39,7 @@ from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
 from .transcript_fold import PaintedFoldRow, TranscriptFoldMixin
 from .transcript_virtual import PaintProjection, TranscriptVirtualMixin
+from .transcript_window import TranscriptWindow
 from .transcript_search import (
     HighlightCache,
     SearchMatch,
@@ -1433,9 +1434,8 @@ class TranscriptWidget(
 
         if mouse_event.event_type is MouseEventType.MOUSE_UP:
             # No button check: X10/urxvt encodings report a release as an
-            # unknown button. (0, 0) is also prompt-toolkit's fallback for a
-            # click on an empty row, so it cannot name a unit.
-            if mouse_event.position != Point(0, 0) and self._click_fold(mouse_event.position):
+            # unknown button. The window drops releases with no painted cell.
+            if self._click_fold(mouse_event.position):
                 return None
             return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
@@ -1451,7 +1451,7 @@ class TranscriptWidget(
         return NotImplemented
 
     def window(self, *, height: AnyDimension | None = None) -> Window:
-        return Window(
+        return TranscriptWindow(
             self,
             height=height or Dimension(weight=1, min=1),
             wrap_lines=False,

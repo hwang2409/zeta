@@ -10,6 +10,8 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.input import DummyInput
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.screen import Screen, WritePosition
@@ -32,6 +34,7 @@ from zeta.protocol.types import (
 from zeta.tui import agent_card
 from zeta.tui.cards.base import Fold
 from zeta.tui.checkpoints import HistoryEntryRenderer
+from zeta.tui.key_bindings import build_key_bindings
 from zeta.tui.render import _tool_receipt, render_event, render_thought
 from zeta.tui.transcript.paged_history import TUIHistoryUnit
 from zeta.tui.transcript.transcript import TranscriptWidget, _StreamingText
@@ -280,7 +283,7 @@ def test_redacted_thought_stays_one_line_that_does_not_fold() -> None:
     widget = presenter.transcript
     presenter.finish_thinking(render_thought("redacted", 1.25, key=object()))
     assert _plain(widget).splitlines() == ["✱ thought · redacted · 1.2s"]
-    assert _click(widget, 0) is NotImplemented
+    assert _click(widget, _row(widget, "✱ thought")) is NotImplemented
     assert not widget.toggle_fold_in_view()
 
 
@@ -577,24 +580,34 @@ def test_a_timed_result_shows_its_duration_live_and_after_reload() -> None:
         _click(widget, _row(widget, "echo 1"))
 
 
-def _paint_clicks(widget: TranscriptWidget, height: int = 12):
-    """Dispatch releases through the Window and row translation of a single paint."""
+def _paint_window(widget: TranscriptWidget, height: int, *, key_bindings=None):
     window = widget.window()
-    app = Application(layout=Layout(window), input=DummyInput(), output=DummyOutput())
+    app = Application(
+        layout=Layout(window), input=DummyInput(), output=DummyOutput(), key_bindings=key_bindings
+    )
     screen, handlers = Screen(), MouseHandlers()
     with set_app(app):
         window.write_to_screen(screen, handlers, WritePosition(0, 0, WIDTH, height), "", False, None)
     rows = ["".join(screen.data_buffer[y][x].char for x in range(WIDTH)) for y in range(height)]
 
-    def release(text: str):
-        y = next(y for y, row in enumerate(rows) if text in row)
-        x = rows[y].index(text)
+    def release(x: int, y: int):
         with set_app(app):
             return handlers.mouse_handlers[y][x](
                 MouseEvent(Point(x, y), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
             )
 
-    return release
+    return app, rows, release
+
+
+def _paint_clicks(widget: TranscriptWidget, height: int = 12):
+    """Dispatch releases through the Window and row translation of a single paint."""
+    _, rows, release = _paint_window(widget, height)
+
+    def release_text(text: str):
+        y = next(y for y, row in enumerate(rows) if text in row)
+        return release(rows[y].index(text), y)
+
+    return release_text
 
 
 def _fold(label: str) -> Fold:
@@ -634,3 +647,47 @@ def test_painted_fold_click_after_growth_below_header() -> None:
     plain = _plain(widget)
     assert "open neighbor card" not in plain, "growth below the click must not open the neighbor"
     assert "open clicked card" in plain
+
+
+def test_first_cell_of_busy_fold_header_is_not_a_blank_click() -> None:
+    widget = TranscriptWidget()
+    call = ToolCall("worker", "agent", {"description": "worker"})
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    widget.start_tool(call.id, call, render_event(start), start)
+    widget.append(Text("clipped history"))
+    widget.append(_fold("top card"))
+    widget.append_blank()
+    widget.append(Text("bottom row"))
+
+    _, rows, release = _paint_window(widget, 3)
+    assert [row.rstrip() for row in rows] == ["top card", "", "bottom row"]
+    assert release(0, 1) is NotImplemented
+    assert "open top card" not in _plain(widget), "the blank row must not toggle the first card"
+    release(0, 0)
+    assert "open top card" in _plain(widget), "the mapped first cell must toggle the painted header"
+
+
+@pytest.mark.parametrize("open_at_paint", [False, True])
+def test_toggle_agent_uses_painted_card_when_another_is_appended(open_at_paint: bool) -> None:
+    widget = TranscriptWidget()
+    widget.append(Fold("painted", Text("painted card"), Text("painted card\nopen painted card"), open_at_paint))
+    bindings = build_key_bindings(
+        on_interrupt=lambda: None,
+        on_exit=lambda: None,
+        on_history_previous=lambda _: None,
+        on_history_next=lambda _: None,
+        on_toggle_agent=widget.toggle_fold_in_view,
+    )
+    app, rows, _ = _paint_window(widget, 1, key_bindings=bindings)
+    # For the open card, only the body is on screen. It is a key target, not a click target.
+    assert rows[0].rstrip() == ("open painted card" if open_at_paint else "painted card")
+    widget.append(_fold("unseen card"))
+    app.timeoutlen = None
+    with set_app(app):
+        app.key_processor.feed(KeyPress(Keys.ControlX))
+        app.key_processor.feed(KeyPress(Keys.ControlO))
+        app.key_processor.process_keys()
+
+    plain = _plain(widget)
+    assert ("open painted card" in plain) != open_at_paint, "the key must toggle the painted card"
+    assert "open unseen card" not in plain, "the key must not toggle the unpainted card"
