@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -9,9 +10,11 @@ import pytest
 
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
+from zeta.cli import usage_query
 from zeta.cli.usage_query import UsageLimits, query_usage
 from zeta.core.session import SessionManager
 from zeta.core.session_files import write_session_file
+from zeta.core.session_metadata import SessionMetadata
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
@@ -95,7 +98,11 @@ def test_fork_prefix_is_charged_once_and_descendants_are_physical(tmp_path: Path
 
 def test_request_attribution_windows_and_missing_counters(tmp_path: Path):
     with ConversationStore(tmp_path / "sessions", session_id="root") as store:
-        write_session_file(store.directory_fd, "meta.json", b'{"session_id":"root","project_id":"p_saved"}')
+        owner = SessionMetadata.new(
+            session_id="root", provider="codex", model="current-model", cwd=str(tmp_path),
+            retained_tail=16, compaction_budget=1000, project_id="p_saved",
+        )
+        write_session_file(store.directory_fd, "meta.json", json.dumps(owner.to_dict()).encode())
         write_session_file(store.directory_fd, "preferences.json", b'{"pin":"pin-canary"}')
         _completion(store, 0, 0, started="2026-12-28T19:00:00-05:00")  # inclusive start
         _completion(store, 100, 6, cache_read_input_tokens=4, cache_creation_input_tokens=3,
@@ -153,19 +160,33 @@ def test_changed_log_is_not_published_and_next_query_reads_replacement(tmp_path:
     with ConversationStore(tmp_path / "sessions", session_id="root") as store:
         _completion(store)
         path = store.path
-    read = ConversationStore.read_physical_entries
+    read = usage_query.physical_entries
     initial = path.read_bytes()
     # Replace the name after validation, keeping identical bytes and a distinct inode.
     def replace(*args, **kwargs):
-        rows = read(*args, **kwargs)
+        yield from read(*args, **kwargs)
         temporary = path.with_suffix(".replacement")
         temporary.write_bytes(initial)
         os.replace(temporary, path)
-        return rows
 
     with monkeypatch.context() as patch:
-        patch.setattr(ConversationStore, "read_physical_entries", staticmethod(replace))
+        patch.setattr(usage_query, "physical_entries", replace)
         changed = query_usage(tmp_path, as_of=AS_OF)
     assert changed.coverage.unreadable_logs == 1
     assert changed.total.total_tokens is None
     assert query_usage(tmp_path, as_of=AS_OF).total.total_tokens == 7
+
+
+def test_invalid_message_payload_cannot_contribute_usage(tmp_path: Path):
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        _completion(store)
+        path = store.path
+    header, record = path.read_bytes().splitlines()
+    invalid = json.loads(record)
+    # The envelope, links, and completion metadata still look valid. Only the
+    # shared message validator rejects this record.
+    invalid["data"]["message"]["content"] = "not a list of content blocks"
+    path.write_bytes(header + b"\n" + json.dumps(invalid).encode() + b"\n")
+    actual = query_usage(tmp_path, as_of=AS_OF)
+    assert actual.coverage.unreadable_logs == 1
+    assert actual.total.requests == 0 and actual.total.total_tokens is None

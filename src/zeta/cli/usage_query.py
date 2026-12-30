@@ -19,11 +19,11 @@ from ..core.session_files import (
     read_session_file,
     session_root,
 )
-from ..core.store import ConversationStore
-from ..core.transcript_recovery.stream import TranscriptObservation
+from ..core.session_metadata import SessionMetadata
 from ..protocol.types import ASSISTANT_RESPONSE_COMPLETED, ASSISTANT_RESPONSE_STATE
 from ..protocol.usage import PERSISTED_USAGE_KEYS
 from ..storage_format import open_reader
+from ._usage_transcript import physical_entries
 
 UsageGroup = Literal["session", "conversation", "project", "model", "account"]
 # Only identifiers, never arbitrary display strings, URLs, or free text.
@@ -174,7 +174,6 @@ class _Capped(ValueError):
 @dataclass
 class _Scan:
     limits: UsageLimits
-    epoch: int
     entries: int = 0
     attempted: int = 0
     bytes: int = 0
@@ -210,19 +209,15 @@ class _Scan:
             flags = os.O_RDONLY
             log_fd = open_session_file(fd, "conversation.jsonl", flags)
             try:
-                source = TranscriptObservation(log_fd, fd)
-                size = source.stat.st_size
+                source_stat = os.fstat(log_fd)
+                size = source_stat.st_size
                 if size > min(self.limits.log_bytes, self.limits.total_log_bytes - self.bytes):
                     raise _Capped
                 self.bytes += size
-                if size == 0 or os.pread(log_fd, 1, size - 1) != b"\n":
-                    raise ValueError("unterminated transcript")
-                rows = tuple(map(_project_row, ConversationStore.read_physical_entries(
-                    path, fd, source, epoch=self.epoch,
-                )))
+                rows = tuple(map(_project_row, physical_entries(log_fd, source_stat, path.name)))
                 current_fd = open_session_file(fd, "conversation.jsonl", flags)
                 try:
-                    if _identity(source.stat) != _identity(os.fstat(current_fd)):
+                    if _identity(source_stat) != _identity(os.fstat(current_fd)):
                         raise ValueError("transcript changed")
                 finally:
                     os.close(current_fd)
@@ -233,8 +228,9 @@ class _Scan:
                 meta = load_session_json(read_session_file(fd, "meta.json", limit=_META_BYTES))
                 if not isinstance(meta, dict) or meta.get("session_id") != path.name:
                     raise ValueError("invalid retained metadata")
-                project = _label(meta.get("project_id"))
-                parent = _label(meta.get("parent_session_id"), _ROOT)
+                owner = SessionMetadata.from_dict(meta, path=path / "meta.json")
+                project = _label(owner.project_id)
+                parent = _label(owner.parent_session_id, _ROOT)
             except FileNotFoundError:
                 pass  # child stores need not publish owner metadata
             except (OSError, ValueError, TypeError):
@@ -354,13 +350,12 @@ def query_usage(
         raise ValueError("invalid retained usage window")
     start = None if since is None else end - since
     root = home / "sessions"
-    scan = _Scan(limits, 0)
+    scan = _Scan(limits)
     inherited = unverified = undated = unknown_model = unknown_project = 0
     total = _Sum()
     groups: dict[tuple[str | None, ...], _Sum] = {}
     try:
-        with open_reader(home) as epoch, session_root(root) as fd:
-            scan.epoch = epoch
+        with open_reader(home), session_root(root) as fd:
             if parts:
                 components = (parts[0], *(part for child in parts[1:] for part in ("agents", child)))
                 scan.walk(fd, root.joinpath(*components), ":".join(parts), components)

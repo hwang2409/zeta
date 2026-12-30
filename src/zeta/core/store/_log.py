@@ -931,13 +931,13 @@ class ConversationLogMixin:
     @property
     def _repair_enabled(self: ConversationStore) -> bool:
         return feature_enabled(
-            self._row_validation_epoch, StorageFeature.TRANSCRIPT_REPAIR
+            self._storage_lease.observed_epoch, StorageFeature.TRANSCRIPT_REPAIR
         )
 
     @property
     def _tail_evidence_enabled(self: ConversationStore) -> bool:
         return feature_enabled(
-            self._row_validation_epoch, StorageFeature.TRANSCRIPT_TAIL_EVIDENCE
+            self._storage_lease.observed_epoch, StorageFeature.TRANSCRIPT_TAIL_EVIDENCE
         )
 
     def _repair_explicit_load_error(
