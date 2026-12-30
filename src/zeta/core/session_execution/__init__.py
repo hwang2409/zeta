@@ -17,10 +17,12 @@ from ...locking import execution_lock
 from ...storage_format import RegistryLock, WriterLease, drain_releases
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
-from ..session_files import SessionInUseError, open_session_file
+from ..session_files import SessionError, SessionInUseError, open_session_file
+from . import lifetime
 from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
+RUNTIME_FILES = (RUNTIME_LEASE_NAME, lifetime.RUNTIME_LIFETIME_NAME, lifetime.RUNTIME_LIFETIME_STAGE)
 OwnerSurface = Literal["tui", "headless", "serve", "child", "recovery"]
 
 
@@ -72,13 +74,14 @@ class _OwnedLease:
     surface: OwnerSurface = "tui"
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
+    lifetime_fd: int | None = None
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass(frozen=True, slots=True)
 class ExecutionLeaseProbe:
-    """Result of probing the actual kernel-backed runtime.lease."""
+    """Result of observing the lifetime of an exact active root owner."""
 
     live: bool
     state: Literal["owned", "external"] | None = None
@@ -170,66 +173,56 @@ def execution_owner_state(
         os.close(fd)
 
 
+def _active_root(owned: _OwnedLease, expected_epoch: str | None) -> bool:
+    return (
+        owned.state == "owned"
+        and owned.active_runtimes > 0
+        and owned.surface in {"tui", "serve", "headless"}
+        and (expected_epoch is None or owned.epoch == expected_epoch)
+    )
+
+
+def publish_runtime_lifetime(directory_fd: int, *, epoch: str, surface: OwnerSurface) -> bool:
+    """Publish proof only for this process's activated, exact root lease."""
+    info = os.fstat(directory_fd)
+    with _REGISTRY_LOCK:
+        local = _REGISTRY.get((info.st_dev, info.st_ino))
+        if (local is None or local.pid != os.getpid()
+                or local.surface != surface or not _active_root(local, epoch)):
+            return False
+        if local.lifetime_fd is None:
+            local.lifetime_fd = lifetime.publish(directory_fd, epoch, surface)
+        return True
+
+
 def probe_runtime_execution_lease(
     directory_fd: int, *, expected_epoch: str | None = None
 ) -> ExecutionLeaseProbe:
-    """Probe the actual runtime.lease kernel lock, surface, and execution epoch.
-
-    Unlike directory flocks or PID hints, this checks the live ``runtime.lease``
-    lock itself (or the in-process active owned lease registry) and excludes
-    recovery, child, releasing, and unactivated leases.
-    """
-
-    stat = os.fstat(directory_fd)
-    identity = (stat.st_dev, stat.st_ino)
+    """Check active root liveness without opening or competing for runtime.lease."""
+    info = os.fstat(directory_fd)
+    # POSIX record locks are process-owned. Do not open/close our own marker:
+    # any close of that inode by the owner would release its record lock.
     with _REGISTRY_LOCK:
-        local = _REGISTRY.get(identity)
+        local = _REGISTRY.get((info.st_dev, info.st_ino))
         if local is not None and local.pid == os.getpid():
-            if (
-                local.state == "owned"
-                and local.active_runtimes > 0
-                and local.surface in {"tui", "serve", "headless"}
-                and (expected_epoch is None or local.epoch == expected_epoch)
-            ):
-                return ExecutionLeaseProbe(
-                    live=True,
-                    state="owned",
-                    surface=local.surface,
-                    epoch=local.epoch,
-                )
-            return ExecutionLeaseProbe(live=False)
-    try:
-        fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDWR)
-    except (FileNotFoundError, OSError):
-        return ExecutionLeaseProbe(live=False)
-    try:
+            if _active_root(local, expected_epoch):
+                return ExecutionLeaseProbe(True, "owned", local.surface, local.epoch)
+            return ExecutionLeaseProbe(False)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return ExecutionLeaseProbe(live=False)
-        surface, _pid, epoch = _read_owner_hint(fd)
-        if (
-            surface not in {"tui", "serve", "headless"}
-            or epoch is None
-            or (expected_epoch is not None and epoch != expected_epoch)
-        ):
-            return ExecutionLeaseProbe(live=False)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return ExecutionLeaseProbe(
-                live=True,
-                state="external",
-                surface=surface,
-                epoch=epoch,
-            )
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return ExecutionLeaseProbe(live=False)
-    finally:
-        os.close(fd)
+            fd = lifetime.open_marker(directory_fd)
+        except (OSError, SessionError):
+            return ExecutionLeaseProbe(False)
+    # A later local owner publishes on a fresh inode. This fd cannot release
+    # that owner's lock, and neither the query nor closing it delays resume.
+    try:
+        proof = lifetime.probe(fd, expected_epoch)
+    except (OSError, UnicodeError):
+        proof = None
+    if proof is not None:
+        epoch, surface = proof
+        if surface in ("tui", "serve", "headless"):
+            return ExecutionLeaseProbe(True, "external", surface, epoch)
+    return ExecutionLeaseProbe(False)
 
 
 def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
@@ -278,6 +271,8 @@ class SessionExecutionLease:
             local = _REGISTRY.get(identity)
             if local is not None and local.pid != os.getpid():
                 os.close(local.fd)
+                if local.lifetime_fd is not None:
+                    os.close(local.lifetime_fd)
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
@@ -450,9 +445,10 @@ class SessionExecutionLease:
 
         with self._owned.mutation_lock:
             self.assert_owned()
-            if not self._runtime_active:
-                self._owned.active_runtimes += 1
-                self._runtime_active = True
+            with _REGISTRY_LOCK:
+                if not self._runtime_active and not self._closed:
+                    self._owned.active_runtimes += 1
+                    self._runtime_active = True
 
     @contextmanager
     def resume_runtime(self) -> Iterator[bool]:
@@ -476,6 +472,9 @@ class SessionExecutionLease:
             if self._runtime_active:
                 owned.active_runtimes -= 1
                 self._runtime_active = False
+            if not owned.active_runtimes and owned.lifetime_fd is not None:
+                os.close(owned.lifetime_fd)
+                owned.lifetime_fd = None
             owned.refs -= 1
             if owned.refs:
                 return

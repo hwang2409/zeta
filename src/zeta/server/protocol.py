@@ -458,7 +458,7 @@ def validate_hello_role(
     features: frozenset[str],
 ) -> str:
     """Validate hello ``role`` against negotiated protocol version and features."""
-    if requested_role not in {"controller", "observer", "fleet_controller"}:
+    if not isinstance(requested_role, str) or requested_role not in {"controller", "observer", "fleet_controller"}:
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS,
             "role must be 'controller', 'observer', or 'fleet_controller'",

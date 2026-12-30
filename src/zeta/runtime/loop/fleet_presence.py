@@ -7,7 +7,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ...fleet.machine import FleetMachineIdError
 from ...fleet.presence import (
     DEFAULT_ROLE,
     FLEET_SURFACES,
@@ -102,7 +101,7 @@ class FleetPresenceMixin:
                     name=name,
                     cwd=str(cwd or ""),
                 )
-            except (FleetPresenceError, FleetMachineIdError, OSError):
+            except (FleetPresenceError, OSError):
                 logger.warning(
                     "could not activate fleet presence for session %s",
                     self.store.session_id,

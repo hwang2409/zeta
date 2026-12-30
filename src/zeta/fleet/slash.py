@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .machine import FleetMachineIdError
+from ..machine_identity import MachineIdError
 from .presence import FleetListSnapshot, FleetPresenceError, list_active_fleet_roots
 
 _FLEET_USAGE = "usage: /fleet [list]"
@@ -19,7 +19,8 @@ def format_fleet_list(
     host = f" ({snapshot.hostname})" if snapshot.hostname else ""
     count = len(snapshot.items)
     if count == 0:
-        return f"fleet: no active roots (machine {snapshot.machine_id[:12]}{host})"
+        status = "no active roots in this page; more candidates available" if snapshot.next_cursor else "no active roots"
+        return f"fleet: {status} (machine {snapshot.machine_id[:12]}{host})"
     noun = "root" if count == 1 else "roots"
     lines = [f"fleet: {count} active {noun} (machine {snapshot.machine_id[:12]}{host})"]
     for item in snapshot.items:
@@ -35,7 +36,7 @@ def format_fleet_list(
             f"surface={item.surface} activation={item.activation_id[:12]}{name_part}"
         )
     if snapshot.next_cursor is not None:
-        lines.append("  ... more active roots available")
+        lines.append("  ... more candidates available via fleet.list")
     return "\n".join(lines)
 
 
@@ -51,7 +52,7 @@ def run_fleet_slash(
         return _FLEET_USAGE
     try:
         snapshot = list_active_fleet_roots(home)
-    except (FleetPresenceError, FleetMachineIdError) as exc:
+    except (FleetPresenceError, MachineIdError) as exc:
         return f"fleet unavailable: {exc}"
     return format_fleet_list(snapshot, current_session_id=current_session_id)
 

@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import pty
+import select
 import stat
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from zeta.core.session_execution import (
     SessionExecutionLease,
     probe_runtime_execution_lease,
 )
+from zeta.core.session_files import SessionInUseError
 from zeta.core.store import ConversationStore
 from zeta.fleet import (
     FleetMachineIdError,
@@ -37,7 +39,6 @@ from zeta.fleet import (
     deactivate_root_presence,
     display_hostname,
     ensure_machine_id,
-    fleet_presence_path,
     fleet_root_lock,
     format_fleet_list,
     list_active_fleet_roots,
@@ -54,6 +55,15 @@ from zeta.tui.app import TUIApp
 pytestmark = pytest.mark.platform
 
 _PROMPT = b" \xe2\x80\xba "
+
+
+def _registered_activation(home: Path, session_id: str) -> str | None:
+    from zeta.fleet.presence import _open_index
+
+    with _open_index(home) as db:
+        assert db is not None
+        row = db.execute("SELECT activation_id FROM active WHERE session_id = ?", (session_id,)).fetchone()
+    return row[0] if row else None
 
 
 def _pty_env(home: Path) -> dict[str, str]:
@@ -134,14 +144,14 @@ def test_stable_machine_id_and_display_only_hostname(
     id_file.chmod(0o600)
     assert ensure_machine_id(other) == installed
 
-    # Unsafe permissions or symlink fail closed.
+    # Repair legacy permissions without rotating the identity; refuse symlinks.
     bad_home = tmp_path / "bad-home"
     bad_home.mkdir(mode=0o700)
     bad_file = bad_home / ".machine-id"
     bad_file.write_text("b" * 32 + "\n", encoding="ascii")
     bad_file.chmod(0o644)
-    with pytest.raises(FleetMachineIdError):
-        ensure_machine_id(bad_home)
+    assert ensure_machine_id(bad_home) == "b" * 32
+    assert stat.S_IMODE(bad_file.stat().st_mode) == 0o600
 
     link_home = tmp_path / "link-home"
     link_home.mkdir(mode=0o700)
@@ -300,15 +310,9 @@ async def test_shared_root_activation_exclusions_lease_liveness_and_incarnation(
             opened_proj.metadata.session_id
         ]
 
-        # Graceful close marks accepting=False under fleet_root_lock BEFORE lease drop.
-        proj_activation_id = proj_item.activation_id
+        # Graceful close deletes the exact registration before dropping the lease.
         await loop_proj.close()
-        raw_closed = json.loads(
-            fleet_presence_path(home, opened_proj.metadata.session_id).read_text(encoding="utf-8")
-        )
-        assert raw_closed["accepting"] is False
-        assert raw_closed["activation_id"] == proj_activation_id
-        assert "deactivated_at" in raw_closed
+        assert await asyncio.to_thread(_registered_activation, home, opened_proj.metadata.session_id) is None
         # Even while store.close() has not yet dropped runtime.lease, root is already offline!
         assert opened_proj.store.execution_lease.is_active_owned
         with fleet_root_lock(home, opened_proj.metadata.session_id) as lock:
@@ -387,14 +391,12 @@ def test_liveness_ignores_directory_flock_and_pid_hint_and_lock_seam_serializes(
         assert entered.wait(timeout=hang_guard())
         deactivator.start()
         # While lock is held, record is still accepting.
-        raw = json.loads(fleet_presence_path(home, sid).read_text(encoding="utf-8"))
-        assert raw["accepting"] is True
+        assert _registered_activation(home, sid) == record.activation_id
         release.set()
         holder.join(timeout=hang_guard())
         deactivator.join(timeout=hang_guard())
         assert deactivate_finished.is_set()
-        raw_after = json.loads(fleet_presence_path(home, sid).read_text(encoding="utf-8"))
-        assert raw_after["accepting"] is False
+        assert _registered_activation(home, sid) is None
 
         # Re-activate, then drop runtime.lease (simulating crash without deactivate).
         record2 = activate_root_presence(
@@ -460,6 +462,167 @@ def test_liveness_ignores_directory_flock_and_pid_hint_and_lock_seam_serializes(
         manager._storage_lease.close()
         if manager.project_registry is not None:
             manager.project_registry._storage_lease.close()
+
+
+def test_crashed_root_probes_do_not_block_resume(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    session_dir = home / "sessions" / "crashed"
+    session_dir.mkdir(parents=True)
+    owner = subprocess.Popen(
+        [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+from zeta.fleet import activate_root_presence
+home = Path(sys.argv[1])
+fd = os.open(home / 'sessions' / 'crashed', os.O_RDONLY)
+lease = SessionExecutionLease.acquire(fd, session_id='crashed', owner=OwnerHint('headless'))
+lease.activate_runtime()
+activate_root_presence(home, 'crashed', execution_epoch=lease.epoch, surface='headless')
+print(lease.epoch, flush=True)
+sys.stdin.read()
+""", str(home)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert owner.stdout is not None
+        assert select.select([owner.stdout], [], [], hang_guard())[0]
+        epoch = owner.stdout.readline().decode().strip()
+        assert len(epoch) == 32
+        assert len(list_active_fleet_roots(home).items) == 1
+    finally:
+        owner.kill()
+        reap_process(owner, timeout=hang_guard())
+        assert owner.stdin is not None and owner.stdout is not None
+        owner.stdin.close()
+        owner.stdout.close()
+
+    at_probe = threading.Event()
+    release = threading.Event()
+    first_results = []
+    real_flock = fcntl.flock
+    real_fcntl = fcntl.fcntl
+    lease_info = (session_dir / RUNTIME_LEASE_NAME).stat()
+    fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY)
+
+    def pause_if_probe_takes_writer_lock(lock_fd, operation):
+        real_flock(lock_fd, operation)
+        if threading.current_thread() is first and operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+            info = os.fstat(lock_fd)
+            if (info.st_dev, info.st_ino) == (lease_info.st_dev, lease_info.st_ino):
+                at_probe.set()
+                assert release.wait(hang_guard())
+
+    def pause_after_lifetime_query(lock_fd, operation, *args):
+        answer = real_fcntl(lock_fd, operation, *args)
+        if threading.current_thread() is first and operation == fcntl.F_GETLK:
+            at_probe.set()
+            assert release.wait(hang_guard())
+        return answer
+
+    def probe_first():
+        try:
+            first_results.append(probe_runtime_execution_lease(fd, expected_epoch=epoch).live)
+        finally:
+            at_probe.set()
+
+    first = threading.Thread(target=probe_first)
+    monkeypatch.setattr(fcntl, "flock", pause_if_probe_takes_writer_lock)
+    monkeypatch.setattr(fcntl, "fcntl", pause_after_lifetime_query)
+    first.start()
+    try:
+        assert at_probe.wait(hang_guard())
+        second_live = probe_runtime_execution_lease(fd, expected_epoch=epoch).live
+        try:
+            resumed = SessionExecutionLease.acquire(
+                fd, session_id="crashed", owner=OwnerHint("headless"), home=home
+            )
+        except SessionInUseError:
+            resumed_epoch = None
+        else:
+            try:
+                resumed_epoch = resumed.epoch
+                resumed.activate_runtime()
+                activate_root_presence(home, "crashed", execution_epoch=resumed_epoch, surface="headless")
+                assert not probe_runtime_execution_lease(fd, expected_epoch=epoch).live
+            finally:
+                resumed.close()
+        assert (second_live, resumed_epoch is not None) == (False, True)
+    finally:
+        release.set()
+        first.join(hang_guard())
+        os.close(fd)
+    assert first_results == [False]
+
+
+def test_fleet_list_page_bounds_presence_probes(tmp_path: Path, monkeypatch) -> None:
+    from zeta.fleet import presence
+
+    home = tmp_path / "home"
+    for index in range(60):
+        sid = f"root-{index:03}"
+        session = home / "sessions" / sid
+        session.mkdir(parents=True)
+        fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            lease = SessionExecutionLease.acquire(fd, session_id=sid, owner=OwnerHint("headless"))
+            try:
+                lease.activate_runtime()
+                activate_root_presence(
+                    home, sid, execution_epoch=lease.epoch, surface="headless",
+                    role="lead" if index >= 54 else "root",
+                )
+            finally:
+                lease.close()
+        finally:
+            os.close(fd)
+    probed = []
+
+    def verify(_home, _home_fd, record):
+        probed.append(record.session_id)
+        return True
+
+    # test-contract: complexity count or suppress actual candidate verification
+    monkeypatch.setattr(presence, "_verify_live_root", verify)
+    page = presence.read_fleet_list_page(home, {"limit": 2}, lambda _: True)
+    assert [row["session_id"] for row in page["items"]] == ["root-000", "root-001"]
+    # test-contract: complexity a healthy two-row page verifies only its two returned roots
+    assert probed == ["root-000", "root-001"]
+
+    probed.clear()
+    from zeta.fleet import run_fleet_slash
+
+    assert "more candidates" in run_fleet_slash(home, "")
+    # test-contract: complexity a page never verifies more candidates than its scan budget
+    assert len(probed) == 50
+
+    probed.clear()
+
+    def verify_live_tail(_home, _home_fd, record):
+        probed.append(record.session_id)
+        return record.session_id >= "root-052"
+
+    # test-contract: complexity count or suppress actual candidate verification
+    monkeypatch.setattr(presence, "_verify_live_root", verify_live_tail)
+    stale = presence.read_fleet_list_page(home, {"limit": 2}, lambda _: True)
+    assert stale["items"] == [] and stale["next_cursor"]
+    # test-contract: complexity a page never verifies more candidates than its scan budget
+    assert len(probed) == 50
+    next_page = presence.read_fleet_list_page(
+        home, {"limit": 2, "cursor": stale["next_cursor"]}, lambda _: True
+    )
+    assert [row["session_id"] for row in next_page["items"]] == ["root-052", "root-053"]
+    assert probed[50:] == ["root-050", "root-051", "root-052", "root-053"]
+
+    probed.clear()
+    filtered = presence.read_fleet_list_page(home, {"limit": 2, "role": "lead"}, lambda _: True)
+    assert filtered["items"] == [] and filtered["next_cursor"] and not probed
+    filtered_next = presence.read_fleet_list_page(
+        home, {"limit": 2, "role": "lead", "cursor": filtered["next_cursor"]}, lambda _: True
+    )
+    assert probed == ["root-054", "root-055"]
+    assert [row["session_id"] for row in filtered_next["items"]] == probed
 
 
 @pytest.mark.asyncio
@@ -583,6 +746,16 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
         )["error"]["code"] == -32602
         await bad_fc_sid.close()
 
+        for role in ([], {}):
+            malformed = await contract.connect("controller")
+            try:
+                reply = await malformed.request(
+                    "bad-role", "hello", {"protocol_version": "1.2", "role": role}
+                )
+                assert reply["error"]["code"] == -32602
+            finally:
+                await malformed.close()
+
         fc = await contract.connect("controller")
         fc_hello = await fc.request(
             "h-fc",
@@ -689,8 +862,7 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
         )
         assert serve_sid.encode("ascii") in pty_output[start:]
 
-        # 6. Crash TUI PTY with SIGKILL -> presence file still says accepting=true,
-        #    but real runtime.lease flock dropped, so fleet.list marks it offline immediately.
+        # 6. Crash the TUI: the index row remains, but kernel lifetime proof is gone.
         tui_proc.kill()
         await asyncio.to_thread(reap_process, tui_proc, timeout=hang_guard())
         tui_proc = None
@@ -698,8 +870,7 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
         os.close(master_fd)
         master_fd = slave_fd = -1
 
-        crashed_raw = json.loads(fleet_presence_path(home, tui_sid).read_text(encoding="utf-8"))
-        assert crashed_raw["accepting"] is True
+        assert await asyncio.to_thread(_registered_activation, home, tui_sid) == tui_first["activation_id"]
         after_crash = (await fc.request("after-crash", "fleet.list", {}))["result"]
         assert [item["session_id"] for item in after_crash["items"]] == [serve_sid]
 
@@ -737,8 +908,7 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
         tui_proc = None
         after_exit = (await fc.request("after-exit", "fleet.list", {}))["result"]
         assert [item["session_id"] for item in after_exit["items"]] == [serve_sid]
-        graceful_raw = json.loads(fleet_presence_path(home, tui_sid).read_text(encoding="utf-8"))
-        assert graceful_raw["accepting"] is False
+        assert await asyncio.to_thread(_registered_activation, home, tui_sid) is None
 
         await fc.close()
         await ctrl.close()
