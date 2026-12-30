@@ -1982,6 +1982,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
@@ -1996,12 +1997,18 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
-    assert upgrade_25.features == (StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,)
+    assert upgrade_25.features == (
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+    )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
-    assert storage_upgrade(26) is None
+    upgrade_26 = storage_upgrade(26)
+    assert upgrade_26 is not None and upgrade_26.features == (StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,)
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
+    assert storage_upgrade(27) is None

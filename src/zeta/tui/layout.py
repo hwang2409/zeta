@@ -207,7 +207,24 @@ class ComposerPadding(Container):
         return [self.content]
 
 
-class TranscriptMargins(VSplit):
+class _InsetSplit(VSplit):
+    """Two fixed rails around a pane that normally takes the remaining width."""
+
+    def _divide_widths(self, width: int) -> list[int] | None:
+        dimensions = [child.preferred_width(width) for child in self._all_children]
+        sizes = [dimension.min for dimension in dimensions]
+        elastic = [i for i, dimension in enumerate(dimensions) if dimension.min < dimension.max]
+        if len(elastic) == 1:
+            i = elastic[0]
+            extra = width - sum(sizes)
+            if extra >= 0 and dimensions[i].weight > 0:
+                sizes[i] = min(sizes[i] + extra, dimensions[i].max)
+                return sizes
+        # Fall back for too-small windows or layouts without one growing child.
+        return super()._divide_widths(width)
+
+
+class TranscriptMargins(_InsetSplit):
     """Transcript between side margins; sent-message bands bleed into them.
 
     A sent message is a full-width band like the composer. Rich only sees the
@@ -766,7 +783,7 @@ def full_screen_content(
     footer = to_container(footer)
     if isinstance(footer, Window):
         footer.width = Dimension(weight=1)
-    footer = VSplit(
+    footer = _InsetSplit(
         [
             Window(width=COMPOSER_CONTENT_PADDING, char=" "),
             footer,
@@ -826,7 +843,7 @@ def full_screen_content(
             return Dimension(min=max(0, min(requested, available)))
 
         # Above the composer, where the picker's keys act.
-        picker_row = VSplit(
+        picker_row = _InsetSplit(
             [
                 Window(width=CONTENT_MARGIN, char=" "),
                 Window(picker_card, height=picker_height, dont_extend_height=True),
