@@ -1415,51 +1415,91 @@ def test_injected_context_names_instruction_file_presence(
     assert "<zeta-root-instructions" not in ctx_override.system_prompt
 
 
+@pytest.fixture(params=["repository", "outside-git", "linked-worktree"])
+def instruction_checkout(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Path, Path]:
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    (primary / "AGENTS.md").write_text("primary agents content", encoding="utf-8")
+    (primary / "CLAUDE.md").write_text("primary claude shadowed", encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(primary), *args], check=True, capture_output=True)
+
+    if request.param != "outside-git":
+        git("init")
+    if request.param != "linked-worktree":
+        return primary, primary
+
+    git(
+        "-c", "user.name=test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "--allow-empty", "-m", "init",
+    )
+    checkout = tmp_path / "linked"
+    git("worktree", "add", "--detach", str(checkout), "HEAD")
+    cwd = checkout / "package" / "nested"
+    cwd.mkdir(parents=True)
+    (checkout / "AGENTS.md").write_text("linked agents content", encoding="utf-8")
+    (cwd.parent / "AGENTS.md").write_text("package agents content", encoding="utf-8")
+    (cwd / "AGENTS.md").write_text("nested agents content", encoding="utf-8")
+    return checkout, cwd
+
+
+def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> None:
+    assert f"Checked root: {root.resolve()}" in prompt
+    assert prompt.count("<zeta-root-instructions ") == 1
+    assert "primary claude shadowed" not in prompt
+    if cwd == root:
+        assert "- AGENTS.md: present=yes, loaded=yes" in prompt
+        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in prompt
+        assert prompt.count("primary agents content") == 1
+    else:
+        assert "- AGENTS.md: present=yes, loaded=yes" in prompt
+        assert "- CLAUDE.md: present=no, loaded=no" in prompt
+        assert "primary agents content" not in prompt
+        contents = ("linked agents content", "package agents content", "nested agents content")
+        assert all(prompt.count(content) == 1 for content in contents)
+        assert prompt.index(contents[0]) < prompt.index(contents[1]) < prompt.index(contents[2])
+
+
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_root_instruction_presence_reaches_tui_and_serve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_tui_prompt_reports_active_checkout_instructions(
+    instruction_checkout: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
 
-    from tests.support.fake_backend import FakeBackend
     from tests.support.owned import owned_app
+    from zeta.cli.main import build_parser
+    from zeta.tui.app import create_app
+
+    root, cwd = instruction_checkout
+    monkeypatch.chdir(cwd)
+    args = build_parser().parse_args(["--provider", "codex"])
+    app = await asyncio.to_thread(create_app, args)
+    async with owned_app(app):
+        _assert_checkout_instruction_prompt(app.loop.context_assembler.system_prompt.content[0].text, root, cwd)
+        tui_status = _format_status(app.slash_status())
+        if cwd == root:
+            assert str((root / "AGENTS.md").resolve()) in tui_status
+            assert str((root / "CLAUDE.md").resolve()) not in tui_status
+        else:
+            assert str((root / "AGENTS.md").resolve()) in tui_status
+            assert str((cwd.parent / "AGENTS.md").resolve()) in tui_status
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_serve_prompt_reports_active_checkout_instructions(
+    tmp_path: Path, instruction_checkout: tuple[Path, Path],
+) -> None:
+    from tests.support.fake_backend import FakeBackend
     from tests.support.serve_close import close_serve
     from tests.support.sockets import short_socket_path
     from tests.test_server import _connect, _request
-    from zeta.cli.main import build_parser
     from zeta.server import ZetaServer
-    from zeta.tui.app import create_app
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / "AGENTS.md").write_text("repo agents content", encoding="utf-8")
-    (repo / "CLAUDE.md").write_text("repo claude shadowed", encoding="utf-8")
-    await asyncio.to_thread(
-        subprocess.run, ["git", "init", str(repo)], check=True, capture_output=True
-    )
-
-    # Real TUI path via create_app
-    monkeypatch.chdir(repo)
-    args = build_parser().parse_args(["--provider", "codex"])
-    app = await asyncio.to_thread(create_app, args)
-    resolved_repo = repo.resolve()
-
-    def assert_root_prompt(prompt: str) -> None:
-        assert f"Checked root: {resolved_repo}" in prompt
-        assert prompt.count("<zeta-root-instructions ") == 1
-        assert prompt.count("- AGENTS.md: present=yes, loaded=yes") == 1
-        assert prompt.count("- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)") == 1
-        assert prompt.count("repo agents content") == 1
-        assert "repo claude shadowed" not in prompt
-
-    async with owned_app(app):
-        assert_root_prompt(app.loop.context_assembler.system_prompt.content[0].text)
-        tui_status = _format_status(app.slash_status())
-        assert str((repo / "AGENTS.md").resolve()) in tui_status
-        assert str((repo / "CLAUDE.md").resolve()) not in tui_status
-
-    # Real zeta serve path via ZetaServer
+    root, cwd = instruction_checkout
     serve_home = tmp_path / "serve-home"
     serve_home.mkdir(mode=0o700)
     server = ZetaServer(
@@ -1486,12 +1526,12 @@ async def test_root_instruction_presence_reaches_tui_and_serve(
                 writer,
                 "new",
                 "new_session",
-                {"provider": "codex", "cwd": str(repo)},
+                {"provider": "codex", "cwd": str(cwd)},
             )
         )[-1]
         assert "result" in created, created
         state = server.controllers.attached().runtime.state
         assert state is not None
-        assert_root_prompt(state.loop.context_assembler.system_prompt.content[0].text)
+        _assert_checkout_instruction_prompt(state.loop.context_assembler.system_prompt.content[0].text, root, cwd)
     finally:
         await close_serve(server, writer)

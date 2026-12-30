@@ -389,11 +389,7 @@ def compose_runtime(
             )
             return load_project_context(
                 cwd=cwd,
-                repo_root=(
-                    project_discovery.primary_root or project_discovery.cwd
-                    if project_discovery is not None
-                    else cwd
-                ),
+                repo_root=project_discovery.instruction_root if project_discovery is not None else cwd,
                 zeta_home=home,
                 catalog=loop.tool_registry.skill_catalog,
                 session_project=projection.session_project,

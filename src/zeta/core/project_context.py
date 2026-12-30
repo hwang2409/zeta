@@ -133,6 +133,11 @@ class ProjectDiscovery:
     registry_busy: bool = False
     git_unavailable: bool = False  # distinct from a successful discovery outside a repository
 
+    @property
+    def instruction_root(self) -> Path:
+        """Walk the active checkout, falling back to cwd if Git discovery failed."""
+        return self.repo_root if self.primary_root is not None else self.cwd
+
 
 def _run_discovery_git(
     directory: Path, arguments: list[str], *, deadline: float
