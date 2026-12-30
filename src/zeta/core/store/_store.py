@@ -9,7 +9,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from ...storage_format import (
     feature_enabled,
     open_writer,
     release_later,
+    release_now,
 )
 from .. import session_execution
 from ..agent_state import AgentStateMixin, _parse_agent_state
@@ -127,6 +128,17 @@ class ConversationStore(
     ChildRunStoreMixin,
     SessionStatePersistenceMixin,
 ):
+    @classmethod
+    def read_physical_entries(
+        cls, path: Path, directory_fd: int, source: TranscriptObservation, *, epoch: int,
+    ) -> tuple[ConversationEntry, ...]:
+        """Validate one bounded, caller-pinned source without a writer lease or sidecars."""
+        with cls(
+            path.parent, session_id=path.name, _read_only=True,
+            _transcript_observation=source, _physical_read=(directory_fd, epoch),
+        ):
+            return tuple(source.entries.values())
+
     def __init__(
         self,
         session_dir: str | Path | None = None,
@@ -154,6 +166,7 @@ class ConversationStore(
         _history_index: HistoryIndex | None = None,
         _on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
         _transcript_observation: TranscriptObservation | None = None,
+        _physical_read: tuple[int, int] | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
         # Descendant lifecycle lookups reuse this absolute root without querying cwd.
@@ -176,10 +189,12 @@ class ConversationStore(
             )
         with ExitStack() as storage_ownership:
             self._storage_lease = storage_ownership.enter_context(
+                nullcontext(None) if _physical_read is not None else
                 _storage_lease.retain()
                 if _storage_lease is not None
                 else open_writer(home)
             )
+            self._physical_epoch = _physical_read[1] if _physical_read is not None else None
             self.on_persisted_activity: Callable[[int], None] | None = None
             self._initialize_append_unlock_work()
             self.session_dir = self.root_dir / self.session_id
@@ -260,6 +275,21 @@ class ConversationStore(
             self._write_deadline: float | None = None
             self._rank_execution = _initialization_execution_ranked
             self.pending_prompt_queue = PendingPromptQueue(self)
+            if _physical_read is not None:
+                assert _read_only and _transcript_observation is not None
+                self.directory_fd = os.dup(_physical_read[0])
+                self._release_lease = weakref.finalize(self, release_later, os.close, self.directory_fd)
+                try:
+                    directory = os.fstat(self.directory_fd)
+                    self.directory_identity = directory.st_dev, directory.st_ino
+                    if self.directory_identity != _transcript_observation.directory_identity:
+                        raise ConversationIntegrityError("physical transcript directory changed")
+                    self._history_index_owner = False
+                    self._load_full()
+                except BaseException:
+                    release_now(self._release_lease)
+                    raise
+                return
             with ExitStack() as lease:
                 _, self.directory_fd = lease.enter_context(
                     session_directory(self.root_dir, self.session_id, lifetime=True)
@@ -617,6 +647,12 @@ class ConversationStore(
             current = by_id.get(current.parent_id)
         return False
 
+    @property
+    def _row_validation_epoch(self) -> int:
+        if self._physical_epoch is not None:
+            return self._physical_epoch
+        return self._storage_lease.observed_epoch
+
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
             if entry.type == WINDOW_EVENT_ROW:
@@ -626,7 +662,7 @@ class ConversationStore(
                 from .notification_context import NotificationContextRegistry
 
                 if entry.data["version"] == 2 and not feature_enabled(
-                    self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+                    self._row_validation_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
                 ):
                     raise ValueError("notification context v2 requires an advanced storage epoch")
                 NotificationContextRegistry(self).validate_registration_entry(entry)
@@ -643,7 +679,7 @@ class ConversationStore(
                 ):
                     raise ValueError("tool timing requires an advanced storage epoch")
                 if STAGED_CONTEXT in payload.metadata:
-                    if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
+                    if not feature_enabled(self._row_validation_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
                         raise ValueError("notification context claim requires an advanced storage epoch")
                     NotificationContextRegistry(self).validate_staged(entry, payload)
         except (KeyError, TypeError, ValueError) as exc:
@@ -662,7 +698,7 @@ class ConversationStore(
             and payload.tool_result.content_blocks is not None
             and any(memory_excluded(block) for block in payload.tool_result.content_blocks)
             and not feature_enabled(
-                self._storage_lease.observed_epoch,
+                self._row_validation_epoch,
                 StorageFeature.MCP_MEMORY_EXCLUSION,
             )
         ):
@@ -673,7 +709,7 @@ class ConversationStore(
 
     def _require_budget_window_epoch(self) -> None:
         if not feature_enabled(
-            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+            self._row_validation_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
         ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
