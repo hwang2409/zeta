@@ -22283,7 +22283,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         await asyncio.wait_for(backend.lead_follow_up_seen.wait(), 10)
         await asyncio.wait_for(lead_idle.wait(), 10)
         assert lead_idle_count >= 2
-        await asyncio.wait_for(lead_parked.wait(), 10)
+        await await_or_fail(lead_parked.wait(), what="lead parks on its running worker")
 
         # A live explicit-finish consumer stays parked, so no public action closes
         # its episode. Recreate the historical mid-run closed row with the
