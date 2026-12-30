@@ -211,12 +211,12 @@ class _HTTPFormFixture(BaseHTTPRequestHandler):
     def log_message(self, *_args: object) -> None:
         pass
 
-    def _respond(self, status: int, value: dict | None = None) -> None:
+    def _respond(self, status: int, value: dict | None = None, *, session: str = "form-session") -> None:
         body = b"" if value is None else json.dumps(value).encode()
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
-        self.send_header("mcp-session-id", "form-session")
+        self.send_header("mcp-session-id", session)
         self.end_headers()
         self.wfile.write(body)
 
@@ -527,3 +527,98 @@ async def test_oversize_form_staging_contains_no_readable_canary(monkeypatch) ->
         await envelope.close()
         store.close()
     assert handle.closed
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_http_form_reply_404_settles_live_post_before_peer_eof(tmp_path: Path, monkeypatch) -> None:
+    release_old_stream = threading.Event()
+    replies = queue.Queue()
+    initializations = queue.Queue()
+
+    class Fixture(_HTTPFormFixture):
+        def do_POST(self) -> None:
+            frame = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            method, request_id = frame.get("method"), frame.get("id")
+            session = self.headers.get("mcp-session-id")
+            if method == "initialize":
+                new_session = "original" if initializations.empty() else "replacement"
+                initializations.put(new_session)
+                self._respond(200, {"jsonrpc": "2.0", "id": request_id, "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                }}, session=new_session)
+            elif method == "notifications/initialized":
+                self._respond(202, session=session)
+            elif method is None:
+                replies.put((session, frame))
+                self._respond(404, session=session)
+            elif method == "tools/call" and session == "original" and frame["params"]["name"] == "ask":
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(_sse(_peer_form("original-form")))
+                self.wfile.flush()
+                release_old_stream.wait(hang_guard(60))
+            elif method == "tools/call" and session == "replacement" and frame["params"]["name"] == "check":
+                self._respond(200, {"jsonrpc": "2.0", "id": request_id, "result": {
+                    "content": [{"type": "text", "text": "replacement works"}],
+                }}, session=session)
+            else:
+                self._respond(400, session=session)
+
+    http = LoopbackHTTPServer(("127.0.0.1", 0), Fixture)
+
+    async def send_loopback(transport, request):
+        assert request.url.host == "127.0.0.1" and request.url.port == http.server_port
+        return await _REAL_ASYNC_HTTP(transport, request)
+
+    # test-contract: seam permit HTTP only to the fixture's loopback listener
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send_loopback)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    client = StreamableHTTPMCPClient(
+        MCPServerConfig("fixture", "streamable-http", url=f"http://127.0.0.1:{http.server_port}/mcp"),
+        home=str(tmp_path), form_enabled=True,
+    )
+    forms = SessionForms()
+    visible = asyncio.Event()
+    recovered = asyncio.Event()
+    forms.attach("operator", visible.set)
+    client.set_notification_sink(lambda method: recovered.set() if method == "notifications/tools/list_changed" else None)
+    original = None
+    try:
+        await client.connect()
+        abort = AbortSignal()
+        operation = FormOperation(forms, "fixture", "ask", "call", lambda: True, abort,
+                                  deadline=asyncio.get_running_loop().time() + hang_guard(60))
+        token = FORM_OPERATION.set(operation)
+        try:
+            original = asyncio.create_task(client.call_tool("ask", {}, abort))
+        finally:
+            FORM_OPERATION.reset(token)
+        await await_or_fail(visible.wait(), what="original form publication")
+        [row] = forms.list()
+        forms.submit(row["id"], "accept", {"label": ANSWER})
+        await await_or_fail(recovered.wait(), what="replacement session initialization")
+        replacement = await await_or_fail(client.call_tool("check", {}, AbortSignal()), what="replacement tool call")
+        assert not replacement.get("isError") and "replacement works" in str(replacement)
+        completed, _ = await asyncio.wait({original}, timeout=hang_guard())
+        assert original in completed, "reply 404 left the old tools/call waiting on the still-open SSE stream"
+        assert original.result().get("isError") is True
+        assert not forms.list()
+        assert not release_old_stream.is_set()
+        assert [initializations.get_nowait(), initializations.get_nowait()] == ["original", "replacement"]
+        assert initializations.empty()
+        session, reply = replies.get_nowait()
+        assert session == "original" and reply["id"] == "original-form"
+        assert reply["result"] == {"action": "accept", "content": {"label": ANSWER}}
+        assert replies.empty(), "the answer must not be retried on either session"
+    finally:
+        release_old_stream.set()
+        await client.close()
+        if original is not None:
+            await await_or_fail(asyncio.gather(original, return_exceptions=True), what="original tool cleanup")
+        forms.close()
+        await asyncio.to_thread(http.shutdown)
+        http.server_close()
+        await asyncio.to_thread(thread.join, hang_guard())
