@@ -458,6 +458,7 @@ class AccountStore(_AccountRegistry):
                     del value["defaults"][account.provider]
                 value["accounts"].pop(key)
                 value["labels"].pop(key, None)
+                value["catalog_login_ids"].pop(key, None)
                 self._write_registry(home_fd, value)
                 forget_account_listings(self._catalog_home(home_fd), key)
                 remove_account_directory(
@@ -678,7 +679,7 @@ class AccountStore(_AccountRegistry):
             "name": account.name,
         }
         if self._catalog_login_ids_enabled():
-            value["accounts"][key]["catalog_login_id"] = secrets.token_hex(16)
+            value["catalog_login_ids"][key] = secrets.token_hex(16)
         value["defaults"].setdefault(account.provider, key)
         self._write_registry(home_fd, value)
 
@@ -704,9 +705,8 @@ class AccountStore(_AccountRegistry):
         never wrongly reused.
         """
         value = value or self._read_registry(home_fd)
-        entry = value["accounts"].get(str(account))
-        if entry is not None and self._catalog_login_ids_enabled():
-            entry["catalog_login_id"] = secrets.token_hex(16)
+        if str(account) in value["accounts"] and self._catalog_login_ids_enabled():
+            value["catalog_login_ids"][str(account)] = secrets.token_hex(16)
             self._write_registry(home_fd, value)
         forget_account_listings(self._catalog_home(home_fd), str(account))
 
@@ -722,13 +722,13 @@ class AccountStore(_AccountRegistry):
         try:
             with self._read_home() as home_fd:
                 home = self._catalog_home(home_fd)
-                entry = self._read_registry(home_fd)["accounts"].get(str(account))
-            if entry is None or not self._catalog_login_ids_enabled():
+                login_id = self._read_registry(home_fd)["catalog_login_ids"].get(str(account))
+            if login_id is None or not self._catalog_login_ids_enabled():
                 return None
         except (AccountError, OSError, StorageFormatError) as exc:
             raise_if_out_of_files(exc, "account registry")
             return None
-        return _catalog_route(home, account, entry.get("catalog_login_id"), endpoint)
+        return _catalog_route(home, account, login_id, endpoint)
 
     def publish_catalog_route(
         self, account: AccountId, *, endpoint: EndpointSource | None = None
@@ -743,13 +743,13 @@ class AccountStore(_AccountRegistry):
             if not self._catalog_login_ids_enabled():
                 return None
             value = self._read_registry(home_fd)
-            entry = value["accounts"].get(str(account))
-            if entry is None:
+            key = str(account)
+            if key not in value["accounts"]:
                 return None
-            if "catalog_login_id" not in entry:
-                entry["catalog_login_id"] = secrets.token_hex(16)
+            if key not in value["catalog_login_ids"]:
+                value["catalog_login_ids"][key] = secrets.token_hex(16)
                 self._write_registry(home_fd, value)
-            return _catalog_route(self._catalog_home(home_fd), account, entry["catalog_login_id"], endpoint)
+            return _catalog_route(self._catalog_home(home_fd), account, value["catalog_login_ids"][key], endpoint)
 
     def migrate(self) -> tuple[str, ...]:
         warnings: list[str] = []
@@ -918,8 +918,11 @@ class AccountStore(_AccountRegistry):
             SetValue(("defaults",), value["defaults"]),
             SetValue(("labels",), value["labels"]),
         ]
+        # Absent below CATALOG_LOGIN_ID's epoch: only a login there adds the field.
+        if value["catalog_login_ids"] or (isinstance(current, Mapping) and "catalog_login_ids" in current):
+            mutations.append(SetValue(("catalog_login_ids",), value["catalog_login_ids"]))
         if isinstance(current, Mapping):
-            for field in ("accounts", "defaults", "labels"):
+            for field in ("accounts", "defaults", "labels", "catalog_login_ids"):
                 records = current.get(field)
                 if not isinstance(records, Mapping):
                     continue
@@ -941,6 +944,7 @@ class AccountStore(_AccountRegistry):
             return False
         if field == "defaults":
             return key in _PROVIDERS
+        # accounts, labels and catalog_login_ids are keyed by account
         try:
             account = AccountId(*key.split(":", 1))
         except (TypeError, ValueError):
@@ -1291,9 +1295,9 @@ class AccountCredentials:
 
 
 def _catalog_route(
-    home: HomeIdentity, account: AccountId, login_id: object, endpoint: EndpointSource | None
+    home: HomeIdentity, account: AccountId, login_id: str, endpoint: EndpointSource | None
 ) -> CatalogRoute | None:
-    if not isinstance(login_id, str) or (endpoint is None) == (account.provider == "openai"):
+    if (endpoint is None) == (account.provider == "openai"):
         return None
     provider = "claude" if account.provider == "anthropic" else account.provider
     return CatalogRoute(home, provider, str(account), login_id, endpoint)

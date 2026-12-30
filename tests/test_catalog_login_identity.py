@@ -17,7 +17,6 @@ from tests.support.account_homes import home_snapshot
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import hang_guard
 from zeta.accounts import AccountId, AccountStore
-from zeta.accounts.registry import AccountRegistryBrokenError
 from zeta.accounts.static import StaticCredentials
 from zeta.models import catalog
 from zeta.models.catalog import (
@@ -46,8 +45,12 @@ def tokens(name: str) -> OAuthTokens:
     return OAuthTokens(f"{name}-access", f"{name}-refresh", 9_999_999_999)
 
 
-def entry(home: Path, account: AccountId = ACCOUNT) -> dict[str, object]:
-    return json.loads((home / "accounts.json").read_text())["accounts"][str(account)]
+def registry(home: Path) -> dict[str, object]:
+    return json.loads((home / "accounts.json").read_text())
+
+
+def login_id(home: Path, account: AccountId = ACCOUNT) -> object:
+    return registry(home)["catalog_login_ids"].get(str(account))
 
 
 def decisive(route: CatalogRoute, *models: str) -> None:
@@ -59,16 +62,19 @@ def test_new_login_publishes_random_id_and_exact_route(tmp_path: Path) -> None:
     named_account_credentials(tmp_path, "codex", "work2").save(tokens("same"))
     named_account_credentials(tmp_path, "anthropic", "work1").save(tokens("same"))
 
-    login_id = entry(tmp_path)["catalog_login_id"]
+    first = login_id(tmp_path)
     route = AccountStore(tmp_path).catalog_route(ACCOUNT)
 
-    assert isinstance(login_id, str) and OPAQUE.fullmatch(login_id)
-    assert entry(tmp_path, AccountId("codex", "work2"))["catalog_login_id"] != login_id, (
+    assert isinstance(first, str) and OPAQUE.fullmatch(first)
+    assert registry(tmp_path)["accounts"][str(ACCOUNT)] == {"provider": "codex", "name": "work1"}, (
+        "account entries keep the exact shape releases before the stored-format gate read"
+    )
+    assert login_id(tmp_path, AccountId("codex", "work2")) != first, (
         "equal credentials must still get distinct login IDs"
     )
     stat = os.stat(tmp_path)
     assert route == CatalogRoute(
-        HomeIdentity(stat.st_dev, stat.st_ino, os.path.realpath(tmp_path)), "codex", "codex:work1", login_id
+        HomeIdentity(stat.st_dev, stat.st_ino, os.path.realpath(tmp_path)), "codex", "codex:work1", first
     )
     claude = AccountStore(tmp_path).catalog_route(AccountId("anthropic", "work1"))
     assert claude is not None and (claude.provider, claude.account) == ("claude", "anthropic:work1")
@@ -143,7 +149,7 @@ def test_old_epoch_writes_no_id_then_lazy_publication_tags_without_reading_crede
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [None, None], "an old-epoch home has no login identity"
-    assert "catalog_login_id" not in entry(tmp_path), "an old-epoch home must not get the new key"
+    assert "catalog_login_ids" not in registry(tmp_path), "an old-epoch home must not get the new field"
     advance(tmp_path, expected_epoch=27, target_epoch=28)
     account_files = home_snapshot(tmp_path / "accounts")
     store = AccountStore(tmp_path)
@@ -152,7 +158,7 @@ def test_old_epoch_writes_no_id_then_lazy_publication_tags_without_reading_crede
     route = store.publish_catalog_route(ACCOUNT)
 
     assert route is not None and route == store.catalog_route(ACCOUNT)
-    assert route.login_id == entry(tmp_path)["catalog_login_id"]
+    assert route.login_id == login_id(tmp_path)
     assert store.publish_catalog_route(ACCOUNT) == route, "publication is idempotent"
     assert store.publish_catalog_route(AccountId("codex", "absent")) is None
     assert home_snapshot(tmp_path / "accounts") == account_files, "credentials must be untouched"
@@ -175,20 +181,36 @@ def test_logout_drops_account_listings(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "change",
+    "stored",
     [
-        pytest.param({"label": "x"}, id="unknown-key"),
-        pytest.param({"catalog_login_id": "not-opaque"}, id="malformed-id"),
-        pytest.param({"catalog_login_id": 7}, id="non-string-id"),
+        pytest.param("not-opaque", id="malformed-id"),
+        pytest.param(7, id="non-string-id"),
     ],
 )
-def test_registry_entry_shape_is_closed(tmp_path: Path, change: dict[str, object]) -> None:
+def test_malformed_stored_id_is_an_unknown_login_and_logout_removes_ids(tmp_path: Path, stored: object) -> None:
     named_account_credentials(tmp_path, "codex", "work1").save(tokens("one"))
-    registry = json.loads((tmp_path / "accounts.json").read_text())
-    registry["accounts"][str(ACCOUNT)].update(change)
-    (tmp_path / "accounts.json").write_text(json.dumps(registry))
+    named_account_credentials(tmp_path, "codex", "work2").save(tokens("two"))
+    value = registry(tmp_path)
+    value["catalog_login_ids"][str(ACCOUNT)] = stored
+    value["catalog_login_ids"]["codex:absent"] = "c" * 32
+    value["future-field"] = True
+    (tmp_path / "accounts.json").write_text(json.dumps(value))
+    store = AccountStore(tmp_path)
+
+    assert store.catalog_route(ACCOUNT) is None
+    assert store.list() == [ACCOUNT, AccountId("codex", "work2")]
+
+    store.logout(AccountId("codex", "work2"), sessions_root=tmp_path / "sessions")
+
+    assert registry(tmp_path)["catalog_login_ids"] == {}
+    assert registry(tmp_path)["future-field"] is True
+
+
+def test_unreadable_registry_is_an_unknown_login_not_an_error(tmp_path: Path) -> None:
+    named_account_credentials(tmp_path, "codex", "work1").save(tokens("one"))
+    (tmp_path / "accounts.json").write_text("not json\n")
     store = AccountStore(tmp_path)
 
     with pytest.raises(AccountRegistryBrokenError):
         store.list()
-    assert store.catalog_route(ACCOUNT) is None, "an unreadable registry means an unknown login, not an error"
+    assert store.catalog_route(ACCOUNT) is None

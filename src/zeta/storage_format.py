@@ -334,8 +334,6 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "entry_sync_schema_resolution_candidate": frozenset({"kind", "local", "remote", "prepared"}),
     "entry_sync_entry_resolution_candidate": frozenset({"kind", "entry_ids", "local", "remote", "prepared"}),
     "account_publication_marker": frozenset({"provider", "name", "sha256"}),
-    # catalog_login_id is written only at CATALOG_LOGIN_ID's epoch
-    "account_registry_entry": frozenset({"provider", "name", "catalog_login_id"}),
     "memory_history_provenance": frozenset({"session_id", "seq_start", "seq_end", "fragment_start", "fragment_end", "model", "usage"}),
     "entry_memory_snapshot_reference": frozenset({"state"}),
     "legacy_memory_snapshot": frozenset({"brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md"}),

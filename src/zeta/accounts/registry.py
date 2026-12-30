@@ -73,10 +73,6 @@ def _registry_reference_index(
             raise TypeError
         provider, name = key.split(":", 1)
         require_closed_variant("account.provider", provider)
-        reject_unknown_keys(metadata, "account_registry_entry")
-        login_id = metadata.get("catalog_login_id")
-        if login_id is not None and (type(login_id) is not str or not CATALOG_LOGIN_ID.fullmatch(login_id)):
-            raise ValueError
         account = AccountId(provider, name)
         if key != str(account) or any(
             metadata.get(field) != expected
@@ -96,6 +92,20 @@ def _registry_reference_index(
     if set(labels) - set(accounts):
         raise ValueError
     return references
+
+
+def _catalog_login_ids(value: object, accounts: Mapping[str, Any]) -> dict[str, str]:
+    """Keep each well-formed ID of a registered account; anything else is an unknown login.
+
+    The IDs live beside the account entries, not in them: releases before the
+    stored-format gate read every entry as exactly provider and name.
+    """
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        key: login_id for key, login_id in value.items()
+        if key in accounts and type(login_id) is str and CATALOG_LOGIN_ID.fullmatch(login_id)
+    }
 
 
 def _retired_key(key: object) -> bool:
@@ -324,6 +334,7 @@ class _AccountRegistry:
             "accounts": {},
             "defaults": {},
             "labels": {},
+            "catalog_login_ids": {},
         }
         try:
             raw = _read_optional(home_fd, "accounts.json")
@@ -354,6 +365,7 @@ class _AccountRegistry:
                 "accounts": accounts,
                 "defaults": defaults,
                 "labels": labels,
+                "catalog_login_ids": _catalog_login_ids(value.get("catalog_login_ids"), accounts),
             }
             _registry_reference_index(normalized)
             for provider, key in defaults.items():
