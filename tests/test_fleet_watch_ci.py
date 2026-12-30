@@ -219,7 +219,7 @@ def test_watch_ci_reserves_before_fetch_maps_checks_and_legacy_statuses_and_pagi
         wall_time=clock.wall_time,
     )
 
-    assert observed_generations_at_fetch == [1, 2, 2]
+    assert observed_generations_at_fetch == [1, 2, 3]
     assert clock.sleeps == [60.0]
     assert result.outcome is WatchOutcome.PASSED
     assert result.exit_code == EXIT_PASSED
@@ -704,12 +704,123 @@ def test_watch_ci_revalidates_pr_head_move_mid_poll_before_terminal_result(
     assert result.outcome is WatchOutcome.SUPERSEDED
     assert result.exit_code == EXIT_SUPERSEDED
     assert result.observed_head == HEAD_B
-    assert result.polls == 2
-    assert clock.sleeps == [60.0]
+    assert result.publish_result is CiPublishResult.SUPERSEDED
+    assert result.checks == ()
+    assert result.polls == 1
+    assert clock.sleeps == []
     assert not any(HEAD_B in ep for ep in client.endpoints)
     snap = read_ci(home, scope)
     assert snap is not None and snap.superseded and snap.observed_head == HEAD_B
     assert snap.generation == 2 and snap.checks == ()
+
+
+@pytest.mark.parametrize("case", ["success", "failure", "closed"])
+def test_watch_ci_publishes_head_move_on_final_poll(tmp_path: Path, case: str) -> None:
+    home = _make_home(tmp_path)
+    scope = CiScope("root", "root:1", REPO, PR, HEAD_A)
+    clock = FakeClock()
+    ledger_path = home / "sessions" / "root" / "agents" / "1" / "fleet-ci-v1.json"
+    observed_generations_at_fetch: list[int] = []
+    pr_reads = 0
+
+    def handler(endpoint: str, _call: int) -> GitHubResponse:
+        nonlocal pr_reads
+        if endpoint.endswith(f"/pulls/{PR}"):
+            pr_reads += 1
+            raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+            observed_generations_at_fetch.append(raw["generation"])
+            if pr_reads == 1:
+                return _ok(_pr_body(HEAD_A, state="closed" if case == "closed" else "open"))
+            return _ok(_pr_body(HEAD_B))
+        if "/check-runs" in endpoint:
+            assert HEAD_A in endpoint
+            conclusion = "failure" if case == "failure" else "success"
+            return _ok({"total_count": 1, "check_runs": [_check_run(10, "ruff", "completed", conclusion)]})
+        assert HEAD_A in endpoint
+        return _ok({"sha": HEAD_A, "total_count": 0, "statuses": []})
+
+    client = StubGitHubClient(handler)
+    result = watch_ci(
+        home,
+        scope,
+        client=client,
+        poll_seconds=60.0,
+        deadline_minutes=0.5,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        wall_time=clock.wall_time,
+    )
+    assert result.outcome is WatchOutcome.SUPERSEDED
+    assert result.exit_code == EXIT_SUPERSEDED
+    assert result.observed_head == HEAD_B
+    assert result.publish_result is CiPublishResult.SUPERSEDED
+    assert result.checks == ()
+    assert result.polls == 1
+    assert result.generation == 2
+    assert observed_generations_at_fetch == [1, 2]
+    assert clock.sleeps == []
+    assert not any(HEAD_B in ep for ep in client.endpoints)
+    snap = read_ci(home, scope)
+    assert snap is not None and snap.superseded and snap.observed_head == HEAD_B
+    assert snap.generation == 2 and snap.checks == ()
+
+
+@pytest.mark.parametrize("concurrent_kind", ["newer_current", "newer_superseded"])
+def test_watch_ci_terminal_head_move_respects_newer_concurrent_publication(
+    tmp_path: Path, concurrent_kind: str,
+) -> None:
+    home = _make_home(tmp_path)
+    scope = CiScope("root", "root:1", REPO, PR, HEAD_A)
+    head_c = "c" * 40
+    clock = FakeClock()
+    pr_reads = 0
+    newer_check = CiCheck("check:ruff", 11, CiCheckState.PENDING)
+
+    def handler(endpoint: str, _call: int) -> GitHubResponse:
+        nonlocal pr_reads
+        if endpoint.endswith(f"/pulls/{PR}"):
+            pr_reads += 1
+            if pr_reads == 1:
+                return _ok(_pr_body(HEAD_A))
+            # While terminal PR revalidation is in flight, a newer reservation publishes first.
+            newer = reserve_ci(home, scope)
+            assert newer.generation == 3
+            if concurrent_kind == "newer_current":
+                assert publish_ci(home, newer, observed_head=HEAD_A, checks=(newer_check,)) is CiPublishResult.CURRENT
+            else:
+                assert publish_ci(home, newer, observed_head=head_c) is CiPublishResult.SUPERSEDED
+            return _ok(_pr_body(HEAD_B))
+        if "/check-runs" in endpoint:
+            return _ok({"total_count": 1, "check_runs": [_check_run(10, "ruff", "completed", "success")]})
+        return _ok({"sha": HEAD_A, "total_count": 0, "statuses": []})
+
+    result = watch_ci(
+        home,
+        scope,
+        client=StubGitHubClient(handler),
+        poll_seconds=60.0,
+        deadline_minutes=0.5,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        wall_time=clock.wall_time,
+    )
+    snap = read_ci(home, scope)
+    assert snap is not None and snap.generation == 3
+    assert result.publish_result is CiPublishResult.STALE
+    assert result.generation == 3
+    assert clock.sleeps == []
+    if concurrent_kind == "newer_current":
+        assert result.outcome is WatchOutcome.TIMEOUT
+        assert result.exit_code == EXIT_TIMEOUT
+        assert result.observed_head == HEAD_A
+        assert result.checks == (newer_check,)
+        assert not snap.superseded and snap.observed_head == HEAD_A and snap.checks == (newer_check,)
+    else:
+        assert result.outcome is WatchOutcome.SUPERSEDED
+        assert result.exit_code == EXIT_SUPERSEDED
+        assert result.observed_head == head_c
+        assert result.checks == ()
+        assert snap.superseded and snap.observed_head == head_c and snap.checks == ()
 
 
 @pytest.mark.parametrize("ruff_conclusion", ["success", "failure"])

@@ -40,8 +40,10 @@ from . import (
     MAX_CI_CHECKS,
     CiCheck,
     CiCheckState,
+    CiObservation,
     CiPublishResult,
     CiScope,
+    CiSnapshot,
     publish_ci,
     read_ci,
     reserve_ci,
@@ -759,9 +761,44 @@ def _confirmed_attempts(
     return True
 
 
+class _ObservationOwner:
+    """Single generation-ordered owner for provider head/check ledger publication."""
+
+    def __init__(self, home: Path, scope: CiScope) -> None:
+        self._home = home
+        self._scope = scope
+        self.snapshot: CiSnapshot | None = None
+        self.last_publish: CiPublishResult | None = None
+
+    def reserve(self) -> CiObservation:
+        return reserve_ci(self._home, self._scope)
+
+    def publish(
+        self,
+        observation: CiObservation,
+        *,
+        observed_head: str,
+        checks: tuple[CiCheck, ...] = (),
+    ) -> CiSnapshot | None:
+        scoped_checks = checks if observed_head == self._scope.expected_head else ()
+        self.last_publish = publish_ci(
+            self._home,
+            observation,
+            observed_head=observed_head,
+            checks=scoped_checks,
+        )
+        self.snapshot = read_ci(self._home, self._scope)
+        return self.snapshot
+
+    def refresh(self) -> CiSnapshot | None:
+        self.snapshot = read_ci(self._home, self._scope)
+        return self.snapshot
+
+
 def _revalidate_pr_change(
     client: GitHubClient,
     scope: CiScope,
+    owner: _ObservationOwner,
     fetched: _FetchedSnapshot,
     fetched_labels: frozenset[str] | None,
     *,
@@ -771,6 +808,7 @@ def _revalidate_pr_change(
 ) -> str | None:
     if remaining() <= 0:
         return "deadline reached before PR revalidation"
+    observation = owner.reserve()
     current = _fetch_pr(
         client,
         scope,
@@ -779,6 +817,9 @@ def _revalidate_pr_change(
         wall_time=wall_time,
     )
     if current.observed_head != fetched.observed_head:
+        owner.publish(observation, observed_head=current.observed_head, checks=())
+        if owner.last_publish is CiPublishResult.STALE:
+            return "waiting for a fresh accepted CI observation"
         return f"PR head changed to {current.observed_head} during CI evaluation"
     if current.pr_state != fetched.pr_state:
         return f"PR state changed to {current.pr_state} during CI evaluation"
@@ -840,49 +881,67 @@ def watch_ci(
         return deadline - monotonic()
 
     polls = 0
-    snapshot = None
-    last_publish = None
+    owner = _ObservationOwner(home, scope)
 
     def result(outcome: WatchOutcome, code: int, reason: str | None = None) -> WatchResult:
-        if snapshot is not None and snapshot.superseded:
+        snap = owner.snapshot
+        if snap is not None and snap.superseded:
             outcome, code, reason = (WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED,
-                                     f"PR head moved to {snapshot.observed_head}")
+                                     f"PR head moved to {snap.observed_head}")
         return WatchResult(
-            outcome, code, scope, snapshot.observed_head if snapshot else None,
-            snapshot.generation if snapshot else None, last_publish, snapshot.checks if snapshot else (),
+            outcome, code, scope, snap.observed_head if snap else None,
+            snap.generation if snap else None, owner.last_publish, snap.checks if snap else (),
             polls, reason,
         )
+
+    def confirm_terminal(
+        fetched: _FetchedSnapshot,
+        fetched_labels: frozenset[str] | None,
+        accepted_snapshot: CiSnapshot,
+        outcome: WatchOutcome,
+        code: int,
+        reason: str | None = None,
+    ) -> tuple[WatchResult | None, str | None]:
+        changed = _revalidate_pr_change(
+            transport, scope, owner, fetched, fetched_labels,
+            remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+        )
+        if owner.snapshot is not None and owner.snapshot.superseded:
+            return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED), None
+        if changed is not None:
+            return None, changed
+        verified = owner.refresh()
+        if verified == accepted_snapshot and remaining() > 0:
+            return result(outcome, code, reason), None
+        if verified is not None and verified.superseded:
+            return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED), None
+        return None, None
 
     with _watcher_lock(home, scope):
         while True:
             polls += 1
-            observation = reserve_ci(home, scope)
+            observation = owner.reserve()
             delay = poll_seconds
             waiting = "waiting for a fresh accepted CI observation"
             try:
                 fetched = _fetch_snapshot(
                     transport, scope, remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
                 )
-                last_publish = publish_ci(home, observation, observed_head=fetched.observed_head, checks=fetched.checks)
-                snapshot = read_ci(home, scope)
+                snapshot = owner.publish(
+                    observation, observed_head=fetched.observed_head, checks=fetched.checks,
+                )
                 if snapshot is not None and snapshot.superseded:
                     return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
-                if (last_publish is CiPublishResult.CURRENT and snapshot is not None
+                if (owner.last_publish is CiPublishResult.CURRENT and snapshot is not None
                         and snapshot.generation == observation.generation):
                     if fetched.pr_state == "closed":
-                        changed = _revalidate_pr_change(
-                            transport, scope, fetched, None,
-                            remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                        terminal_result, retry_reason = confirm_terminal(
+                            fetched, None, snapshot, WatchOutcome.CLOSED, EXIT_FAILED, "PR is closed",
                         )
-                        if changed is not None:
-                            waiting = changed
-                        else:
-                            verified = read_ci(home, scope)
-                            if verified == snapshot and remaining() > 0:
-                                return result(WatchOutcome.CLOSED, EXIT_FAILED, "PR is closed")
-                            snapshot = verified
-                            if snapshot is not None and snapshot.superseded:
-                                return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
+                        if terminal_result is not None:
+                            return terminal_result
+                        if retry_reason is not None:
+                            waiting = retry_reason
                     else:
                         fetched_labels = _pr_label_names(fetched.labels)
                         if fetched.base != "main" or fetched_labels is None:
@@ -915,27 +974,21 @@ def watch_ci(
                             ):
                                 waiting = "required check runs not confirmed by latest Actions jobs"
                             else:
-                                changed = _revalidate_pr_change(
-                                    transport, scope, fetched, fetched_labels,
-                                    remaining=remaining, min_rate_limit=rate_limit_seconds, wall_time=wall_time,
+                                terminal_result, retry_reason = confirm_terminal(
+                                    fetched, fetched_labels, snapshot, *terminal,
                                 )
-                                if changed is not None:
-                                    waiting = changed
-                                else:
-                                    verified = read_ci(home, scope)
-                                    if verified == snapshot and remaining() > 0:
-                                        return result(*terminal)
-                                    snapshot = verified
-                                    if snapshot is not None and snapshot.superseded:
-                                        return result(WatchOutcome.SUPERSEDED, EXIT_SUPERSEDED)
+                                if terminal_result is not None:
+                                    return terminal_result
+                                if retry_reason is not None:
+                                    waiting = retry_reason
             except _RateLimited as limited:
                 delay = limited.delay_seconds
                 waiting = "github rate-limit backoff exceeds remaining deadline"
             except (_IncompleteSnapshot, CiCheckOrderError) as exc:
-                snapshot = read_ci(home, scope)
+                owner.refresh()
                 return result(WatchOutcome.INCOMPLETE, EXIT_INCOMPLETE, str(exc))
             if remaining() <= delay:
-                snapshot = read_ci(home, scope)
+                owner.refresh()
                 return result(WatchOutcome.TIMEOUT, EXIT_TIMEOUT, waiting)
             sleep(delay)
 
