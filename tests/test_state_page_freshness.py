@@ -1,12 +1,9 @@
-"""Continue live keyset listings through serve, even when a snapshot is lost."""
+"""Live keyset pages use the same rows and order as a full walk."""
 
 import asyncio
 import json
 import os
 import shutil
-import time
-from collections import Counter
-from types import SimpleNamespace
 
 import pytest
 
@@ -20,19 +17,7 @@ from zeta.core.agent_progress import (
 )
 from zeta.core.session import SessionManager
 from zeta.protocol.types import ToolCall
-from zeta.server import ZetaServer, read_catalog
-
-
-@pytest.fixture
-def settled(monkeypatch):
-    # Also run the owner-count assertions against revisions before snapshots existed.
-    try:
-        from zeta.server import page_snapshot
-    except ImportError:
-        return
-
-    # test-contract: seam skip the wait for fixture timestamps outside the racy window.
-    monkeypatch.setattr(page_snapshot, "_capture_cutoff_ns", lambda: time.time_ns() + 2_000_000_000, raising=False)
+from zeta.server import ZetaServer, read_sessions
 
 
 @pytest.fixture
@@ -66,66 +51,84 @@ async def _page(client, method, params, **page):
     return (await client.request("page", method, {**params, **page}))["result"]
 
 
-async def _walk(client, method, params, *, limit, first=None):
-    page = await _page(client, method, params, limit=limit) if first is None else first
-    rows = list(page["items"])
-    while (cursor := page["next_cursor"]) is not None:
-        page = await _page(client, method, params, limit=limit, cursor=cursor)
-        rows.extend(page["items"])
-    return rows
+@pytest.mark.parametrize("status", [None, "finished", "idle"])
+async def test_agent_pages_match_reference_full_walk(listing, status):
+    from zeta.read_page import Key, page_result, resume
 
-
-@pytest.mark.parametrize("method", ["state_agents", "state_catalog"])
-async def test_listing_reads_owner_once(listing, settled, monkeypatch, method):
     home, sid, client, other = listing
-    params = {} if method == "state_agents" else {"kind": "profiles"}
-    for i in range(1, 10):
-        if method == "state_agents":
-            _child(home / "sessions", f"{sid}:1:{i}")
-        else:
-            _profile(home, f"!synthetic-{i}")
-    expected = (await _page(client, method, params, limit=200))["items"]
-    counts = Counter()
-    # test-contract: complexity count owner operations, not elapsed time.
-    original_open, original_owner = os.open, read_catalog._owner_rows
+    root = home / "sessions"
+    # Ties use the run id; include a real Unix epoch key. Broken rows are absent.
+    samples = [
+        ("1", "2026-11-19T00:00:00+00:00", "completed"),
+        ("1:2", "2026-11-19T00:00:00+00:00", "completed"),
+        ("3", "1970-01-01T00:00:00+00:00", "idle"),
+        ("4", "1970-01-02T00:00:00+00:00", "completed"),
+        ("5", "2026-11-20T00:00:00+00:00", "completed"),
+    ]
+    expected = []
+    for suffix, timestamp, state in samples:
+        run_id = f"{sid}:{suffix}"
+        path = _child(root, run_id) / "agent_lifecycle.json"
+        lifecycle = json.loads(path.read_text())
+        lifecycle.update(started_at=timestamp, state=state)
+        if state == "idle":
+            lifecycle["finished_at"] = None
+        path.write_text(json.dumps(lifecycle))
+        expected.append({
+            "run_id": run_id, "session_id": sid, "parent_run_id": run_id.rsplit(":", 1)[0] if ":" in suffix else None,
+            "profile": "worker", "status": "finished" if state == "completed" else state, "background": None,
+            "started_ns": read_sessions._ns(timestamp), "ended_ns": read_sessions._ns(lifecycle["finished_at"]),
+        })
+    _child(root, f"{sid}:6", broken=True)
+    params = {} if status is None else {"status": status}
+    expected = [row for row in expected if status is None or row["status"] == status]
 
-    def counted_open(path, *args, **kwargs):
-        if os.path.basename(path) == "agent_lifecycle.json":
-            counts["lifecycle"] += 1
-        return original_open(path, *args, **kwargs)
+    def key(row):
+        return (0 if row["started_ns"] is None else row["started_ns"] + 1, row["run_id"])
 
-    def counted_owner(*args, **kwargs):
-        counts["catalog"] += 1
-        return original_owner(*args, **kwargs)
+    # Reference algorithm: project all rows, filter and sort all eligible rows, then slice.
+    order = (Key("started_ns", int, descending=True), Key("run_id", str, descending=True))
+    expected.sort(key=key, reverse=True)
+    for select in (None, sid):
+        selected = params if select is None else {**params, "session_id": select}
+        cursor = None
+        for connection, limit in [(client, 1), (other, 2)] * len(expected):
+            start = resume(cursor, ("state_agents", select, status), (), order)
+            remaining = [row for row in expected if start.position is None or key(row) < start.position]
+            reference = page_result(
+                remaining[:limit], lambda i, rows=remaining: key(rows[i]), start, more=len(remaining) > limit,
+                total=None, fits=lambda _: True, shape=lambda items, cursor: {"items": items, "next_cursor": cursor},
+            )
+            page = await _page(connection, "state_agents", selected, limit=limit, cursor=cursor)
+            assert {k: page[k] for k in reference} == reference
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert cursor is None
 
-    # test-contract: complexity count original owner operations via real requests.
-    monkeypatch.setattr(os, "open", counted_open)
-    # test-contract: complexity count catalog discovery calls.
-    monkeypatch.setattr(read_catalog, "_owner_rows", counted_owner)
-    first = await _page(client, method, params, limit=1)
-    assert await _walk(client, method, params, limit=2, first=first) == expected
-    if method == "state_agents":
-        # test-contract: complexity one full lifecycle pass per walk.
-        assert counts["lifecycle"] == 10  # Nine children and their missing-lifecycle parent slot.
-    else:
-        # test-contract: complexity one owner discovery per walk.
-        assert counts["catalog"] == 1
 
-    # Both clients may continue at different positions, without consuming a cursor.
-    async def parallel(connection, limit):
-        return await _walk(connection, method, params, limit=limit)
-    walks = await await_or_fail(asyncio.gather(parallel(client, 2), parallel(other, 3)), what="parallel listings")
-    assert walks == [expected, expected]
-    wrong = {"status": "running"} if method == "state_agents" else {"kind": "skills"}
-    cursor = first["next_cursor"]
-    for bad in ({**params, **wrong, "cursor": cursor}, {**params, "cursor": cursor + "!"}):
-        reply = await client.request("bad", method, bad)
-        assert (reply["error"]["code"], reply["error"]["data"]) == (-32602, {"code": "invalid_params"})
+async def test_agent_page_projects_only_returned_rows(listing, monkeypatch):
+    home, sid, client, _ = listing
+    for index in range(1, 10):
+        _child(home / "sessions", f"{sid}:{index}")
+    original = read_sessions._ns
+    finished = 0
+
+    def count_finished(value):
+        nonlocal finished
+        finished += value == "2026-11-19T00:00:02+00:00"
+        return original(value)
+
+    # test-contract: complexity count finished-at conversions, not elapsed time.
+    monkeypatch.setattr(read_sessions, "_ns", count_finished)
+    first = await _page(client, "state_agents", {}, limit=2)
+    assert len(first["items"]) == 2
+    assert finished == 2
 
 
 @pytest.mark.parametrize("change", ["add", "delete", "replace", "in_place", "live"])
 @pytest.mark.platform
-async def test_agent_continuation_matches_fresh_walk_after_nested_change(listing, settled, change):
+async def test_agent_continuation_matches_fresh_walk_after_nested_change(listing, change):
     home, sid, client, _ = listing
     sessions = home / "sessions"
     parent = _child(sessions, f"{sid}:1")
@@ -165,41 +168,6 @@ async def test_agent_continuation_matches_fresh_walk_after_nested_change(listing
         remove_live_agent_lifecycle(lifecycle)
 
 
-@pytest.mark.parametrize("policy", ["count", "bytes", "age"])
-async def test_catalog_continues_after_snapshot_eviction(listing, settled, monkeypatch, policy):
-    from zeta.server import page_snapshot
-
-    home, _, client, _ = listing
-    params = {"kind": "profiles"}
-    for name in ("!a", "!c", "!d"):
-        _profile(home, name)
-    original_owner = read_catalog._owner_rows
-    calls = []
-
-    def owner(path, kind, *args):
-        calls.append(kind)
-        return original_owner(path, kind, *args)
-
-    # test-contract: size exercise production admission/eviction with reduced limits.
-    # test-contract: complexity count rebuilds after the bound is hit.
-    monkeypatch.setattr(read_catalog, "_owner_rows", owner)
-    if policy == "count":
-        # test-contract: seam lower the production bound without a large fixture.
-        monkeypatch.setattr(page_snapshot, "_MAX_ENTRIES", 1)
-    elif policy == "bytes":
-        # test-contract: seam lower the production bound without a large fixture.
-        monkeypatch.setattr(page_snapshot, "_MAX_BYTES", 1)
-    else:
-        # test-contract: seam lower the production bound without a large fixture.
-        monkeypatch.setattr(page_snapshot, "_MAX_AGE", 0)
-    first = await _page(client, "state_catalog", params, limit=1)
-    if policy == "count":
-        await _page(client, "state_catalog", {"kind": "commands"}, limit=1)
-    next_page = await _page(client, "state_catalog", params, limit=2, cursor=first["next_cursor"])
-    assert [row["name"] for row in next_page["items"]] == ["!c", "!d"]
-    assert calls.count("profiles") == 2
-
-
 async def test_catalog_cursor_sees_edits_and_manifest_errors(listing):
     home, _, client, _ = listing
     params = {"kind": "profiles"}
@@ -218,40 +186,23 @@ async def test_catalog_cursor_sees_edits_and_manifest_errors(listing):
 
 
 @pytest.mark.platform
-async def test_agent_cursor_sees_equal_length_rewrite_in_same_tick(listing, monkeypatch):
+async def test_agent_cursor_sees_equal_length_rewrite_with_held_mtime(listing):
     home, sid, client, _ = listing
     target = _child(home / "sessions", f"{sid}:1") / "agent_lifecycle.json"
     _child(home / "sessions", f"{sid}:2")
-    from zeta.server import page_snapshot
-
-    original_lstat = os.lstat
-    original_stat = original_lstat(target)
-    cutoff = time.time_ns() + 1_000_000_000
-    # Age the other sources but model the target ctime as one coarse tick inside the window.
-    frozen = SimpleNamespace(st_dev=original_stat.st_dev, st_ino=original_stat.st_ino,
-                             st_mode=original_stat.st_mode, st_size=original_stat.st_size,
-                             st_mtime_ns=original_stat.st_mtime_ns, st_ctime_ns=cutoff + 100_000_000)
-    # test-contract: seam model a coarse filesystem tick without waiting or changing the owner read.
-    monkeypatch.setattr(page_snapshot, "_capture_cutoff_ns", lambda: cutoff, raising=False)
-
-    def coarse_lstat(path, *args, **kwargs):
-        if path == os.fspath(target):
-            return frozen
-        return original_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", coarse_lstat)
+    original_stat = target.stat()
     first = await _page(client, "state_agents", {}, limit=1)
     original = target.read_bytes()
     changed = original.replace(b'"worker"', b'"helper"')
     assert changed != original and len(changed) == len(original)
     target.write_bytes(changed)
-    os.utime(target, ns=(original_stat.st_atime_ns, frozen.st_mtime_ns))
+    os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     result = await _page(client, "state_agents", {}, cursor=first["next_cursor"])
     assert result["items"][0]["profile"] == "helper"
 
 
 @pytest.mark.platform
-async def test_catalog_cursor_sees_edit_without_membership_change(listing, settled):
+async def test_catalog_cursor_sees_edit_without_membership_change(listing):
     home, _, client, _ = listing
     _profile(home, "!a")
     target = _profile(home, "!c")
@@ -263,7 +214,7 @@ async def test_catalog_cursor_sees_edit_without_membership_change(listing, settl
 
 @pytest.mark.parametrize("change", ["add", "delete"])
 @pytest.mark.platform
-async def test_agent_cursor_sees_root_membership_change(listing, settled, change):
+async def test_agent_cursor_sees_root_membership_change(listing, change):
     home, sid, client, _ = listing
     _child(home / "sessions", f"{sid}:1")
     _child(home / "sessions", f"{sid}:2")
@@ -287,7 +238,7 @@ async def test_agent_cursor_sees_root_membership_change(listing, settled, change
 
 
 @pytest.mark.platform
-async def test_agent_cursor_sees_parent_marker_only_change(listing, settled):
+async def test_agent_cursor_sees_parent_marker_only_change(listing):
     home, sid, client, _ = listing
     parent = _child(home / "sessions", f"{sid}:1")
     child = _child(home / "sessions", f"{sid}:1:2")
@@ -307,7 +258,7 @@ async def test_agent_cursor_sees_parent_marker_only_change(listing, settled):
 
 
 @pytest.mark.platform
-async def test_warm_catalog_cursor_refuses_newly_unsafe_ancestor(listing, settled):
+async def test_catalog_cursor_refuses_newly_unsafe_ancestor(listing):
     home, _, client, _ = listing
     _profile(home, "!a")
     _profile(home, "!c")

@@ -14,12 +14,12 @@ from dataclasses import replace
 from functools import partial
 
 from ....core.checkpoints import ConversationIntegrityError
+from ....core.session import validate_session_id
 from ....core.session_files import (
     SessionError,
     SessionNotFoundError,
     child_directory,
     session_root,
-    validate_session_id,
 )
 from ....core.store import ConversationStore, ObserverSnapshotChanged
 from ....core.store._history_index import (

@@ -384,13 +384,7 @@ async def test_projectless_launch_scope_moves_once_only_to_the_exact_launch_root
 
 
 @pytest.mark.platform
-async def test_warm_agent_cursor_rechecks_by_id_scope(tmp_path, monkeypatch):
-    from time import time_ns
-
-    from zeta.server import page_snapshot
-
-    # test-contract: seam age only the capture clock, keeping the production scope resolver live.
-    monkeypatch.setattr(page_snapshot, "_capture_cutoff_ns", lambda: time_ns() + 2_000_000_000, raising=False)
+async def test_agent_cursor_rechecks_by_id_scope(tmp_path):
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False)
     home = harness.server.home
     elsewhere = tmp_path / "elsewhere"

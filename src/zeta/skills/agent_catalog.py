@@ -314,7 +314,6 @@ def discover_agents(
     source: str,
     notices: list[str] | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
-    watch: Callable[[Path], None] | None = None,
     agents_dir: Path | None = None,
 ) -> list[AgentPreset]:
     """Discover one tier of flat agent definitions."""
@@ -326,14 +325,12 @@ def discover_agents(
         build=lambda document: build_agent(document, source, notices),
         notices=notices,
         capture=capture,
-        watch=watch,
     )
 
 
 def discover_session_agents(
     *, home: str | Path | None = None, project_dir: str | Path | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
-    watch: Callable[[Path], None] | None = None,
 ) -> AgentCatalog:
     """Discover packaged, home, and project agents for one session."""
 
@@ -344,7 +341,7 @@ def discover_session_agents(
             replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
         ],
         discover=lambda root, source, notices: discover_agents(
-            root, source=source, notices=notices, capture=capture, watch=watch
+            root, source=source, notices=notices, capture=capture
         ),
         warn_override=lambda agent: warn_discovery(
             agent.path or Path(agent.name),

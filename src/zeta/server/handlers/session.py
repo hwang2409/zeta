@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ...core.checkpoints import list_branches_from_entries
-from ...core.session_files import SessionError, validate_session_id
+from ...core.session import SessionError, validate_session_id
 from ...core.store._child_runs import parse_child_run_id
 from ...core.transcript_recovery import RepairResult
 from ...core.transcript_recovery.runtime import (

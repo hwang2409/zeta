@@ -185,7 +185,6 @@ def load_custom_commands(
     *,
     home: str | Path | None,
     project_dir: str | Path | None,
-    watch: Callable[[Path], None] | None = None,
 ) -> CommandLoadResult:
     """Load project commands over home commands without touching other homes."""
 
@@ -197,11 +196,7 @@ def load_custom_commands(
     if project_dir is not None:
         directories.append(("project", Path(project_dir).resolve() / ".zeta" / "commands"))
     for source, directory in directories:
-        if watch is not None:
-            watch(directory)
         for path in _markdown_files(directory, notices):
-            if watch is not None:
-                watch(path)
             command, notice = _read_command(path, source)
             if notice is not None:
                 notices.append(notice)

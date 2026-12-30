@@ -1180,11 +1180,11 @@ def create_slash_registry(
     return registry
 
 
-def home_slash_registry(home: Path, *, watch: Callable[[Path], None] | None = None) -> SlashCommandRegistry:
+def home_slash_registry(home: Path) -> SlashCommandRegistry:
     """Register built-in and home commands only, with no active project."""
     registry = SlashCommandRegistry(SlashSurface.SERVE)
     _register_builtins(registry, home, home, None, None, False)
-    _register_custom_commands(registry, home, None, watch=watch)
+    _register_custom_commands(registry, home, None)
     return registry
 
 
@@ -1496,10 +1496,8 @@ def _register_custom_commands(
     registry: SlashCommandRegistry,
     home: str | Path | None,
     project_dir: str | Path | None,
-    *,
-    watch: Callable[[Path], None] | None = None,
 ) -> None:
-    result = load_custom_commands(home=home, project_dir=project_dir, watch=watch)
+    result = load_custom_commands(home=home, project_dir=project_dir)
     registry._notices.extend(result.notices)
     for command in result.commands:
         registry.register_custom(command)

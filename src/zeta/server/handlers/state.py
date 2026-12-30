@@ -8,7 +8,7 @@ from ..read_home_state import (
     settings_page,
     storage_page,
 )
-from ..read_sessions import read_agent_page, read_session_page
+from ..read_sessions import read_session_page
 from ..session_visibility import list_scope
 
 
@@ -48,12 +48,12 @@ state_attention = _project_state_handler("attention")
 
 async def _session_read(client, request_id, params, method, *, collection=None, detail=False):
     server = client.server
+    snapshot = server.session_statuses()
     # by-id reads check visibility; the session list only flags each row's scope
     in_scope = collection is None and not detail and "session_in_scope" in client.features
     read_scope = (lambda: list_scope(server)) if in_scope else server.read_scope
 
     try:
-        snapshot = server.session_statuses()
         return await client.connections.run_blocking(lambda: read_session_page(
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
@@ -74,17 +74,7 @@ async def state_session(client, request_id, params, controller):
 
 
 async def state_agents(client, request_id, params, controller):
-    server = client.server
-    try:
-        return await client.connections.run_blocking(lambda: read_agent_page(
-            server.home, MethodDescriptor.STATE_AGENTS, params,
-            lambda result: client.codec.response_fits(request_id, result), read_scope=server.read_scope,
-            registry=server.manager.project_registry, snapshots=client.connections.state_reader.snapshots,
-        ))
-    except InvalidParams:
-        raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
-    except TooLarge:
-        raise ProtocolError(ErrorDescriptor.RESULT_TOO_LARGE, "result exceeds frame limit") from None
+    return await _session_read(client, request_id, params, MethodDescriptor.STATE_AGENTS, collection="agents")
 
 
 async def state_background_tasks(client, request_id, params, controller):

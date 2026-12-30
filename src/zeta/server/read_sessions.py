@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import stat
 import time
+from contextlib import closing
 from datetime import UTC, datetime
+from heapq import nlargest
 
 from .. import attention_records
 from ..attention_decisions import session_attention_counts
-from ..core.agent_progress import live_agent_generation
 from ..core.child_runs import (
     child_run_directories,
     read_child_run_metadata,
@@ -19,6 +20,7 @@ from ..core.process.background_catalog import read_background_task_records
 from ..core.session import (
     list_session_metadata_read_only,
     read_session_metadata,
+    validate_session_id,
 )
 from ..core.session_execution import session_owner, session_owner_status
 from ..core.session_files import (
@@ -26,15 +28,14 @@ from ..core.session_files import (
     SessionNotFoundError,
     child_directory,
     session_root,
-    validate_session_id,
 )
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
-from .page_snapshot import Dependencies, Snapshot, SortedRows
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible
 
 _SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
+_AGENT_STATUS = {"completed": "finished", "canceled": "cancelled", "finishing": "waiting"}
 _AGENT_STATES = {"running", "idle", "waiting", "finished", "failed", "cancelled", "unknown"}
 _TASK_STATES = {"running", "finished", "failed", "cancelled", "unknown"}
 _COLLECTIONS = {
@@ -90,19 +91,26 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
     }
 
 
-def _agent_rows(fd, path, session_id, *, watch=None):
-    for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id, watch=watch):
+def _project_agent_row(run_id, profile, background, status, started_ns, finished_at):
+    session_id, parent_run_id = run_row_identity(run_id)
+    return {
+        "run_id": run_id, "session_id": session_id, "parent_run_id": parent_run_id,
+        "profile": profile or None, "status": status, "background": background,
+        "started_ns": started_ns, "ended_ns": _ns(finished_at),
+    }
+
+
+def _agent_candidates(fd, path, session_id, status, before):
+    for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id):
         if lifecycle is None:
             continue
-        session_id, parent_run_id = run_row_identity(run_id)
-        status = {"completed": "finished", "canceled": "cancelled", "finishing": "waiting"}.get(
-            lifecycle["state"], lifecycle["state"],
-        )
-        yield {
-            "run_id": run_id, "session_id": session_id, "parent_run_id": parent_run_id,
-            "profile": lifecycle["agent_type"] or None, "status": status, "background": background,
-            "started_ns": _ns(lifecycle["started_at"]), "ended_ns": _ns(lifecycle["finished_at"]),
-        }
+        current = _AGENT_STATUS.get(lifecycle["state"], lifecycle["state"])
+        if status is not None and current != status:
+            continue
+        started_ns = _ns(lifecycle["started_at"])
+        key = (0 if started_ns is None else started_ns + 1, run_id)
+        if before is None or key < before:
+            yield key, (run_id, lifecycle["agent_type"], background, current, started_ns, lifecycle["finished_at"])
 
 
 def _task_rows(fd, session_id, active):
@@ -152,95 +160,12 @@ def _parse(method, params, collection, detail):
     return collection, select, status, fields, start, limit
 
 
-def _row_position(row, stamp, identity):
-    # Zero is the null sentinel; shift real values so even the Unix epoch sorts first.
-    return (0 if row[stamp] is None else row[stamp] + 1, row[identity])
-
-
-def _generation(home, root, selected=None, *, attention=False):
-    paths = [home / "storage-format.json", root]
-    if selected is not None:
-        paths.append(root / selected)
-        if attention:
-            paths.append(root / selected / "attention")
-    result = []
-    for path in paths:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            result.append(None)
-        else:
-            result.append((info.st_ino, info.st_ctime_ns, info.st_mtime_ns))
-    return result
-
-
-def _visible_metadata(root, select, scope, registry, *, required=False):
-    try:
-        item = read_session_metadata(root, select)
-    except (SessionNotFoundError, FileNotFoundError):
-        if required:
-            raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, "resource not found", {"id": select}) from None
-        return None
-    require_visible(scope, registry, item)
-    return item
-
-
-def read_agent_page(home, method, params, fits, *, read_scope, registry, snapshots):
-    _, select, status, fields, start, limit = _parse(method, params, "agents", False)
-    root = home / "sessions"
-    key = home, start.scope
-    room = page_room(start, limit, None)
-    scope = read_scope() if select is not None else None
-
-    def position(row):
-        return _row_position(row, *fields)
-
-    def read(_epoch):
-        # Neither cached rows nor the cursor can authorize a by-id read.
-        item = _visible_metadata(root, select, scope, registry) if select is not None else None
-        if select is not None and item is None:
-            return [], False
-        live = live_agent_generation()
-        cached = snapshots.get(key) if start.position is not None else None
-        if (cached is not None and cached.generation == live and cached.dependencies.unchanged()
-                and live == live_agent_generation()):
-            return cached.rows.after(start.position, room)
-
-        deps = Dependencies()
-        if item is None:
-            metadata = list_session_metadata_read_only(root, watch=deps.watch)
-        else:
-            deps.watch(root)
-            deps.watch(root / select)
-            metadata = [item]
-        if not metadata:
-            return [], False
-        rows = []
-        with session_root(root) as root_fd:
-            for item in metadata:
-                sid = item.session_id
-                with child_directory(root_fd, sid) as fd:
-                    rows.extend(row for row in _agent_rows(fd, root / sid, sid, watch=deps.watch)
-                                if status is None or row["status"] == status)
-        sorted_rows = SortedRows(rows, position, descending=True)
-        if deps.unchanged() and live == live_agent_generation():
-            snapshots.put(key, Snapshot(sorted_rows, live, deps))
-        return sorted_rows.after(start.position, room)
-
-    after, more = validated_state_read(home, "sessions", lambda: _generation(home, root, select), read)
-    as_of_ns = time.time_ns()
-    return page_result(
-        after, lambda index: position(after[index]), start, more=more, total=None, fits=fits,
-        shape=lambda items, cursor: {"items": items, "next_cursor": cursor, "as_of_ns": as_of_ns},
-    )
-
-
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
-    collection, select, status, fields, start, limit = _parse(method, params, collection, detail)
+    collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
     by_id = not sessions and select is not None
     scope = read_scope() if read_scope is not None and (in_scope or by_id) else None
     if by_id and scope is None:
@@ -254,8 +179,21 @@ def read_session_page(
         listed.require_project(select)
     annotated = listed if in_scope else None
 
-    def position(row):
-        return _row_position(row, *fields)
+    def generation():
+        paths = [home / "storage-format.json", root]
+        if not sessions and select is not None:
+            paths.append(root / select)
+            if detail:
+                paths.append(root / select / "attention")
+        result = []
+        for path in paths:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                result.append((info.st_ino, info.st_ctime_ns, info.st_mtime_ns))
+        return result
 
     def read_sessions(epoch):
         candidates = []
@@ -289,13 +227,21 @@ def read_session_page(
         session = None
         rows = []
         if select is not None:
-            item = _visible_metadata(root, select, scope, registry, required=detail)
-            metadata = [] if item is None else [item]
+            try:
+                metadata = [read_session_metadata(root, select)]
+            except (SessionNotFoundError, FileNotFoundError):
+                if detail:
+                    raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, "resource not found", {"id": select}) from None
+                metadata = []
+            else:
+                require_visible(scope, registry, metadata[0])
         else:
             metadata = list_session_metadata_read_only(root)
         if not metadata:
             return session, rows, False
-        with session_root(root) as root_fd:
+
+        def open_sessions(root_fd):
+            nonlocal session
             for item in metadata:
                 sid = item.session_id
                 with child_directory(root_fd, sid) as fd:
@@ -303,26 +249,36 @@ def read_session_page(
                         session = _session_row(
                             item, fd, _session_status(sid, fd, active), _ns(item.updated_at) or 0, root, epoch,
                         )
-                    if collection == "attention":
-                        return attention_records.state_attention_page(
-                            root / sid, epoch, start, limit, fits=fits,
-                            shape=lambda items, cursor, session=session: detail_shape(session, items, cursor),
-                        )
-                    if collection == "agents":
-                        rows.extend(_agent_rows(fd, root / sid, sid))
-                    else:
-                        rows.extend(_task_rows(fd, sid, sid in active or session_owner_status(fd)[0]))
+                    yield sid, fd
+
+        with session_root(root) as root_fd, closing(open_sessions(root_fd)) as opened:
+            if collection == "agents":
+                candidates = (
+                    candidate for sid, fd in opened
+                    for candidate in _agent_candidates(fd, root / sid, sid, status, start.position)
+                )
+                # Read every lifecycle for its key, but hold and project only the requested page.
+                best = nlargest(room + 1, candidates, key=lambda candidate: candidate[0])
+                return session, [_project_agent_row(*candidate) for _, candidate in best[:room]], len(best) > room
+            for sid, fd in opened:
+                if collection == "attention":
+                    return attention_records.state_attention_page(
+                        root / sid, epoch, start, limit, fits=fits,
+                        shape=lambda items, cursor, session=session: detail_shape(session, items, cursor),
+                    )
+                rows.extend(_task_rows(fd, sid, sid in active or session_owner_status(fd)[0]))
         return session, rows, False
 
-    result = validated_state_read(
-        home, "sessions", lambda: _generation(home, root, select if by_id else None, attention=detail),
-        read_sessions if sessions else read,
-    )
+    result = validated_state_read(home, "sessions", generation, read_sessions if sessions else read)
     if collection == "attention":
         return result
     session, rows, more = result
 
-    after = sorted(
+    def position(row):
+        # Zero is the null sentinel; shift real values so even the Unix epoch sorts first.
+        return (0 if row[stamp] is None else row[stamp] + 1, row[identity])
+
+    after = rows if collection == "agents" else sorted(
         (row for row in rows if (status is None or row["status"] == status)
          and (start.position is None or position(row) < start.position)),
         key=position, reverse=True,
