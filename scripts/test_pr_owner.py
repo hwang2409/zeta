@@ -2,9 +2,13 @@
 
 import ctypes
 import errno
+import fcntl
 import os
+import pwd
 import selectors
+import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -12,15 +16,11 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from test_pr_slots import (
-    SLOT_HELD_ENV,
-    SlotConfigError,
-    acquire_slot,
-    cap_xdist_env,
-    needs_slot,
-)
-
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
+DEFAULT_TEST_SLOTS = 3
+MAX_XDIST_WORKERS = 4
+STALE_EMPTY_SLOT_SECONDS = 5.0
+SLOT_RELPATH = Path(".zeta/scratch/neenmachine/local-ci/test-slots")
 
 
 class Interrupted(Exception):
@@ -196,6 +196,7 @@ def _child_wakeup():
         cleanup.callback(os.close, read_fd)
         cleanup.callback(os.close, write_fd)
         os.set_blocking(write_fd, False)
+        os.set_blocking(read_fd, False)
         selector = cleanup.enter_context(selectors.DefaultSelector())
         selector.register(read_fd, selectors.EVENT_READ)
         previous_handler = signal.signal(signal.SIGCHLD, lambda *_: None)
@@ -208,9 +209,12 @@ def _child_wakeup():
         previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
         cleanup.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
 
-        def wait():
-            if selector.select():
-                os.read(read_fd, 4096)
+        def wait(timeout=None):
+            if selector.select(timeout):
+                try:
+                    os.read(read_fd, 4096)
+                except BlockingIOError:
+                    pass
 
         yield wait
 
@@ -321,11 +325,214 @@ class Owner:
                 self.forwarding = False
 
 
+def slot_dir(env=None):
+    """Host-wide test-slot dir shared with test-slot.sh, ignoring HOME isolation."""
+    environ = os.environ if env is None else env
+    if override := environ.get("ZETA_TEST_SLOT_DIR"):
+        return Path(override)
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        home = Path.home()
+    return home / SLOT_RELPATH
+
+
+def _slot_count(env=None):
+    raw = (os.environ if env is None else env).get("TEST_SLOTS", "").strip()
+    if not raw:
+        return DEFAULT_TEST_SLOTS
+    count = int(raw)
+    if count < 1:
+        raise ValueError(f"TEST_SLOTS must be >= 1, got {count}")
+    return count
+
+
+def _needs_slot(argv):
+    skip = False
+    for arg in argv:
+        if skip:
+            skip = False
+        elif arg == "--":
+            break
+        elif arg == "--record":
+            skip = True
+        elif arg in ("-h", "--help", "--plan"):
+            return False
+    return True
+
+
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _read_slot_pid(slot):
+    try:
+        pid = int((slot / "pid").read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 else None
+
+
+def _ancestor_pids():
+    ancestors = set()
+    lib = ctypes.CDLL(None, use_errno=True) if sys.platform == "darwin" else None
+    cur = os.getppid()
+    for _ in range(64):
+        if cur <= 1 or cur in ancestors:
+            break
+        ancestors.add(cur)
+        if lib is not None:
+            buf = (ctypes.c_uint32 * 16)()
+            if lib.proc_pidinfo(cur, DarwinTree.PROC_PIDT_SHORTBSDINFO, ctypes.c_uint64(0), buf, ctypes.sizeof(buf)) != ctypes.sizeof(buf):
+                break
+            cur = int(buf[1])
+        elif sys.platform == "linux":
+            try:
+                text = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8", errors="replace")
+                cur = int(text[text.rfind(")") + 1 :].split()[1])
+            except (OSError, IndexError, ValueError):
+                break
+        else:
+            break
+    return ancestors
+
+
+def _ancestor_holds_slot(root):
+    ancestors = _ancestor_pids()
+    if not ancestors:
+        return False
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.startswith("slot.") and entry.is_dir(follow_symlinks=False):
+                    pid = _read_slot_pid(Path(entry.path))
+                    if pid in ancestors and _pid_alive(pid):
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+@contextmanager
+def _reclaim_lock(root):
+    fd = os.open(root / ".reclaim.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _is_stale(slot):
+    try:
+        st = os.lstat(slot)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    pid = _read_slot_pid(slot)
+    return (not _pid_alive(pid)) if pid is not None else (time.time() - st.st_mtime > STALE_EMPTY_SLOT_SECONDS)
+
+
+def _reclaim_stale(root, slot):
+    if not _is_stale(slot):
+        return False
+    quarantine = None
+    with _reclaim_lock(root):
+        if not _is_stale(slot):
+            return False
+        quarantine = root / f".reclaim-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            os.rename(slot, quarantine)
+        except OSError:
+            return False
+    shutil.rmtree(quarantine, ignore_errors=True)
+    return True
+
+
+def _write_atomic(path, text):
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _claim_slot(root, count, cmd):
+    for i in range(1, count + 1):
+        slot = root / f"slot.{i}"
+        try:
+            os.mkdir(slot)
+        except FileExistsError:
+            if not _reclaim_stale(root, slot):
+                continue
+            try:
+                os.mkdir(slot)
+            except FileExistsError:
+                continue
+        st = os.lstat(slot)
+        held = (slot, (st.st_dev, st.st_ino))
+        try:
+            _write_atomic(slot / "pid", f"{os.getpid()}\n")
+            _write_atomic(slot / "cmd", f"{cmd}\n")
+        except BaseException:
+            _release_slot(root, held)
+            raise
+        return held
+    return None
+
+
+def _release_slot(root, held):
+    slot, inode = held
+    quarantine = None
+    try:
+        with _reclaim_lock(root):
+            try:
+                st = os.lstat(slot)
+            except FileNotFoundError:
+                return
+            if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == inode:
+                quarantine = root / f".release-{os.getpid()}-{os.urandom(4).hex()}"
+                try:
+                    os.rename(slot, quarantine)
+                except FileNotFoundError:
+                    quarantine = None
+    except OSError:
+        return
+    if quarantine is not None:
+        shutil.rmtree(quarantine, ignore_errors=True)
+
+
+def _capped_env(env):
+    capped = dict(env)
+    capped["_ZETA_TEST_PR_MAX_XDIST_WORKERS"] = str(MAX_XDIST_WORKERS)
+    default = min(os.cpu_count() or 1, MAX_XDIST_WORKERS)
+    raw = capped.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = default
+        capped["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(val if val <= 0 else min(val, MAX_XDIST_WORKERS))
+    else:
+        capped["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(default)
+    return capped
+
+
 def relay():
     # A caller can exec test-pr with its own live children. Start the owner in
     # a new process so neither backend can mistake those children for test jobs.
-    # The relay owns no test state; it only routes signals, exit status, and
-    # the host-wide test slot.
+    # The relay owns no test state; it routes signals, exit status, and the
+    # host-wide test slot.
     first = None
 
     def receive(sig, _frame):
@@ -337,34 +544,49 @@ def relay():
         signal.signal(sig, receive)
 
     argv = sys.argv[1:]
-    env = cap_xdist_env(os.environ)
-    slot = None
+    root = None
+    held = None
     rc = 0
     try:
-        if needs_slot(argv):
-            try:
-                slot = acquire_slot(argv, interrupted=lambda: first)
-            except SlotConfigError as exc:
-                print(f"test-pr: refusing: {exc}", file=sys.stderr)
-                return 2
-        if first is None:
-            if slot is not None and slot.held_env_value:
-                env[SLOT_HELD_ENV] = slot.held_env_value
-            forwarded = False
-            entry = Path(__file__).with_name("test_pr.py")
-            with subprocess.Popen(
-                [sys.executable, "-E", "-S", str(entry), *argv],
-                start_new_session=True,
-                env=env,
-            ) as owner, _child_wakeup() as wait:
-                while (rc := owner.poll()) is None:
-                    if first is not None and not forwarded:
-                        owner.send_signal(first)
-                        forwarded = True
-                    wait()
+        with _child_wakeup() as wait:
+            if _needs_slot(argv):
+                try:
+                    root = slot_dir()
+                    count = _slot_count()
+                    root.mkdir(parents=True, exist_ok=True)
+                except (OSError, ValueError) as exc:
+                    print(f"test-pr: refusing: {exc}", file=sys.stderr)
+                    return 2
+                if not _ancestor_holds_slot(root):
+                    cmd = f"{os.getcwd()}: sh scripts/test-pr.sh {' '.join(argv)}".replace("\n", " ")[:200]
+                    start = time.monotonic()
+                    next_notice = 0.0
+                    while first is None and (held := _claim_slot(root, count, cmd)) is None:
+                        waited = time.monotonic() - start
+                        if waited >= next_notice:
+                            print(
+                                f"test-pr: all {count} test slots busy, waiting ({int(waited)}s)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            next_notice += 60.0
+                        wait(0.2)
+            if first is None:
+                forwarded = False
+                entry = Path(__file__).with_name("test_pr.py")
+                with subprocess.Popen(
+                    [sys.executable, "-E", "-S", str(entry), *argv],
+                    start_new_session=True,
+                    env=_capped_env(os.environ),
+                ) as owner:
+                    while (rc := owner.poll()) is None:
+                        if first is not None and not forwarded:
+                            owner.send_signal(first)
+                            forwarded = True
+                        wait()
     finally:
-        if slot is not None:
-            slot.release()
+        if root is not None and held is not None:
+            _release_slot(root, held)
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
         signal.signal(sig, signal.SIG_DFL)
