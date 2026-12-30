@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import threading
 from types import SimpleNamespace
 
@@ -46,6 +47,13 @@ class _RefStore:
 
 class _HistoryStore(_RefStore):
     repair_generation = None
+    closed = False
+
+    def active_branch_head_id(self):
+        return self.entries[-1].id
+
+    def active_branch_head_sequence(self):
+        return self.entries[-1].seq
 
     def __init__(self, entries: list[object]) -> None:
         self.entries = entries
@@ -596,16 +604,29 @@ async def test_session_history_projection_constructed_once_off_event_loop() -> N
     assert snapshot_threads[0] is not threading.main_thread()
 
 
+_CALLER = history.LegacyJoinCaller("1.2", "controller", "session", frozenset())
+
+
 def _legacy_join(store, **options):
-    return history.replay_history(
-        _runtime(store), include_delivery_id=False, fidelity=True,
-        content_read=False, served_turn_end=True, **options,
-    )
+    return history.replay_history(_runtime(store), **{
+        "include_delivery_id": False, "fidelity": True, "content_read": False,
+        "served_turn_end": True, "legacy_caller": _CALLER, **options,
+    })
 
 
 def _large_history_store(entries):
-    store = _HistoryStore(entries)
-    store._log_offset = entries[0].length = 64 * 1024 * 1024
+    class Store(_HistoryStore):
+        def branch_refs(self):
+            return [
+                SimpleNamespace(length=self._log_offset if index == 0 else 0, entry=entry)
+                for index, entry in enumerate(self.entries)
+            ]
+
+        def entry(self, ref):
+            return ref.entry
+
+    store = Store(entries)
+    store._log_offset = 64 * 1024 * 1024
     return store
 
 
@@ -675,3 +696,99 @@ def test_large_legacy_join_sizes_only_tail_then_reuses_page(monkeypatch, small_h
     calls = 0
     assert _legacy_join(store) == result
     assert calls == 0
+
+
+def test_seeded_legacy_join_tail_matches_full_projection(small_history_frame):
+    rng = random.Random(2627)
+    for case in range(64):
+        entries = []
+
+        def add(kind, data, entries=entries):
+            seq = len(entries) + 1
+            entries.append(ConversationEntry(seq, f"row-{seq}", None, "main", kind, data))
+            return entries[-1].id
+
+        for _ in range(rng.randint(8, 36)):
+            match rng.randrange(5):
+                case 0:
+                    call_id = f"call-{len(entries)}"
+                    add("message", {"message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "tool_call": {"id": call_id, "name": "read", "arguments": {}}},
+                    ]}})
+                    add("message", {"message": {"role": "tool_result", "content": [], "tool_result": {
+                        "tool_call_id": call_id, "content": "result" * rng.randrange(100), "is_error": False,
+                    }}})
+                case 1:
+                    card = add("notification", {
+                        "kind": "agent_completion", "text": "done", "payload": "payload",
+                    })
+                    if rng.getrandbits(1):
+                        add("notification_ack", {"notification_id": card})
+                case 2:
+                    add("compaction", {"summary": "older context"})
+                case _:
+                    size = rng.choice((rng.randrange(1024), rng.randrange(29_000, 33_000)))
+                    text = rng.choice(("a", "é", "\n")) * size
+                    add("message", {"message": {"role": rng.choice(("user", "assistant")), "content": [
+                        {"type": "text", "text": text[i:i + 7900]} for i in range(0, size, 7900)
+                    ]}})
+
+        # Same large store class and generation on both sides. No known claim
+        # forces the old prefix-retaining fitter even on a large branch.
+        store = _large_history_store(entries)
+        reference = _large_history_store(entries)
+        flags = {name: bool(rng.getrandbits(1)) for name in (
+            "include_delivery_id", "fidelity", "content_read", "served_turn_end",
+            "approval_origin", "delivery_policy", "window_budget", "notification_context",
+        )}
+        expected = _legacy_join(reference, legacy_caller=None, **flags)
+        cold = _legacy_join(store, **flags)
+        warm = _legacy_join(store, **flags)
+        assert cold == warm == expected, f"seed=2627 case={case}"
+        assert warm is cold, f"seed=2627 case={case} did not hit the page slot"
+        assert FrameCodec().response(1, cold[0]) == FrameCodec().response(1, expected[0])
+
+
+@pytest.mark.parametrize("change", (
+    "generation", "repair", "head", "version", "role", "scope", "feature", "child", "unknown", "closed",
+))
+def test_legacy_join_key_mismatch_fits_full_prefix(monkeypatch, small_history_frame, change):
+    store = _large_history_store([_entry(i, "wide " * 8_000) for i in range(24)])
+    warm = _legacy_join(store)
+    calls = []
+    fit = history._backward_page_history
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["retain_prefix"])
+        return fit(*args, **kwargs)
+
+    # test-contract: seam observe whether the join falls back to the full fitter
+    monkeypatch.setattr(history, "_backward_page_history", record)
+    options = {}
+    match change:
+        case "generation":
+            store._log_offset += 1
+        case "repair":
+            store.repair_generation = "repaired"
+        case "head":
+            store.entries.append(_entry(25, "new branch head"))
+        case "version":
+            options["legacy_caller"] = _CALLER._replace(protocol_version="1.1")
+        case "role":
+            options["legacy_caller"] = _CALLER._replace(role="observer")
+        case "scope":
+            options["legacy_caller"] = _CALLER._replace(session_id="other")
+        case "feature":
+            options["content_read"] = True
+        case "child":
+            options["child_runs"] = True
+        case "unknown":
+            options["legacy_caller"] = None
+        case "closed":
+            store.closed = True
+    result = _legacy_join(store, **options)
+    assert calls == [True]
+    assert result is not warm
+    assert result == _legacy_join(store, **{**options, "legacy_caller": None})
+    if change in {"child", "unknown"}:
+        assert _legacy_join(store) is warm
