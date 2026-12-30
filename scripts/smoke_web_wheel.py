@@ -61,7 +61,7 @@ def offline_model():
                     newest_inputs.append(item.get("content", ""))
             prompt = next((marker for marker in (
                 "Start child fixture", "First child fixture", "Nested child fixture",
-            ) if any(marker == text.strip() for text in newest_inputs)), None)
+            ) if any(marker in text.splitlines() for text in newest_inputs)), None)
             tools = {entry["function"]["name"] for entry in request.get("tools", [])}
             try:
                 if prompt in {"Start child fixture", "First child fixture"}:
@@ -201,7 +201,11 @@ def check_children(browser, base, tokens, child_release, artifacts):
         except AssertionError as error:
             raise AssertionError(owner.locator("#entries").text_content()) from error
         nested = owner.get_by_role("button", name="Nested child fixture", exact=True)
-        expect(nested).to_be_visible(timeout=15000)
+        outer.click()
+        try:
+            expect(nested).to_be_visible(timeout=12000)
+        except AssertionError as error:
+            raise AssertionError(owner.locator("#child-entries").text_content()) from error
         toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
         assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), owner.locator("#child-tree").inner_text()
         toggle.press("Space")
@@ -241,6 +245,7 @@ def check_children(browser, base, tokens, child_release, artifacts):
         observer = connect("observer")
         observer.locator("#rows li").filter(has_text=root).get_by_role("button").click()
         observer.get_by_role("button", name="Child agents").click()
+        observer.get_by_role("button", name="First child fixture", exact=True).click()
         observer.get_by_role("button", name="Nested child fixture", exact=True).click()
         expect(observer.locator("#child-send-scope")).to_contain_text("Observer · read-only")
         expect(observer.locator("#child-entries")).to_contain_text("Nested child transcript fixture")

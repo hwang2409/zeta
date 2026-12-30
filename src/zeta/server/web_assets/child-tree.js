@@ -8,10 +8,12 @@ export function childTree(select) {
   const list = $("child-tree");
   const collapsed = new Set();
   let signature, buttons = new Map();
-  let rows, selected;
-  function update(next, id) {
-    rows = next;
+  let listed, discovered, selected;
+  function update(next, nested, id) {
+    listed = next;
+    discovered = nested;
     selected = id;
+    const rows = listed && new Map([...discovered, ...listed]);
     const values = [...(rows?.values() ?? [])];
     const key = JSON.stringify([id, [...collapsed], values.map((r) => [r.run_id, r.parent_run_id, childName(r), r.status])]);
     if (key === signature) return;
@@ -59,7 +61,7 @@ export function childTree(select) {
         toggle.onclick = () => {
           if (collapsed.has(row.run_id)) collapsed.delete(row.run_id);
           else collapsed.add(row.run_id);
-          update(rows, selected);
+          update(listed, discovered, selected);
         };
         line.append(toggle);
         li.append(group);

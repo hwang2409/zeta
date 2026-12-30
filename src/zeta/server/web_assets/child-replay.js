@@ -18,7 +18,7 @@ export function childPage(page, runId) {
 
 // Each sequenced frame advances the cursor, including ignored descendant events.
 // No root status or approval baseline enters the child view.
-export function childReplay(sessionId, runId, changed, invalidated) {
+export function childReplay(sessionId, runId, changed, invalidated, lifecycle) {
   let stream, seq, model;
   let queued = [];
   let bytes = 0;
@@ -39,6 +39,10 @@ export function childReplay(sessionId, runId, changed, invalidated) {
     }
     if (frame.seq <= seq) return;
     seq = frame.seq;
+    if (["child_started", "child_progress", "child_ended"].includes(frame.event)) {
+      lifecycle(frame);
+      return;
+    }
     if (frame.agent_instance_id !== runId || !own(frame, runId)) return;
     if (!["user_message", "assistant_delta", "assistant_reset", "assistant_message", "tool_start", "tool_output", "tool_end"].includes(frame.event)) return;
     if (frame.message && !own(frame.message, runId)) return;

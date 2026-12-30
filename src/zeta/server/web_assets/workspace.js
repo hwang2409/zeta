@@ -49,7 +49,7 @@ export function workspace(catalogChanged, childrenChanged) {
     const s = selected;
     if (!s) return;
     childrenChanged({id: s.session_id, name: s.name, row: s.row, live: s.live,
-      authority: s.authority, catalog, owner: !busy && s.live && s.authority === "owner" ? link : null});
+      authority: s.authority, catalog, instance: catalog?.instance, owner: !busy && s.live && s.authority === "owner" ? link : null});
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
     const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));

@@ -19,6 +19,7 @@ export function childrenView() {
   const tree = childTree(select);
   let root, scope, selection;
   const drafts = new Map();
+  const nested = new Map();
   const paneOpen = () => !panel.hidden;
   const params = (s) => ({session_id: root.id, run_id: s.id});
   const unsupported = () => !root?.catalog?.connected ? "Offline. Connect to read child agents." :
@@ -46,8 +47,21 @@ export function childrenView() {
     $("children-title").focus();
     void refresh();
   }
+  const known = (id) => scope?.rows?.get(id) ?? nested.get(id);
+  function discover(s, rows, older = false) {
+    for (const frame of rows) {
+      const row = frame?.child;
+      if (!["child_started", "child_progress", "child_ended"].includes(frame?.event) ||
+        frame.session_id !== root.id || row?.session_id !== root.id || row.parent_run_id !== s.id ||
+        row.run_id !== frame.run_id || typeof row.run_id !== "string" || !row.run_id.startsWith(`${s.id}:`) ||
+        row.run_id.slice(s.id.length + 1).includes(":")) continue;
+      if (older && nested.has(row.run_id) || nested.size >= 1000 && !nested.has(row.run_id)) continue;
+      const {accepts_send: _ignored, ...fact} = row;
+      nested.set(row.run_id, fact); // Lifecycle rows are never write authority.
+    }
+  }
   function select(id) {
-    if (!scope?.rows?.has(id)) return;
+    if (!scope?.rows || !known(id)) return;
     if (selection?.id !== id) {
       if (!drafts.has(id)) drafts.set(id, {text: "", notice: ""});
       selection = {id, draft: drafts.get(id)};
@@ -59,18 +73,18 @@ export function childrenView() {
     }
     $("child-title").focus();
   }
-  function writeScope(s, row) {
+  function writeScope(s) {
     if (!scope?.rows || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
     if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
     if (!has(root.owner, "child_run_send", "child_runs")) return "Only the live parent owner can send follow-ups.";
-    if (row?.accepts_send !== true) return "This child is not accepting follow-ups now.";
+    if (scope.rows.get(s.id)?.accepts_send !== true) return "This child is not accepting follow-ups now.";
     return "Queues at the child’s next safe point.";
   }
   function paint(reset = false) {
     if (!paneOpen()) return;
-    const s = selection, row = scope?.rows?.get(s?.id) ?? s?.baseline;
-    tree.update(scope?.rows, s?.id);
+    const s = selection, row = scope?.rows?.get(s?.id) ?? s?.baseline ?? nested.get(s?.id);
+    tree.update(scope?.rows, nested, s?.id);
     detail.hidden = !s;
     if (!s) return;
     note("child-title", row ? childName(row) : s.id);
@@ -84,9 +98,9 @@ export function childrenView() {
     $("child-older").disabled = !(s.live || s.historyOnly && scope?.rows) || s.paging || page?.before == null;
     $("child-latest").disabled = !s.newest || s.paging;
     transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset);
-    const why = writeScope(s, row);
+    const why = writeScope(s);
     const canWrite = scope?.rows && s.live && root.catalog?.connected && root.catalog.role === "controller" &&
-      has(root.owner, "child_run_send", "child_runs") && row?.accepts_send === true;
+      has(root.owner, "child_run_send", "child_runs") && scope.rows.get(s.id)?.accepts_send === true;
     $("child-compose").hidden = !canWrite && !s.draft.text && !s.draft.notice;
     draft.readOnly = !canWrite || Boolean(s.draft.pending || s.draft.uncertain);
     if (draft.value !== s.draft.text) draft.value = s.draft.text;
@@ -146,12 +160,13 @@ export function childrenView() {
         offset = page.next_offset;
       } while (offset != null && offset < 1000);
       reader.rows = rows;
-      note("child-list-status", rows.size ? `${rows.size} child runs${offset != null ? " · first 1,000 shown" : " · this parent only"}` : "No child runs under this parent.");
-      if (selection && !rows.has(selection.id)) {
+      note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
+        "Open a run to discover its nested children.") : "No child runs under this parent.");
+      if (selection && !known(selection.id)) {
         selection.live = false;
         selection.receiver = null;
         selection.notice = "This child is not in the current run list.";
-      } else if (manual && selection && !selection.live) void join();
+      } else if (manual && selection) void join();
       paint();
       reader.timer = setTimeout(() => void refresh(false), 5000);
     } catch (error) {
@@ -161,7 +176,7 @@ export function childrenView() {
   }
   async function join(s = selection, retry = true) {
     const reader = scope;
-    if (!reader?.rows?.has(s?.id) || s.joining) return;
+    if (!reader?.rows || !known(s?.id) || s.joining) return;
     const current = () => scope === reader && selection === s;
     s.joining = true;
     s.live = s.historyOnly = false;
@@ -175,6 +190,10 @@ export function childrenView() {
       s.notice = "Child replay interrupted. Refresh child agents to rejoin.";
       paint();
       if (!s.joining && retry) void join(s, false);
+    }, (frame) => {
+      if (!current()) return;
+      discover(s, [frame]);
+      if (!s.joining) paint();
     });
     s.receiver = stream.receive;
     paint(true);
@@ -184,6 +203,7 @@ export function childrenView() {
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
         s.newest = childPage(page, s.id);
+        discover(s, page.messages);
         s.older = null;
         s.historyOnly = true;
         s.notice = "Child history snapshot · live replay is unsupported for this connection.";
@@ -193,6 +213,7 @@ export function childrenView() {
       if (!current()) return;
       if (page.child?.run_id !== s.id || page.child.session_id !== query.session_id) throw new Error("Invalid child target");
       const newest = childPage(page, s.id);
+      discover(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
       Object.assign(s, {newest, older: null, baseline: page.child, notice: null, live: true, historyOnly: false});
@@ -213,7 +234,10 @@ export function childrenView() {
     paint();
     try {
       const response = await reader.link.rpc.call("child_run_history", {...params(s), before: page.before, history_validator: page.validator});
-      if (scope === reader && selection === s && (s.live || s.historyOnly)) s.older = childPage(response, s.id);
+      if (scope === reader && selection === s && (s.live || s.historyOnly)) {
+        s.older = childPage(response, s.id);
+        discover(s, response.messages, true);
+      }
     } catch (error) {
       if (scope === reader && selection === s) s.notice = error.code === -32009 ?
         "Child history changed. Refresh child agents or return to the latest page." : readError(error);
@@ -244,7 +268,8 @@ export function childrenView() {
   $("open-children").onclick = open;
   $("child-back-root").onclick = () => close(true);
   $("child-back-tree").onclick = () => { panel.dataset.narrow = "tree"; tree.focus(selection?.id); };
-  $("child-refresh").onclick = () => { if (selection && !selection.joining) selection.live = false; void refresh(); };
+  $("child-refresh").onclick = () => void refresh();
+  $("skip").addEventListener("click", () => close());
   $("child-older").onclick = older;
   $("child-latest").onclick = () => { selection.older = null; paint(true); };
   draft.oninput = () => { selection.draft.text = draft.value; paint(); };
@@ -260,10 +285,11 @@ export function childrenView() {
     paint();
   };
   return {update(next) {
-    if (next.id !== root?.id || next.catalog?.instance !== root?.catalog?.instance) {
+    if (next.id !== root?.id || next.instance !== root?.instance) {
       close();
       selection = undefined;
       drafts.clear();
+      nested.clear();
       tree.reset();
       panel.dataset.narrow = "tree";
     }
