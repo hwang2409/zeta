@@ -414,3 +414,64 @@ _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, '-B', *
     assert result == {"pid": host.pid, "birth": handoff.birth, "cwd": str(tmp_path.resolve()), "args": args,
                       "context": {"attempt_id": attempt.attempt_id, "target_sha": target, "actual_sha": target}
                       if case == "done" else None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["allow", "refuse", "child-running"])
+async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade_home, monkeypatch, kind):
+    from zeta.storage_format import open_writer
+    from zeta.upgrade import _waiter
+    from zeta.upgrade.drain import finish_host
+
+    fixture = upgrade_home()
+    home = fixture.home
+    writer = await asyncio.to_thread(open_writer, home)
+    joined = asyncio.get_running_loop().create_future()
+    joined.set_result(None)
+
+    class Fence:
+        closed = False
+
+        def close_admission(self):
+            self.closed = True
+
+        def reopen_admission(self):
+            self.closed = False
+
+        def inventory(self):
+            assert self.closed
+            return (life.RootDrain(fixture.root, True, True, kind != "child-running", (joined,), "parked_recoverable"),)
+
+    fence = Fence()
+    check = Check(kind == "allow")
+    parked = []
+
+    def capture_exec(**kwargs):
+        parked.append(kwargs)
+        raise SystemExit(0)
+
+    # test-contract: seam intercept only the final destructive process replacement.
+    monkeypatch.setattr(_waiter, "exec_waiter", capture_exec)
+    deadline = time.monotonic() + (0.01 if kind == "child-running" else hang_guard(10))
+    finished = None
+    try:
+        finished = await finish_host(home=home, surface="tui", attempt=fixture.attempt, fence=fence,
+                                     deadline=deadline, recoverable=check)
+        if kind != "allow":
+            assert finished is None and not fence.closed
+            assert not fixture.terminal.parent.exists()
+            assert len(check.calls) == (1 if kind == "refuse" else 0)
+            return
+        assert finished is not None and fence.closed and not parked
+        assert finished.proof.roots == (life.RootProof(fixture.root, "parked_recoverable"),)
+        assert (fixture.terminal.parent / f"{finished.proof.handoff.key}.finish.json").is_file()
+        writer.close()  # ordinary host close; the finished host still pins the lease until park
+        with pytest.raises(SystemExit) as result:
+            finished.park_after_close(command=("/installed/zeta", "--resume", "lead"), deadline=deadline)
+        assert result.value.code == 0
+        assert parked == [{"home": home, "handoff": finished.proof.handoff,
+                           "command": ("/installed/zeta", "--resume", "lead"), "deadline": deadline}]
+    finally:
+        writer.close()
+        if finished is not None:
+            finished._pin.close()
