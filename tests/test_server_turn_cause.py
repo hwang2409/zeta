@@ -280,15 +280,16 @@ async def test_inbox_arrival_while_finalizing_does_not_repeat_consumed_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mixed_input", [False, True], ids=["inbox-only", "mixed-input"])
+@pytest.mark.parametrize("failure", ["pre-ack", "after-start", "finalize", "mixed-input"])
 async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed_input: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     import zeta.project_inbox as project_inbox_module
     from tests.support.branch_reads import resident_entries
     from zeta.protocol.types import ErrorInfo, Message, MessageRole
     from zeta.providers.completion import owned_completion
 
+    mixed_input = failure == "mixed-input"
     dispatched: list[list[tuple[str, tuple[str, ...]]]] = []
 
     class FailOnce(FakeBackend):
@@ -301,7 +302,9 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
                 [],
             )
             dispatched.append([(item["kind"], tuple(item.get("message_ids", ()))) for item in notifications])
-            if len(dispatched) == 1 and not mixed_input:
+            if len(dispatched) == 1 and failure in {"pre-ack", "after-start"}:
+                if failure == "after-start":
+                    yield StreamEvent(StreamEventType.MESSAGE_START)
                 yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
                     "http_error", "unauthorized", status_code=401,
                 ))
@@ -341,6 +344,17 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
             )
             loop.notify_project_inbox_publication()
 
+        acknowledged = failure in {"after-start", "finalize"}
+        if failure == "finalize":
+            append_end = loop.store.append_turn_end_async
+
+            async def fail_first_inbox_commit(turn_id, reason, *, inbox_message_ids=()):
+                if inbox_message_ids == (old,):
+                    raise OSError("synthetic turn-end write failure")
+                return await append_end(turn_id, reason, inbox_message_ids=inbox_message_ids)
+
+            # test-contract: seam fail the deferred write, after the provider returned successfully.
+            monkeypatch.setattr(loop.store, "append_turn_end_async", fail_first_inbox_commit)
         if mixed_input:
             task_entry = loop.store.append_task_notification(
                 task_id="mixed-task", command="synthetic", exit_code=1,
@@ -366,6 +380,11 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
         assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
         assert old not in loop.store.delivery_fold.completed_inbox_message_ids
         assert dispatched == ([] if mixed_input else [[("project_inbox", (old,))]])
+        if acknowledged:
+            assert not any(
+                entry.data.get("message_ids") == [old]
+                for entry in loop.store.delivery_fold.active_notifications.values()
+            ), "the first inbox row was not acknowledged before finalization"
         # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
         loop._inbox_scanner.rescan_pending = True
         await loop._poll_project_inbox_once()
@@ -376,6 +395,11 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
             for entry in resident_entries(loop.store)
         ) == 1, "unchanged inbox retried after a failed served wake"
         assert loop.notification_system_message() is None
+        if acknowledged:
+            assert any(
+                entry.data.get("message_ids") == [old]
+                for entry in loop.store.delivery_fold.active_notifications.values()
+            ), "expired claim did not republish the same inbox ID"
 
         await publish(new)
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")

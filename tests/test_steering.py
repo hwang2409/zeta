@@ -383,11 +383,13 @@ class _NotificationBackend(CompletionBackend):
         errors: dict[int, ErrorInfo] | None = None,
         exceptions: dict[int, BaseException] | None = None,
         blocked: set[int] = frozenset(),
+        starts: set[int] = frozenset(),
     ) -> None:
         self.failures = failures
         self.errors = errors or {}
         self.exceptions = exceptions or {}
         self.blocked = blocked
+        self.starts = starts
         self.calls: list[list[Message]] = []
         self.call_started = [asyncio.Event() for _ in range(5)]
         self.release = [asyncio.Event() for _ in range(5)]
@@ -402,6 +404,8 @@ class _NotificationBackend(CompletionBackend):
             await asyncio.wait_for(self.release[index].wait(), 10)
         if error := self.exceptions.get(index):
             raise error
+        if index in self.starts:
+            yield StreamEvent(StreamEventType.MESSAGE_START)
         if index in self.failures or index in self.errors:
             # an unclassified stream_error escapes the completion owner (it is
             # not provider-retryable), so the notification retry seam sees it.
@@ -2262,7 +2266,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["new-work", "history-retry", "mixed-input"])
+@pytest.mark.parametrize("failure", ["pre-ack", "after-start", "history-retry", "mixed-input"])
 async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -2278,9 +2282,11 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
     old, new = "1" * 32, "2" * 32
     history_retry = failure == "history-retry"
     mixed_input = failure == "mixed-input"
-    backend = _NotificationBackend(errors={
-        0: ErrorInfo("http_error", "unauthorized", status_code=401),
-    } if failure == "new-work" else None)
+    backend = _NotificationBackend(
+        errors={0: ErrorInfo("http_error", "unauthorized", status_code=401)}
+        if failure in {"pre-ack", "after-start"} else None,
+        starts={0} if failure == "after-start" else frozenset(),
+    )
     timers, captured = _capture_notification_timers(monkeypatch)
     try:
         project = await asyncio.to_thread(registry.create_project, "demo", "tui", tmp_path)
@@ -2330,12 +2336,23 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
                 await _rendered(app, "automatic retry stopped")
                 assert len(backend.calls) == (0 if mixed_input else 1)
                 assert timers == []
+            assert store.delivery_fold.completed_inbox_message_ids == set()
+            if failure == "after-start":
+                assert not any(
+                    entry.data.get("message_ids") == [old]
+                    for entry in store.delivery_fold.active_notifications.values()
+                ), "MESSAGE_START did not acknowledge the first inbox row"
             # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
             loop._inbox_scanner.rescan_pending = True
             await loop._poll_project_inbox_once()
             await settle()
             assert preparations == 1, "unchanged inbox retried after a failed TUI wake"
             assert loop.notification_system_message() is None
+            if failure == "after-start":
+                assert any(
+                    entry.data.get("message_ids") == [old]
+                    for entry in store.delivery_fold.active_notifications.values()
+                ), "expired claim did not republish the same inbox ID"
 
             if history_retry:
                 timer.fire()
