@@ -11,10 +11,12 @@ from typing import Any
 
 from prompt_toolkit.document import Document
 
+from ..agent.receipt import catalog_failure_receipt_message
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError, load_session_json
 from ..core.session_files import SessionError, open_session_file, session_directory
 from ..core.transcript_recovery.runtime import repair_command_for_child_path
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import is_passive_harness_message
 from . import theme
 
@@ -53,6 +55,15 @@ class PreparedNavigation:
     entries: tuple[AgentEntry, ...]
     terminal_error_message: str | None = None
     model: str | None = None
+
+
+def child_breadcrumb_failure(metadata: dict[str, Any]) -> str | None:
+    error = read_terminal_error(metadata.get("terminal_error"))
+    if error is not None:
+        return error["message"]
+    if metadata.get("state") == "failed":
+        return catalog_failure_receipt_message(metadata.get("final_result"))
+    return None
 
 
 @dataclass(frozen=True, slots=True)

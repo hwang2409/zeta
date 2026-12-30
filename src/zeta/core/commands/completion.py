@@ -87,7 +87,7 @@ _zeta() {
                     _arguments '--account=[Codex account name]:account:' '--input=[input text file]:file:_files' '--questions=[JSON question array]:file:_files' '*--question=[JSON question object]:JSON:'
                     ;;
                 serve)
-                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
                     ;;
                 subscription-proxy)
                     _arguments '--port=[localhost TCP port]:port:'
@@ -188,14 +188,14 @@ def bash_script() -> str:
     while (( index < COMP_CWORD )); do
         token="${COMP_WORDS[index]}"
         case "$token" in
-            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
+            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--web-origin|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
                 if [[ "${COMP_WORDS[index+1]:-}" == "=" ]]; then
                     (( index += 3 ))
                 else
                     (( index += 2 ))
                 fi
                 ;;
-            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
+            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--web-origin=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
                 (( index++ ))
                 ;;
             --)
@@ -242,7 +242,7 @@ def bash_script() -> str:
             COMPREPLY=( $(compgen -W "--account --input --questions --question" -- "$cur") )
             ;;
         serve)
-            COMPREPLY=( $(compgen -W "--socket --port --ws --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
             ;;
         subscription-proxy)
             COMPREPLY=( $(compgen -W "--port" -- "$cur") )

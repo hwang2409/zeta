@@ -14,8 +14,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
-from playwright.sync_api import expect, sync_playwright
-
 
 def discovery(path: Path, server: subprocess.Popen) -> dict:
     deadline = time.monotonic() + 20
@@ -71,6 +69,8 @@ def offline_model():
 
 
 def check_replay(browser, base, tokens, release, artifacts):
+    from playwright.sync_api import expect
+
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
         page = context.new_page()
         sends = []
@@ -143,7 +143,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.screenshot(path=artifacts / "05-live-narrow-dark.png")
 
 
-def seed(zeta_home: Path, user_home: Path) -> None:
+def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
 
     manager = SessionManager(zeta_home, user_home=user_home)
@@ -155,7 +155,15 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         opened.store.close()
 
 
+def seed(zeta_home: Path, user_home: Path) -> None:
+    # Sync Playwright owns a running asyncio loop on this thread; run storage setup off-loop.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_seed_sessions, zeta_home, user_home).result()
+
+
 def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1100, "height": 760}, color_scheme="light")
         page_errors = []
@@ -186,8 +194,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         page.get_by_role("button", name="Disconnect").click()
         expect(token).to_be_focused()
 
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(seed, home / "zeta", home).result(timeout=15)
+        seed(home / "zeta", home)
         page.get_by_label("Connect as").select_option("controller")
         token.fill(tokens["controller_token"])
         token.press("Enter")
