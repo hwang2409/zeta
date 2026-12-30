@@ -4180,7 +4180,7 @@ async def test_background_output_holds_live_partial_utf8_until_append_or_exit(
     try:
         task_id, _ = await tasks.start(command, tmp_path, max_output=4, notify_on_exit=False)
         await asyncio.wait_for(ready.wait(), hang_guard())
-        partial = await tasks.output_page(task_id, text_budget=8000)
+        partial = await tasks.output_page(task_id, since=0, text_budget=8000)
         assert partial.result["cursor"] == 0 and partial.result["output"] == ""
         assert partial.result["remaining_bytes"] == 2 and partial.result["has_more"]
         assert partial.result["no_new_output"] is True

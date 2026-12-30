@@ -739,27 +739,23 @@ class BackgroundTaskRegistry:
                 "background tasks killed on session exit: " + ", ".join(killed),
                 tasks=tuple((owner.record.task_id, owner.record.owner) for owner in killed_owners),
             ))
-        async def join_delivery(task: asyncio.Task[None]) -> None:
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError as exc:
-                if task.cancelled() and not asyncio.current_task().cancelling():
-                    raise RuntimeError("background task exit delivery cancelled") from exc
-                raise
-
-        deliveries = [join_delivery(task) for task in self._exit_delivery_tasks.values()]
-        already_delivering = set(self._exit_delivery_tasks)
+        # A receipt already in flight can fail just as close starts. Settle
+        # it before selecting the durable pending rows for one close attempt.
+        # Its failure is logged by the delivery callback; a failure on the
+        # close attempt below is reported by close and leaves the bit pending.
+        if self._exit_delivery_tasks:
+            await finish(asyncio.wait(tuple(self._exit_delivery_tasks.values())))
         recovery = tuple(self._pending_recovery.values())
         recovering = {item.task_id for item in recovery}
-        deliveries.extend(self._deliver_exit(item) for item in recovery
-                          if item.task_id not in already_delivering)
+        deliveries = [self._deliver_exit(item) for item in recovery]
         deliveries.extend(
             self._notify_terminal_exit(record)
             for record in self._records.values()
             if not record.running and record.notify_on_exit and record.receipt_pending
-            and record.task_id not in already_delivering | recovering
+            and record.task_id not in recovering
         )
-        await finish(join_all([*(owner.wait_for_close() for owner in active), *deliveries]))
+        await finish(join_all(deliveries))
+        await finish(join_all([owner.wait_for_close() for owner in active]))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
         self._closing = False
