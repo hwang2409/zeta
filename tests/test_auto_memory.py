@@ -156,10 +156,7 @@ async def test_scheduled_retry_waits_for_scanner_recovery(tmp_path: Path) -> Non
     assert json.loads(runner.position_path.read_text(encoding="utf-8"))["pending_failures"]
 
     path.unlink()
-    path.write_text(
-        json.dumps({"seq": 1, "id": "m1", "parent_id": None, "type": "message", "data": {}}) + "\n",
-        encoding="utf-8",
-    )
+    _write_transcript(runner.session_dir, 1)
     runner.activity(1)
     await runner.drain()
     assert calls == 1
@@ -923,7 +920,7 @@ async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Pa
             "seq": seq, "type": "message",
             "data": {"message": {"role": "user", "content": [
                 {"type": "text", "text": f"evidence-{seq}: " + "é" * 8_000},
-            ]}},
+            ], "metadata": {"zeta.origin": "user"}}},
         }, ensure_ascii=False) + "\n"
         for seq in range(1, 4)
     ]
@@ -1174,7 +1171,8 @@ async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
     def row(seq: int, text: str) -> str:
         return json.dumps(
             {"seq": seq, "id": f"m{seq}", "parent_id": f"m{seq - 1}", "type": "message",
-             "data": {"message": {"role": "user", "content": [{"type": "text", "text": text}]}}}
+             "data": {"message": {"role": "user", "content": [{"type": "text", "text": text}],
+                                  "metadata": {"zeta.origin": "user"}}}}
         ) + "\n"
 
     def append(line: str) -> None:
@@ -1397,10 +1395,12 @@ async def test_oversized_row_is_bounded_once_and_preserves_tail_evidence(
         _runner,
         tmp_path, invoke, transcript_count=1, minimum_interval=0
     )
+    # an agent row: a generated row alone (notification, tool output) never
+    # reaches the model, because no proposal from it can be accepted
     row = {
         "seq": 1,
-        "type": "notification",
-        "data": {"text": "x" * (70 * 1024) + fact},
+        "type": "message",
+        "data": {"message": {"role": "assistant", "content": "x" * (70 * 1024) + fact}},
     }
     (runner.session_dir / "conversation.jsonl").write_text(
         json.dumps(row) + "\n", encoding="utf-8"
@@ -1749,8 +1749,12 @@ async def test_failed_range_waits_for_retry_while_later_range_continues(
     )
     oversized = {
         "seq": 1,
-        "type": "notification",
-        "data": {"text": "x" * (100 * 1024)},
+        "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "content": "evidence-1: " + "é" * 8_000,
+            "metadata": {"zeta.origin": "user"},
+        }},
     }
     second = {
         "seq": 2,
@@ -1849,7 +1853,11 @@ async def test_provider_failure_records_exact_unit_and_prior_usage(tmp_path: Pat
         retry_backoff_seconds=60,
     )
     rows = [
-        {"seq": seq, "type": "notification", "data": {"text": "x" * 70_000}}
+        {"seq": seq, "type": "message", "data": {"message": {
+            "role": "user",
+            "content": f"evidence-{seq}: " + "é" * 8_000,
+            "metadata": {"zeta.origin": "user"},
+        }}}
         for seq in (1, 2)
     ]
     (runner.session_dir / "conversation.jsonl").write_text(
@@ -2848,7 +2856,11 @@ async def test_leading_delivery_row_is_covered_by_the_next_unit(tmp_path: Path) 
                 "outcome": {"accepted": True},
             },
         },
-        {"seq": 2, "type": "message", "data": {"text": "user says remember X"}},
+        {"seq": 2, "type": "message", "data": {"message": {
+            "role": "user",
+            "content": "remember X",
+            "metadata": {"zeta.origin": "user"},
+        }}},
         {"seq": 3, "type": "message", "data": {"text": "assistant ok"}},
     ]
     path.write_text(
