@@ -69,7 +69,7 @@ def resume_candidates(
     projects = _projects(manager)
     resolver = SessionProjects(projects) if projects is not None else None
     registered = {project.project_id for project in projects or ()}
-    here = os.path.realpath(cwd)
+    here = os.path.realpath(cwd) if cwd else None
     candidates: list[ResumeCandidate] = []
     for metadata in manager.list_sessions_read_only():
         if cancelled() or len(candidates) == RESUME_CANDIDATE_LIMIT:
@@ -78,7 +78,7 @@ def resume_candidates(
             continue
         known = metadata.project_id in registered
         if project_id is None:
-            if os.path.realpath(metadata.cwd) != here:
+            if here is None or os.path.realpath(metadata.cwd) != here:
                 continue
         elif known and metadata.project_id != project_id:
             continue

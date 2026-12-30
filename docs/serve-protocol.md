@@ -4689,8 +4689,8 @@ transcript, off the event loop:
 ```
 
 A row is a session of serve's launch project (by the [session visibility](#session-visibility)
-project rule), or, for a project-less launch, a session stored at the attached session's
-cwd. No live process owns it, and at least one child, at any depth, is one the restart
+project rule), or, for a project-less launch, a session stored at serve's launch
+directory. No live process owns it, and at least one child, at any depth, is one the restart
 recovery keeps: a background child with a resume descriptor that was not canceled and has
 not finished or accepted its finish report. `resumable_children` counts them;
 `latest_child` is the newest one's description. A row is a hint, not a reservation:

@@ -51,16 +51,19 @@ if TYPE_CHECKING:
 class ReadScope:
     """The launch scope. Every pair shares one object, so a move is seen by all of them."""
 
-    def __init__(self, project_id: str | None, launch: ProjectDiscovery | None = None) -> None:
+    def __init__(
+        self, project_id: str | None, launch: ProjectDiscovery | None = None, *, launch_cwd: str | None = None,
+    ) -> None:
         self._project_id = project_id  # None is the project-less scope
         self._launch = launch  # set only while the scope may still move None -> P
         self._lock = threading.Lock()
+        self.launch_cwd = launch_cwd  # serve's launch directory, when it was captured
 
     @classmethod
     def at_launch(cls, projects: Sequence[Project], cwd: str | Path) -> ReadScope:
         discovery = discover(cwd)
         project_id = resolve(projects, discovery)
-        return cls(project_id, discovery if project_id is None else None)
+        return cls(project_id, discovery if project_id is None else None, launch_cwd=str(cwd))
 
     @property
     def project_id(self) -> str | None:

@@ -12,12 +12,11 @@ async def resume_candidates(client, request_id, params, controller):
     require_params(params)
     server = client.server
     scope = server.read_scope()
-    cwd = str(server.controllers.attached().runtime.cwd)
 
     def read() -> dict[str, object]:
         registry = server.manager.project_registry
         project_id = scope.resolve(registry.list_projects_read_only()) if registry is not None else scope.project_id
-        found = read_candidates(server.manager, project_id=project_id, cwd=cwd)
+        found = read_candidates(server.manager, project_id=project_id, cwd=scope.launch_cwd or "")
         return {"sessions": [candidate.to_dict() for candidate in found]}
 
     return await client.connections.run_blocking(read)
