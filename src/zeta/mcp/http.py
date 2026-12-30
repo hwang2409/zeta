@@ -129,6 +129,7 @@ class StreamableHTTPMCPClient(MCPClient):
         self.capabilities: dict[str, object] | None = None
         self._next_id = 0
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         # sealed: requests already sent finish; nothing new is sent.
         self._sealed = False
         self._failure_sink: Callable[[str], None] | None = None
@@ -155,9 +156,11 @@ class StreamableHTTPMCPClient(MCPClient):
     async def connect(self) -> None:
         if self._closed:
             raise MCPHTTPError(0, "MCP HTTP client is closed")
-        await self._initialize_session()
-        self._session_needs_initialize = False
-        self._notification_task = asyncio.create_task(self._listen_notifications())
+        if self._sealed:
+            raise _Sealed()
+        if self._session_recovery_task is None and not self._session_needs_initialize:
+            self._start_session(notify=False)
+        await self._await_session_ready()
 
     async def _initialize_session(self) -> None:
         result = await self._request(
@@ -262,22 +265,29 @@ class StreamableHTTPMCPClient(MCPClient):
         session recovery. Requests already sent keep running until ``close``."""
         self._sealed = True
         self._forms.close()
-        for task in (self._notification_task, self._session_recovery_task):
-            if task is not None:
-                task.cancel()
+        self._stop_task(self._session_recovery_task)
+        self._stop_task(self._notification_task)
+
+    @staticmethod
+    def _stop_task(task: asyncio.Task[None] | None) -> None:
+        # A second cancel could interrupt response cleanup already in progress.
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._forms.close()
+        if self._close_task is None:
+            self._closed = True
+            self.seal()
+            self._close_task = asyncio.create_task(self._close())
+            self._close_task.add_done_callback(_consume_task_exception)
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
         owned_tasks = {
             task
             for task in (self._notification_task, self._session_recovery_task)
             if task is not None
         }
-        for task in owned_tasks:
-            task.cancel()
         if owned_tasks:
             await asyncio.gather(*owned_tasks, return_exceptions=True)
         self._notification_task = None
@@ -729,33 +739,37 @@ class StreamableHTTPMCPClient(MCPClient):
         if not restart:
             # A failed retry retires the generation but does not start a loop.
             # The next caller can open a fresh generation.
-            if self._notification_task is not None:
-                self._notification_task.cancel()
+            self._stop_task(self._notification_task)
             return None
-        if current is self._notification_task:
-            # The GET that reported 404 will exit; recovery must not join itself.
-            self._notification_task = None
-        recovery = asyncio.create_task(self._recover_session())
+        return self._start_session()
+
+    def _start_session(self, *, notify: bool = True) -> asyncio.Task[None]:
+        self._session_needs_initialize = True
+        recovery = asyncio.create_task(self._open_session(notify=notify))
         recovery.add_done_callback(_consume_task_exception)
         self._session_recovery_task = recovery
         return recovery
 
-    async def _recover_session(self) -> None:
+    async def _open_session(self, *, notify: bool) -> None:
         listener = self._notification_task
         if listener is not None:
-            listener.cancel()
-            await asyncio.gather(listener, return_exceptions=True)
-            if self._notification_task is listener:
-                self._notification_task = None
+            self._stop_task(listener)
+            # If seal stops recovery mid-join, leave the listener tracked for
+            # close, without propagating a second cancel into its cleanup.
+            await asyncio.wait({listener})
+            _consume_task_exception(listener)
+            self._notification_task = None
+        if self._closed or self._sealed:
+            return
         self._session_id = None
         self._notification_event_id = None
         self._forms = self._new_form_connection(False)
         await self._initialize_session()
-        if self._closed:
+        if self._closed or self._sealed:
             return
         self._session_needs_initialize = False
         self._notification_task = asyncio.create_task(self._listen_notifications())
-        if self._notification_sink is not None:
+        if notify and self._notification_sink is not None:
             self._notification_sink("notifications/tools/list_changed")
 
     async def _listen_notifications(self) -> None:
@@ -776,9 +790,8 @@ class StreamableHTTPMCPClient(MCPClient):
                 if exc.status_code == 404 and owner is not None:
                     if owner is not self._forms:
                         continue
-                    recovery = self._retire_session(owner)
-                    if recovery is not None:
-                        await asyncio.shield(recovery)
+                    # Recovery joins this task before opening the next GET.
+                    self._retire_session(owner)
                     return
                 if exc.status_code == 405:
                     return

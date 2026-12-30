@@ -533,16 +533,56 @@ async def test_oversize_form_staging_contains_no_readable_canary(monkeypatch) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["reply", "get", "other-post"])
 async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path: Path, monkeypatch, source: str) -> None:
+    await _exercise_http_form_retirement(tmp_path, monkeypatch, source)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_http_form_dispatch_retirement_closes_old_get(tmp_path: Path, monkeypatch) -> None:
+    await _exercise_http_form_retirement(tmp_path, monkeypatch, "dispatch")
+
+
+async def _exercise_http_form_retirement(tmp_path: Path, monkeypatch, source: str) -> None:
     release_old_stream = threading.Event()
     release_old_get = threading.Event()
+    loop = asyncio.get_running_loop()
+    get_sessions = queue.Queue()
+    old_get_eof = threading.Event()
+    disconnected = {name: asyncio.Event() for name in ("replacement", "post")}
+    replacement_get = asyncio.Event()
     replies = queue.Queue()
     list_sessions = queue.Queue()
     initializations = queue.Queue()
 
     class Fixture(_HTTPFormFixture):
+        def wait_for_client_eof(self, name: str) -> None:
+            # Keep the response open and silent. Only the client can signal EOF.
+            self.connection.settimeout(hang_guard(60))
+            try:
+                if self.connection.recv(1) == b"":
+                    if name == "original":
+                        old_get_eof.set()
+                    else:
+                        loop.call_soon_threadsafe(disconnected[name].set)
+            except TimeoutError:
+                pass
+
         def do_GET(self) -> None:
             session = self.headers.get("mcp-session-id")
-            if source == "get" and session == "original":
+            if source == "dispatch":
+                get_sessions.put(session)
+                if session == "original" and not release_old_get.wait(hang_guard(60)):
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                if session == "original":
+                    self.wfile.write(_sse(_peer_form("")))  # invalid ID retires synchronously
+                    self.wfile.flush()
+                else:
+                    loop.call_soon_threadsafe(replacement_get.set)
+                self.wait_for_client_eof(session)
+            elif source == "get" and session == "original":
                 if release_old_get.wait(hang_guard(60)):
                     self._respond(404, session=session)
             else:
@@ -575,7 +615,10 @@ async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path
                 self.end_headers()
                 self.wfile.write(_sse(_peer_form("original-form")))
                 self.wfile.flush()
-                release_old_stream.wait(hang_guard(60))
+                if source == "dispatch":
+                    self.wait_for_client_eof("post")
+                else:
+                    release_old_stream.wait(hang_guard(60))
             elif method == "tools/call" and session == "replacement" and frame["params"]["name"] == "check":
                 self._respond(200, {"jsonrpc": "2.0", "id": request_id, "result": {
                     "content": [{"type": "text", "text": "replacement works"}],
@@ -605,9 +648,10 @@ async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path
     original = None
     try:
         await client.connect()
+        old_owner, old_get = client._forms, client._notification_task
         abort = AbortSignal()
         operation = FormOperation(forms, "fixture", "ask", "call", lambda: True, abort,
-                                  deadline=asyncio.get_running_loop().time() + hang_guard(60))
+                                  deadline=loop.time() + hang_guard(60))
         token = FORM_OPERATION.set(operation)
         try:
             original = asyncio.create_task(client.call_tool("ask", {}, abort))
@@ -617,7 +661,7 @@ async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path
         [row] = forms.list()
         if source == "reply":
             forms.submit(row["id"], "accept", {"label": ANSWER})
-        elif source == "get":
+        elif source in {"dispatch", "get"}:
             release_old_get.set()
         else:
             assert await await_or_fail(client.list_tools(), what="retry triggering POST") == []
@@ -626,7 +670,7 @@ async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path
         replacement = await await_or_fail(client.call_tool("check", {}, AbortSignal()), what="replacement tool call")
         assert not replacement.get("isError") and "replacement works" in str(replacement)
         completed, _ = await asyncio.wait({original}, timeout=hang_guard())
-        assert original in completed, f"{source} 404 left the old tools/call waiting on the still-open SSE stream"
+        assert original in completed, f"{source} retirement left the old tools/call waiting on the still-open SSE stream"
         assert original.result().get("isError") is True
         assert not forms.list()
         assert not release_old_stream.is_set()
@@ -639,6 +683,25 @@ async def test_http_session_404_settles_live_form_owner_before_peer_eof(tmp_path
         else:
             with pytest.raises(FormError, match="no longer available"):
                 forms.submit(row["id"], "accept", {"label": ANSWER})
+        if source == "dispatch":
+            await await_or_fail(replacement_get.wait(), what="replacement GET opened")
+            await await_or_fail(disconnected["post"].wait(), what="old POST closed by client")
+            assert await asyncio.to_thread(old_get_eof.wait, hang_guard()), (
+                "old GET remained open after dispatch retirement without peer EOF"
+            )
+            assert old_get is not None and old_get.done()
+            assert old_owner.closed and not old_owner._jobs and not client._active_requests
+            replacement_owner, new_get = client._forms, client._notification_task
+            # test-contract: seam deliver a delayed retirement from the old generation
+            client._retire_session(old_owner)
+            assert client._forms is replacement_owner and not replacement_owner.closed
+            assert client._notification_task is new_get and not new_get.done()
+            client.seal()
+            await await_or_fail(client.close(), what="join sealed replacement GET")
+            await await_or_fail(disconnected["replacement"].wait(), what="sealed replacement GET closed by client")
+            assert new_get.done() and client._notification_task is client._session_recovery_task is None
+            assert [get_sessions.get_nowait(), get_sessions.get_nowait()] == ["original", "replacement"]
+            assert get_sessions.empty() and initializations.empty()
         assert list_sessions.empty()
         assert replies.empty(), "the answer must not be retried on either session"
     finally:
