@@ -146,6 +146,8 @@ def test_a_crashed_receiver_pauses_autostart(tmp_path: Path, builtin_port: None,
         checks.until(decided, "stale lock was inspected")
         assert "unclean_receiver_stop" in (supervisor.snapshot().error or ""), "a crash must pause auto-start, not start another writer"
         assert not receiver_ready(home)
+        probe, _ = launches.children[1]
+        probe.wait(timeout=hang_guard())  # cooldown can be visible before the rejecting process exits
         assert not launches.alive()
         assert len(launches.children) == 2  # just one launch to inspect the stale arm under the lock
         marker = home / "telemetry" / "receiver-write-stop.json"

@@ -50,6 +50,7 @@ from .capacity import (
     CapacityMonitor,
     CapacitySnapshot,
     CapacityTimer,
+    probe_db_layout,
 )
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, STARTUP_PROGRESS, StartupProgress
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
@@ -457,24 +458,6 @@ def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now
     }
 
 
-def _probe_layout(path: Path) -> tuple[int, int, int] | None:
-    if not path.exists():
-        return None
-    try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)
-    except sqlite3.Error:
-        return None
-    try:
-        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-        return user_version, schema_version, page_size
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-
-
 class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
@@ -850,7 +833,7 @@ class Writer:
         progress = StartupProgress(self._path.parent / STARTUP_PROGRESS)
         progress.touch()
         try:
-            pre_layout = _probe_layout(self._path)
+            pre_layout = probe_db_layout(self._path)
             if pre_layout is not None:
                 self._capacity.observe_db_layout(
                     user_version=pre_layout[0],
