@@ -20,6 +20,11 @@ _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 
 
+def has_message_fields(record: object) -> bool:
+    """True for a relay wire message: exactly its fields, plus the optional reply cause."""
+    return isinstance(record, dict) and record.keys() in (MESSAGE_FIELDS, MESSAGE_FIELDS | {REPLY_CAUSE_FIELD})
+
+
 def resident_reply_id(assignment_id: str) -> str:
     """Return the deterministic 32-hex relay reply ID for one resident assignment ID."""
     if type(assignment_id) is not str or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:

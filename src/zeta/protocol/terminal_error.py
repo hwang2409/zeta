@@ -5,6 +5,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NotRequired, TypedDict
 
+from ..storage_format import (
+    CLOSED_VARIANTS,
+    StorageFormatError,
+    reject_unknown_keys,
+    require_closed_variant,
+)
+
 MODEL_NOT_FOUND = "model_not_found"
 CATALOG_REASON = "model_not_in_accessible_catalog"
 type CatalogReason = Literal["model_not_in_accessible_catalog"]
@@ -82,7 +89,7 @@ def read_terminal_error(value: object) -> TerminalError | None:
 
 # Resident terminal replies carry this closed cause, set only from typed provider failures.
 type ProviderCauseCode = Literal["logged_out", "usage_limit", "provider_error"]
-PROVIDER_CAUSE_CODES: frozenset[str] = frozenset({"logged_out", "usage_limit", "provider_error"})
+PROVIDER_CAUSE_CODES = CLOSED_VARIANTS["provider_cause.code"]
 _RESETS_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
@@ -115,10 +122,13 @@ def provider_cause(code: ProviderCauseCode, resets_at: datetime | None = None) -
 
 def read_provider_cause(value: object) -> ProviderCause | None:
     """Return the cause for its exact closed wire shape, or None for anything else."""
-    if not isinstance(value, dict) or value.keys() - {"code", "resets_at"} or "code" not in value:
+    if not isinstance(value, dict) or type(value.get("code")) is not str:
         return None
     code, resets_at = value["code"], value.get("resets_at")
-    if type(code) is not str or code not in PROVIDER_CAUSE_CODES:
+    try:
+        reject_unknown_keys(value, "provider_cause")
+        require_closed_variant("provider_cause.code", code)
+    except StorageFormatError:
         return None
     if "resets_at" not in value:
         return ProviderCause(code)  # type: ignore[arg-type]

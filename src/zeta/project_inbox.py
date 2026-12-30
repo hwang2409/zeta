@@ -38,9 +38,9 @@ from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .protocol.terminal_error import read_provider_cause
 from .relay.message import (
-    MESSAGE_FIELDS,
     REPLY_CAUSE_FIELD,
     address_project,
+    has_message_fields,
     is_timestamp,
     resident_reply_id,
 )
@@ -592,7 +592,7 @@ class ProjectInbox:
             self.registry._storage_lease,
             referenced_ids=(recipient_session,),
         ), self._directories(recipient_project, create=True) as dirs:
-            if not isinstance(record, dict) or record.keys() - {REPLY_CAUSE_FIELD} != MESSAGE_FIELDS:
+            if not has_message_fields(record):
                 raise InboxError("invalid relay message fields")
             target = address_project(record["to"])
             if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
