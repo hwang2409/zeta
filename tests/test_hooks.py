@@ -749,8 +749,9 @@ def _printing_hook(event: str, stdout: str, *, exit_code: int = 0, extra: str = 
         ('{"decision": "block", "reason": "   "}', 0, [], "output ignored"),
         ("=json.dumps({'decision': 'block', 'reason': 'x' * 1024 * 1024})", 0, [], "over 16384 bytes"),
         (_block("lint failed"), 1, [], "failed with exit 1"),
+        ("='{\"a\": ' + '[' * 7000 + ']' * 7000 + '}'", 0, [], None),
     ],
-    ids=["block", "ordinary", "other-decision", "extra-key", "blank", "oversized", "exit-1"],
+    ids=["block", "ordinary", "other-decision", "extra-key", "blank", "oversized", "exit-1", "deep-nesting"],
 )
 async def test_post_tool_feedback_accepts_only_exact_bounded_json(
     tmp_path: Path, stdout: str, exit_code: int, expected: list[tuple[str, str]], notice: str | None
@@ -767,6 +768,31 @@ async def test_post_tool_feedback_accepts_only_exact_bounded_json(
 
     assert list(feedback) == expected
     assert (notice is None and notices == []) or (notice is not None and notice in notices[0]), notices
+
+
+@pytest.mark.asyncio
+async def test_unreadably_nested_feedback_is_ignored_without_failing_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CPython's parser depth limit depends on the stack; force the error it raises past it.
+    import zeta.core.hooks as hooks_module
+
+    def too_deep(_text: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    _write_config(tmp_path, _printing_hook("post_tool", '{"a": [[[[]]]]}'))
+    monkeypatch.setattr(hooks_module.json, "loads", too_deep)
+    notices: list[str] = []
+    manager = load_hooks(tmp_path)
+    manager.notice_sink = notices.append
+    try:
+        manager.post_tool("edit", "ok")
+        feedback = await await_or_fail(manager.take_post_tool_feedback(), what="post_tool feedback")
+    finally:
+        await manager.close()
+
+    assert feedback == (), "deeply nested stdout must be ignored, not raised into the turn"
+    assert notices == []
 
 
 @pytest.mark.asyncio

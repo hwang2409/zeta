@@ -423,8 +423,8 @@ class HookManager:
             return None
         try:
             value = json.loads(output)
-        except ValueError:
-            return None
+        except (ValueError, RecursionError):
+            return None  # not one JSON object zeta can read: ordinary output
         if type(value) is not dict:
             return None
         if session_start:
