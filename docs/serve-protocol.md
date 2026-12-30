@@ -3242,8 +3242,8 @@ contains the diagnostic and `structured_content.current_excerpt` contains
 also shows the excerpt in a separate text block. `search` has `pattern`,
 optional `paths`, `context`, and `max`. Install ripgrep (`rg`) on the
 zeta host and make it available on the host's `PATH` (`brew install ripgrep`
-on macOS, or `apt-get install ripgrep` on Debian/Ubuntu). This also applies to
-self-hosted CI runners. A search opens all roots before
+on macOS, or `apt-get install ripgrep` on Debian/Ubuntu). CI provisions it
+in the runner dependency step when absent. A search opens all roots before
 scanning, pins approved root identities, and refuses recursive roots that
 may overlap restrictive search or read rules. Name narrower roots to avoid
 those paths. Its structured result gives `match_count` (matching lines, not context

@@ -536,12 +536,22 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (f" {path}{edit_line_range(call, result)}", theme.BODY),
         (" · diff", theme.DIM),
     )
+    body: RenderableType = render_diff(lines, note, omitted)
     structured = result.structured_content or {}
     warnings = structured.get("cleanup_warnings")
     if structured.get("outcome") == "committed" and isinstance(warnings, list) and warnings:
         noun = "warning" if len(warnings) == 1 else "warnings"
         header = header_with_status(header, Text(f"· committed with {len(warnings)} cleanup {noun}", style=theme.WARNING))
-    card = tool_panel(call, render_diff(lines, note, omitted), header=header)
+        details = Text(style=theme.WARNING)
+        for warning in warnings[:4]:
+            if isinstance(warning, str):
+                visible = strip_terminal_controls(warning[:1024]).replace("\n", "\\n").replace("\r", "\\r")
+                details.append(f"Cleanup: {visible}{'…' if len(warning) > 1024 else ''}\n")
+        if len(warnings) > 4:
+            details.append(f"… {len(warnings) - 4} more cleanup warnings")
+        details.rstrip()
+        body = Group(body, details)
+    card = tool_panel(call, body, header=header)
     # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
     short, folded = diff_preview(lines, note, omitted)
     if not folded:

@@ -497,12 +497,15 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypa
     try:
         await await_or_fail(run_turn(), what="workspace tool turn")
         warning = "committed with 1 cleanup warning"
-        folded = widget.render(120)
+        (backup,) = tmp_path.resolve().glob(".zeta-edit.*.tmp")
+        folded = widget.render(240)
         assert warning in folded
+        assert backup.name not in folded
         assert "+new line 4" not in folded
         assert widget.toggle_all_folds()
-        screen = widget.render(120)
+        screen = widget.render(240)
         assert warning in screen and "+new line 4" in screen
+        assert str(backup) in screen and "backup cleanup failure" in screen
         assert target.read_text() == f"first\nother\n{new}\nneedle extra\n"
         assert "needle old" in screen and "match cap" in screen
         assert "+edited line" in screen and "current excerpt" in screen

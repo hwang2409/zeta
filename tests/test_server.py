@@ -14272,6 +14272,8 @@ async def test_workspace_files_send_live_and_history(tmp_path, fidelity, monkeyp
         if fidelity:
             committed = replay["change"]["structured_content"]
             assert committed["outcome"] == "committed"
+            (backup,) = target.parent.resolve().glob(".zeta-edit.*.tmp")
+            assert str(backup) in committed["cleanup_warnings"][0]
             assert "backup cleanup failure" in committed["cleanup_warnings"][0]
             assert committed == live["change"]["tool_result"]["structured_content"]
             conflict = replay["miss"]["structured_content"]
