@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from ...core.store._row_history import WATCH_RECEIPT, project_history_entry
 from ...core.store._rows import MessageFacts
 from ...core.store.notification_context import ASSOCIATED_EVENT, STAGED_CONTEXT
 from ...protocol.types import (
@@ -60,6 +61,7 @@ def owning_entry_id(unit_id: str) -> str:
 
 
 def project_entry(entry: Any) -> TUIReplayEntry:
+    entry = project_history_entry(entry)
     message = None
     if entry.type == "message":
         parsed = Message.from_dict(entry.data["message"])
@@ -91,6 +93,7 @@ def project_entry(entry: Any) -> TUIReplayEntry:
     elif entry.type in {
         "approval_resolution", "checkpoint", "fork", "compaction", "notification",
         "notification_ack", "notification_tui_presented", "turn_end", "warning", "session_tree_budget_window_event",
+        WATCH_RECEIPT,
     }:
         data = copy.deepcopy(entry.data)
     else:

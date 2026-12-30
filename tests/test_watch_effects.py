@@ -8,6 +8,8 @@ import pytest
 from tests.test_watch_authority import ATTEMPT, PR, PR_GRANT, RUN_GRANT, Provider
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.session import SessionManager
+from zeta.core.store._history_index import HistoryIndex
+from zeta.core.store._history_rebuild import join_history_index
 from zeta.session_incarnation import current_owner
 from zeta.watch.authority import WatchAccessRefused
 from zeta.watch.collector import WatchCollector
@@ -344,7 +346,10 @@ async def test_denied_pending_watch_keeps_child_parked(tmp_path, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("selector", "spec", "grant"), [(PR, PR_SPEC, PR_GRANT), (ATTEMPT, RUN_SPEC, RUN_GRANT)])
-async def test_revocation_before_deferred_watch_publication_emits_no_protected_facts(tmp_path, selector, spec, grant):
+@pytest.mark.parametrize("surface", ["serve", "tui"])
+async def test_revocation_before_deferred_watch_publication_emits_no_protected_facts(
+    tmp_path, monkeypatch, selector, spec, grant, surface,
+):
     import json
     from types import SimpleNamespace
 
@@ -357,7 +362,7 @@ async def test_revocation_before_deferred_watch_publication_emits_no_protected_f
     from zeta.skills import SkillCatalog
     from zeta.tui.checkpoints import HistoryEntryRenderer
     from zeta.tui.render import project_agent_notification, render_agent_notification
-    from zeta.tui.transcript.root_history_source import TUIReplayEntry
+    from zeta.tui.transcript.root_history_source import RootTUIHistorySource
 
     home = tmp_path / "home"
     opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
@@ -411,27 +416,10 @@ async def test_revocation_before_deferred_watch_publication_emits_no_protected_f
         rendered = render_agent_notification(live)
         assert rendered is not None and rendered.plain == f"watch {row.watch_id} · accepted"
 
-        # Replay must project even a raw, durable notification, not only a sanitized live event.
         entry = store.entry(next(ref for ref in store.branch_refs() if ref.id == row.watch_id))
         raw = entry.data["watch_input"]
+        assert entry.type == "message"
         assert event_contract.notification_payload(raw) == receipt
-        assert history_projection._notification_row(row.watch_id, raw)["notification"] == receipt
-        page, _ = history.page_history(
-            history_projection.history_projection(store), 0,
-            include_delivery_id=False, fidelity=True, content_read=True,
-        )
-        history_rows = json.dumps(page["messages"])
-        assert "handled" in history_rows
-        assert not any(fact in history_rows for fact in (PR.head, grant.repository, grant.issuer))
-        cards = []
-        replay_entry = TUIReplayEntry(entry.seq, entry.id, "notification", raw)
-        replay = HistoryEntryRenderer(
-            (replay_entry,), presenter=SimpleNamespace(project_agent_notification=project_agent_notification),
-            print_unit=lambda card, **_: cards.append(card), print_user=lambda _: None,
-            print_system=lambda _: None, provider=None, offer_retry=False,
-        )
-        assert replay.render(replay_entry) == row.watch_id
-        assert [card.plain for card in cards] == [rendered.plain]
 
         # The model got the full admitted singleton once, and only current authorized reads recover evidence.
         [(messages, _)] = backend.calls
@@ -445,6 +433,93 @@ async def test_revocation_before_deferred_watch_publication_emits_no_protected_f
         provider.current = True
         [projected] = await list_watches(store, sid, None, effects=effects)
         assert projected["result_id"] == row.watch_id and projected["result"] == raw["result"]
+
+        provider.current = False
+        provider.issuer.invalidate()
+        # Ack and TUI presentation can both refer to the committed input. Neither
+        # may produce a second card, even when markers are on other pages.
+        assert any(
+            ref.type == "notification_ack" and store.entry(ref).data["notification_id"] == entry.id
+            for ref in store.branch_refs()
+        )
+        assert len(await store.mark_agent_notifications_presented_to_tui_async([entry.id, entry.id])) == 1
+        assert await store.mark_agent_notifications_presented_to_tui_async([entry.id]) == []
+
+        # Reopen the persisted store and walk real cursor boundaries.
+        assert await asyncio.to_thread(join_history_index, store)
+        await loop.close()
+        store.close()
+        reopened = await asyncio.to_thread(SessionManager(home).open, sid)
+        monkeypatch.setattr(HistoryIndex, "PAGE_LIMIT", 3)
+        with reopened.store as persisted:
+            assert await asyncio.to_thread(join_history_index, persisted)
+            if surface == "serve":
+                options = {"include_delivery_id": False, "fidelity": True, "content_read": True}
+                replayed = []
+                offset = 0
+                while offset is not None:
+                    page = history._forward_history_request(
+                        SimpleNamespace(opened=reopened), {"offset": offset},
+                        served_turn_end=False, **options,
+                    )
+                    replayed.extend(page["messages"])
+                    next_offset = page["next_offset"]
+                    assert next_offset is None or next_offset > offset
+                    offset = next_offset
+                assert [r["notification"] for r in replayed if r.get("notification")] == [receipt], (
+                    "persisted serve history must contain exactly one accepted watch receipt"
+                )
+                assert "handled" in json.dumps(replayed)
+                assert [r["id"] for r in replayed if r.get("id") == entry.id] == [entry.id]
+                projection = history_projection.history_projection(persisted)
+                fallback, _ = history.page_history(projection, 0, **options)
+                assert [r["notification"] for r in fallback["messages"] if r.get("notification")] == [receipt]
+
+                before, validator = None, history._MISSING_VALIDATOR
+                backward_rows = []
+                while True:
+                    page, *_ = history._indexed_backward_history(
+                        persisted, before, validator, served_turn_end=False,
+                        approval_origin=False, delivery_policy=False, window_budget=False,
+                        notification_context=False, terminal_association=False, **options,
+                    )
+                    backward_rows[:0] = page["messages"]
+                    next_before = page["next_before"]
+                    if next_before is None:
+                        break
+                    assert before is None or next_before < before
+                    before, validator = next_before, page["history_validator"]
+                assert backward_rows == replayed
+            else:
+                source = RootTUIHistorySource(persisted)
+                replayed = []
+                cursor = None
+                while True:
+                    page = await source.page(cursor)
+                    replayed[:0] = [unit.value for unit in page.units]
+                    if page.older is None:
+                        break
+                    assert cursor is None or int(page.older.value) < int(cursor.value)
+                    cursor = page.older
+                assert cursor is not None
+                assert [e.data for e in replayed if e.data.get("kind") == "watch_result"] == [receipt], (
+                    "indexed TUI replay must contain exactly one accepted watch receipt"
+                )
+                [replay_entry] = [e for e in replayed if e.id == entry.id]
+                assert replay_entry.message is None
+                cards = []
+                replay = HistoryEntryRenderer(
+                    tuple(replayed), presenter=SimpleNamespace(project_agent_notification=project_agent_notification),
+                    print_unit=lambda card, **_: cards.append(card), print_user=lambda _: None,
+                    print_system=lambda _: None, provider=None, offer_retry=False,
+                )
+                for item in replayed:
+                    replay.render(item)
+                assert [card.plain for card in cards] == [rendered.plain, "handled"]
+                assert not await source.search("<watch_result>")
+            assert not any(fact in repr(replayed) for fact in (
+                PR.head, grant.repository, grant.issuer, "<watch_result>", "watch_route",
+            ))
     finally:
         await loop.close()
         store.close()

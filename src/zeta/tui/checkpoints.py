@@ -26,7 +26,11 @@ from ..core.checkpoints.workspace import (
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.slash import compaction_row_text
-from ..core.store._row_history import NOTIFICATION_MARKERS, settling_marker_ids
+from ..core.store._row_history import (
+    NOTIFICATION_MARKERS,
+    WATCH_RECEIPT,
+    settling_marker_ids,
+)
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -995,6 +999,8 @@ class HistoryEntryRenderer:
                 "transcript recovered; preserved corrupt bytes in quarantine "
                 f"{entry.data['quarantine_id']}"
             )
+        elif entry.type == WATCH_RECEIPT:
+            self._render_notification(entry.id, entry.data)
         elif entry.type == "notification" and entry.id not in self._settling:
             if self._render_notification(entry.id, entry.data):
                 return entry.id
