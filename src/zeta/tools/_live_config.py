@@ -1,4 +1,4 @@
-"""Tool-registry operations used by live catalog refresh."""
+"""Tool-registry operations used by live catalog refresh and MCP tool ownership."""
 
 from __future__ import annotations
 
@@ -18,6 +18,35 @@ class _LiveConfigRegistryMixin:
 
     def definition_reference(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
+
+    def is_mcp_tool(self, name: str) -> bool:
+        """Return whether ``name`` is a mounted MCP tool."""
+        return name in self._mcp_owned
+
+    def is_mcp_owned(self, name: str, owner: object, generation: int) -> bool:
+        """Return whether an MCP definition has this exact owner and generation."""
+        return self._mcp_owned.get(name) == (owner, generation)
+
+    def mcp_owned_names(self, owner: object) -> set[str]:
+        """Return every registered name currently owned by ``owner``."""
+        return {
+            name
+            for name, (current_owner, _generation) in self._mcp_owned.items()
+            if current_owner is owner
+        }
+
+    def unregister_mcp_owner(self, owner: object) -> None:
+        """Remove only definitions currently owned by ``owner``."""
+        for name, (current_owner, _generation) in tuple(self._mcp_owned.items()):
+            if current_owner is owner:
+                self._tools.pop(name, None)
+                self._mcp_owned.pop(name, None)
+                self._mcp_hidden.discard(name)
+
+    def hide_mcp_owner(self, owner: object) -> None:
+        for name, (current_owner, _generation) in self._mcp_owned.items():
+            if current_owner is owner:
+                self._mcp_hidden.add(name)
 
     def mcp_form_binding(self, name: str, definition: ToolDefinition) -> Callable[[], bool]:
         store = self._session_store
