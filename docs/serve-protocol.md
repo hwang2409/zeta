@@ -5775,6 +5775,7 @@ The shared slash registry has this order and surface availability:
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
+| `brief` | yes | show this session's children, their progress, and open attention; no model call |
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
@@ -5790,6 +5791,19 @@ The shared slash registry has this order and surface availability:
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
 | `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
+
+`/brief` is a read-only view of the attached session. It never calls the
+provider or starts a turn, and it runs while a turn is running
+(`runs_while_busy: "always"`). Its text has a header with the child count by
+state, an `attention:` line with the open items that need action and the FYI
+items of the session's project queue (the same queue as `/decisions`, plus
+broken records and actionable items in other projects when present), and one
+or two lines per child: handle, state (with the finish report status), age
+since the last progress or since it finished, agent type, description, and
+one bounded line (at most 160 characters) from its latest update, finish
+summary, or failure reason. Live children are listed first; only the ten
+newest finished children are listed. It reads lifecycle records and indexed
+child updates, never a transcript. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With

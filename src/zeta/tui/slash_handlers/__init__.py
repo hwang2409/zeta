@@ -53,6 +53,7 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet_brief import build_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
 from ...project_inbox import InboxError, ProjectInbox
@@ -75,6 +76,7 @@ from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
+from .decisions_panel import _registry_state
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
 from .telemetry_panel import TelemetryPanelMixin, version_notes
@@ -1155,6 +1157,28 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             + "; quarantine "
             f"{result.quarantine_id}; retained through sequence "
             f"{result.retained_last_sequence}"
+        )
+
+    async def slash_brief(self, args: str) -> str:
+        if args.strip():
+            return "usage: /brief"
+        path = self._viewed_session_path()
+        owner = self.loop._background_owner
+        if path == self.loop.store.session_dir:
+            loop, view = self.loop, f"session {self.loop.store.session_id[:8]}"
+        else:
+            loop = owner.project_context_loops.get(path.name)
+            if loop is None or loop.store.session_dir.absolute() != path.absolute():
+                return f"brief · child {path.name}: not live; its children show in its parent's /brief"
+            view = f"child {loop.agent_instance_id or path.name}"
+        return await asyncio.to_thread(
+            build_brief,
+            loop.store,
+            view=view,
+            running_handles=owner.active_instance_ids,
+            home=self._home,
+            root_session_id=self._decisions_session_id,
+            registry_state=_registry_state(self),
         )
 
     async def slash_inbox(self, args: str) -> str:

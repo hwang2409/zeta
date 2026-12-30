@@ -604,6 +604,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     }
     assert safe == {
         "accounts",
+        "brief",
         "decisions",
         "help",
         "inbox",

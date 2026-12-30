@@ -40,6 +40,7 @@ from ..core.slash import (
     create_slash_registry,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
+from ..fleet_brief import build_brief
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
 from ..model_input import ModelInputEnvelope
@@ -572,6 +573,21 @@ class ServerSlashSession:
 
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
+
+    async def slash_brief(self, args: str) -> str:
+        if args.strip():
+            return "usage: /brief"
+        loop, opened = self._active_loop_and_session()
+        session_id = opened.metadata.session_id
+        return await asyncio.to_thread(
+            build_brief,
+            loop.store,
+            view=f"session {session_id[:8]}",
+            running_handles=loop._background_owner.active_instance_ids,
+            home=self._runtime.home,
+            root_session_id=session_id,
+            registry_state=self._runtime.manager.project_registry_state,
+        )
 
     async def slash_inbox(self, args: str) -> str:
         runtime = self._runtime

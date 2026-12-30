@@ -708,6 +708,8 @@ class SlashSession(Protocol):
 
     def slash_inbox(self, args: str) -> str: ...
 
+    async def slash_brief(self, args: str) -> str: ...
+
     async def slash_relay_authority(self, args: str) -> str: ...
 
     async def slash_resident_budget(self, args: str) -> str: ...
@@ -1368,6 +1370,15 @@ def _register_builtins(
             delegate("slash_repair_transcript"),
             "repair one corrupt transcript: /repair-transcript <session> confirm",
             serve=ServeSlash(mutates=always),
+            reason=native,
+        )
+    )
+    registry.register(
+        safe(
+            "brief",
+            delegate("slash_brief"),
+            "show this session's children, their progress, and open attention; no model call",
+            serve=ServeSlash(mutates=never, runs_while_busy=always),
             reason=native,
         )
     )
