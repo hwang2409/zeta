@@ -14,6 +14,7 @@ from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
+from zeta.accounts.store import AccountCredentials
 from zeta.codex import CodexLoginRequiredError
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
@@ -28,7 +29,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.agent import _validated_tool_result
 from zeta.server import event_contract
 from zeta.skills import SkillCatalog
-from zeta.tools import ToolRegistry, websearch
+from zeta.tools import ToolRegistry, _codex_side_call, websearch
 from zeta.tools import fetch as fetch_tool
 from zeta.tui.render import render_event
 
@@ -447,17 +448,17 @@ async def test_registry_reuses_codex_search_connection(
     await server.start()
     _route_test_hosts(monkeypatch)
     monkeypatch.setattr(
-        websearch.codex, "CODEX_API_URL", f"http://codex.test:{server.port}/responses"
+        _codex_side_call, "CODEX_API_URL", f"http://codex.test:{server.port}/responses"
     )
 
     async def access_token(_store, _client, **_kwargs):
         return "current-token"
 
     monkeypatch.setattr(
-        websearch.codex.AccountCredentials, "access_token", access_token
+        AccountCredentials, "access_token", access_token
     )
     monkeypatch.setattr(
-        websearch.codex.AccountCredentials,
+        AccountCredentials,
         "auth_headers",
         lambda _store, token: {"Authorization": f"Bearer {token}"},
     )

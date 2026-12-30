@@ -8,21 +8,18 @@ import binascii
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
-from ...accounts import AccountCredentials
-from ...accounts.exhaustion import classify_subscription_limit
-from ...accounts.store import credential_wait_timeout_seconds, refresh_client_borrow
-from ...accounts.usage import record_usage_snapshot
-from ...codex import CODEX_API_URL, DEFAULT_CODEX_MODEL, CodexHTTPError
+from ...accounts import AccountId
+from ...accounts.home import AccountHome
+from ...codex import DEFAULT_CODEX_MODEL
 from ...core.abort import AbortSignal
 from ...media.images import detect_image_media_type
-from ...telemetry.facts import Kind, OperationOutcome, ProviderTerminal, Result
-from ...telemetry.final_body import observe_final_body
-from ...telemetry.operation import OperationHandle
+from .. import _codex_side_call
+from .._codex_side_call import CodexAccounts, CodexSideCallError
 from .._web_clients import SessionWebClients
 
 CODEX_IMAGE_MODEL = DEFAULT_CODEX_MODEL
@@ -31,7 +28,6 @@ CODEX_IMAGE_DEADLINE = 180.0
 # A 1536x1024 high-quality PNG is a few MiB; the cap only stops a runaway stream.
 CODEX_IMAGE_MAX_BASE64 = 32 * 1024 * 1024
 _MAX_SSE_LINE = CODEX_IMAGE_MAX_BASE64 + 1024 * 1024
-_MAX_ERROR_BODY = 64 * 1024
 _REFUSAL_MARKERS = ("moderation", "content_policy", "safety", "policy_violation")
 
 ErrorKind = Literal["account_limit", "refused", "unavailable"]
@@ -53,128 +49,82 @@ class GeneratedImage:
 async def generate(
     prompt: str,
     abort_signal: AbortSignal,
-    store: AccountCredentials,
     web_clients: SessionWebClients,
     *,
+    account: AccountId | None = None,
+    home: Path | None = None,
+    account_runtime: AccountHome | None = None,
     size: str | None = None,
     quality: str | None = None,
 ) -> GeneratedImage:
-    timeout = httpx.Timeout(CODEX_IMAGE_TIMEOUT)
-    attempt: OperationHandle | None = None
-    attempt_result, terminal = Result.FAILED, ProviderTerminal.FAILED
-
-    def bind_attempt(operation: OperationHandle) -> None:
-        nonlocal attempt
-        attempt = operation
-
     tool: dict[str, Any] = {"type": "image_generation", "output_format": "png"}
     if size is not None:
         tool["size"] = size
     if quality is not None:
         tool["quality"] = quality
-    try:
-        async with asyncio.timeout(CODEX_IMAGE_DEADLINE):
-            # The account home owns any OAuth refresh on its own client borrow.
-            async with web_clients.codex(timeout) as client:
-                with refresh_client_borrow(client, web_clients.codex(timeout)):
-                    token = await store.access_token(
-                        client, lock_timeout=credential_wait_timeout_seconds()
-                    )
-            headers = {**store.auth_headers(token), "content-type": "application/json"}
-            payload = {
-                "model": CODEX_IMAGE_MODEL,
-                "store": False,
-                "stream": True,
-                "instructions": (
-                    "You are an image generator. Call the image_generation tool exactly "
-                    "once with the user's request."
-                ),
-                "input": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": prompt}],
-                    }
-                ],
-                "tools": [tool],
-                "tool_choice": "auto",
-                "parallel_tool_calls": False,
+    payload = {
+        "model": CODEX_IMAGE_MODEL,
+        "store": False,
+        "stream": True,
+        "instructions": (
+            "You are an image generator. Call the image_generation tool exactly "
+            "once with the user's request."
+        ),
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt}],
             }
-            body = json.dumps(
-                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-            # The body-only side-call class hosted search uses; no new receiver fact value.
-            observe_final_body(
-                body,
-                endpoint_class="websearch",
-                serializer_version="codex-image-v1",
-                adapter="codex-image", provider="codex", model=CODEX_IMAGE_MODEL,
-                on_body_only_attempt=bind_attempt,
-                logical_owner_class="model_tool",
-            )
-            async with web_clients.codex(timeout) as client, client.stream(
-                "POST", CODEX_API_URL, headers=headers, content=body
-            ) as response:
-                if response.status_code >= 400:
-                    terminal = ProviderTerminal.UPSTREAM_STATUS
-                    raise await _http_failure(response, store)
-                image = await _read_image(response, abort_signal)
-            attempt_result, terminal = Result.SUCCESS, ProviderTerminal.SUCCESS
-            return image
-    except asyncio.CancelledError:
-        attempt_result, terminal = Result.CANCELLED, ProviderTerminal.CANCELLED
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        terminal = ProviderTerminal.TIMEOUT
-        raise ImageGenerationError("unavailable", "Codex image generation timed out") from exc
-    except httpx.HTTPError as exc:
-        terminal = ProviderTerminal.TRANSPORT_ERROR
-        raise ImageGenerationError(
-            "unavailable", "Codex image generation request failed"
-        ) from exc
-    finally:
-        if attempt is not None:
-            attempt.finish(OperationOutcome(Kind.ATTEMPT, attempt_result, terminal_code=terminal))
+        ],
+        "tools": [tool],
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+    }
+    body = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
 
+    async def read(response: httpx.Response) -> GeneratedImage:
+        return await _read_image(response, abort_signal)
 
-async def _http_failure(
-    response: httpx.Response, store: AccountCredentials
-) -> ImageGenerationError:
-    body = bytearray()
-    async for chunk in response.aiter_bytes():
-        body.extend(chunk[: _MAX_ERROR_BODY - len(body)])
-        if len(body) >= _MAX_ERROR_BODY:
-            break
-    status = response.status_code
-    if status == 429:
-        failure = CodexHTTPError("usage limit", status_code=status, response_body=bytes(body))
-        reset = await asyncio.to_thread(_record_limit, store, failure)
-        when = f"; resets {reset:%Y-%m-%d %H:%M} UTC" if reset is not None else ""
-        return ImageGenerationError(
-            "account_limit", f"Codex account {store.account} reached its usage limit{when}"
+    try:
+        return await _codex_side_call.post(
+            CodexAccounts.of(account=account, home=home, account_runtime=account_runtime),
+            web_clients,
+            body,
+            read=read,
+            timeout=CODEX_IMAGE_TIMEOUT,
+            deadline=CODEX_IMAGE_DEADLINE,
+            serializer_version="codex-image-v1",
+            adapter="codex-image",
+            model=CODEX_IMAGE_MODEL,
         )
-    if _is_refusal(_error_code(bytes(body))):
+    except CodexSideCallError as exc:
+        raise _side_call_error(exc) from exc
+
+
+def _side_call_error(exc: CodexSideCallError) -> ImageGenerationError:
+    if exc.reason == "timeout":
+        return ImageGenerationError("unavailable", "Codex image generation timed out")
+    if exc.reason == "transport":
+        return ImageGenerationError("unavailable", "Codex image generation request failed")
+    if exc.reason == "limited":
+        return ImageGenerationError("account_limit", str(exc))
+    status = exc.status
+    if status == 429:
+        return ImageGenerationError(
+            "account_limit", f"Codex account {exc.account} reached its usage limit"
+        )
+    if _is_refusal(_error_code(exc.body)):
         return ImageGenerationError("refused", "Codex refused the image request (content policy)")
     if status in {401, 403}:
         return ImageGenerationError(
             "unavailable",
-            f"Codex rejected account {store.account} (HTTP {status}); "
+            f"Codex rejected account {exc.account} (HTTP {status}); "
             "run `zeta login --provider codex`",
         )
     return ImageGenerationError("unavailable", f"Codex image generation failed with HTTP {status}")
-
-
-def _record_limit(store: AccountCredentials, failure: CodexHTTPError) -> datetime | None:
-    """Record a verified usage limit as the model-turn path does, so account selection holds it."""
-
-    limit = classify_subscription_limit("codex", store.account, failure)
-    if limit is None:
-        return None
-    now = datetime.now(UTC)
-    state = limit.usage_state(now)
-    assert state.snapshot is not None
-    record_usage_snapshot(store.store, store.account, state.snapshot, now)
-    return limit.resets_at
 
 
 def _error_code(body: bytes) -> str:

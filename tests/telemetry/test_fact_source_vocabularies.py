@@ -14,7 +14,7 @@ from zeta.providers.transport import CodexResponsesTransport
 from zeta.runtime.prompt_resume import _notice_kind
 from zeta.telemetry import facts
 from zeta.telemetry.attempt_output import AttemptOutput
-from zeta.tools.websearch.codex import _search_with_account
+from zeta.tools._codex_side_call import post as codex_side_call
 
 
 def _tree(method):
@@ -47,7 +47,7 @@ def test_provider_terminal_adapters_match_closed_inventory():
         adapter_codes |= {value for node in ast.walk(_tree(method)) if isinstance(node, ast.Assign)
                           and any(isinstance(target, ast.Name) and target.id == 'terminal' for target in node.targets)
                           for value in _strings(node.value)}
-    adapter_codes |= {node.attr.lower() for node in ast.walk(_tree(_search_with_account)) if isinstance(node, ast.Attribute)
+    adapter_codes |= {node.attr.lower() for node in ast.walk(_tree(codex_side_call)) if isinstance(node, ast.Attribute)
                       and isinstance(node.value, ast.Name) and node.value.id == 'ProviderTerminal'}
     adapter_codes |= {node.args[1].value for node in ast.walk(_tree(CodexWire.exchange)) if isinstance(node, ast.Call)
                       and isinstance(node.func, ast.Name) and node.func.id == 'finish_output'}
