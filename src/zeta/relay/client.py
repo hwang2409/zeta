@@ -150,7 +150,7 @@ def _capabilities(data: dict, offer: frozenset[str]) -> frozenset[str]:
     return frozenset(c for c in echo if isinstance(c, str) and _CAPABILITY.fullmatch(c)) & offer
 
 
-def _message(row: dict, *, reply_cause: bool = False) -> Message:
+def _message(row: dict, *, reply_cause: bool) -> Message:
     kind, title, body = row.get("kind"), row.get("title"), row.get("body")
     if not all(isinstance(value, str) for value in (kind, title, body)) or not _valid_text(kind, title, body):
         raise RelayProtocolError("invalid relay message content")
@@ -194,7 +194,7 @@ async def _lines(response: httpx.Response) -> AsyncIterator[bytes]:
         raise RelayProtocolError("incomplete relay stream line")
 
 
-async def _frames(response: httpx.Response, *, reply_cause: bool = False) -> AsyncIterator[tuple[int, Message]]:
+async def _frames(response: httpx.Response, *, reply_cause: bool) -> AsyncIterator[tuple[int, Message]]:
     fields: dict[bytes, bytes] = {}
     last_cursor = 0
     async for line in _lines(response):
