@@ -42,7 +42,7 @@ from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process
 from .paths import STARTUP_PROGRESS, startup_progress_mark
-from .process import MISMATCH, _home_id, _read_home_id, receiver_lock
+from .process import MISMATCH, ReceiverBusy, _home_id, _read_home_id, receiver_lock
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
@@ -64,15 +64,25 @@ def supervisor_for(home: Path, endpoint: str) -> ReceiverSupervisor | None:
     if importlib.util.find_spec("uvicorn") is None or importlib.util.find_spec("starlette") is None:
         raise TelemetryError("OpenTelemetry support is not installed; install zeta[otel]")
     directory = home / "telemetry"
+    deadline = time.monotonic() + STARTUP_SECONDS
     try:
-        try:
-            home_id = _read_home_id(directory / "home-id")
-        except FileNotFoundError:
-            with receiver_lock(directory, create_directory=True):
-                home_id = _home_id(directory)
+        while True:
+            try:
+                home_id = _read_home_id(directory / "home-id")
+            except FileNotFoundError:
+                try:
+                    with receiver_lock(directory, create_directory=True):
+                        home_id = _home_id(directory)
+                except ReceiverBusy:
+                    # A first starter may hold EX but not yet have published the id.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("receiver lock is busy") from None
+                    time.sleep(min(STARTUP_POLL_SECONDS, remaining))
+                    continue
+            return ReceiverSupervisor(home, home_id)
     except (OSError, RuntimeError) as exc:
         raise TelemetryError(f"cannot read the telemetry home id: {exc}") from None
-    return ReceiverSupervisor(home, home_id)
 
 
 def _health() -> dict[str, Any] | None:

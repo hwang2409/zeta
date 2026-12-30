@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...locking import open_created
 from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 from ..spool import CAPTURE_PROTOCOL
@@ -47,7 +48,7 @@ def open_receiver_lock(directory: Path, *, create_directory: bool = False) -> in
         info = os.fstat(parent)
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise RuntimeError("unsafe telemetry directory")
-        fd = os.open("receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+        fd = open_created("receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
     finally:
         os.close(parent)
     info = os.fstat(fd)
@@ -57,12 +58,19 @@ def open_receiver_lock(directory: Path, *, create_directory: bool = False) -> in
     return fd
 
 
+class ReceiverBusy(RuntimeError):
+    """The receiver lock is held by another owner."""
+
+
 @contextmanager
 def receiver_lock(directory: Path, *, create_directory: bool = False):
     """Take nonblocking EX before any durable telemetry mutation."""
     fd = open_receiver_lock(directory, create_directory=create_directory)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReceiverBusy from exc
         yield
     finally:
         os.close(fd)
@@ -107,7 +115,7 @@ def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket
                 return 1
             with server_socket as bound:
                 return _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
-    except BlockingIOError:
+    except ReceiverBusy:
         try:
             home_id = _read_home_id(directory / "home-id")
         except (OSError, RuntimeError):

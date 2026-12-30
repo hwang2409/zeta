@@ -150,6 +150,31 @@ storage._read_manifest = read_manifest
     assert 'postflight fenced' in result.stderr
 
 
+@pytest.mark.parametrize(('platform', 'expected'), [('darwin', 'reached staging'), ('linux', '20 GiB')])
+def test_backup_budget_for_large_logical_home(home, platform, expected):
+    result = _worker(home, setup=f'''
+from dataclasses import replace
+from types import SimpleNamespace
+from zeta import _upgrade_backup as backup
+backup.sys = SimpleNamespace(platform={platform!r})
+backup.os.fstatvfs = lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=(27 << 30) // 4096)
+walk = backup._tree
+backup._tree = lambda *a, **kw: [
+    replace(entry, size=64 << 30) if entry.path == ('unregistered-durable-path',) else entry
+    for entry in walk(*a, **kw)
+]
+mkdir = backup.os.mkdir
+def stop_at_staging(name, *a, **kw):
+    if str(name).endswith('.tmp'):
+        raise backup.BackupError('reached staging')
+    return mkdir(name, *a, **kw)
+backup.os.mkdir = stop_at_staging
+''')
+    assert result.returncode == 2 and expected in result.stderr, result.stderr
+    assert not list(_backups(home).iterdir())
+    assert storage_format.verify(home).writer_epoch == 18
+
+
 @pytest.mark.parametrize(('setup', 'error'), [
     ('''import os
 from zeta import _upgrade_backup as backup
@@ -224,8 +249,9 @@ def test_receiver_cannot_initialize_telemetry_while_locked(home):
 import os
 from pathlib import Path
 from zeta.telemetry import OTLP_URL
-from zeta.telemetry.receiver.autostart import supervisor_for
-supervisor_for(Path(os.environ['ZETA_HOME']), OTLP_URL)
+from zeta.telemetry.receiver import autostart
+autostart.STARTUP_SECONDS = 0
+autostart.supervisor_for(Path(os.environ['ZETA_HOME']), OTLP_URL)
 '''
         result = subprocess.run([sys.executable, '-c', autostart], env=env, capture_output=True, timeout=hang_guard(30), check=False)
         assert result.returncode == 1 and b'TelemetryError' in result.stderr

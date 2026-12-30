@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import storage_format as storage
 from ._unix_permissions import Absent, private_dir
-from .telemetry.receiver.process import receiver_lock
+from .telemetry.receiver.process import ReceiverBusy, receiver_lock
 
 _FREE_FLOOR = 20 << 30
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -108,6 +108,24 @@ def _copy_file(source: int, destination: int, name: str) -> None:
             shutil.copyfileobj(reader, writer)
 
 
+def _file_entry(
+    child: int, before: os.stat_result, rel: tuple[str, ...], *, hashes: bool, destination: int | None,
+) -> Entry:
+    mode = stat.S_IMODE(before.st_mode)
+    if before.st_uid != os.getuid() or mode & 0o7022:
+        raise BackupError(f'unsafe ownership or mode at {rel!r}')
+    if before.st_nlink != 1:
+        raise BackupError(f'entry has multiple hard links at {rel!r}')
+    digest = _digest(child) if hashes else ''
+    if destination is not None:
+        os.lseek(child, 0, os.SEEK_SET)
+        _copy_file(child, destination, rel[-1])
+        with _open(destination, rel[-1], _READ) as output:
+            os.fchmod(output, mode)
+            os.fsync(output)
+    return Entry(rel, 'file', mode, before.st_size, digest)
+
+
 def _tree(
     fd: int, device: int, *, path: tuple[str, ...] = (), source: bool,
     hashes: bool = False, destination: int | None = None,
@@ -140,19 +158,7 @@ def _tree(
                     with _open(destination, name, _DIR) as output:
                         result.extend(_tree(child, device, path=rel, source=True, hashes=hashes, destination=output))
             else:
-                mode = stat.S_IMODE(before.st_mode)
-                if before.st_uid != os.getuid() or mode & 0o7022:
-                    raise BackupError(f'unsafe ownership or mode at {rel!r}')
-                if before.st_nlink != 1:
-                    raise BackupError(f'entry has multiple hard links at {rel!r}')
-                digest = _digest(child) if hashes else ''
-                if destination is not None:
-                    os.lseek(child, 0, os.SEEK_SET)
-                    _copy_file(child, destination, name)
-                    with _open(destination, name, _READ) as output:
-                        os.fchmod(output, mode)
-                        os.fsync(output)
-                result.append(Entry(rel, 'file', mode, before.st_size, digest))
+                result.append(_file_entry(child, before, rel, hashes=hashes, destination=destination))
             if _identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != _identity(before):
                 raise BackupError(f'entry changed while backing up {rel!r}')
     if _identity(os.fstat(fd)) != _identity(info):
@@ -179,8 +185,9 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
         if os.fstat(repo).st_dev != device:
             raise BackupError('backup directory is not on the home filesystem')
         inventory = _tree(home_fd, device, source=True)
-        # Budget logical size (even on APFS), directory/file and JSON overhead,
-        # plus CoW/journal slack for each incarnation sidecar and the manifest.
+        # Both paths need filesystem metadata and inventory overhead. APFS shares
+        # file extents; the full-copy path must allocate even sparse logical bytes.
+        # Reserve CoW/journal slack for each incarnation sidecar and the manifest.
         block = max(4096, os.fstatvfs(repo).f_frsize)
         migration = 16 * block
         if storage._needs_incarnations(expected, target):
@@ -188,7 +195,9 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
                 item.path[:1] == ('sessions',) and len(item.path) == 2 and item.kind == 'directory'
                 for item in inventory
             )
-        copy = sum(8 * block + (item.size + block - 1) // block * block for item in inventory)
+        copy = 8 * block * len(inventory)
+        if sys.platform != 'darwin':
+            copy += sum((item.size + block - 1) // block * block for item in inventory)
         _require_space(repo, copy + migration)
         receipt = f'epoch-{expected}-{secrets.token_hex(16)}'
         temporary = f'.{receipt}.tmp'
@@ -244,9 +253,9 @@ def backup_and_advance(home: Path, *, expected_epoch: int, target_epoch: int) ->
                 if changed:
                     storage._advance_locked(fd, expected_epoch=expected_epoch, target_epoch=target_epoch)
                 storage._check_epoch(storage._read_manifest(home, fd), target_epoch)
-            except (OSError, ValueError, storage.StorageFormatError) as exc:
+            except (OSError, ValueError) as exc:
                 raise BackupError(f'advance or postflight failed; backup retained at {backup}: {exc}') from exc
-    except BlockingIOError as exc:
+    except ReceiverBusy as exc:
         raise BackupError('telemetry receiver lock is busy; stop all owners before retrying') from exc
     return backup
 
