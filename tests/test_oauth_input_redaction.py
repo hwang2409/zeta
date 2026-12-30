@@ -61,13 +61,25 @@ def _safe(value: str | bytes, code: str, surface: str):
         pytest.fail(f"callback secret survived in {surface}", pytrace=False)
 
 
+def _terminal_punctuation_paste(code: str) -> tuple[str, str]:
+    contract = CallbackContract("localhost", 1455, "/auth/callback", code)
+    # The apparent closing quote and comma are part of the code, not prose.
+    auth_code = f'{code}",'
+    url = f"{contract.redirect_uri}?state={code}&code={auth_code}"
+    if validate_callback(contract, url) != AuthorizationCode(auth_code, code):
+        pytest.fail("login must accept the terminal punctuation as code bytes", pytrace=False)
+    return f'pasted "{url} after', 'pasted "[OAuth callback redacted] after'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["tui", "serve"])
-@pytest.mark.parametrize("syntax", ["plain", "bare_punctuation", "quoted_punctuation"])
+@pytest.mark.parametrize("syntax", ["plain", "bare_punctuation", "quoted_punctuation", "terminal_punctuation"])
 async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, surface, syntax):
     text, code = callback.text, callback.code
     expected = "pasted [OAuth callback redacted] after"
-    if syntax != "plain":
+    if syntax == "terminal_punctuation":
+        text, expected = _terminal_punctuation_paste(code)
+    elif syntax != "plain":
         contract = CallbackContract("localhost", 1455, "/auth/callback", code)
         query = (
             f"scope=\"'`<>&code={code}&state={code}" if syntax == "bare_punctuation"
@@ -78,7 +90,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             pytest.fail("synthetic callback must pass the login validator", pytrace=False)
         if syntax == "quoted_punctuation":
             text = f'pasted "{url}", after'
-            expected = 'pasted "[OAuth callback redacted]", after'
+            expected = 'pasted "[OAuth callback redacted] after'
         else:
             text = f"pasted {url} after"
     if surface == "tui":
@@ -108,7 +120,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
 
                 _safe(draft, code, "composer draft")
                 if draft != expected:
-                    pytest.fail("composer draft changed surrounding prose", pytrace=False)
+                    pytest.fail("composer draft did not replace exactly the callback token", pytrace=False)
                 _safe(repr(branch_messages(store)), code, "TUI transcript")
                 await wait_until(lambda: expected in screen_text())
                 _safe(screen_text(), code, "TUI screen")
@@ -138,7 +150,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
                 if frame.get("params", {}).get("event") == "user_message"
             ]
             if echoes != [expected]:
-                pytest.fail("serve echo changed surrounding prose", pytrace=False)
+                pytest.fail("serve echo did not replace exactly the callback token", pytrace=False)
         finally:
             backend.release.set()
             await close_serve(server, writer)
@@ -160,8 +172,12 @@ finally:
 
 
 @pytest.mark.platform
-def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback):
+@pytest.mark.parametrize("syntax", ["plain", "terminal_punctuation"])
+def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback, syntax):
     text, code = callback.text, callback.code
+    expected = "pasted [OAuth callback redacted] after"
+    if syntax == "terminal_punctuation":
+        text, expected = _terminal_punctuation_paste(code)
     # Use a separate process to model shutdown, including every retained lease.
     created = subprocess.run(
         [sys.executable, "-c", _CREATE_STORED_CALLBACK],
@@ -189,11 +205,19 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback
         ):
             if stage.encode() in result.stderr:
                 pytest.fail(f"scrub refused: {stage}", pytrace=False)
-    _safe((directory / "conversation.jsonl").read_bytes(), code, "offline transcript")
-    _safe((directory / "draft").read_bytes(), code, "offline draft")
+    transcript_bytes = transcript.read_bytes()
+    draft_bytes = (directory / "draft").read_bytes()
+    _safe(transcript_bytes, code, "offline transcript")
+    _safe(draft_bytes, code, "offline draft")
     assert result.returncode == 0
-    if b"[OAuth callback redacted]" not in transcript.read_bytes():
-        pytest.fail("scrub did not insert the marker", pytrace=False)
+    messages = [
+        row["data"]["message"] for row in map(json.loads, transcript_bytes.splitlines())
+        if row["type"] == "message"
+    ]
+    if [part["text"] for msg in messages for part in msg["content"]] != [expected]:
+        pytest.fail("offline transcript did not replace exactly the callback token", pytrace=False)
+    if draft_bytes != expected.encode():
+        pytest.fail("offline draft did not replace exactly the callback token", pytrace=False)
     assert _row_identity(transcript) == original_identity
     assert not cache.exists()
     assert not project_cache.exists()
