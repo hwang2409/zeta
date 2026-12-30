@@ -468,6 +468,8 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
+        storage_format.StorageFeature.FLEET_DELIVERY,
+        storage_format.StorageFeature.CHILD_NOTICE_DISPOSITION,
     } == set(upgrade.features)
 
 
