@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -206,3 +207,144 @@ def test_hard_stop_during_writer_start_and_refusal_before_bind(tmp_path: Path, m
         assert db.stat() == before
         assert sorted(p.name for p in directory.glob("telemetry.sqlite3*")) == [db.name]
     assert db.read_bytes() == b"must not be migrated"
+
+
+_STALL = """
+import os, socket, sys, threading
+from pathlib import Path
+from zeta.telemetry.receiver import process, write_guard
+
+home, phase, marker_stalls = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == 'True'
+write_guard.COUNTER_TIMEOUT = 0.25
+write_guard.HARD_TIMEOUT = 0.5
+write_guard.INTERVAL = {'final': 10, 'idle': 0.6}.get(phase, 0.1)
+second_read = threading.Event()
+
+def stall():
+    print('counter stalled', flush=True)
+    threading.Event().wait(2)
+    os._exit(91)  # fixture escape, never the expected stop
+
+def load():
+    if phase == 'load':
+        stall()
+    calls = 0
+    def read():
+        nonlocal calls
+        calls += 1
+        if phase == 'idle':
+            if calls == 2:
+                second_read.set()
+        elif calls > 1 or phase == 'baseline':
+            stall()
+        return 0
+    return read
+
+write_guard._native_counter = load
+if marker_stalls:
+    write = write_guard._write
+    def publish(fd, record):
+        if record['state'] == 'cooldown':
+            print('counter fault marker stalled', flush=True)
+            threading.Event().wait(2)
+            os._exit(92)
+        write(fd, record)
+    write_guard._write = publish
+
+def serve(*args):
+    print('entered serve', flush=True)
+    if phase == 'periodic':
+        threading.Event().wait(3)
+        os._exit(93)
+    if phase == 'idle':
+        assert second_read.wait(3), 'scheduled sample never ran'
+    return 0, True, None
+
+process._serve = serve
+with socket.create_server(('127.0.0.1', 0)) as listener:
+    sys.exit(process.run_receiver(home, listener=listener))
+"""
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(("phase", "marker_stalls"), [("load", False), ("baseline", False), ("periodic", False), ("final", False), ("baseline", True)])
+def test_stalled_counter_cannot_hold_receiver_ownership(tmp_path: Path, phase: str, marker_stalls: bool) -> None:
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    home = tmp_path / "home"
+    directory = _home(home)
+    stopped = subprocess.run([sys.executable, "-c", _STALL, str(home), phase, str(marker_stalls)],
+                             capture_output=True, check=False, timeout=hang_guard(10))
+    assert b"counter stalled" in stopped.stdout
+    assert stopped.returncode == guard.EXIT_CODE, f"{phase} stall outlived the watchdog: {stopped!r}"
+    assert (b"entered serve" in stopped.stdout) == (phase in {"periodic", "final"})
+    record = json.loads((directory / guard.MARKER).read_bytes())
+    if marker_stalls:
+        assert b"counter fault marker stalled" in stopped.stdout
+        assert record["state"] == "armed"
+    else:
+        assert record["reason"] == "write_counter_unavailable"
+
+
+@pytest.mark.platform
+def test_waiting_for_a_scheduled_sample_is_not_a_counter_stall(tmp_path: Path) -> None:
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    home = tmp_path / "home"
+    directory = _home(home)
+    stopped = subprocess.run([sys.executable, "-c", _STALL, str(home), "idle", "False"],
+                             capture_output=True, check=False, timeout=hang_guard(10))
+    assert stopped.returncode == 0, stopped
+    assert not (directory / guard.MARKER).exists()
+
+
+_TEARDOWN = """
+import errno, os, signal, socket, sys
+from pathlib import Path
+from zeta.telemetry.receiver import process
+from zeta.telemetry.receiver.capture import CaptureServer
+from zeta.telemetry.receiver.store import Writer
+
+home, phase = Path(sys.argv[1]), sys.argv[2]
+start = Writer.start
+close = Writer.close
+
+def startup(self):
+    start(self)
+    if phase == 'writer-failure':
+        raise OSError('synthetic writer startup failure after opening SQLite')
+    if phase == 'startup-signal':
+        os.kill(os.getpid(), signal.SIGTERM)
+
+def shutdown(self):
+    close(self)
+    if self.stopped:
+        print('writer closed', flush=True)
+
+Writer.start = startup
+Writer.close = shutdown
+if phase == 'capture-bind-failure':
+    def fail_bind(self):
+        print('capture bind failed after worker startup', flush=True)
+        raise OSError(errno.EADDRINUSE, 'synthetic capture bind failure')
+    CaptureServer._bind_socket = fail_bind
+    process.IDLE_EXIT_SECONDS = 0
+with socket.create_server(('127.0.0.1', 0)) as listener:
+    sys.exit(process.run_receiver(home, idle_exit=phase == 'capture-bind-failure', listener=listener))
+"""
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(("phase", "status"), [("writer-failure", 3), ("capture-bind-failure", 0), ("startup-signal", -signal.SIGTERM)])
+def test_receiver_disarms_after_verified_teardown(tmp_path: Path, phase: str, status: int) -> None:
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    home = tmp_path / "home"
+    directory = _home(home)
+    stopped = subprocess.run([sys.executable, "-c", _TEARDOWN, str(home), phase],
+                             capture_output=True, check=False, timeout=hang_guard(15))
+    if phase == "capture-bind-failure":
+        assert b"capture bind failed after worker startup" in stopped.stdout
+    assert b"writer closed" in stopped.stdout
+    assert stopped.returncode == status, f"{phase} replaced the receiver result after clean teardown: {stopped!r}"
+    assert not (directory / guard.MARKER).exists(), "a verified stop must not leave a cooldown"

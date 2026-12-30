@@ -180,8 +180,8 @@ def blocked_detail(directory: Path) -> str | None:
 class WriteGuard:
     """The lock owner gates before bind, starts before the writer, finishes after all writers stop.
 
-    A trip never returns through the ownership scope. The deadline thread already waits
-    before any sample; a blocked marker write or stderr cannot delay process death.
+    The sampler owns all native reads. The deadline never runs a read or writes the
+    record. A trip never returns through the ownership scope.
     """
 
     def __init__(self, fd: int, *, limit: int = LIMIT, counter: Callable[[], int] | None = None) -> None:
@@ -189,8 +189,11 @@ class WriteGuard:
         self._counter = counter
         self._rate = _Rate(limit)
         self._finish = threading.Event()
-        self._exit_requested = threading.Event()
-        self._tripped = False
+        self._baseline_ready = threading.Event()
+        self._sampled_final = threading.Event()
+        self._state = threading.Condition()
+        self._sample_by: float | None = None
+        self._trip: tuple[str, int, float] | None = None
         self._monitor = threading.Thread(target=self._watch, name="zeta-receiver-write-watch", daemon=True)
         self._backstop = threading.Thread(target=self._deadline, name="zeta-receiver-write-stop", daemon=True)
 
@@ -205,43 +208,79 @@ class WriteGuard:
 
     def start(self) -> None:
         _write(self._fd, {"v": 1, "state": "armed"})
+        self._sample_by = time.monotonic() + COUNTER_TIMEOUT  # includes native loader and baseline
         self._backstop.start()
-        try:
-            if self._counter is None:
-                self._counter = _native_counter()
-        except (OSError, AttributeError):
-            self._stop(_COUNTER, 0)
-        self._sample()  # baseline before _serve constructs Writer
         self._monitor.start()
+        self._baseline_ready.wait()  # either the baseline completes or the backstop exits the process
 
-    def _sample(self) -> None:
-        assert self._counter is not None
+    def _sample(self, *, baseline: bool = False, final: bool = False) -> bool:
         try:
+            if baseline and self._counter is None:
+                self._counter = _native_counter()
+            assert self._counter is not None
             value = self._counter()
-        except OSError:
+        except (OSError, AttributeError):
             value = None
-        if (trip := self._rate.sample(time.monotonic(), value)) is not None:
-            self._stop(*trip)
+        now = time.monotonic()
+        with self._state:
+            if self._trip is not None:
+                return False
+            if self._sample_by is not None and now >= self._sample_by:
+                self._latch(_COUNTER, 0)
+                return False
+            if (trip := self._rate.sample(now, value)) is not None:
+                self._latch(*trip)
+                return False
+            if baseline:
+                self._baseline_ready.set()
+            if final:
+                self._sample_by = None
+                self._sampled_final.set()
+            else:
+                # The next scheduled interval is not part of the native-read timeout.
+                self._sample_by = now + (0 if self._finish.is_set() else INTERVAL) + COUNTER_TIMEOUT
+            self._state.notify_all()
+            return True
 
     def _watch(self) -> None:
+        if not self._sample(baseline=True):
+            return
         deadline = time.monotonic() + INTERVAL
         while not self._finish.wait(max(0, deadline - time.monotonic())):
-            self._sample()
+            if not self._sample():
+                return
             deadline += INTERVAL
             now = time.monotonic()
             if deadline <= now:
                 deadline = now + INTERVAL
-        self._sample()  # serialized final sample, including any writes during shutdown
+        self._sample(final=True)  # serialized with every periodic sample
+
+    def _latch(self, reason: str, observed: int) -> None:
+        # Caller holds _state. First reason wins; no I/O while holding the condition.
+        if self._trip is None:
+            self._trip = reason, observed, time.monotonic() + HARD_TIMEOUT
+            self._state.notify_all()
 
     def _deadline(self) -> None:
-        self._exit_requested.wait()
-        if self._tripped:
-            time.sleep(HARD_TIMEOUT)
+        with self._state:
+            while self._trip is None:
+                if self._sample_by is None:  # final sample completed without a trip
+                    return
+                remaining = self._sample_by - time.monotonic()
+                if remaining <= 0:
+                    self._latch(_COUNTER, 0)
+                    break
+                self._state.wait(remaining)
+            assert self._trip is not None
+            reason, observed, exit_by = self._trip
+        try:
+            threading.Thread(target=self._publish_stop, args=(reason, observed),
+                             name="zeta-receiver-write-record", daemon=True).start()
+        finally:
+            time.sleep(max(0, exit_by - time.monotonic()))
             os._exit(EXIT_CODE)
 
-    def _stop(self, reason: str, observed: int) -> None:
-        self._tripped = True
-        self._exit_requested.set()
+    def _publish_stop(self, reason: str, observed: int) -> None:
         try:
             record = _stop_record(reason, observed, self._rate.limit)
             _write(self._fd, record)
@@ -250,11 +289,13 @@ class WriteGuard:
             os._exit(EXIT_CODE)
 
     def finish(self, *, clean: bool) -> None:
-        self._finish.set()
-        self._monitor.join()
-        if not clean:
-            self._stop(_UNCLEAN, 0)
-        self._exit_requested.set()
-        self._backstop.join()
+        with self._state:
+            if not clean:
+                self._latch(_UNCLEAN, 0)
+            if self._sample_by is not None:
+                self._sample_by = min(self._sample_by, time.monotonic() + COUNTER_TIMEOUT)
+            self._finish.set()
+            self._state.notify_all()
+        self._sampled_final.wait()  # a hung final read is bounded by the same backstop
         os.unlink(MARKER, dir_fd=self._fd)
         os.fsync(self._fd)

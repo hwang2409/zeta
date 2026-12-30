@@ -136,9 +136,14 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     ))
     print(f"zeta otel receiver: http://{authority}/v1/traces", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
-    server.run(sockets=[listener])
-    # A failed migration fails the lifespan startup, but can still shut down cleanly.
-    return (0 if server.started else 1), app.state.write_owners_stopped, server.exit_signal
+    try:
+        server.run(sockets=[listener])
+    except SystemExit as exc:
+        # Uvicorn exits on failed lifespan startup, even when its app already cleaned up.
+        code = exc.code if isinstance(exc.code, int) else 1
+    else:
+        code = 0 if server.started else 1
+    return code, app.state.write_owners_stopped, server.exit_signal
 
 
 def running_health(host: str, port: int) -> dict[str, Any] | None:
