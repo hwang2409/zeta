@@ -527,35 +527,38 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     result = event.tool_result
     if result.is_error:
         return tool_card(event)
+    structured = result.structured_content or {}
+    warnings = structured.get("cleanup_warnings")
+    has_cleanup = structured.get("outcome") == "committed" and isinstance(warnings, list) and bool(warnings)
     path = card_path(call, result)
     lines, note, omitted = diff_lines(event, path)
-    if not lines:
+    if not lines and not has_cleanup:
         return tool_card(event)
     header = Text.assemble(
         (call.name, theme.COMMAND),
         (f" {path}{edit_line_range(call, result)}", theme.BODY),
-        (" · diff", theme.DIM),
+        (" · diff" if lines else "", theme.DIM),
     )
-    body: RenderableType = render_diff(lines, note, omitted)
-    structured = result.structured_content or {}
-    warnings = structured.get("cleanup_warnings")
-    if structured.get("outcome") == "committed" and isinstance(warnings, list) and warnings:
+    body = render_diff(lines, note, omitted) if lines else None
+    short, diff_folds = diff_preview(lines, note, omitted) if lines else (None, False)
+    if not has_cleanup:
+        card = tool_panel(call, body, header=header)
+        if not diff_folds:
+            return card
+    else:
+        assert isinstance(warnings, list)
         noun = "warning" if len(warnings) == 1 else "warnings"
         header = header_with_status(header, Text(f"· committed with {len(warnings)} cleanup {noun}", style=theme.WARNING))
         details = Text(style=theme.WARNING)
         for warning in warnings[:4]:
             if isinstance(warning, str):
-                visible = strip_terminal_controls(warning[:1024]).replace("\n", "\\n").replace("\r", "\\r")
-                details.append(f"Cleanup: {visible}{'…' if len(warning) > 1024 else ''}\n")
+                visible = strip_terminal_controls(warning[:4096]).replace("\n", "\\n").replace("\r", "\\r")
+                details.append(f"Cleanup: {visible}{'…' if len(warning) > 4096 else ''}\n")
         if len(warnings) > 4:
             details.append(f"… {len(warnings) - 4} more cleanup warnings")
         details.rstrip()
-        body = Group(body, details)
-    card = tool_panel(call, body, header=header)
-    # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
-    short, folded = diff_preview(lines, note, omitted)
-    if not folded:
-        return card
+        card = tool_panel(call, Group(body, details) if body is not None else Group(details), header=header)
+    # Cleanup adds a fold even if there are no diff rows to hide.
     return Fold(
         ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
     )

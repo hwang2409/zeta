@@ -460,13 +460,7 @@ async def test_regular_file_search_launch_does_not_use_ambient_cwd(tmp_path, mon
             os.close(saved_fd)
 
 
-@pytest.mark.platform
-@pytest.mark.asyncio
-async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypatch):
-    old = "needle old\n" + "\n".join(f"old line {i}" for i in range(5))
-    new = "edited line\n" + "\n".join(f"new line {i}" for i in range(5))
-    target = tmp_path / "input"
-    target.write_text(f"first\nother\n{old}\nneedle extra\n")
+def _fail_backup_cleanup(monkeypatch):
     unlink = os.unlink
 
     def fail_backup_cleanup(path, **kwargs):
@@ -477,40 +471,84 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypa
         unlink(path, **kwargs)
 
     monkeypatch.setattr(os, "unlink", fail_backup_cleanup)
-    backend = FakeBackend([
+
+
+async def _present_workspace_turn(tmp_path, turns):
+    backend = FakeBackend([*turns, ScriptedTurn([TextContent("done")])])
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    with store:
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+        widget = TranscriptWidget()
+        presenter = TranscriptPresenter(widget, Console(file=StringIO(), width=240), lambda: True, widget.append)
+        completed = []
+
+        async def run_turn():
+            async for event in loop.run_turn("workspace tools", origin=MessageOrigin.USER):
+                if event.type in {StreamEventType.TOOL_EXECUTION_START, StreamEventType.TOOL_EXECUTION_END}:
+                    presenter.handle_tool_event(event, aborted=False)
+                if event.type is StreamEventType.TOOL_EXECUTION_END:
+                    completed.append(event)
+
+        try:
+            await await_or_fail(run_turn(), what="workspace tool turn")
+            return widget, completed
+        finally:
+            await loop.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["original", "updated"], ids=["zero-line", "short-diff"])
+async def test_committed_edit_cleanup_has_recovery_fold_in_live_tui(tmp_path, monkeypatch, replacement):
+    target = tmp_path / "input"
+    target.write_text("original\n")
+    _fail_backup_cleanup(monkeypatch)
+    widget, events = await _present_workspace_turn(tmp_path, [
+        ScriptedTurn(tool_calls=[ToolCall("edit", "edit", {"files": [edit("input", "original", replacement)]})]),
+    ])
+    (completed,) = events
+    assert completed.tool_result is not None and not completed.tool_result.is_error
+    assert target.read_text() == f"{replacement}\n"
+    (backup,) = tmp_path.resolve().glob(".zeta-edit.*.tmp")
+    assert backup.read_text() == "original\n"
+
+    folded = widget.render(240)
+    assert "committed with 1 cleanup warning" in folded
+    assert backup.name not in folded, "hide the recovery path while folded"
+    assert widget.toggle_all_folds(), "offer a recovery fold even when the diff fits or is empty"
+    expanded = widget.render(240)
+    assert "committed with 1 cleanup warning" in expanded
+    assert str(backup) in expanded, "show the full retained backup path when expanded"
+    assert "backup cleanup failure" in expanded
+    assert ("+updated" in expanded) == (replacement == "updated")
+    assert widget.toggle_all_folds()
+    assert backup.name not in widget.render(240)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypatch):
+    old = "needle old\n" + "\n".join(f"old line {i}" for i in range(5))
+    new = "edited line\n" + "\n".join(f"new line {i}" for i in range(5))
+    target = tmp_path / "input"
+    target.write_text(f"first\nother\n{old}\nneedle extra\n")
+    _fail_backup_cleanup(monkeypatch)
+    widget, _events = await _present_workspace_turn(tmp_path, [
         ScriptedTurn(tool_calls=[ToolCall("r", "read", {"files": [{"path": "input", "ranges": [[3, 3]]}]})]),
         ScriptedTurn(tool_calls=[ToolCall("s", "search", {"paths": ["input"], "pattern": "needle", "max": 1})]),
         ScriptedTurn(tool_calls=[ToolCall("e", "edit", {"files": [edit("input", old, new)]})]),
         ScriptedTurn(tool_calls=[ToolCall("m", "edit", {"files": [edit("input", "needle old", "retry")]})]),
-        ScriptedTurn([TextContent("done")]),
     ])
-    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
-    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
-    widget = TranscriptWidget()
-    presenter = TranscriptPresenter(widget, Console(file=StringIO(), width=120), lambda: True, widget.append)
-
-    async def run_turn():
-        async for event in loop.run_turn("workspace tools", origin=MessageOrigin.USER):
-            if event.type in {StreamEventType.TOOL_EXECUTION_START, StreamEventType.TOOL_EXECUTION_END}:
-                presenter.handle_tool_event(event, aborted=False)
-
-    try:
-        await await_or_fail(run_turn(), what="workspace tool turn")
-        warning = "committed with 1 cleanup warning"
-        (backup,) = tmp_path.resolve().glob(".zeta-edit.*.tmp")
-        folded = widget.render(240)
-        assert warning in folded
-        assert backup.name not in folded
-        assert "+new line 4" not in folded
-        assert widget.toggle_all_folds()
-        screen = widget.render(240)
-        assert warning in screen and "+new line 4" in screen
-        assert str(backup) in screen and "backup cleanup failure" in screen
-        assert target.read_text() == f"first\nother\n{new}\nneedle extra\n"
-        assert "needle old" in screen and "match cap" in screen
-        assert "+edited line" in screen and "current excerpt" in screen
-    finally:
-        try:
-            await loop.close()
-        finally:
-            store.close()
+    warning = "committed with 1 cleanup warning"
+    (backup,) = tmp_path.resolve().glob(".zeta-edit.*.tmp")
+    folded = widget.render(240)
+    assert warning in folded
+    assert backup.name not in folded
+    assert "+new line 4" not in folded
+    assert widget.toggle_all_folds()
+    screen = widget.render(240)
+    assert warning in screen and "+new line 4" in screen
+    assert str(backup) in screen and "backup cleanup failure" in screen
+    assert target.read_text() == f"first\nother\n{new}\nneedle extra\n"
+    assert "needle old" in screen and "match cap" in screen
+    assert "+edited line" in screen and "current excerpt" in screen
