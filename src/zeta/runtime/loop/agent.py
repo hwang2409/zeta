@@ -612,8 +612,6 @@ class AgentLoop(
                 self._notification_hold.close()
                 await self._close_relay()
                 await self._drain_transcript_refreshes()
-                if self._child_recovery_sources:
-                    await close_child_recovery_sources(self)
                 if cancel_background and self.agent_depth == 0:
                     self.tool_registry.background_tasks.begin_shutdown(
                         background_task_cause
@@ -625,31 +623,39 @@ class AgentLoop(
                     watchers = tuple(self._background_child_watchers.values())
                     await asyncio.gather(*watchers, return_exceptions=True)
             finally:
-                tracked_tasks = tuple(
-                    task
-                    for task in self._tracked_tasks
-                    if cancel_background
-                    or task not in self._background_child_watchers.values()
-                )
-                for task in tracked_tasks:
-                    task.cancel()
-                await asyncio.gather(*tracked_tasks, return_exceptions=True)
-                if self.hooks is not None:
-                    self.hooks.stop()
-                    await self.hooks.close()
-                if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
-                    self._mcp_mount_task.cancel()
-                    await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
-                await self.close_mcp_management()
-                if self._mcp_mount is not None:
-                    await self._mcp_mount.close()
-                    self._mcp_mount = None
+                try:
+                    if self._child_recovery_sources:
+                        await close_child_recovery_sources(self)
+                finally:
+                    await self._close_runtime_tasks(cancel_background)
         finally:
             await self.close_backend_owners(stage="runtime_close")
             killed = await self._close_delivery_resources(
                 background_task_cause=background_task_cause
             )
         return killed
+
+    async def _close_runtime_tasks(self, cancel_background: bool) -> None:
+        tracked_tasks = tuple(
+            task
+            for task in self._tracked_tasks
+            if cancel_background
+            or task not in self._background_child_watchers.values()
+        )
+        for task in tracked_tasks:
+            task.cancel()
+        await asyncio.gather(*tracked_tasks, return_exceptions=True)
+        if self.hooks is not None:
+            self.hooks.stop()
+            await self.hooks.close()
+        if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
+            self._mcp_mount_task.cancel()
+            await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
+        await self.close_mcp_management()
+        if self._mcp_mount is not None:
+            await self._mcp_mount.close()
+            self._mcp_mount = None
+
     def session_start(self) -> None:
         if self.hooks is not None:
             self.hooks.session_start()

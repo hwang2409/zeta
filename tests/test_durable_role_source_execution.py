@@ -58,7 +58,7 @@ def trees(tmp_path):
             )
             _write(home / "sessions" / root / "meta.json", meta.to_dict())
             store = stack.enter_context(ConversationStore(
-                home / "sessions", session_id=root, _storage_lease=writer, _must_exist=True,
+                home / "sessions", session_id=root, _storage_lease=writer,
             ))
             inputs[root] = {
                 "home": home, "project_id": project, "root_id": root, "store": store,
