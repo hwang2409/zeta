@@ -17,6 +17,7 @@ from tests.support.account_homes import home_snapshot
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import hang_guard
 from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.registry import AccountRegistryBrokenError
 from zeta.accounts.static import StaticCredentials
 from zeta.models import catalog
 from zeta.models.catalog import (
@@ -130,6 +131,7 @@ from pathlib import Path
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import hang_guard
 from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.registry import AccountRegistryBrokenError
 from zeta.oauth import OAuthTokens
 from zeta.storage_format import advance
 
