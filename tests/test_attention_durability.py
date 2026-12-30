@@ -144,19 +144,95 @@ def test_new_items_keep_room_for_the_largest_reply(tmp_path: Path) -> None:
         opened.store.close()
 
 
-def test_reply_to_a_retained_near_limit_item_is_refused_before_any_send(tmp_path: Path) -> None:
-    fixture = _fixture(tmp_path, count=2)
-    retained, other = fixture.records
-    path = fixture.attention_dir / f"{retained.id}.json"
+BIG = "x" * 24_000  # valid alone; cannot close a retained wide item
+
+
+def _retained_wide(fixture) -> str:
+    """Rewrite one item as an older build could leave it: readable, open, no room for BIG."""
+    item = fixture.records[0]
+    path = fixture.attention_dir / f"{item.id}.json"
     value = json.loads(path.read_text())
-    value["options"] = [WIDE] * 10  # written by an older build: readable, but no room for a reply
+    value["options"] = [WIDE] * 10
     path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
-    store = AttentionStore(fixture.attention_dir.parent, writer_epoch=WRITER_EPOCH)
-    assert store.get(retained.id).status == "open"
-    with pytest.raises(RuntimeError, match="does not fit the item's stored size limit"):
-        fixture.replies.reply(retained.id, "x" * 24_000, fixture.answerer_session_id)
-    assert fixture.inbox_messages() == [], "nothing is sent for an item that cannot close"
+    return item.id
+
+
+def _status(fixture, item_id: str) -> tuple[str, str | None]:
+    record = AttentionStore(fixture.attention_dir.parent, writer_epoch=WRITER_EPOCH).get(item_id)
+    return record.status, record.decision
+
+
+def _sent(fixture) -> list[str]:
+    return sorted(message["in_reply_to"] for message in fixture.inbox_messages())
+
+
+def _direct(fixture, wide, other, sender):
+    with pytest.raises(RuntimeError, match="does not fit"):
+        fixture.replies.reply(wide, BIG, sender)
+
+
+def _stage(fixture, wide, other, sender):
+    with pytest.raises(RuntimeError, match="does not fit"):
+        fixture.replies.stage(wide, BIG, from_session=sender)
+    assert fixture.replies.staged() == ()
+
+
+def _local(fixture, wide, other, sender):
+    with pytest.raises(RuntimeError, match="does not fit"):
+        fixture.replies.resolve_local(wide, "\x01" * 32_000)
+
+
+def _batch(fixture, wide, other, sender):
+    outcome = fixture.replies.stage_and_flush([(wide, BIG), (other, "go")], sender)
+    assert {item.attention_id: item.status for item in outcome.items} == {wide: "too-large", other: "applied"}
+    assert "send a shorter reply" in next(item.detail for item in outcome.items if item.attention_id == wide)
+
+
+def _prestaged_then_replaced(fixture, wide, other, sender):
+    staged = fixture.attention_dir / "staged"
+    staged.mkdir(mode=0o700)
+    (staged / wide).write_text(BIG)  # staged by an older build that did not check
+    fixture.replies.stage(other, "go", from_session=sender)
+    outcome = fixture.replies.flush(sender)
+    assert {item.attention_id: item.status for item in outcome.items} == {wide: "too-large", other: "applied"}
+    assert fixture.replies.staged() == ((wide, BIG),), "the unsendable draft stays for the operator"
+    assert _status(fixture, other) == ("resolved", "go")
+    fixture.replies.stage(wide, "short", from_session=sender)  # replaces the draft
+    fixture.replies.flush(sender)
+    assert _status(fixture, wide) == ("resolved", "short")
+    return [wide, other]  # the replacement, not BIG
+
+
+def _sealed_journal_then_shorter_answer(fixture, wide, other, sender):
+    journal = fixture.attention_dir / f"sending-{1:020d}-{'0' * 32}"
+    journal.mkdir(mode=0o700)  # sealed by an older build before it failed to close the item
+    for name, text in ((wide, BIG), (other, "go"), (".sender", sender)):
+        (journal / name).write_text(text)
+    third = fixture.records[2].id
+    fixture.replies.reply(third, "ok", sender)  # an unrelated operation runs recovery first
+    assert _sent(fixture) == sorted([other, third]), "only replies that can close are sent"
     assert not list(fixture.attention_dir.glob("sending-*"))
-    fixture.replies.reply(other.id, "go", fixture.answerer_session_id)
-    assert [message["in_reply_to"] for message in fixture.inbox_messages()] == [other.id]
-    assert store.get(other.id).status == "resolved" and store.get(retained.id).status == "open"
+    (parked,) = fixture.attention_dir.glob("unsendable-*")
+    fixture.replies.reply(wide, "short", sender)
+    fixture.replies.recover()  # restart: the parked journal is never revalidated or resent
+    assert (parked / wide).read_text() == BIG, "the unsent reply is kept for repair"
+    assert _status(fixture, wide) == ("resolved", "short")
+    return [wide, other, third]
+
+
+@pytest.mark.parametrize("path", [
+    _direct, _stage, _local, _batch, _prestaged_then_replaced, _sealed_journal_then_shorter_answer,
+], ids=lambda path: path.__name__.strip("_"))
+def test_a_reply_that_cannot_close_its_item_is_never_admitted_and_blocks_nothing(tmp_path: Path, path) -> None:
+    fixture = _fixture(tmp_path)
+    wide, other = _retained_wide(fixture), fixture.records[1].id
+    sender = fixture.answerer_session_id
+    assert _status(fixture, wide) == ("open", None)
+    expected = path(fixture, wide, other, sender)
+    if expected is None:
+        assert wide not in _sent(fixture), "nothing is sent for an item that cannot close"
+        assert _status(fixture, wide)[0] == "open"
+        fixture.replies.reply(fixture.records[2].id, "next", sender)  # the next unrelated operation works
+        assert fixture.records[2].id in _sent(fixture)
+    else:
+        assert _sent(fixture) == sorted(expected)

@@ -499,7 +499,7 @@ class DecisionsMixin:
 
     def _print_broken_outcomes(self, outcome) -> None:
         for item in outcome.items:
-            if item.status == "broken":
+            if item.detail is not None:  # broken record or a reply too large to close it
                 self._print_system(f"decision not delivered: {item.detail}")
 
     # -- keyboard -----------------------------------------------------------
