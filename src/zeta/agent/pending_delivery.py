@@ -14,6 +14,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.checkpoints import ConversationEntry
@@ -60,7 +61,6 @@ from ..protocol.types import (
 )
 from ._delivery_notifications import (
     _notification_digest,
-    _select_fleet_notification_delivery,
     _select_notification_delivery,
     without_delivered_ordinary_updates,
 )
@@ -403,7 +403,7 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None if assembler is None else assembler.delivery_notification_budget,
                 None if assembler is None else assembler.estimate_messages,
-                _select_fleet_notification_delivery if fleet_only else _select_notification_delivery,
+                partial(_select_notification_delivery, fleet_only=fleet_only),
                 ignore_prompts=self.question_settlement or fleet_only,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,

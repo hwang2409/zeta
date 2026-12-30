@@ -17,7 +17,6 @@ from ..core.store.notification_context import (
     STAGED_CONTEXT,
     NotificationContextRegistry,
 )
-from ..fleet.provenance import FLEET_NOTIFICATION_KIND
 from ..project_inbox_sent.notifications import project_inbox_notification
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -290,17 +289,19 @@ def _with_notification_receipt(
 
 def _reuse_staged_context(
     fold: DeliveryFold,
+    batches: Sequence[StagedNotificationBatch],
+    ordinary_updates: Mapping[str, ConversationEntry],
     pending_by_id: Mapping[str, ConversationEntry],
     budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
 ) -> tuple[tuple[list[ConversationEntry], Message] | None, set[str]]:
     """Reuse a frozen claim whole, or exclude its IDs from fresh staging."""
     frozen_ids: set[str] = set()
-    for batch in fold.staged_notification_batches.newest_first:
+    for batch in batches:
         if STAGED_CONTEXT not in batch.message.metadata:
             continue
         ids = staged_notification_ids(batch.message.metadata)
-        if all(item in pending_by_id or item in fold.active_ordinary_updates for item in ids):
+        if all(item in pending_by_id or item in ordinary_updates for item in ids):
             if _notification_fits(batch.message, budget, token_counter):
                 return ([fold.active_notifications[item] for item in ids], batch.message), frozen_ids
             frozen_ids.update(ids)
@@ -313,12 +314,74 @@ def _select_notification_delivery(
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
     include_update_digest: bool,
+    *,
+    fleet_only: bool = False,
 ) -> tuple[list[ConversationEntry], Message | None, bool]:
+    """Choose one receipt lane before context enrichment, digests or budgeting."""
     if notification_budget == 0:
         return [], None, False
     fold = store.delivery_fold
+    fleet_ids = fold.fleet_notification_ids
+    if not fleet_ids and not fleet_only:
+        return _select_nonfleet_delivery(
+            store, pending, fold.staged_notification_batches.newest_first, fold.active_ordinary_updates,
+            notification_budget, token_counter, include_update_digest,
+        )
+
+    fleet_batches, nonfleet_batches = [], []
+    blocked_ids: set[str] = set()
+    for batch in fold.staged_notification_batches.newest_first:
+        # Read the original membership, not just the live remainder. Older
+        # shipped formats have no fleet kind; a mixed row from a provisional
+        # build must not be split or replaced based on ID-level settlement.
+        ids = staged_notification_ids(batch.message.metadata)
+        if fleet_ids.isdisjoint(ids):
+            nonfleet_batches.append(batch)
+        elif fleet_ids.issuperset(ids):
+            fleet_batches.append(batch)
+        else:
+            blocked_ids.update(batch.notification_ids)
+
+    if not fleet_only:
+        result = _select_nonfleet_delivery(
+            store, [entry for entry in pending if entry.id not in fleet_ids and entry.id not in blocked_ids],
+            nonfleet_batches,
+            {item: entry for item, entry in fold.active_ordinary_updates.items() if item not in blocked_ids},
+            notification_budget, token_counter, include_update_digest,
+        )
+        if result[1] is not None:
+            return result
+
+    fleet = {entry.id: entry for entry in pending if entry.id in fleet_ids and entry.id not in blocked_ids}
+    for batch in fleet_batches:
+        ids = staged_notification_ids(batch.message.metadata)
+        if all(item in fleet for item in ids) and _notification_fits(
+            batch.message, notification_budget, token_counter,
+        ):
+            return [fleet[item] for item in ids], batch.message, True
+        # An over-budget receipt stays frozen; do not stage a fitting subset.
+        for item in batch.notification_ids:
+            fleet.pop(item, None)
+    selected, message = _largest_fitting_notification_delivery(
+        tuple(fleet.values()), notification_budget, token_counter,
+    )
+    return selected, message, False
+
+
+def _select_nonfleet_delivery(
+    store: ConversationStore,
+    pending: Sequence[ConversationEntry],
+    batches: Sequence[StagedNotificationBatch],
+    ordinary_updates: Mapping[str, ConversationEntry],
+    notification_budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+    include_update_digest: bool,
+) -> tuple[list[ConversationEntry], Message | None, bool]:
+    fold = store.delivery_fold
     pending_by_id = {entry.id: entry for entry in pending}
-    retained, frozen_ids = _reuse_staged_context(fold, pending_by_id, notification_budget, token_counter)
+    retained, frozen_ids = _reuse_staged_context(
+        fold, batches, ordinary_updates, pending_by_id, notification_budget, token_counter,
+    )
     if retained is not None:
         entries, message = retained
         return entries, message, True
@@ -326,13 +389,13 @@ def _select_notification_delivery(
         pending = [entry for entry in pending if entry.id not in frozen_ids]
         pending_by_id = {entry.id: entry for entry in pending}
     has_retained_ordinary = False
-    if include_update_digest and fold.active_ordinary_updates:
-        for batch in fold.staged_notification_batches.newest_first:
+    if include_update_digest and ordinary_updates:
+        for batch in batches:
             if STAGED_CONTEXT in batch.message.metadata:
                 continue
             ordinary = [
-                fold.active_ordinary_updates[item]
-                for item in batch.notification_ids if item in fold.active_ordinary_updates
+                ordinary_updates[item]
+                for item in batch.notification_ids if item in ordinary_updates
             ]
             if not ordinary:
                 continue
@@ -346,8 +409,8 @@ def _select_notification_delivery(
             entries, message = retained
             if _notification_fits(message, notification_budget, token_counter):
                 return entries, message, True
-    if not include_update_digest or not fold.active_ordinary_updates:
-        retained_priority = _reuse_priority_delivery(fold, pending_by_id, notification_budget, token_counter)
+    if not include_update_digest or not ordinary_updates:
+        retained_priority = _reuse_priority_delivery(batches, pending_by_id, notification_budget, token_counter)
         if retained_priority is not None:
             return retained_priority
     context = NotificationContextRegistry(store).stage_exact(pending)
@@ -357,43 +420,23 @@ def _select_notification_delivery(
         selected, message = _largest_fitting_notification_delivery(pending, notification_budget, token_counter)
     # A retained receipt that cannot fit must not displace priority or have its
     # ordinary ids silently staged again with newer rows.
-    if not include_update_digest or frozen_ids or has_retained_ordinary or not fold.active_ordinary_updates:
+    if not include_update_digest or frozen_ids or has_retained_ordinary or not ordinary_updates:
         return selected, message, False
-    return _stage_ordinary_updates(fold, pending, selected, message, notification_budget, token_counter)
-
-
-def _select_fleet_notification_delivery(
-    store: ConversationStore,
-    pending: Sequence[ConversationEntry],
-    notification_budget: int | None,
-    token_counter: Callable[[Sequence[Message]], int] | None,
-    _include_update_digest: bool,
-) -> tuple[list[ConversationEntry], Message | None, bool]:
-    """Select independent fleet input without reusing mixed staged receipts."""
-    if notification_budget == 0:
-        return [], None, False
-    fleet = {entry.id: entry for entry in pending if entry.data.get("kind") == FLEET_NOTIFICATION_KIND}
-    for batch in store.delivery_fold.staged_notification_batches.newest_first:
-        ids = staged_notification_ids(batch.message.metadata)
-        if ids and all(item in fleet for item in ids) and _notification_fits(
-            batch.message, notification_budget, token_counter,
-        ):
-            return [fleet[item] for item in ids], batch.message, True
-    selected, message = _largest_fitting_notification_delivery(
-        tuple(fleet.values()), notification_budget, token_counter,
+    return _stage_ordinary_updates(
+        fold, ordinary_updates.values(), pending, selected, message, notification_budget, token_counter,
     )
-    return selected, message, False
 
 
 def _stage_ordinary_updates(
     fold: DeliveryFold,
+    ordinary_updates: Iterable[ConversationEntry],
     pending: Sequence[ConversationEntry],
     selected: list[ConversationEntry],
     message: Message | None,
     budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
 ) -> tuple[list[ConversationEntry], Message | None, bool]:
-    updates, cleanup = _update_groups(fold, fold.active_ordinary_updates.values())
+    updates, cleanup = _update_groups(fold, ordinary_updates)
     if updates and len(selected) == len(pending):
         now = _update_digest_now()
         if fold.last_digest_at is None or now >= fold.last_digest_at + UPDATE_DIGEST_INTERVAL:
@@ -444,12 +487,12 @@ def _project_ordinary_receipt(
 
 
 def _reuse_priority_delivery(
-    fold: DeliveryFold,
+    batches: Sequence[StagedNotificationBatch],
     pending_by_id: Mapping[str, ConversationEntry],
     budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
 ) -> tuple[list[ConversationEntry], Message, bool] | None:
-    for batch in fold.staged_notification_batches.newest_first:
+    for batch in batches:
         if STAGED_CONTEXT in batch.message.metadata:
             continue
         selected = [pending_by_id[item] for item in batch.notification_ids if item in pending_by_id]

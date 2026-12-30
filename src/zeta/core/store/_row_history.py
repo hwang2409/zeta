@@ -62,7 +62,9 @@ def history_for_new_session(
     pending_fleet = fleet_notification_ids - acked_fleet
     for entry in physical_prefix:
         excluded = (
-            entry.id not in branch_ids or entry.id in fleet_notification_ids or (
+            entry.id not in branch_ids or entry.id in fleet_notification_ids
+            # Window transitions belong to the source budget root, not the new session.
+            or entry.type == "session_tree_budget_window_event" or (
                 entry.type in NOTIFICATION_MARKERS
                 and entry.data["notification_id"] in fleet_notification_ids
             ) or (
