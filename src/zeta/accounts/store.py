@@ -995,6 +995,15 @@ class AccountCredentials:
         """Refresh a catalog account without registry lookup or bootstrap."""
         return (await self._token(client, credential_wait_timeout_seconds(), refresh=True, existing=True)).token
 
+    async def refresh_after_401(
+        self, client: httpx.AsyncClient, rejected_access: str, *, existing: bool,
+    ) -> str:
+        """Reuse a valid replacement for the rejected bearer, or rotate under lock."""
+        timeout = credential_wait_timeout_seconds() if existing else ACCOUNT_LOCK_TURN_WAIT_SECONDS
+        return (await self._token(
+            client, timeout, refresh=True, existing=existing, rejected_access=rejected_access,
+        )).token
+
     async def access_existing_attempt(
         self, client: httpx.AsyncClient, borrow: AbstractAsyncContextManager[httpx.AsyncClient],
     ) -> ExistingCredentialAttempt:
@@ -1018,6 +1027,7 @@ class AccountCredentials:
         existing: bool = False,
         borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
         failed_generation: CredentialGeneration | None = None,
+        rejected_access: str | None = None,
     ) -> ExistingCredentialAttempt:
         owner = self.store._refreshes
         bounded = existing and borrow is not None
@@ -1027,7 +1037,10 @@ class AccountCredentials:
             lending = _refresh_client_borrow.get()
             if borrow is None and not existing and lending and lending[0] is client:
                 borrow = lending[1]
-            return await self._prepare_token(client, timeout, refresh, existing, borrow, failed_generation, bounded)
+            return await self._prepare_token(
+                client, timeout, refresh, existing, borrow, failed_generation, bounded,
+                rejected_access=rejected_access,
+            )
 
     async def _prepare_token(
         self,
@@ -1038,9 +1051,13 @@ class AccountCredentials:
         borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None,
         failed_generation: CredentialGeneration | None,
         bounded: bool,
+        *,
+        rejected_access: str | None,
     ) -> ExistingCredentialAttempt:
         owner = self.store._refreshes
-        observed = await asyncio.to_thread(self._token_snapshot) if refresh and failed_generation is None else None
+        observed = None
+        if refresh and failed_generation is None and rejected_access is None:
+            observed = await asyncio.to_thread(self._token_snapshot)
         async with AsyncExitStack() as guard:
             if not existing and not await asyncio.to_thread(self.store.contains, self.account, timeout=timeout):
                 async with self._async_guard(registry=True, timeout=timeout) as lease:
@@ -1056,8 +1073,12 @@ class AccountCredentials:
             )
             if tokens is None:
                 raise self.login_required_error()
-            rotated = failed_generation is not None and failed_generation != generation
-            if tokens.is_valid() and (not refresh or rotated or observed is not None and tokens != observed):
+            if rejected_access is not None:
+                rotated = tokens.access_token != rejected_access
+            else:
+                rotated = (failed_generation is not None and failed_generation != generation
+                           or observed is not None and tokens != observed)
+            if tokens.is_valid() and (not refresh or rotated):
                 return ExistingCredentialAttempt(tokens.access_token, generation)
 
             async def refresh_and_release() -> ExistingCredentialAttempt:

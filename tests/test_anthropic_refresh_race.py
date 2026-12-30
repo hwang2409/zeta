@@ -20,8 +20,11 @@ from tests.support.owned import hang_guard
 from zeta.accounts import AccountCredentials, AccountId, AccountStore
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import StreamEventType
-from zeta.providers.anthropic import AnthropicBackend, AnthropicCredentialDriver
-
+from zeta.providers.anthropic import (
+    AnthropicAuthError,
+    AnthropicBackend,
+    AnthropicCredentialDriver,
+)
 
 WAIT = hang_guard(20)
 SSE = b'''data: {"type":"message_start","message":{"id":"msg-test","model":"claude-test","role":"assistant","usage":{"input_tokens":1}}}
@@ -157,11 +160,65 @@ def test_concurrent_processes_reuse_refresh_after_late_401(
             thread.join(timeout=hang_guard())
 
 
+@pytest.mark.asyncio
+async def test_late_401_rotates_expired_replacement_and_stops_after_replay(tmp_path: Path) -> None:
+    url = "http://127.0.0.1"
+    credentials = _credentials(tmp_path / "home", url)
+    await asyncio.to_thread(credentials.save, OAuthTokens("first-fixture", "first-refresh", 4_000_000_000))
+    calls: list[str] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/token":
+            assert json.loads(request.content)["refresh_token"] == "expired-refresh"
+            return httpx.Response(200, json={"access_token": "replay-fixture", "expires_in": 3600})
+        if calls == ["/messages"]:
+            assert request.headers["Authorization"] == "Bearer first-fixture"
+            await asyncio.to_thread(credentials.save, OAuthTokens("expired-fixture", "expired-refresh", 1))
+        else:
+            assert request.headers["Authorization"] == "Bearer replay-fixture"
+        return httpx.Response(401, json={"error": {"message": "synthetic rejection"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False) as client:
+        backend = AnthropicBackend(client=client, token_store=credentials, base_url=f"{url}/messages")
+        try:
+            with pytest.raises(AnthropicAuthError, match="authentication failed after token refresh"):
+                await anext(backend.complete([], [], control=completion_control()))
+        finally:
+            await backend.aclose()
+    assert calls == ["/messages", "/token", "/messages"]
+
+
+@pytest.mark.asyncio
+async def test_401_before_messages_bearer_preserves_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "http://127.0.0.1"
+    credentials = _credentials(tmp_path / "home", url)
+    original = AnthropicAuthError("synthetic access failure", status_code=401)
+
+    async def unavailable(_client: httpx.AsyncClient) -> str:
+        raise original
+
+    def unexpected_request(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("a 401 before sending a bearer must not make a request")
+
+    monkeypatch.setattr(credentials, "access_token", unavailable)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_request), trust_env=False) as client:
+        backend = AnthropicBackend(client=client, token_store=credentials, base_url=f"{url}/messages")
+        try:
+            with pytest.raises(AnthropicAuthError) as error:
+                await anext(backend.complete([], [], control=completion_control()))
+        finally:
+            await backend.aclose()
+    assert error.value is original
+
+
 if __name__ == "__main__":
     _, home_arg, url_arg, worker_arg, registered_arg = sys.argv
     try:
         succeeded = asyncio.run(_complete(Path(home_arg), url_arg, worker_arg, registered_arg == "1"))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report only the outcome, never credentials
         print(type(exc).__name__, file=sys.stderr)
         succeeded = False
     sys.exit(0 if succeeded else 1)
