@@ -188,7 +188,7 @@ async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_rejec
         await tools.bash({command: 'printf hello; exit 23'});
         await tools.read({path: 'missing-after-bash'});
         ''',
-        policy=policy, on_event=approve,
+        policy=policy, on_event=approve, session_id="test-after-bash",
     )
     assert failed.is_error
     assert "missing-after-bash" in failed.content
@@ -216,7 +216,7 @@ async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_rejec
 
     canceled, canceled_events, _ = await run_script(
         tmp_path, "await tools.bash({command: 'sleep 30'});",
-        policy=abort_policy, configure=capture_registry, on_event=abort_on_start,
+        policy=abort_policy, configure=capture_registry, on_event=abort_on_start, session_id="test-abort",
     )
     assert canceled.is_error and canceled.is_canceled
     bash_canceled, = (event for event in canceled_events if event.type is StreamEventType.TOOL_EXECUTION_END
@@ -285,7 +285,7 @@ async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
     timed, timed_events, _ = await run_script(private_dir, '''
         try { await tools.bash({command: 'cat payload; sleep 5', timeout: 0.2}); }
         catch (_) { throw new Error('timed out'); }
-    ''', policy=policy, on_event=approve)
+    ''', policy=policy, on_event=approve, session_id="test-timeout")
     assert timed.is_error
     timed_bash_end, = (event for event in timed_events if event.type is StreamEventType.TOOL_EXECUTION_END
                        and event.tool_call.name == "bash")
@@ -1754,8 +1754,7 @@ async def test_code_js_bounded_nested_error_through_tui_and_serve(tmp_path):
     from zeta.server import ZetaServer
 
     (tmp_path / "settings.toml").write_text("[code_mode]\nenabled = true\n")
-    long_path = "/".join(ch * 200 for ch in "abcdef")
-    script = f"await tools.read({{path: {json.dumps(long_path)}}});"
+    script = r'''await tools.bash({command: "head -c 1500 /dev/zero | tr '\\0' E; sleep 5", timeout: 0.2});'''
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
         ScriptedTurn(content=[TextContent("finished")]),
@@ -1784,22 +1783,23 @@ async def test_code_js_bounded_nested_error_through_tui_and_serve(tmp_path):
         await await_or_fail(run(), what="bounded nested error turn settles")
         outer = store.tool_result("outer")
         assert outer is not None and outer.is_error
-        headline, footer = outer.content.split("\n", 1)
+        body_part, footer = outer.content.rsplit("\n", 1)
         prefix = "uncaught ToolError (line 1:13): "
-        assert headline.startswith(prefix), headline
-        body = headline.removeprefix(prefix)
+        assert body_part.startswith(prefix), body_part
+        body = body_part.removeprefix(prefix)
         assert len(body.encode("utf-8")) <= 1024
         assert body.endswith("… [truncated]")
-        assert "a" * 200 in body and "f" * 200 not in body
-        assert footer == "Nested call 1: read (error)."
+        assert "[timed out after 0.2s; process group killed]" in body and "E" * 200 in body
+        assert footer.startswith("Nested call 1: bash (timeout")
 
         outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
                       and event.tool_call.id == "outer")
         served_end = tool_end(outer_end, fidelity=True)["tool_result"]
         assert served_end["content"] == outer.content
-        assert served_end["structured_content"]["code_mode"]["calls"][0]["error"] == {
-            "class": "ToolError", "kind": "error",
-        }
+        served_err = served_end["structured_content"]["code_mode"]["calls"][0]["error"]
+        assert served_err["class"] == "ToolError"
+        assert served_err["kind"] == "timeout"
+        assert served_err["timed_out"] is True
 
         page = (await _request(reader, writer, 3, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
         results = {row["tool_result"]["tool_call_id"]: row for row in page["messages"] if row.get("tool_result")}
@@ -1816,8 +1816,8 @@ async def test_code_js_bounded_nested_error_through_tui_and_serve(tmp_path):
             assert not widget.toggle_fold_in_view(), "failed code cell must stay open"
             rendered = _plain_render(widget)
             assert "uncaught ToolError (line 1:13):" in rendered
-            assert "could not read file:" in rendered
-            assert "Nested call 1: read (error)." in rendered
+            assert "[timed out after 0.2s" in rendered
+            assert "Nested call 1: bash (timeout" in rendered
     finally:
         await close_serve(server, writer)
 
@@ -1829,7 +1829,7 @@ async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, 
     from zeta.server import ZetaServer
 
     approval_toml = "" if approved_audit else "yolo = true\n"
-    (tmp_path / "settings.toml").write_text(f"[code_mode]\nenabled = true\n{approval_toml}")
+    (tmp_path / "settings.toml").write_text(f"{approval_toml}[code_mode]\nenabled = true\n")
     script = '''
         const r = await tools.bash({command: 'printf out-ok; printf err-note >&2; exit 23'});
         output({
