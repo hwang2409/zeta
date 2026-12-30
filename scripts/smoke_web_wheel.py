@@ -68,6 +68,7 @@ def offline_model():
                     task = "First child fixture" if prompt == "Start child fixture" else "Nested child fixture"
                     self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
                         "prompt": task, "description": task, "background": prompt == "Start child fixture",
+                        "preset": "web-smoke" if prompt == "Start child fixture" else "general",
                     }}}]}, True)
                     return
                 if prompt == "Nested child fixture":
@@ -75,7 +76,7 @@ def offline_model():
                     return
                 if "finish" in tools:
                     self.frame({"content": "First child transcript fixture"}, False)
-                    child_release.wait(20)
+                    child_release.wait(50)
                     self.frame({"tool_calls": [{"function": {"name": "finish", "arguments": {
                         "status": "done", "summary": "Synthetic child finished",
                     }}}]}, True)
@@ -220,6 +221,7 @@ def check_children(browser, base, tokens, child_release, artifacts):
         owner.screenshot(path=artifacts / "06-child-tree-light.png")
         outer.click()
         draft = owner.get_by_role("textbox", name="Follow-up to this child")
+        expect(owner.locator("#child-send-scope")).to_have_text("Queues at the child’s next safe point.")
         draft.fill("Synthetic follow-up")
         draft.press("Control+Enter")
         expect(owner.locator("#child-send-status")).to_have_text("Follow-up queued for this child.")
@@ -349,6 +351,12 @@ def main(artifacts: Path) -> None:
             "PATH": f"{server_path.parent}:/usr/bin:/bin",
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
         }
+        profiles = home / "zeta" / "agents"
+        profiles.mkdir(parents=True)
+        (profiles / "web-smoke.md").write_text(
+            "---\nname: web-smoke\ndescription: synthetic browser child\n"
+            "accepts_follow_ups: true\nexplicit_finish: true\n---\nSynthetic browser child.\n"
+        )
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
