@@ -22840,86 +22840,121 @@ class FinishDraftBackend(OfflineBackend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("surface", ["tui", "serve"])
 async def test_finish_returns_unread_follow_up_in_one_terminal_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str,
 ) -> None:
-    from zeta.server.control import ServeControl
-    from zeta.server.handlers.history import page_history
-    from zeta.server.handlers.history_projection import history_projection
-    from zeta.tui.render import render_event
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from rich.text import Text
 
-    backend = FinishDraftBackend()
+    from tests.support.owned import owned_app
+    from tests.support.replay_transport import connect_replay, negotiate, replay_server
+
     monkeypatch.setitem(
         AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
     )
-    with ConversationStore(tmp_path) as store:
-        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
-        loop.explicit_finish = True
-        events: list[StreamEvent] = []
-        loop.set_background_event_sink(events.append)
+    child_call = _run_agent_call()
+    task = child_call.arguments["prompt"]
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[child_call]), ScriptedTurn([TextContent("ok")]), ScriptedTurn([TextContent("ok")])],
+        {task: [ScriptedTurn(tool_calls=[ToolCall(
+            "finish-1", "finish", {"status": "done", "summary": "finished work"},
+        )])]},
+        parent_prompt="start", parent_waits_for_children=False,
+    )
+    body = "synthetic unread follow-up body"
+
+    def queued_prompts(child_path):
+        with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True) as child:
+            return [entry for entry in branch_entries(child) if entry.type == "pending_prompt"]
+
+    async def read_unread(child_path):
+        async with asyncio.timeout(hang_guard()):
+            while not (pending := await asyncio.to_thread(queued_prompts, child_path)):
+                # test-contract: latency observe the queued TUI send before releasing finish.
+                await asyncio.sleep(0.01)
+        [prompt] = pending
+        assert prompt.data["text"] == body
+        return prompt.id
+
+    if surface == "tui":
+        with ConversationStore(tmp_path / "sessions") as store:
+            loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+            loop.explicit_finish = True
+            app = TUIApp(
+                loop,
+                provider="codex", model="offline",
+                console=Console(file=StringIO(), width=160, color_system=None),
+            )
+            async with owned_app(app) as owner:
+                owner.release_with(backend.release_children.set)
+                pipe = owner.enter_context(create_pipe_input())
+                owner.enter_context(create_app_session(input=pipe, output=DummyOutput()))
+                run = owner.task(asyncio.create_task(app.run()))
+                pipe.send_text("start\r")
+                await await_or_fail(backend.child_started[task].wait(), what="TUI starts child")
+                [handle] = store.agent_children()
+                child_path = Path(store.agent_children()[handle]["child_session_path"])
+                pipe.send_text(f"/send {handle} {body}\r")
+                prompt_id = await read_unread(child_path)
+                backend.release_children.set()
+                # test-contract: check the live transcript paint, not a standalone card renderer.
+                async with asyncio.timeout(hang_guard()):
+                    while "Unhandled follow-ups (1)" not in (rendered := Text.from_ansi(
+                        app._viewed_transcript().render(160)
+                    ).plain):
+                        # test-contract: latency observe the live TUI transcript paint.
+                        await asyncio.sleep(0.01)
+                assert prompt_id in rendered
+                assert body not in rendered.split("Unhandled follow-ups (1)")[-1]
+                pipe.send_text("\x04")
+                await await_or_fail(run, what="exit TUI")
+    else:
+        (tmp_path / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+        server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
+        await server.start()
         try:
-            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-            await await_or_fail(backend.child_paused.wait(), what="child ready to finish")
-            handle = _run_handle_from_receipt(store)
-            child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-            body = "synthetic unread follow-up body"
-            send = await loop.tool_registry.execute(ToolCall(
-                "queued-send", "agent_send", {"child_instance_id": handle, "message": body},
-            ))
-            assert not send["isError"]
-            prompt_id = send["structuredContent"]["prompt_id"]
-            backend.release_finish.set()
-            await wait_background_owner(loop)
-
-            assert backend.child_turns == 1, "unread follow-up forced a second child model turn"
-            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
-                assert await asyncio.to_thread(child.pending_prompts) == []
-                report = await asyncio.to_thread(child.pending_prompt_queue.explicit_finish_report)
-                assert report is not None
-                assert prompt_id in report["summary"] and body not in report["summary"]
-
-            terminal, = [
-                event for event in events
-                if event.type is StreamEventType.TOOL_EXECUTION_END
-                and event.tool_call is not None and event.tool_call.name == "agent"
-            ]
-            card = StringIO()
-            Console(file=card, width=160, color_system=None).print(render_event(terminal))
-            assert "Unhandled follow-ups (1)" in card.getvalue()
-            assert prompt_id in card.getvalue() and body not in card.getvalue()
-            wire = []
-            control = ServeControl(None, SimpleNamespace(state=None, opened=None), None)
-
-            async def receive_wire(kind, session_id, **fields):
-                wire.append((kind, fields))
-
-            # test-contract: seam capture the transport after the real serve event projection.
-            monkeypatch.setattr(control, "_notify", receive_wire)
-            # test-contract: seam feed the actual runtime event to the serve dispatcher.
-            await control._event(terminal, session_id=store.session_id, background=True)
-            (_, fields), = wire
-            live = fields["feature_fields"]["session_history_fidelity"]["tool_result"]["structured_content"]
-            assert "Unhandled follow-ups (1)" in live["summary"]
-            assert live["summary"].count(prompt_id) == 1 and body not in live["summary"]
-            with ConversationStore(tmp_path, session_id=store.session_id, _read_only=True) as reopened:
-                page, _ = page_history(
-                    history_projection(reopened, fidelity=True), 0,
-                    include_delivery_id=False, fidelity=True, content_read=False,
-                )
-                completions = [
-                    row["notification"] for row in page["messages"]
+            async with AsyncExitStack() as stack:
+                client = await connect_replay(server, "unix")
+                stack.push_async_callback(client.close)
+                await negotiate(client, protocol_version="1.2", extra=("child_runs", "session_history_fidelity"))
+                created = await client.request(2, "new_session", {"provider": "codex"})
+                session_id = created["result"]["session"]["session_id"]
+                scope = {"session_id": session_id}
+                assert "result" in await client.request(3, "send", {"text": "start"})
+                await await_or_fail(backend.child_started[task].wait(), what="serve starts child")
+                listed = await client.request(4, "child_run_list", scope)
+                [row] = listed["result"]["runs"]
+                handle = row["run_id"]
+                child_path = tmp_path / "sessions" / session_id / "agents" / handle.rsplit(":", 1)[-1]
+                sent = await client.request(5, "child_run_send", {**scope, "run_id": handle, "text": body})
+                assert sent["result"]["accepted"] is True
+                prompt_id = await read_unread(child_path)
+                backend.release_children.set()
+                terminal = await client.event("sub_agent_receipt", {"data.child_instance_id": handle})
+                assert terminal["data"]["status"] == "completed"
+                live = terminal["data"]["summary"]
+                assert "Unhandled follow-ups (1)" in live
+                assert live.count(prompt_id) == 1 and body not in live
+                history = await client.request(6, "session_history", scope)
+                [replay] = [
+                    row["notification"] for row in history["result"]["messages"]
                     if row.get("notification", {}).get("kind") == "agent_completion"
                 ]
-                replay, = completions
-                assert replay["summary"] == live["summary"]
-                replay_card = StringIO()
-                Console(file=replay_card, width=160, color_system=None).print(render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=replay)
-                ))
-                assert prompt_id in replay_card.getvalue() and body not in replay_card.getvalue()
+                assert replay["summary"] == live
         finally:
-            backend.release_finish.set()
-            await loop.close()
+            backend.release_children.set()
+            await server.close()
+
+    assert backend.child_calls[task] == 1, "unread follow-up forced a second child model turn"
+    with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True) as child:
+        report = child.pending_prompt_queue.explicit_finish_report_snapshot()
+        assert report is not None
+        assert report["summary"].count(prompt_id) == 1 and body not in report["summary"]
+        assert not any(entry.type == "pending_prompt_ack" for entry in child.branch_refs())
 
 
 @pytest.mark.asyncio

@@ -99,9 +99,11 @@ async def test_display_only_wait_preserves_idle_nudge_budget(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["late-answer", "last-turn-restart", "charged-restart"])
+@pytest.mark.parametrize("mode", ["legacy-late-answer", "late-answer", "last-turn-restart", "charged-restart"])
 async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, observe):
-    restart = mode != "late-answer"
+    restart = mode in {"last-turn-restart", "charged-restart"}
+    if mode == "legacy-late-answer":
+        (tmp_path / "storage-format.json").write_text('{"writer_epoch":12}\n')
     root = tmp_path / "sessions"
     first = ScriptedTurn(tool_calls=[ASK, _finish("early")])
     done = ScriptedTurn(tool_calls=[_finish("settled")])
@@ -136,8 +138,12 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
                 assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")
                 assert len(loop.backend.calls) == 2
-                assert len(ended) == 1
+                assert ended == [run_id]
                 assert not _cards(store)
+                with ConversationStore(path.parent, session_id=path.name, _read_only=True) as child:
+                    assert child.pending_prompt_queue.explicit_finish_report_snapshot() == {
+                        "status": "done", "summary": "approved",
+                    }
         finally:
             await await_or_fail(loop.close(), what="close original parent")
     if not restart:
