@@ -151,6 +151,7 @@ async def test_a_stuck_or_broken_terminal_never_holds_or_fails_the_turn(
         release.wait(hang_guard(10))
         raise OSError(errno.EIO, "released")
 
+    # test-contract: seam the one terminal write stands in for a stuck or broken terminal
     monkeypatch.setattr(terminal_signal, "_write", write)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("one")]), ScriptedTurn(content=[TextContent("two")])])
     with ConversationStore(tmp_path) as store:
@@ -216,7 +217,7 @@ async def test_a_raised_root_failure_signals_error_once_and_cancellation_none(
             if ending == "cancelled":
                 task.cancel()
             with pytest.raises(RuntimeError if ending == "raises" else asyncio.CancelledError):
-                await asyncio.wait_for(task, 10)
+                await asyncio.wait_for(task, hang_guard(10))
             kinds = [event.data["kind"] for event in signals if event.type is StreamEventType.OPERATOR_NOTIFICATION]
             assert kinds == (["error"] if ending == "raises" else [])
         finally:
