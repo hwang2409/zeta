@@ -3,6 +3,7 @@ import json
 from io import StringIO
 from pathlib import Path
 
+import httpx
 import pytest
 from rich.console import Console
 
@@ -14,6 +15,7 @@ from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, request
 from tests.support.sockets import short_socket_path
 from zeta.agent import run_consumer
+from zeta.codex import CodexAuthError, CodexHTTPError
 from zeta.core.store import ConversationStore
 from zeta.protocol.terminal_error import read_terminal_error
 from zeta.protocol.types import (
@@ -24,13 +26,53 @@ from zeta.protocol.types import (
     TextContent,
     ToolCall,
 )
-from zeta.providers.codex import _http_error
+from zeta.providers.codex import CodexBackend
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.render import render_event
+
+
+class _NoCredentials:
+    def __init__(self, path):
+        self.path = path
+
+    async def access_token(self, _client):
+        return ""
+
+    def auth_headers(self, _unused):
+        return {}
+
+
+@pytest.fixture
+async def codex_response(tmp_path):
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, chunks):
+            self.chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self.chunks:
+                yield chunk
+
+    def make(status, chunks):
+        def handler(request):
+            assert "authorization" not in request.headers
+            return httpx.Response(status, stream=Stream(chunks))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        backend = CodexBackend(model="gpt-5.6-sol", token_store=_NoCredentials(tmp_path / "unused"), client=client)
+        resources.append((backend, client))
+        return backend
+
+    resources = []
+    try:
+        yield make
+    finally:
+        for backend, client in resources:
+            await backend.aclose()
+            await client.aclose()
 
 
 @pytest.mark.asyncio
@@ -68,7 +110,7 @@ async def test_terminal_error_wins_over_earlier_segment_reports(tmp_path):
 ])
 @pytest.mark.asyncio
 async def test_child_terminal_error_preserves_codex_catalog_refusal(
-    tmp_path, epoch, http_status, subreason,
+    tmp_path, epoch, http_status, subreason, codex_response,
 ):
     (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}))
     if http_status is None:
@@ -88,21 +130,23 @@ async def test_child_terminal_error_preserves_codex_catalog_refusal(
         ScriptedTurn([TextContent("received")]),
     ])
     release_child = asyncio.Event()
-    private = "provider echoed a request: example private text\n" * 400
+    private = "example private text: this model is not supported with this account"
+    refusal = None
+    if http_status is not None:
+        refusal = codex_response(http_status, [json.dumps({"error": {
+            "code": "model_not_found", "subreason": subreason, "message": private,
+        }}).encode()])
 
     class Backend(OfflineBackend):
         @owned_completion
         async def complete(self, messages, schemas):
             if any(TextContent("child job") in message.content for message in messages):
                 await await_or_fail(release_child.wait(), what="parent turn to finish")
-                if http_status is not None:
-                    raise _http_error(http_status, json.dumps({"error": {
-                        "code": "model_not_found", "subreason": subreason, "message": private,
-                    }}).encode())
-                yield StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("cyber_policy", private),
-                )
+                if refusal is not None:
+                    async for event in refusal.complete(messages, schemas, control=completion_control()):
+                        yield event
+                else:
+                    yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo("cyber_policy", private))
                 return
             async for event in parent.complete(messages, schemas, control=completion_control()):
                 yield event
@@ -240,11 +284,16 @@ def test_terminal_error_written_with_older_wording_reads_with_current_message():
     (404, "resource_not_found", None, None),
     (403, "model_not_found", None, None),
 ])
-def test_codex_catalog_refusal_http_error(status, code, subreason, label):
+@pytest.mark.asyncio
+async def test_codex_catalog_refusal_http_error(codex_response, status, code, subreason, label):
     body = json.dumps({"error": {
         "code": code, "subreason": subreason, "message": "synthetic provider detail",
     }}).encode()
-    error = _http_error(status, body)
+    backend = codex_response(status, [body])
+    with pytest.raises((CodexAuthError, CodexHTTPError)) as caught:
+        async for _ in backend.complete([], [], control=completion_control()):
+            pass
+    error = caught.value
     assert error.status_code == status
     if label is None:
         assert error.code == ("auth_error" if status == 403 else "http_error")
@@ -253,6 +302,31 @@ def test_codex_catalog_refusal_http_error(status, code, subreason, label):
         assert str(error) == f"{label}: this account cannot use the requested model; choose another model"
         assert error.response_body is None
         assert error.retryable is False
+
+
+@pytest.mark.parametrize("complete_json", [False, True])
+@pytest.mark.asyncio
+async def test_codex_catalog_response_at_transport_limit(codex_response, complete_json):
+    # Put a real nested code before the cap. An incomplete document must not be
+    # guessed from the prefix: later JSON could change or invalidate its meaning.
+    payload = b'{"error":{"code":"model_not_found","message":"synthetic provider detail'
+    if complete_json:
+        payload += b'"}}'
+    chunks = [payload, b" " * 8192]
+    if not complete_json:
+        chunks.append(b'"}}')
+    backend = codex_response(400, chunks)
+    with pytest.raises(CodexHTTPError) as caught:
+        async for _ in backend.complete([], [], control=completion_control()):
+            pass
+    error = caught.value
+    assert error.response_body is None
+    if complete_json:
+        assert error.code == "model_not_found"
+        assert str(error) == "model_not_found: this account cannot use the requested model; choose another model"
+    else:
+        assert error.code == "http_error"
+        assert str(error) == "Codex HTTP request failed (400)"
 
 
 def test_terminal_error_catalog_reason_and_message_are_closed():

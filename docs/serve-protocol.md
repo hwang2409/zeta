@@ -3443,6 +3443,9 @@ selection diagnostic at all storage epochs. For this code only, the object is
 written at home epoch 27 (`model_catalog_terminal_error`) or newer. Its optional
 `reason` has one allowed value, `"model_not_in_accessible_catalog"`; other
 provider subreasons are discarded. At older epochs this failure is text-only.
+The Codex error reader examines at most 8192 bytes. If that bound leaves an
+unparseable HTTP 400 or 404 error, zeta reports a generic `http_error` without
+retaining or echoing the prefix; it does not guess a code from partial JSON.
 
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),

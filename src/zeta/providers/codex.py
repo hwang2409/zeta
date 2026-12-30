@@ -58,6 +58,7 @@ from .transport import (
     build_response_error,
     cleanup_transport,
     close_transport_resources,
+    HTTP_ERROR_BODY_LIMIT,
     http_error_detail,
     is_control_exception,
     request_error,
@@ -431,6 +432,9 @@ def _http_error(
         error = CodexHTTPError(diagnostic["message"], status_code=status_code)
         error.code = MODEL_NOT_FOUND
         return error
+    if status_code in {400, 404} and detail_fields is None and len(body) >= HTTP_ERROR_BODY_LIMIT:
+        # An unread suffix could change the code; keep classification generic and drop the prefix.
+        return CodexHTTPError(f"Codex HTTP request failed ({status_code})", status_code=status_code)
     error_type = CodexAuthError if status_code in {401, 403} else CodexHTTPError
     excerpt = error_body_excerpt(body)
     detail = f": {excerpt}" if excerpt else ""
