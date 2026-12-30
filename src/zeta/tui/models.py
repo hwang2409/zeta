@@ -13,7 +13,7 @@ import httpx
 from ..accounts import SessionAccountContext
 from ..config.settings import load_settings
 from ..core.session import env_home
-from ..models.catalog import PROVIDER_MODELS, OpenAIModelName, update_live_catalog
+from ..models.catalog import PROVIDER_MODELS, ModelListing, OpenAIModelName, publish_listing
 from ..providers.factory import credential_store
 from ..providers.openai_catalog import refresh_openai_catalog
 
@@ -172,5 +172,5 @@ def load_model_catalog(
     else:
         return None
     if catalog is not None:
-        update_live_catalog(provider, catalog)
+        publish_listing(ModelListing(provider, catalog))
     return catalog

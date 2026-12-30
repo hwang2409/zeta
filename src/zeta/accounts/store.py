@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import stat
 import threading
 import time
@@ -36,6 +37,7 @@ from ..core.session_files import (
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
+from ..models.catalog import forget_account_listings
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -56,6 +58,7 @@ from ..storage_format import (
     open_writer,
 )
 from . import availability, pins, publication
+from .catalog_login import _CatalogLoginIds
 from .files import (
     exists as _exists,
 )
@@ -135,7 +138,7 @@ class AccountLoopThreadLockError(AccountError):
     """A blocking account lock was requested on an asyncio loop thread."""
 
 
-class AccountStore(_AccountRegistry):
+class AccountStore(_AccountRegistry, _CatalogLoginIds):
     """Own the durable account catalog, credentials, and process locks."""
 
     def __init__(self, home: str | Path, *, refreshes: _RefreshTasks | None = None) -> None:
@@ -449,7 +452,9 @@ class AccountStore(_AccountRegistry):
                     del value["defaults"][account.provider]
                 value["accounts"].pop(key)
                 value["labels"].pop(key, None)
+                value["catalog_login_ids"].pop(key, None)
                 self._write_registry(home_fd, value)
+                forget_account_listings(self._catalog_home(home_fd), key)
                 remove_account_directory(
                     home_fd,
                     "accounts",
@@ -667,6 +672,8 @@ class AccountStore(_AccountRegistry):
             "provider": account.provider,
             "name": account.name,
         }
+        if self._catalog_login_ids_enabled():
+            value["catalog_login_ids"][key] = secrets.token_hex(16)
         value["defaults"].setdefault(account.provider, key)
         self._write_registry(home_fd, value)
 
@@ -790,10 +797,13 @@ class AccountStore(_AccountRegistry):
                 warnings.append(f"{problem}, then restart zeta")
                 logger.warning("%s", warnings[-1])
                 return
+            registered = str(account) in self._read_registry(home_fd)["accounts"]
+            if registered and tokens is not None:
+                self._replace_catalog_login_id(home_fd, account)
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
-                if str(account) not in self._read_registry(home_fd)["accounts"]:
+                if not registered:
                     self._register_account(home_fd, account)
                 _delete_publication_pending(account_fd)
             _unlink_legacy(home_fd, legacy_name)
@@ -834,8 +844,11 @@ class AccountStore(_AccountRegistry):
             SetValue(("defaults",), value["defaults"]),
             SetValue(("labels",), value["labels"]),
         ]
+        # Absent below CATALOG_LOGIN_ID's epoch: only a login there adds the field.
+        if value["catalog_login_ids"] or (isinstance(current, Mapping) and "catalog_login_ids" in current):
+            mutations.append(SetValue(("catalog_login_ids",), value["catalog_login_ids"]))
         if isinstance(current, Mapping):
-            for field in ("accounts", "defaults", "labels"):
+            for field in ("accounts", "defaults", "labels", "catalog_login_ids"):
                 records = current.get(field)
                 if not isinstance(records, Mapping):
                     continue
@@ -857,6 +870,7 @@ class AccountStore(_AccountRegistry):
             return False
         if field == "defaults":
             return key in _PROVIDERS
+        # accounts, labels and catalog_login_ids are keyed by account
         try:
             account = AccountId(*key.split(":", 1))
         except (TypeError, ValueError):
@@ -1160,6 +1174,7 @@ class AccountCredentials:
         if registered:
             with _account_directory(home_fd, self.account) as account_fd:
                 publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
+            self.store._replace_catalog_login_id(home_fd, self.account, value)
             self._write(home_fd, tokens)
             return
         self.store._refuse_orphaning_registration(home_fd, self.account)

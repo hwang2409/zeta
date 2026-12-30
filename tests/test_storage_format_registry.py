@@ -95,6 +95,14 @@ from zeta.remote_sync.project_publish import (
     _manifest_payloads,
     _validate_format_two_payload,
 )
+from zeta.session_retention.shapes import (
+    validate_retention_arm,
+    validate_retention_history,
+    validate_retention_manifest,
+    validate_retention_preview,
+    validate_retention_reservation,
+    validate_retention_state,
+)
 from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
     StorageFormatError,
@@ -102,12 +110,6 @@ from zeta.storage_format import (
     compare_registry_dumps,
     open_writer,
     reject_unknown_keys,
-    validate_retention_arm,
-    validate_retention_history,
-    validate_retention_manifest,
-    validate_retention_preview,
-    validate_retention_reservation,
-    validate_retention_state,
     verify,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
@@ -2159,7 +2161,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 27  # MODEL_CATALOG_TERMINAL_ERROR
+    assert current["writer_epoch"] == 28  # CATALOG_LOGIN_ID
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2207,7 +2209,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 27  # MODEL_CATALOG_TERMINAL_ERROR
+    assert current["writer_epoch"] == 28  # CATALOG_LOGIN_ID
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

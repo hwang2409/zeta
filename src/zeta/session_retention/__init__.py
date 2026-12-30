@@ -45,12 +45,14 @@ from ..storage_format import (
     WriterLease,
     feature_enabled,
     open_reader,
+)
+from .handshake import planner_request_pending
+from .pin import is_retention_pinned
+from .shapes import (
     validate_retention_arm,
     validate_retention_history,
     validate_retention_state,
 )
-from .handshake import planner_request_pending
-from .pin import is_retention_pinned
 
 _STATE_FILENAME = "retention-state.json"
 _HISTORY_FILENAME = "retention-history.jsonl"
