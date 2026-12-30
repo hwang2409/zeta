@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import subprocess
@@ -45,6 +46,22 @@ def test_project_agents_md_loads_after_repo_agents(tmp_path: Path) -> None:
     context = load_project_context(cwd=root, repo_root=root, zeta_home=home, session_project=project, cwd_project=project, catalog=SkillCatalog.empty())
     assert context.system_prompt.index("repo rule") < context.system_prompt.index("private rule")
     assert private.resolve() in context.files
+
+
+def test_directory_project_extends_instruction_walk_past_cwd_fallback(tmp_path: Path) -> None:
+    root = tmp_path / "directory-project"
+    cwd = root / "subdir"
+    cwd.mkdir(parents=True)
+    (root / "AGENTS.md").write_text("directory project rules", encoding="utf-8")
+    home, project_id = _private_project(tmp_path, root)
+    project = ProjectRegistry(home / "projects").show_project(project_id)
+
+    context = load_project_context(
+        cwd=cwd, repo_root=cwd, zeta_home=home, cwd_project=project, catalog=SkillCatalog.empty(),
+    )
+
+    assert f"Checked root: {root.resolve()}" in context.system_prompt.splitlines()
+    assert "directory project rules" in context.system_prompt
 
 
 def test_repo_agents_ignore_mode_skips_repo_files_and_warns(tmp_path: Path) -> None:
@@ -1415,8 +1432,10 @@ def test_injected_context_names_instruction_file_presence(
     assert "<zeta-root-instructions" not in ctx_override.system_prompt
 
 
-@pytest.fixture(params=["repository", "outside-git", "linked-worktree"])
-def instruction_checkout(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Path, Path]:
+@pytest.fixture(params=["repository", "outside-git", "linked-worktree", "nested-registered-worktree"])
+def instruction_checkout(
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> tuple[Path, Path, Path | None]:
     primary = tmp_path / "primary"
     primary.mkdir()
     (primary / "AGENTS.md").write_text("primary agents content", encoding="utf-8")
@@ -1427,26 +1446,32 @@ def instruction_checkout(request: pytest.FixtureRequest, tmp_path: Path) -> tupl
 
     if request.param != "outside-git":
         git("init")
-    if request.param != "linked-worktree":
-        return primary, primary
+    if request.param in {"repository", "outside-git"}:
+        return primary, primary, None
 
     git(
         "-c", "user.name=test", "-c", "user.email=test@example.com",
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
         "commit", "--allow-empty", "-m", "init",
     )
+    registered_primary = primary if request.param == "nested-registered-worktree" else None
     checkout = tmp_path / "linked"
+    if registered_primary is not None:
+        worktrees = primary / ".worktrees"
+        worktrees.mkdir()
+        (worktrees / "AGENTS.md").write_text("intervening worktrees content", encoding="utf-8")
+        checkout = worktrees / "linked"
     git("worktree", "add", "--detach", str(checkout), "HEAD")
     cwd = checkout / "package" / "nested"
     cwd.mkdir(parents=True)
     (checkout / "AGENTS.md").write_text("linked agents content", encoding="utf-8")
     (cwd.parent / "AGENTS.md").write_text("package agents content", encoding="utf-8")
     (cwd / "AGENTS.md").write_text("nested agents content", encoding="utf-8")
-    return checkout, cwd
+    return checkout, cwd, registered_primary
 
 
 def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> None:
-    assert f"Checked root: {root.resolve()}" in prompt
+    assert f"Checked root: {root.resolve()}" in prompt.splitlines()
     assert prompt.count("<zeta-root-instructions ") == 1
     assert "primary claude shadowed" not in prompt
     if cwd == root:
@@ -1457,6 +1482,7 @@ def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> N
         assert "- AGENTS.md: present=yes, loaded=yes" in prompt
         assert "- CLAUDE.md: present=no, loaded=no" in prompt
         assert "primary agents content" not in prompt
+        assert "intervening worktrees content" not in prompt
         contents = ("linked agents content", "package agents content", "nested agents content")
         assert all(prompt.count(content) == 1 for content in contents)
         assert prompt.index(contents[0]) < prompt.index(contents[1]) < prompt.index(contents[2])
@@ -1465,15 +1491,21 @@ def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> N
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_tui_prompt_reports_active_checkout_instructions(
-    instruction_checkout: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, instruction_checkout: tuple[Path, Path, Path | None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import asyncio
-
     from tests.support.owned import owned_app
     from zeta.cli.main import build_parser
     from zeta.tui.app import create_app
 
-    root, cwd = instruction_checkout
+    root, cwd, registered_primary = instruction_checkout
+    tui_home = tmp_path / "tui-home"
+    tui_home.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(tui_home))
+    if registered_primary is not None:
+        await asyncio.to_thread(
+            ProjectRegistry(tui_home / "projects").create_project, "primary", "git", registered_primary
+        )
     monkeypatch.chdir(cwd)
     args = build_parser().parse_args(["--provider", "codex"])
     app = await asyncio.to_thread(create_app, args)
@@ -1491,7 +1523,7 @@ async def test_tui_prompt_reports_active_checkout_instructions(
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_serve_prompt_reports_active_checkout_instructions(
-    tmp_path: Path, instruction_checkout: tuple[Path, Path],
+    tmp_path: Path, instruction_checkout: tuple[Path, Path, Path | None],
 ) -> None:
     from tests.support.fake_backend import FakeBackend
     from tests.support.serve_close import close_serve
@@ -1499,9 +1531,13 @@ async def test_serve_prompt_reports_active_checkout_instructions(
     from tests.test_server import _connect, _request
     from zeta.server import ZetaServer
 
-    root, cwd = instruction_checkout
+    root, cwd, registered_primary = instruction_checkout
     serve_home = tmp_path / "serve-home"
     serve_home.mkdir(mode=0o700)
+    if registered_primary is not None:
+        await asyncio.to_thread(
+            ProjectRegistry(serve_home / "projects").create_project, "primary", "git", registered_primary
+        )
     server = ZetaServer(
         provider="codex",
         home=serve_home,

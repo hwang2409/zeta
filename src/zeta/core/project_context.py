@@ -727,7 +727,17 @@ def _walk_bound(
         stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
     if cwd_project is not None and cwd_project.canonical_integration_root is not None:
         project_root = Path(cwd_project.canonical_integration_root)
-        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
+        if (
+            working_dir.is_relative_to(stop_at)
+            and stop_at != project_root
+            and stop_at.is_relative_to(project_root)
+        ):
+            # A registry project at another checkout of this repo still owns
+            # settings and private context, but must not widen the file walk.
+            if repo_root is not None:
+                common_dir = _checkout_common_dir(stop_at)
+                if common_dir is not None and common_dir == _checkout_common_dir(project_root):
+                    return stop_at
             return project_root
     return stop_at
 
