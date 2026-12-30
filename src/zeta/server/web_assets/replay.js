@@ -179,7 +179,7 @@ export function projection() {
         if (existing?.state === "Waiting for approval") {
           const decision = frame.data?.decision;
           const reason = frame.reason ?? frame.data?.reason;
-          if (decision === "approve") tool(frame.tool_call ?? {id}, null, null, "Running");
+          if (decision === "approve" || decision === "allow") tool(frame.tool_call ?? {id}, null, null, "Running");
           else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled" || decision === "abort") {
             tool(frame.tool_call ?? {id}, null, null, "Stopped");
             settledWithoutResult.add(id);

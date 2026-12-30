@@ -366,27 +366,178 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(stop_btn).to_be_focused()
         expect(page.locator("details.tool summary span").last).to_have_text("Stopped", timeout=15000)
 
-        # M1 + N5: -32003/session_mismatch remembers Owner disconnected + Reclaim across Refresh/reselect.
+        # N6 + N5: same-tab switch-back, second-tab Join, and tab-reload reclaim.
+        def start_reclaim_observer(target):
+            target.evaluate("""() => {
+              window.__reclaimLog = [];
+              const snap = () => {
+                const acq = document.getElementById("acquire");
+                const item = {
+                  access: document.getElementById("access").textContent,
+                  acquire: acq.hidden ? "" : acq.textContent,
+                  status: document.getElementById("session-status").textContent,
+                };
+                const prev = window.__reclaimLog.at(-1);
+                if (!prev || prev.access !== item.access || prev.acquire !== item.acquire || prev.status !== item.status) {
+                  window.__reclaimLog.push(item);
+                }
+              };
+              const obs = new MutationObserver(snap);
+              for (const id of ["access", "acquire", "session-status"]) {
+                obs.observe(document.getElementById(id), {
+                  childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden"],
+                });
+              }
+              window.__stopReclaimObserver = () => { snap(); obs.disconnect(); return window.__reclaimLog; };
+            }""")
+
+        def assert_direct_reclaim(target, session_id, label):
+            start_reclaim_observer(target)
+            target.locator(f'.session-select[data-session="{session_id}"]').click()
+            target.wait_for_function(
+                "() => {"
+                "  const access = document.getElementById('access').textContent;"
+                "  const acquire = document.getElementById('acquire');"
+                "  return access === 'Live · owner' || ("
+                "    !acquire.hidden && !acquire.disabled && acquire.getAttribute('aria-disabled') !== 'true'"
+                "  );"
+                "}",
+                timeout=15000,
+            )
+            seq = target.evaluate("window.__stopReclaimObserver()")
+            access = target.locator("#access").inner_text()
+            acquire_visible = target.locator("#acquire").is_visible()
+            acquire_text = target.locator("#acquire").inner_text() if acquire_visible else ""
+            assert access == "Live · owner" and not acquire_visible, (
+                f"{label}: expected direct reclaim to 'Live · owner' without acquire action, "
+                f"got access={access!r} acquire={acquire_text!r} seq={seq!r}"
+            )
+            expect(target.locator("#composer")).to_be_visible(timeout=15000)
+            expect(target.locator("#acquire")).to_be_hidden(timeout=15000)
+            expect(target.locator("#session-status")).to_have_text("Ready", timeout=15000)
+            bad = [
+                step for step in seq
+                if step["access"] == "Owner disconnected"
+                or "read-only" in step["access"].lower()
+                or step["acquire"] in ("Join live work", "Reclaim session")
+                or "no connected owner" in step["status"].lower()
+                or "could not" in step["status"].lower()
+                or "error" in step["status"].lower()
+            ]
+            assert not bad, f"{label}: unexpected fallback/error step during reclaim: {bad!r} (seq={seq!r})"
+
+        # Same-tab switch away to another session and back must reclaim directly without failing first.
+        page.get_by_role("button", name="Catalog fixture 20").click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#acquire")).to_have_text("Resume session", timeout=15000)
+        assert_direct_reclaim(page, root, "N6 switch-back")
+
+        # Second tab while the first tab owns the session must still offer Join live work with no error.
+        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as second_ctx:
+            tab2 = second_ctx.new_page()
+            tab2_hellos = []
+
+            def tab2_route(client):
+                upstream = client.connect_to_server()
+
+                def request(raw):
+                    frame = json.loads(raw)
+                    if frame.get("method") == "hello":
+                        tab2_hellos.append(frame["params"].get("session_id"))
+                    upstream.send(raw)
+
+                client.on_message(request)
+                upstream.on_message(client.send)
+
+            tab2.route_web_socket("**/web/socket", tab2_route)
+            tab2.goto(base)
+            tab2_token = tab2.get_by_label("Serve token")
+            tab2_token.fill(tokens["controller_token"])
+            tab2_token.press("Enter")
+            expect(tab2.locator("#connection")).to_have_text("Connected", timeout=15000)
+            tab2.locator(f'.session-select[data-session="{root}"]').click()
+            expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
+            expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
+            expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
+            assert tab2_hellos.count(root) == 1, f"expected one exact-id reclaim probe on selection, got {tab2_hellos!r}"
+
+        # Observer-role connection must never try exact-id reclaim on a resident row.
+        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:
+            obs = obs_ctx.new_page()
+            obs_hellos = []
+
+            def obs_route(client):
+                upstream = client.connect_to_server()
+
+                def request(raw):
+                    frame = json.loads(raw)
+                    if frame.get("method") == "hello":
+                        obs_hellos.append(frame["params"].get("session_id"))
+                    upstream.send(raw)
+
+                client.on_message(request)
+                upstream.on_message(client.send)
+
+            obs.route_web_socket("**/web/socket", obs_route)
+            obs.goto(base)
+            obs.get_by_label("Connect as").select_option("observer")
+            obs_token = obs.get_by_label("Serve token")
+            obs_token.fill(tokens["observer_token"])
+            obs_token.press("Enter")
+            expect(obs.locator("#connection")).to_have_text("Connected", timeout=15000)
+            obs.locator(f'.session-select[data-session="{root}"]').click()
+            expect(obs.locator("#access")).to_have_text("Live · read-only", timeout=15000)
+            expect(obs.locator("#acquire")).to_be_hidden(timeout=15000)
+            assert all(sid is None for sid in obs_hellos), f"observer must never send session_id in hello: {obs_hellos!r}"
+
+        # Tab reload must reclaim directly on selection without offering Join or showing Owner disconnected.
+        reload_hellos = []
+        drop_send_reply = False
+
+        def reload_route(client):
+            nonlocal drop_send_reply
+            upstream = client.connect_to_server()
+            send_id = None
+
+            def request(raw):
+                nonlocal send_id
+                frame = json.loads(raw)
+                if frame.get("method") == "hello":
+                    reload_hellos.append(frame["params"].get("session_id"))
+                if frame.get("method") == "send" and drop_send_reply:
+                    send_id = frame["id"]
+                upstream.send(raw)
+
+            def response(raw):
+                nonlocal drop_send_reply
+                frame = json.loads(raw)
+                if drop_send_reply and send_id is not None and frame.get("id") == send_id:
+                    drop_send_reply = False
+                    upstream.close()
+                    client.close()
+                    return
+                client.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(response)
+
+        page.route_web_socket("**/web/socket", reload_route)
         page.reload()
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
         token.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
-        page.locator(f'.session-select[data-session="{root}"]').click()
-        expect(page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
-        page.locator("#acquire").click()
-        expect(page.locator("#session-status")).to_contain_text("no connected owner", timeout=15000)
-        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
-        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
-        page.get_by_role("button", name="Refresh").click()
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
-        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
-        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
-        page.locator(f'.session-select[data-session="{root}"]').click()
-        expect(page.locator("#access")).to_have_text("Owner disconnected", timeout=15000)
-        expect(page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
-        page.locator("#acquire").click()
-        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        assert_direct_reclaim(page, root, "N5 tab-reload")
+        assert reload_hellos.count(root) == 1, f"expected one exact-id reclaim on reload selection, got {reload_hellos!r}"
+        # N8: focus returns to draft even when the socket drops while Send is in flight.
+        drop_send_reply = True
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("After reload reclaim")
+        page.get_by_role("button", name="Send").click()
+        expect(page.get_by_text("After reload reclaim", exact=True)).to_have_count(1, timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(draft).to_be_focused(timeout=15000)
+        assert not drop_send_reply, "N8: expected mid-submission drop to trigger"
 
 
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
