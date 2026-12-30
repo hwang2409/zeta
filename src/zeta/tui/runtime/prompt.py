@@ -14,6 +14,7 @@ from rich.text import Text
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
 from ...subscription_proxy.status import read_process_status
+from ...upgrade.hooks import tui_startup
 from ...watch.polling import RateLimited
 from ...watch.reader import list_watches
 from .. import theme
@@ -270,6 +271,7 @@ class PromptRuntimeMixin:
                 if exited:
                     return self._run_result
                 await activation_task
+                await tui_startup(self)
                 startup_task = asyncio.create_task(self._prepare_prompt(resume_ui=resume_ui))
                 try:
                     if prompt_task is not None:
