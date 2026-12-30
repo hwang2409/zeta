@@ -988,6 +988,10 @@ async def test_background_task_owner_state_table(
             assert by_id[suppressed]["notify_on_exit"] is False
             assert store.agent_notifications(pending_only=False) == []
 
+            # Release the old registry without a sink: a crashed runtime
+            # cannot deliver the pending rows before recovery opens them.
+            registry.background_tasks.set_notification_sink(None)
+            await registry.close()
             store.close()
             resumed_store = ConversationStore(
                 tmp_path / row, session_id=store.session_id
@@ -1312,6 +1316,9 @@ async def test_background_task_owner_state_table(
             task_id = await start_registered(
                 _python("import sys; sys.stdin.read(1); raise SystemExit(7)")
             )
+            # test-contract: seam use the same wait that observes the safe reap.
+            process = registry.background_tasks._owners[task_id].process
+            assert process is not None
             termination_entered = asyncio.Event()
             release_termination = asyncio.Event()
             terminator_name = (
@@ -1336,10 +1343,7 @@ async def test_background_task_owner_state_table(
                 await asyncio.wait_for(
                     registry.background_tasks.input(task_id, "x", eof=True), 10
                 )
-                terminal = await asyncio.wait_for(
-                    registry.background_tasks.wait(task_id), 10
-                )
-                assert terminal["exit_code"] == 7
+                assert await asyncio.wait_for(process.wait(), hang_guard()) == 7
             finally:
                 release_termination.set()
             result = await asyncio.wait_for(killing, 10)

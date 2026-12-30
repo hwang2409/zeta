@@ -148,6 +148,7 @@ class _BackgroundTaskOwner:
             stop_requested.cancel()
 
         async def finish() -> None:
+            nonlocal cancelled
             errors: list[Exception] = []
             diagnostics: list[str] = []
             self.state = _OwnerState.DRAINING
@@ -201,6 +202,8 @@ class _BackgroundTaskOwner:
                 self.state = _OwnerState.ARCHIVING
                 try:
                     await self._archive()
+                except asyncio.CancelledError:
+                    cancelled = True  # the archive worker already settled
                 except Exception as error:
                     self._archive_error = error
                     diagnostics.append("background output archive failed; recovery will retry the retained log")
@@ -234,6 +237,11 @@ class _BackgroundTaskOwner:
                         self.record.task_id, self.log_fd, self.record.total_bytes
                     )
                 )
+            except asyncio.CancelledError:
+                # The worker succeeded before deferred cancellation was raised.
+                self.registry._archived_lengths[self.record.task_id] = self.record.total_bytes
+                raise
+            else:
                 self.registry._archived_lengths[self.record.task_id] = self.record.total_bytes
             finally:
                 if self.log_handle is not None:
