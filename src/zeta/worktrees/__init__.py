@@ -60,6 +60,7 @@ class ReservedTarget(NamedTuple):
     path: Path
     branch: str
     base_sha: str
+    base: str | None = None
 
 
 class RegisteredWorktree(NamedTuple):
@@ -163,6 +164,43 @@ def git(cwd: Path, *args: str) -> str:
     if proc.returncode:
         raise Refused(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
+
+
+def _git_optional(cwd: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {' '.join(args)} timed out after {GIT_TIMEOUT}s") from None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _base_remote(repo: Repo, base: str | None) -> str | None:
+    """Resolve the remote for `base`: remote-tracking or tracked local ref's remote, sole remote, or None."""
+    remotes = [line.strip() for line in git(repo.root, "remote").splitlines() if line.strip()]
+    if not remotes:
+        return None
+    if base:
+        full_ref = (_git_optional(repo.root, "rev-parse", "--symbolic-full-name", base) or "").strip()
+        if full_ref.startswith("refs/remotes/"):
+            rest = full_ref.removeprefix("refs/remotes/")
+            for remote in sorted(remotes, key=len, reverse=True):
+                if rest.startswith(f"{remote}/"):
+                    return remote
+        elif full_ref.startswith("refs/heads/"):
+            local_branch = full_ref.removeprefix("refs/heads/")
+            tracked = (_git_optional(repo.root, "config", "--get", f"branch.{local_branch}.remote") or "").strip()
+            if tracked in remotes:
+                return tracked
+    return remotes[0] if len(remotes) == 1 else None
+
+
+def _set_branch_upstream(repo: Repo, branch: str, base: str | None) -> None:
+    """Configure branch.<b>.remote and branch.<b>.merge so plain `git push` works without `-u`."""
+    remote = _base_remote(repo, base)
+    if remote is None:
+        return
+    git(repo.root, "config", f"branch.{branch}.remote", remote)
+    git(repo.root, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
 class Repo:
@@ -398,6 +436,7 @@ def create(
             raise Refused(f"{path} already exists without a receipt; this command does not touch it")
         base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
         git(repo.root, "worktree", "add", "-b", branch, str(path), base_sha)
+        _set_branch_upstream(repo, branch, base)
         extra = verify(path) if verify is not None else {}
         receipt = {
             "name": name,
@@ -456,6 +495,7 @@ def resolve_worktree_target(repo: Repo, *, name: str, base: str, branch: str) ->
         path=target_path,
         branch=branch,
         base_sha=base_sha,
+        base=base,
     )
 
 
@@ -608,6 +648,7 @@ def reserve_or_recover_worktree(
                     f"branch {target.branch!r} already exists without reserved worktree",
                 )
             git(repo.root, "worktree", "add", "-b", target.branch, str(target.path), target.base_sha)
+            _set_branch_upstream(repo, target.branch, target.base)
             if after_worktree_add is not None:
                 after_worktree_add(target.path)
             after_registered = repo.registered_details()
@@ -632,6 +673,8 @@ def reserve_or_recover_worktree(
             head = _verify_registered_worktree(
                 repo, target, registered, require_head_at_base=True
             )
+            if not (_git_optional(repo.root, "config", "--get", f"branch.{target.branch}.remote") or "").strip():
+                _set_branch_upstream(repo, target.branch, target.base)
             adopted_receipt: dict[str, Any] = {
                 "name": target.name,
                 "path": str(target.path),
