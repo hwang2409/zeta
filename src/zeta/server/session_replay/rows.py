@@ -215,6 +215,8 @@ _LIVE_KINDS = (
     EventDescriptor.TURN_END,
     EventDescriptor.AGENT_END,
     EventDescriptor.ERROR,
+    # live only: no history row presents it, so a join never repeats it
+    EventDescriptor.OPERATOR_NOTIFICATION,
     EventDescriptor.MEMORY_UPDATED,
     EventDescriptor.TURN_ABORTED,
     EventDescriptor.USAGE,

@@ -185,6 +185,47 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
 
 
 @pytest.mark.asyncio
+async def test_operator_notification_is_live_only_and_keeps_old_subscribers_joined(tmp_path: Path) -> None:
+    """A joined scope with a capable and an old subscriber: the notice is filtered, never a replay miss."""
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    await server.start()
+    feature = "operator_notification_v1"
+    owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    try:
+        for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
+            hello = await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
+            assert (feature in hello["result"]["capabilities"]["features"]) == (client is not old)
+        created = await owner.request(2, "new_session", {})
+        session_id = created["result"]["session"]["session_id"]
+        for client in (capable, old):
+            joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+            assert "result" in joined, joined
+        control = server.controllers.attached().control
+        await control._event(
+            StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": "completion"}),
+            session_id=session_id, background=True,
+        )
+        # an ordinary live event after it still reaches every joined peer
+        await control._event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN), session_id=session_id)
+        for client in clients:
+            # A response drains prior output on that connection.
+            await client.request(99, "status", {})
+            events = [(params.get("event"), params.get("data"))
+                      for frame in client.wire_received if (params := frame.get("params", {})).get("event")]
+            notices = [data for name, data in events if name == "operator_notification"]
+            assert notices == ([] if client is old else [{"kind": "completion"}])
+            assert "account_state_unknown" in {name for name, _ in events}
+            assert "replay_stream_ended" not in {name for name, _ in events}, "the join was dropped"
+        history = await capable.request(100, "session_history", {"session_id": session_id})
+        assert "result" in history, history
+        assert "operator_notification" not in str(history), "the notice must have no history row"
+    finally:
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
 async def test_finalization_cannot_overtake_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server = replay_server(tmp_path, "unix", _backend_factory)
     client = await connect_replay(server, "unix")
