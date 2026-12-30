@@ -229,6 +229,26 @@ async def test_guest_nested_tool_error_message_visible_and_bounded(error_text, e
         assert error_text.startswith(body.removesuffix("… [truncated]"))
 
 
+async def test_guest_json_hook_cannot_see_the_control_error_report():
+    async def dispatch(name, args, index, approval_wait, wall_left):
+        return {"ok": False, "diagnostic": "safe tool diagnostic", "error": {
+            "name": "ToolError", "tool": name, "callId": index,
+            "content": "retry payload", "structuredContent": None, "canceled": False,
+        }}
+
+    with pytest.raises(GuestError, match="safe tool diagnostic"):
+        await await_or_fail(run_guest('''
+            Object.prototype.toJSON = function () {
+                if (this.op === 'error') throw new Error('control report reached a guest JSON hook');
+                if (this.userValue) return 'ordinary user JSON still uses its hook';
+                return this;
+            };
+            const userValue = JSON.stringify({userValue: true});
+            if (userValue !== '"ordinary user JSON still uses its hook"') throw new Error('user JSON changed');
+            await tools.read({path: 'missing'});
+        ''', ["read"], dispatch), what="isolated control error report")
+
+
 async def test_guest_mutated_tool_error_still_reports_original_tool_message():
     async def dispatch(name, args, index, approval_wait, wall_left):
         if args.get("fail"):

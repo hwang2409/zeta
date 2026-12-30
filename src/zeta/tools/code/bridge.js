@@ -25,7 +25,8 @@
     return text === undefined ? 'null' : text;
   }
   function send(frame) {
-    const bytes = encode(stringify(frame) + '\n');
+    // Control frames contain only primitives and must never use guest JSON hooks.
+    const bytes = encode(stringify({__proto__: null, ...frame}) + '\n');
     if (bytes.length > max) throw new Err('request frame too large');
     if (write(1, bytes) !== bytes.length) throw new Err('short bridge write');
   }
