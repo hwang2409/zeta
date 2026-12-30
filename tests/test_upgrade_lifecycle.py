@@ -1,0 +1,322 @@
+"""Disposable local homes and Git fixtures; no host drain, writes, or exec in production."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from tests.support.owned import hang_guard
+from zeta.cli.upgrade import lifecycle as life
+
+pytestmark = pytest.mark.platform
+
+
+class Fixture:
+    def __init__(self, home, monkeypatch, surface):
+        self.home = home
+        self.monkeypatch = monkeypatch
+        self.root = life.Root("lead", "1" * 32)
+        self.second = life.Root("other", "2" * 32)
+        for root in (self.root, self.second):
+            session = home / "sessions" / root.session_id
+            session.mkdir(parents=True, mode=0o700)
+            state_file(session / ".session-incarnation", root.incarnation + "\n")
+        self.epoch(26)
+        self.process = life.process_identity()
+        self.handoff = life.Handoff("a" * 32, surface, *self.process, "c" * 32)
+        self.old = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+        self.target = life.Build("2" * 40, "/target/src/zeta/__init__.py", "/target/bin/python")
+        self.attempt = life.Attempt(self.handoff.attempt_id, life.identify_home(home), self.old, self.target, 26, 27)
+        # test-contract: seam reset process-local activation ledger for each fake launch.
+        monkeypatch.setattr(life, "_activated", set())
+        self.launch(self.old, None)
+
+    def launch(self, build, handoff):
+        # test-contract: seam inject pinned evidence; real provenance has a subprocess test.
+        self.monkeypatch.setattr(life, "_launch", life._Launch(build, self.process))
+        # test-contract: seam simulate trusted waiter inheritance without host exec.
+        self.monkeypatch.setattr(life, "_handoff", handoff)
+
+    def epoch(self, value):
+        state_file(self.home / "storage-format.json", json.dumps({"writer_epoch": value}))
+
+    def resolve(self, root=None, *, surface=None):
+        return life.resolve_resume(home=self.home, root_session_id=(root or self.root).session_id,
+                                   surface=surface or self.handoff.surface)
+
+    def pending(self):
+        return life.pending_reopens(home=self.home, surface=self.handoff.surface)
+
+    def activate(self, claim):
+        return life.record_activation(home=self.home, claim=claim)
+
+    @property
+    def terminal(self):
+        return self.home / "run" / "upgrade" / f"{self.attempt.attempt_id}.json"
+
+    async def prove(self, *roots, recoverable=None, seconds=5):
+        return await life.prove_finish(home=self.home, attempt=self.attempt, handoff=self.handoff,
+                                       roots=roots, deadline=time.monotonic() + seconds, recoverable=recoverable)
+
+    def park(self, *, clean=True, released=True):
+        return life.publish_parked(home=self.home, attempt=self.attempt, handoff=self.handoff,
+                                   clean_teardown=clean, writers_released=released)
+
+    def publish(self, outcome):
+        life.publish_outcome(home=self.home, attempt=self.attempt, outcome=outcome, parked=(self.handoff,))
+
+
+def state_file(path, text):
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+
+
+@pytest.fixture
+def upgrade_home(tmp_path, monkeypatch):
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700)
+    return lambda surface="tui": Fixture(home, monkeypatch, surface)
+
+
+class Check:
+    def __init__(self, result=True, *, gate=None):
+        self.result = result
+        self.gate = gate
+        self.calls = []
+
+    def is_state_recoverable(self, *, home, session_id, attempt_id):
+        self.calls.append((home, session_id, attempt_id, threading.get_ident()))
+        if self.gate is not None:
+            self.gate.wait(hang_guard(10))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def quiet(root, *, kind="finished"):
+    return life.RootDrain(root, True, True, True, (), kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [False, 1, "true", RuntimeError("adapter error")])
+async def test_adapter_negative_or_invalid_is_not_a_proof(upgrade_home, result):
+    f = upgrade_home()
+    parked = quiet(f.root, kind="parked_recoverable")
+    check = Check(result)
+    assert await f.prove(parked, recoverable=check) is None
+    assert check.calls == [(f.home, f.root.session_id, f.attempt.attempt_id, check.calls[0][3])]
+    assert check.calls[0][3] != threading.get_ident()
+    assert not f.terminal.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_adapter_waits_for_real_quiescence_and_times_out_off_loop(upgrade_home):
+    f = upgrade_home()
+    check = Check()
+    parked = quiet(f.root, kind="parked_recoverable")
+    assert await f.prove(parked) is None
+    writer = asyncio.get_running_loop().create_future()
+    failed = asyncio.get_running_loop().create_future()
+    failed.set_exception(RuntimeError("writer did not commit"))
+    try:
+        for blocked in (replace(parked, admission_closed=False), replace(parked, committed=False),
+                        replace(parked, children_terminal=False), replace(parked, writer_joins=(writer,)),
+                        replace(parked, writer_joins=(failed,))):
+            assert await f.prove(blocked, recoverable=check) is None
+        assert check.calls == []
+        writer.set_result(None)
+        gate = threading.Event()
+        try:
+            assert await f.prove(replace(parked, writer_joins=(writer,)), recoverable=Check(gate=gate),
+                                 seconds=0.05) is None
+            assert not gate.is_set()
+        finally:
+            gate.set()
+        proof = await f.prove(replace(parked, writer_joins=(writer,)), recoverable=check)
+        assert proof.roots == (life.RootProof(f.root, "parked_recoverable"),)
+    finally:
+        writer.cancel()
+        failed.exception()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("surface", "outcome"), [("tui", "done"), ("serve", "done"),
+                                                  ("tui", "aborted"), ("serve", "aborted")])
+async def test_same_roots_can_retry_uncommitted_activation(upgrade_home, surface, outcome):
+    f = upgrade_home(surface)
+    proof = await f.prove(quiet(f.root, kind="parked_recoverable"), quiet(f.second), recoverable=Check())
+    life.publish_finish(home=f.home, proof=proof)
+    life.publish_finish(home=f.home, proof=proof)
+    with pytest.raises(FileNotFoundError):
+        f.publish("aborted")  # pre-release proof alone is not authorization
+    with pytest.raises(ValueError, match="did not park"):
+        f.park(released=False)
+    with pytest.raises(ValueError, match="did not park"):
+        f.park(clean=False)
+    assert f.park() == f.park()
+    if outcome == "done":
+        f.epoch(27)
+    f.publish(outcome)
+    f.publish(outcome)
+    content = f.terminal.read_bytes()
+    f.launch(f.target if outcome == "done" else f.old, f.handoff)
+    first, second = f.pending()
+    assert (first.root, second.root) == (f.root, f.second)
+    assert f.resolve() is None  # failure before the ordinary host acknowledges activation
+    assert f.activate(second)
+    assert f.pending() == (first,)  # retry only the failed root
+    assert f.activate(first)
+    assert f.activate(first)
+    assert f.pending() == ()
+    expected = life.UpgradeResume(f.attempt.attempt_id, f.target.sha, f.target.sha) if outcome == "done" else None
+    assert f.resolve() == f.resolve() == expected
+    assert f.resolve(surface="tui" if surface == "serve" else "serve") is None
+    assert f.terminal.read_bytes() == content
+
+
+@pytest.mark.asyncio
+async def test_retry_after_uncommitted_receipt_publish(upgrade_home, monkeypatch):
+    f = upgrade_home()
+    proof = await f.prove(quiet(f.root))
+    rename = os.rename
+
+    def fail_at_publish(*args, **kwargs):
+        raise OSError("publication failed")
+
+    # test-contract: durability fail the atomic rename, after the staged file is fsynced.
+    monkeypatch.setattr(os, "rename", fail_at_publish)
+    with pytest.raises(OSError, match="publication failed"):
+        life.publish_finish(home=f.home, proof=proof)
+    with pytest.raises(FileNotFoundError):
+        f.park()
+    assert list(f.terminal.parent.iterdir()) == []
+    monkeypatch.setattr(os, "rename", rename)
+    life.publish_finish(home=f.home, proof=proof)
+    f.park()
+    f.publish("aborted")
+    f.launch(f.old, f.handoff)
+    assert tuple(claim.root for claim in f.pending()) == (f.root,)
+
+
+@pytest.mark.asyncio
+async def test_resume_verifies_receipt_home_build_epoch_incarnation_and_selected_holder(upgrade_home):
+    f = upgrade_home()
+    proof = await f.prove(quiet(f.root))
+    life.publish_finish(home=f.home, proof=proof)
+    f.park()
+    f.epoch(27)
+    f.publish("done")
+    f.launch(f.target, f.handoff)
+    (claim,) = f.pending()
+    assert f.activate(claim)
+    assert f.resolve() is not None
+    mismatch = (
+        (f.old, f.handoff), (replace(f.target, origin=f.old.origin), f.handoff),
+        (replace(f.target, executable=f.old.executable), f.handoff),
+        (f.target, replace(f.handoff, surface="serve")), (f.target, replace(f.handoff, pid=f.handoff.pid + 1)),
+        (f.target, replace(f.handoff, birth="9")), (f.target, replace(f.handoff, generation="f" * 32)),
+        (f.target, replace(f.handoff, attempt_id="b" * 32)),
+    )
+    for build, handoff in mismatch:
+        f.launch(build, handoff)
+        assert f.resolve() is None
+        with pytest.raises(life.RecoveryRequired, match="no compatible terminal"):
+            f.pending()
+    f.launch(f.target, f.handoff)
+    other = f.home.with_name("other-home")
+    shutil.copytree(f.home, other)
+    assert life.resolve_resume(home=other, root_session_id=f.root.session_id, surface="tui") is None
+    f.epoch(26)
+    assert f.resolve() is None
+    f.epoch(27)
+    state_file(f.home / "sessions" / f.root.session_id / ".session-incarnation", "e" * 32 + "\n")
+    assert f.resolve() is None
+    assert not f.activate(claim)
+
+
+@pytest.mark.parametrize("problem", ["absent", "legacy", "duplicate", "decode", "symlink", "fifo", "mode", "oversize"])
+def test_invalid_receipts_are_not_upgrade_context_or_ordinary_startup_errors(upgrade_home, problem):
+    f = upgrade_home()
+    f.terminal.parent.parent.mkdir(mode=0o700)
+    f.terminal.parent.mkdir(mode=0o700)
+    match problem:
+        case "legacy":
+            state_file(f.terminal, '{"outcome":"done"}')
+        case "duplicate":
+            state_file(f.terminal, '{"version":1,"version":1}')
+        case "decode":
+            state_file(f.terminal, '[' * 3000)
+        case "symlink":
+            f.terminal.symlink_to(f.home / "storage-format.json")
+        case "fifo":
+            os.mkfifo(f.terminal, 0o600)
+        case "mode":
+            state_file(f.terminal, '{}')
+            f.terminal.chmod(0o644)
+        case "oversize":
+            state_file(f.terminal, ' ' * (300 * 1024))
+    f.launch(f.target, f.handoff)
+    assert f.resolve() is None
+    with pytest.raises(life.RecoveryRequired):
+        f.pending()
+    f.launch(f.old, None)
+    assert f.pending() == ()
+    assert f.resolve() is None
+
+
+def test_process_provenance_is_source_verified_and_launch_pinned(tmp_path):
+    # A deliberately tiny source fixture, not a checkout of the product repo.
+    package = tmp_path.resolve() / "src" / "zeta"
+    package.mkdir(parents=True)
+    source = Path(life.__file__).resolve().parents[2]
+    for name in ("__init__.py", "_unix_permissions.py", "cli/__init__.py", "session_incarnation/__init__.py",
+                 "subscription_proxy/status.py", "cli/upgrade/__init__.py", "cli/upgrade/_receipt.py",
+                 "cli/upgrade/_provenance.py", "cli/upgrade/lifecycle.py"):
+        destination = package / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, destination)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "PYTHONPATH": str(package.parent)}
+    git = ["/usr/bin/git", "-C", str(tmp_path)]
+
+    def run_git(*args):
+        return subprocess.check_output([*git, *args], env=env, stderr=subprocess.PIPE, timeout=hang_guard(10)).decode().strip()
+
+    run_git("init", "--object-format=sha1")
+    run_git("add", "src")
+    commit = ("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit")
+    run_git(*commit, "-m", "old")
+    old = run_git("rev-parse", "HEAD")
+    run_git(*commit, "--allow-empty", "-m", "target")
+    target = run_git("rev-parse", "HEAD")
+    run_git("update-ref", "HEAD", old)
+    script = """
+import os, subprocess, sys
+from pathlib import Path
+from zeta.cli.upgrade import lifecycle as life
+
+root, old, target = sys.argv[1:]
+assert life.verify_build().sha == old
+assert life._capture_launch()
+assert life._actual_build().sha == old
+assert Path(life._actual_build().origin) == Path(root) / 'src/zeta/__init__.py'
+subprocess.run(['/usr/bin/git', '-C', root, 'update-ref', 'HEAD', target], check=True)
+assert life._actual_build().sha == old != os.environ['ZETA_BUILD_SHA']
+"""
+    env["ZETA_BUILD_SHA"] = target
+    subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path.resolve()), old, target], env=env,
+                   cwd=tmp_path, check=True, timeout=hang_guard(20))
+    (package / "overlay.py").write_text("untracked = True\n", encoding="utf-8")
+    subprocess.run([sys.executable, "-B", "-c",
+                    "from zeta.cli.upgrade import lifecycle as life; assert not life._capture_launch()"],
+                   cwd=tmp_path, env=env, check=True, timeout=hang_guard(20))
