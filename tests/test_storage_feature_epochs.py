@@ -12,6 +12,7 @@ import pytest
 from tests.test_attention import _session
 from zeta import storage_format
 from zeta.memory.auto import AutoMemoryReconciler
+from zeta.memory.auto_storage import AutoMemoryStorage
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_registry import ProjectRegistry
 from zeta.skills import SkillCatalog
@@ -118,14 +119,13 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
         registry = ProjectRegistry(tmp_path / "projects")
         project = registry.create_project("memory", "scope", tmp_path)
         registry.initialize_memory(project.project_id)
-        lease = open_writer(tmp_path)
         reconciler = AutoMemoryReconciler(
             registry=registry,
             project_id=project.project_id,
             session_id=opened.store.session_id,
             session_dir=opened.store.session_dir,
             invoke=lambda *_args: "unused",
-            storage_lease=lease,
+            storage=AutoMemoryStorage(open_writer(tmp_path)),
         )
         try:
             try:
