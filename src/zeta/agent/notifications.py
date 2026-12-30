@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -47,6 +48,9 @@ WakeState = Literal["idle", "scheduled", "running"]
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+logger = logging.getLogger(__name__)
 
 
 class _NotificationHold:
@@ -431,6 +435,11 @@ class AgentNotificationMixin:
                     self.idle_compaction.turn_ended()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
+                # a raised root failure is the turn's error signal; a cancellation stays silent
+                if (outcome == "failed" and not operator_notified and self.agent_depth == 0
+                        and not self._abort_admitted):
+                    operator_notified = True
+                    self._notify_operator("error")
                 settle(agent_span, outcome)
                 close_turn(outcome, exc)
                 raise
@@ -442,13 +451,22 @@ class AgentNotificationMixin:
             close_turn(outcome)
 
     def _notify_operator(self, kind: OperatorNotifyKind) -> None:
-        """Signal one live root event: the frontends get a live-only event, hooks get ``notification``."""
+        """Signal one live root event: the frontends get a live-only event, hooks get ``notification``.
+
+        Best effort: a failing hook or frontend sink never fails the turn or approval that signals.
+        """
 
         if self.hooks is not None:
-            self.hooks.notification(kind)
-        self._publish_background_event(
-            StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": kind})
-        )
+            try:
+                self.hooks.notification(kind)
+            except Exception:
+                logger.exception("notification hook dispatch failed")
+        try:
+            self._publish_background_event(
+                StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": kind})
+            )
+        except Exception:
+            logger.exception("operator notification publication failed")
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,

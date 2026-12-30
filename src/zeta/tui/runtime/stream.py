@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 
 from prompt_toolkit.application import get_app
 from rich.text import Text
 
-from ...core.operator_notify import OPERATOR_NOTIFY_TEXT, terminal_signal
+from ...core.operator_notify import OPERATOR_NOTIFY_TEXT
 from ...protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -20,6 +19,7 @@ from ...protocol.types import (
 from .. import render, theme
 from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
+from ..terminal_signal import TerminalSignaler
 from ..transcript import stream_key
 
 logger = logging.getLogger(__name__)
@@ -111,26 +111,24 @@ class StreamEventMixin:
 
     def _handle_background_event(self, event: StreamEvent) -> None:
         if event.type is StreamEventType.OPERATOR_NOTIFICATION:
-            self._signal_terminal(event)
+            self._signal_operator(event)
             return
         if not self._defer_startup_runtime_event(event):
             self._handle_background_event_now(event)
 
-    def _signal_terminal(self, event: StreamEvent) -> None:
-        """Ring the terminal for a live operator event; the escape text is fixed, never event text."""
+    def _signal_operator(self, event: StreamEvent) -> None:
+        """Ring this terminal and pass the live-only signal once to this root's observer endpoint."""
 
         kind = event.data.get("kind")
+        if kind not in OPERATOR_NOTIFY_TEXT:
+            return
+        self.foreground_event_publisher.publish(event)
         session = self._active_session or self._session
-        if kind not in OPERATOR_NOTIFY_TEXT or session is None:
+        if session is None:
             return
-        output = session.app.output
-        try:
-            if not os.isatty(output.fileno()):
-                return
-        except (OSError, NotImplementedError, ValueError):
-            return
-        output.write_raw(terminal_signal(kind))
-        output.flush()
+        if self._terminal_signaler is None:
+            self._terminal_signaler = TerminalSignaler.for_output(session.app.output)
+        self._terminal_signaler.signal(kind)
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries.

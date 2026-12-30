@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     Transport,
@@ -14,7 +15,7 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from tests.test_server_replay_table import _backend_factory
-from zeta.protocol.types import StreamEvent, StreamEventType
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.server.protocol import EventDescriptor
 from zeta.storage_format import advance
 
@@ -186,11 +187,14 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
 
 @pytest.mark.asyncio
 async def test_operator_notification_is_live_only_and_keeps_old_subscribers_joined(tmp_path: Path) -> None:
-    """A joined scope with a capable and an old subscriber: the notice is filtered, never a replay miss."""
-    server = replay_server(tmp_path, "unix", _backend_factory)
+    """Joined capable and old subscribers: a real approval wait and turn end are filtered, never a replay miss."""
+    call = ToolCall("read-1", "read", {"path": str(tmp_path / "input")})
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn(content=[TextContent("done")])])
+    server = replay_server(tmp_path, "unix", lambda _p, model, _h: (backend, model or "offline"))
     await server.start()
     feature = "operator_notification_v1"
     owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    late = None
     try:
         for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
             hello = await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
@@ -200,28 +204,36 @@ async def test_operator_notification_is_live_only_and_keeps_old_subscribers_join
         for client in (capable, old):
             joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
             assert "result" in joined, joined
-        control = server.controllers.attached().control
-        await control._event(
-            StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": "completion"}),
-            session_id=session_id, background=True,
+        await owner.request(3, "send", {"text": "read it"})
+        await owner.event("operator_notification", match={"data": {"kind": "approval"}})
+        await owner.request(4, "deny", {"request_id": "read-1"})
+        await owner.event("operator_notification", match={"data": {"kind": "completion"}})
+        await capable.event("operator_notification", match={"data": {"kind": "completion"}})
+        # an ordinary live event after them still reaches every joined peer
+        await server.controllers.attached().control._event(
+            StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN), session_id=session_id,
         )
-        # an ordinary live event after it still reaches every joined peer
-        await control._event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN), session_id=session_id)
         for client in clients:
             # A response drains prior output on that connection.
             await client.request(99, "status", {})
             events = [(params.get("event"), params.get("data"))
                       for frame in client.wire_received if (params := frame.get("params", {})).get("event")]
             notices = [data for name, data in events if name == "operator_notification"]
-            assert notices == ([] if client is old else [{"kind": "completion"}])
+            assert notices == ([] if client is old else [{"kind": "approval"}, {"kind": "completion"}])
             assert "account_state_unknown" in {name for name, _ in events}
             assert "replay_stream_ended" not in {name for name, _ in events}, "the join was dropped"
-        history = await capable.request(100, "session_history", {"session_id": session_id})
-        assert "result" in history, history
-        assert "operator_notification" not in str(history), "the notice must have no history row"
+        # a later join and history read never recreate a past notice
+        late = await connect_replay(server, "unix")
+        await negotiate(late, observer=True, extra=(feature,), protocol_version="1.2")
+        joined = await late.request(2, "session_history_and_subscribe", {"session_id": session_id})
+        assert "result" in joined, joined
+        assert all(row.get("event") != "operator_notification" for row in joined["result"]["messages"])
+        await late.request(3, "status", {})
+        assert all(frame.get("params", {}).get("event") != "operator_notification" for frame in late.wire_received)
     finally:
-        for client in clients:
-            await client.close()
+        for client in (*clients, late):
+            if client is not None:
+                await client.close()
         await server.close()
 
 

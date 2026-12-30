@@ -92,6 +92,7 @@ from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
+from .terminal_signal import TerminalSignaler
 from .theme import RICH_THEME
 from .todo import TodoWidget
 from .transcript import (
@@ -229,6 +230,7 @@ class TUIApp(
         self.loop = loop
         self._cli_yolo = cli_yolo
         self._enforce_approvals = enforce_approvals
+        self._terminal_signaler: TerminalSignaler | None = None
         self.foreground_event_publisher = (
             foreground_event_publisher or ForegroundEventPublisher()
         )

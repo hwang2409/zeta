@@ -169,6 +169,8 @@ class RuntimeCloseMixin:
             foreground_event_publisher = getattr(self, "foreground_event_publisher", None)
             if foreground_event_publisher is not None:
                 attempt(foreground_event_publisher.close)
+            if self._terminal_signaler is not None:
+                attempt(self._terminal_signaler.close)
             attempt(lambda: self.loop.set_background_wake_callback(None))
             attempt(self._detach_ui_notice_sinks)
             await attempt_async(self._transcript.drain_final_tails)
