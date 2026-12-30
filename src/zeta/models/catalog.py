@@ -304,6 +304,22 @@ def forget_account_listings(home: HomeIdentity, account: str) -> None:
         }
 
 
+def may_refuse(provider: str, *, now: float | None = None) -> bool:
+    """Whether any fresh complete listing for ``provider`` exists; without one nothing can refuse.
+
+    Pure and cheap, so request paths can skip capturing a route when no listing decides.
+    """
+
+    listings = _LISTINGS
+    if not listings:
+        return False
+    now = time.time() if now is None else now
+    return any(
+        listing.provider == provider and listing.route is not None and listing.decisive(now)
+        for listing in listings.values()
+    )
+
+
 def _live_model_names(provider: str) -> frozenset[str]:
     return frozenset().union(
         *(listing.models for listing in _LISTINGS.values() if listing.provider == provider)
@@ -449,6 +465,7 @@ __all__ = [
     "default_model",
     "forget_account_listings",
     "known_model_names",
+    "may_refuse",
     "model_refusal",
     "provider_for_model",
     "publish_listing",

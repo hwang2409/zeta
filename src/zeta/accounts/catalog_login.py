@@ -98,6 +98,29 @@ class _CatalogLoginIds:
             return _catalog_route(self._catalog_home(home_fd), account, value["catalog_login_ids"][key], endpoint)
 
 
+class CatalogRouteSnapshot:
+    """Mixed into a credential owner: its login's listing route, captured off the event loop.
+
+    Request-time admission reads only ``catalog_route``, so it does no I/O. None (not
+    captured, or an unknown login) admits. A login this owner saves captures again; a
+    login replaced elsewhere forgets its listings, so a stale snapshot admits.
+    """
+
+    store: Any
+    account: AccountId
+    catalog_route: CatalogRoute | None = None
+    _route_endpoint: EndpointSource | None = None
+
+    def capture_catalog_route(self, endpoint: EndpointSource | None = None) -> None:
+        """Off the event loop, when the backend is built: read the account's current route."""
+        self._route_endpoint = endpoint
+        self.catalog_route = self.store.catalog_route(self.account, endpoint=endpoint)
+
+    def _recapture_catalog_route(self) -> None:
+        if self.catalog_route is not None:
+            self.capture_catalog_route(self._route_endpoint)
+
+
 def _catalog_route(
     home: HomeIdentity, account: AccountId, login_id: str, endpoint: EndpointSource | None
 ) -> CatalogRoute | None:

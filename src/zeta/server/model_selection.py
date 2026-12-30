@@ -18,6 +18,7 @@ from ..models.catalog import (
     known_model_names,
     provider_for_model,
 )
+from ..protocol.terminal_error import MODEL_NOT_FOUND, catalog_error_from_message
 from ..protocol.types import ErrorInfo
 from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from .protocol import ErrorDescriptor, ProtocolError
@@ -206,7 +207,13 @@ ENTITLEMENT_ERROR_CODES = frozenset({"auth_error", "model_not_found", "permissio
 
 
 def entitlement_error(error: ErrorInfo) -> bool:
-    """A provider refused the model for this account; a held usage limit is not a refusal."""
+    """The model is refused for this account; a held usage limit is not a refusal.
+
+    A provider refusal, or a local refusal from the account's model listing: that
+    one is not a provider error, so it triggers no listing refresh.
+    """
+    if error.code == MODEL_NOT_FOUND and catalog_error_from_message(error.message) is not None:
+        return True
     return error.provider_error and error.code != "subscription_limit" and (
         error.status_code in {400, 401, 403, 404} or error.code in ENTITLEMENT_ERROR_CODES
     )

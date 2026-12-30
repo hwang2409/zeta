@@ -311,7 +311,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
     FeatureDescriptor.MODEL_AVAILABILITY_V1: (
-        '`set_settings`, `new_session`, and `child_run_spawn` refuse a model the serving account cannot use '
+        '`set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model '
+        'the serving account cannot use '
         'with `-32005` `model_unavailable` and bounded typed data; see '
         '[model availability](#model-availability-model_availability_v1-feature)'
     ),
