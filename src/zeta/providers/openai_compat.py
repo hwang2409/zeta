@@ -42,11 +42,11 @@ from .completion import complete as own_completion
 from .openai_errors import OpenAICompatError, response_error, upstream_error
 from .openai_payload import REASONING_FIELDS, chat_payload, reasoning_metadata
 from .transport import (
+    CompletionBody,
     HTTPClientLease,
     SSEEventAccumulator,
     cleanup_transport,
     close_transport_resources,
-    sse_lines,
 )
 
 
@@ -295,9 +295,14 @@ class OpenAICompatBackend(CompletionBackend):
                     raise response_error(
                         response.status_code, headers=response.headers, keyed=self.token_store is not None,
                     )
-                async for item in self._frames(response):
+                body = CompletionBody(response, owned=self._lease.owned)
+                async for item in self._frames(body):
                     for event in turn.feed(item):
                         yield event
+                if turn.started and turn.finish_reason and body.offer_framing():
+                    for event in turn.end():
+                        yield event
+                    return
             except OpenAICompatError as exc:
                 primary = exc
                 if exc.status_code == 401 and self.token_store is not None and key is not None:
@@ -327,10 +332,10 @@ class OpenAICompatBackend(CompletionBackend):
                 yield event
 
     @staticmethod
-    async def _frames(response: httpx.Response) -> AsyncIterator[dict]:
+    async def _frames(body: CompletionBody) -> AsyncIterator[dict]:
         frames = SSEEventAccumulator("OpenAI-compatible endpoint", OpenAICompatError)
         try:
-            async for line in sse_lines(response):
+            async for line in body.sse_lines():
                 frame = frames.feed(line)
                 if frame is None:
                     continue

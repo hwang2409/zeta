@@ -53,6 +53,7 @@ from .stream_errors import decode_stream_error
 from ..telemetry.attempt_output import AttemptOutput
 from .transport import (
     CodexResponsesTransport,
+    CompletionBody,
     HTTPClientLease,
     SSEEventAccumulator,
     StreamProgressDiagnostics,
@@ -63,7 +64,6 @@ from .transport import (
     is_control_exception,
     request_error,
     retry_after_seconds,
-    sse_lines,
 )
 from ..protocol.usage import normalize_usage
 from ..protocol.types import (
@@ -345,6 +345,7 @@ class CodexBackend(CompletionBackend):
                     )
                 async for event in _decode_response(
                     response,
+                    owned=self._lease.owned,
                     diagnostics_path=self.diagnostics_path,
                     observation=observation,
                 ):
@@ -458,9 +459,11 @@ def _http_error(
 async def _decode_response(
     response: httpx.Response,
     *,
+    owned: bool = False,
     diagnostics_path: Path | None = None,
     observation: AttemptOutput | None = None,
 ) -> AsyncIterator[StreamEvent]:
+    body = CompletionBody(response, owned=owned)
     decoder = SSEEventAccumulator("Codex", CodexStreamError, observation)
     response_state = "not-started"
     items: dict[int, _ItemState] = {}
@@ -486,7 +489,7 @@ async def _decode_response(
                 observation.observe("rejected", {"event": event, "payload": payload})
             raise
 
-    async for line in sse_lines(response):
+    async for line in body.sse_lines():
         record = decoder.feed(line)
         if record is None:
             continue
@@ -499,6 +502,8 @@ async def _decode_response(
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 record_mismatches()
+            if is_completion_sentinel(translated):
+                body.offer_framing()
             yield translated
     record = decoder.finish(eof=True)
     if record is not None:

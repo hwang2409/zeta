@@ -58,6 +58,7 @@ from .stream_diagnostics import Cause, StreamDiagnostics
 from .stream_errors import decode_stream_error
 from ..telemetry.attempt_output import AttemptOutput
 from .transport import (
+    CompletionBody,
     HTTPClientLease,
     SSEEventAccumulator,
     StreamProgressDiagnostics,
@@ -66,7 +67,6 @@ from .transport import (
     close_transport_resources,
     is_control_exception,
     request_error,
-    sse_lines,
 )
 from ..protocol.usage import normalize_usage
 from ..protocol.types import (
@@ -693,6 +693,7 @@ class AnthropicBackend(CompletionBackend):
                     )
                 async for event in _decode_response(
                     response,
+                    owned=self._lease.owned,
                     diagnostics_path=self.diagnostics_path,
                     observation=observation,
                     model=self.model,
@@ -769,12 +770,14 @@ class MessagesEvent(StreamEvent):
 async def _decode_response(
     response: httpx.Response,
     *,
+    owned: bool = False,
     diagnostics_path: Path | None = None,
     observation: AttemptOutput | None = None,
     model: str | None = None,
     stream_started_at: float | None = None,
     messages_events: bool = False,
 ) -> AsyncIterator[StreamEvent]:
+    body = CompletionBody(response, owned=owned)
     decoder = SSEEventAccumulator("Anthropic", AnthropicStreamError, observation)
     blocks: dict[int, _BlockState] = {}
     active_blocks: set[int] = set()
@@ -921,7 +924,7 @@ async def _decode_response(
             raise
 
     try:
-        async for line in sse_lines(response):
+        async for line in body.sse_lines():
             bytes_received += len(line.encode()) + 1
             record = decoder.feed(line)
             if record is None:
@@ -936,6 +939,8 @@ async def _decode_response(
             if translated.type is StreamEventType.MESSAGE_END:
                 translated = with_message_facts(translated)
                 finished = True
+            if is_completion_sentinel(translated):
+                body.offer_framing()
             yield translated
             if provider_error is not None:
                 raise provider_error

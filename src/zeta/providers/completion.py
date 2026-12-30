@@ -398,6 +398,20 @@ _ACTIVITY_REPORTER: ContextVar[Callable[[TransportActivity], None] | None] = (
 )
 
 
+_FRAMING_REPORTER: ContextVar[Callable[[Callable[[], Awaitable[None]]], None] | None] = (
+    ContextVar("provider_framing_reporter", default=None)
+)
+
+
+def offer_response_framing(drain: Callable[[], Awaitable[None]]) -> bool:
+    """Offer the remainder of a validated response to its completion owner."""
+    reporter = _FRAMING_REPORTER.get()
+    if reporter is None:
+        return False
+    reporter(drain)
+    return True
+
+
 def report_transport_activity(
     activity: TransportActivity = TransportActivity.TRANSPORT_ONLY,
 ) -> None:
@@ -492,6 +506,8 @@ class IteratorProviderAttempt:
         self._accept_activity = True
         self._producer_error: BaseException | None = None
         self._error_delivered = False
+        self._framing_drain: Callable[[], Awaitable[None]] | None = None
+        self._drain_on_close = False
 
     def __aiter__(self) -> IteratorProviderAttempt:
         return self
@@ -540,6 +556,13 @@ class IteratorProviderAttempt:
         except RuntimeError:  # a garbage-collected close runs with no loop
             return False
 
+    def _offer_framing(self, drain: Callable[[], Awaitable[None]]) -> None:
+        self._framing_drain = drain
+
+    def accept_framing(self) -> bool:
+        self._drain_on_close = self._framing_drain is not None
+        return self._drain_on_close
+
     async def __anext__(self) -> AttemptSignal:
         if self._producer is None:
             # the reporter lives only in the producer's own context, so no
@@ -547,6 +570,7 @@ class IteratorProviderAttempt:
             context = copy_context()
             context.run(_ACTIVITY_REPORTER.set, self._report)
             context.run(_ATTEMPT_USAGE.set, self._usage)
+            context.run(_FRAMING_REPORTER.set, self._offer_framing)
             self._producer = asyncio.create_task(self._produce(), context=context)
         if self._resume_after_event:
             self._resume_after_event = False
@@ -611,7 +635,12 @@ class IteratorProviderAttempt:
         if close is not None:
             try:
                 # test-contract: seam the owner abort or bound ends this source close
-                await close()
+                try:
+                    if self._drain_on_close and self._framing_drain is not None:
+                        await self._framing_drain()
+                finally:
+                    self._framing_drain = None
+                    await close()
             except asyncio.CancelledError as error:
                 if self._producer_error is not None:
                     raise error from self._producer_error
@@ -794,6 +823,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._emitted = False
         self._closed = False
         self._turn_retired = False
+        self._terminal_delivered = False
         self._attempt_salvaged = False
         self._pending: deque[StreamEvent] = deque()
         self._pending_retry: RetryPlan | None = None
@@ -821,6 +851,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         while True:
             if self._pending:
                 return self._pending.popleft()
+            if self._terminal_delivered and not self._closed:
+                await self._terminate()
             if self._closed:
                 raise StopAsyncIteration
             if self._pending_retry is not None:
@@ -880,7 +912,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 # the provider answered: the hold, if any, is over
                 self._control.budget.held = None
             # an untruncated MESSAGE_END is the provider completion sentinel:
-            # publish it and close the attempt without another read. a
+            # never read another provider record after it. a
             # truncated one is a salvage: it stands only if the attempt then
             # ends cleanly; a later failure is planned like any other.
             terminal_event = is_completion_sentinel(event)
@@ -910,7 +942,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                         usage.read_observed = dict(event_usage)
                     else:
                         usage.success_usage_error = {}
-                await self._terminate()
+                attempt = self._attempt
+                if isinstance(attempt, IteratorProviderAttempt) and attempt.accept_framing():
+                    # Return terminal output before touching the tail. The next pull
+                    # (or explicit close) joins teardown before releasing the borrow.
+                    self._terminal_delivered = True
+                else:
+                    await self._terminate()
             return event
 
     def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
@@ -1567,7 +1605,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     async def aclose(self) -> None:
         if self._closed and self._attempt is None and self._lease is None and self._turn_retired:
             return
-        await self._terminate(_ABANDONED)
+        await self._terminate(None if self._terminal_delivered else _ABANDONED)
 
     @staticmethod
     def _is_unauthorized(error: object) -> bool:

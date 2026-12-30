@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import time
@@ -44,7 +45,7 @@ from ..telemetry.attempt_output import (
     reject_sse_text,
 )
 from ..telemetry.final_body import observe_final_body
-from .completion import report_transport_activity
+from .completion import offer_response_framing, report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
 from .stream_diagnostics import StreamDiagnostics
 
@@ -58,6 +59,10 @@ _MAX_BACKGROUND_CLEANUP_REPORTS = 16
 _dropped_cleanup_reports = 0
 # how long a lease close waits for open borrows before it closes the client anyway
 LEASE_DRAIN_BOUND = 30.0
+# Retire idle sockets well before typical server/proxy idle limits (tens of
+# seconds), without changing httpcore's readable-socket check at checkout.
+PROVIDER_KEEPALIVE_EXPIRY = 5.0
+_RESPONSE_FRAMING_BOUND = 0.04
 
 
 async def _report_cleanup_failure(
@@ -222,7 +227,13 @@ class HTTPClientLease:
         self, configured: httpx.AsyncClient | None, *, timeout: object = None, trust_env: bool = True
     ) -> None:
         self.owned = configured is None
-        self.client = configured or httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
+        self.client = configured or httpx.AsyncClient(
+            timeout=timeout, trust_env=trust_env,
+            limits=httpx.Limits(
+                max_connections=100, max_keepalive_connections=20,
+                keepalive_expiry=PROVIDER_KEEPALIVE_EXPIRY,
+            ),
+        )
         self.connection_setup_count = int(self.owned)
         self._borrowers: Counter[str] = Counter()
         self._background_reporter_registered = False
@@ -355,17 +366,79 @@ class StreamProgressDiagnostics:
         return max(self.max_gap_s, time.monotonic() - self.last_at)
 
 
-async def sse_lines(response: httpx.Response) -> AsyncIterator[str]:
-    """Report wire activity even when no complete SSE record is ready."""
-    async for line in response.aiter_lines():
-        report_transport_activity()
-        yield line
+class CompletionBody:
+    """Track whether the current decoded line ends exactly at a body chunk edge."""
 
+    def __init__(self, response: httpx.Response, *, owned: bool = False) -> None:
+        self._response = response
+        self._eligible = (
+            owned and isinstance(response, httpx.Response) and response.http_version == "HTTP/1.1"
+            and response.headers.get("content-encoding", "identity").lower() == "identity"
+        )
+        self._chunks = response.aiter_bytes()
+        self.at_chunk_end = False
 
+    @property
+    def chunks(self) -> AsyncIterator[bytes]:
+        return self._chunks
 
+    def offer_framing(self) -> bool:
+        return (
+            self._eligible and self.at_chunk_end and not self._response.is_closed
+            and offer_response_framing(self._drain_framing)
+        )
 
+    async def _drain_framing(self) -> None:
+        # Exactly one read: EOF returns the connection to httpcore; a yielded
+        # byte chunk leaves it unconsumed so ordinary response close discards it.
+        try:
+            async with asyncio.timeout(_RESPONSE_FRAMING_BOUND):
+                await anext(self._chunks, None)
+        except Exception:
+            # Ordinary response close still runs; cancellation is not suppressed.
+            return
 
+    async def sse_lines(self) -> AsyncIterator[str]:
+        if not self._eligible or (self._response.encoding or "utf-8").lower() != "utf-8":
+            async for line in self._response.aiter_lines():
+                report_transport_activity()
+                yield line
+            return
+        # Match HTTPX's incremental splitlines semantics, including CRLF
+        # across chunks and the final unterminated line. Keep enough state to
+        # prove there are no prefetched bytes after the sentinel's blank line.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        newline = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        buffer: list[str] = []
+        trailing_cr = False
+        async def texts() -> AsyncIterator[tuple[str, bool]]:
+            async for chunk in self._chunks:
+                text = decoder.decode(chunk)
+                if text:
+                    yield text, not decoder.getstate()[0]
+            if tail := decoder.decode(b"", final=True):
+                yield tail, False
 
+        async for text, at_byte_edge in texts():
+            if trailing_cr:
+                text = "\r" + text
+            trailing_cr = text.endswith("\r")
+            if trailing_cr:
+                text = text[:-1]
+            lines = text.splitlines()
+            for index, line in enumerate(lines):
+                buffer.append(line)
+                last = index == len(lines) - 1
+                if last and text[-1] not in newline:
+                    break
+                self.at_chunk_end = last and not trailing_cr and at_byte_edge
+                report_transport_activity()
+                yield "".join(buffer)
+                buffer.clear()
+        self.at_chunk_end = False
+        if buffer or trailing_cr:
+            report_transport_activity()
+            yield "".join(buffer)
 
 
 def request_error[ErrorT: RuntimeError](

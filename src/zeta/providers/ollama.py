@@ -51,6 +51,7 @@ from .completion import (
 )
 from .payload_common import provider_messages
 from .transport import (
+    CompletionBody,
     HTTPClientLease,
     cleanup_transport,
     close_transport_resources,
@@ -86,10 +87,9 @@ class OllamaError(RuntimeError):
         self.retryable = retryable
 
 
-async def _bounded_stream_lines(response: httpx.Response, observation: AttemptOutput | None = None) -> AsyncIterator[bytes]:
+async def _bounded_stream_lines(body: CompletionBody, observation: AttemptOutput | None = None) -> AsyncIterator[bytes]:
     buffer = bytearray()
-    chunks = response.aiter_bytes()
-    async for chunk in chunks:
+    async for chunk in body.chunks:
         report_transport_activity()
         start = 0
         while start < len(chunk):
@@ -104,10 +104,12 @@ async def _bounded_stream_lines(response: httpx.Response, observation: AttemptOu
             buffer.extend(memoryview(chunk)[start:end])
             if newline < 0:
                 break
+            body.at_chunk_end = newline + 1 == len(chunk)
             yield bytes(buffer)
             buffer.clear()
             start = newline + 1
     if buffer:
+        body.at_chunk_end = False
         yield bytes(buffer)
 
 
@@ -412,7 +414,8 @@ class OllamaBackend(CompletionBackend):
                 normalized_usage: dict[str, Any] = {}
                 stop_reason: str | None = None
                 done = False
-                async for line in _bounded_stream_lines(response, observation):
+                stream_body = CompletionBody(response, owned=self._lease.owned)
+                async for line in _bounded_stream_lines(stream_body, observation):
                     pending_line = line
                     if not line.strip():
                         pending_line = None
@@ -533,6 +536,7 @@ class OllamaBackend(CompletionBackend):
                     data={"usage": normalized_usage, "stop_reason": stop_reason},
                 )
                 completed = True
+                stream_body.offer_framing()
                 yield observed_event(observation, event)
             except httpx.TransportError as exc:
                 primary_exception = OllamaError(
