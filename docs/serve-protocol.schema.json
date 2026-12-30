@@ -10799,36 +10799,32 @@
                 "type": "object"
               },
               {
+                "additionalProperties": false,
                 "properties": {
-                  "harness": {
-                    "type": "string"
-                  },
                   "kind": {
                     "const": "watch_result"
                   },
+                  "notification_id": {
+                    "type": "string"
+                  },
                   "origin": {
                     "const": "notification"
-                  },
-                  "owner": {
-                    "type": "object"
-                  },
-                  "result": {
-                    "type": "object"
                   },
                   "result_id": {
                     "minLength": 1,
                     "type": "string"
                   },
-                  "scope": {
-                    "type": "object"
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "tui_presented": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
                   "kind",
-                  "owner",
-                  "result",
                   "result_id",
-                  "scope"
+                  "status"
                 ],
                 "type": "object"
               },
@@ -11463,36 +11459,32 @@
         ],
         "properties": {
           "data": {
+            "additionalProperties": false,
             "properties": {
-              "harness": {
-                "type": "string"
-              },
               "kind": {
                 "const": "watch_result"
               },
+              "notification_id": {
+                "type": "string"
+              },
               "origin": {
                 "const": "notification"
-              },
-              "owner": {
-                "type": "object"
-              },
-              "result": {
-                "type": "object"
               },
               "result_id": {
                 "minLength": 1,
                 "type": "string"
               },
-              "scope": {
-                "type": "object"
+              "status": {
+                "const": "accepted"
+              },
+              "tui_presented": {
+                "type": "boolean"
               }
             },
             "required": [
               "kind",
-              "owner",
-              "result",
               "result_id",
-              "scope"
+              "status"
             ],
             "type": "object"
           },

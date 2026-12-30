@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,8 +149,14 @@ def parse_turn_limit_result(
     return TurnLimitProjection("turn_limit", handoff_path(child_session_path), readable)
 
 
-def project_notification_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Project a validated stored notification without changing its stored shape."""
+def project_notification_data(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Project a validated notification for generic live and replay surfaces."""
+    if data.get("kind") == "watch_result":
+        # Acceptance is a durable receipt, not authority to display the evidence.
+        return {
+            "kind": "watch_result", "status": "accepted",
+            **{key: data[key] for key in ("origin", "result_id", "notification_id", "tui_presented") if key in data},
+        }
     data = project_inbox_notification(data)
     if data.get("status") != "completed":
         return data

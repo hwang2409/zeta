@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
 
+from ..agent.turn_limit import project_notification_data
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.delivery_tool_policy import (
@@ -269,8 +270,10 @@ def notification_wire_event(kind: object, protocol_version: str) -> EventDescrip
 
 
 def notification_payload(notification: Mapping[str, object]) -> dict[str, object]:
-    """Preserve additive durable notification fields on the serve wire."""
+    """Project watch receipts; preserve additive fields on other serve notifications."""
 
+    if notification.get("kind") == "watch_result":
+        return project_notification_data(notification)
     data = dict(notification)
     if data.get("kind", "agent_completion") == "agent_completion":
         data["model"] = resolve_recorded_child_model(data).model

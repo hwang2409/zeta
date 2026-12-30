@@ -340,3 +340,111 @@ async def test_denied_pending_watch_keeps_child_parked(tmp_path, failure):
         grandchild_store.close()
         child_store.close()
         opened.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("selector", "spec", "grant"), [(PR, PR_SPEC, PR_GRANT), (ATTEMPT, RUN_SPEC, RUN_GRANT)])
+async def test_revocation_before_deferred_watch_publication_emits_no_protected_facts(tmp_path, selector, spec, grant):
+    import json
+    from types import SimpleNamespace
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import StreamEventType, TextContent
+    from zeta.providers.completion import owned_completion
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.server import event_contract
+    from zeta.server.handlers import history, history_projection
+    from zeta.skills import SkillCatalog
+    from zeta.tui.checkpoints import HistoryEntryRenderer
+    from zeta.tui.render import project_agent_notification, render_agent_notification
+    from zeta.tui.transcript.root_history_source import TUIReplayEntry
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    sid = opened.metadata.session_id
+    store = opened.store
+    root = await asyncio.to_thread(current_owner, home, sid)
+    assert root is not None
+    owner = WatchOwner(root)
+    provider = Provider(grant)
+    provider.ready = True
+    effects = WatchEffects(lambda target, exact: provider.issuer if (target, exact) == (owner, selector) else None)
+    service = WatchService(store._storage_lease, owner, WatchAccess.for_owner(sid, None), effects)
+    (row,) = await asyncio.to_thread(service.register, new_operation_id(), spec)
+    collector = WatchCollector(store._storage_lease, effects=effects)
+    try:
+        await asyncio.to_thread(collector.step, clock=lambda: provider.now)
+    finally:
+        await asyncio.to_thread(collector.close)
+
+    revoked_before_output = False
+
+    class RevokeDuringProviderBackend(FakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            nonlocal revoked_before_output
+            # Staged admission already committed and activated; revoke before provider output triggers publication.
+            provider.current = False
+            provider.issuer.invalidate()
+            revoked_before_output = True
+            async for event in FakeBackend.complete.__wrapped__(self, messages, tool_schemas):
+                yield event
+
+    backend = RevokeDuringProviderBackend([ScriptedTurn(content=[TextContent("handled")])])
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    try:
+        flow = await loop._ensure_step_delivery()
+        dispatch = WatchDispatch(owner, store._storage_lease, flow, service.prepare)
+        await dispatch.reconcile()
+        assert dispatch.ready == row.watch_id
+
+        events = [event async for event in loop.run_notification_turn()]
+        assert revoked_before_output
+        assert not [e.error for e in events if e.type is StreamEventType.ERROR]
+
+        # Test the absence of protected fields before checking the new receipt shape.
+        [live] = [e for e in events if e.type is StreamEventType.AGENT_NOTIFICATION]
+        assert {"scope", "result"}.isdisjoint(live.data), "deferred live notice exposed protected watch facts"
+        receipt = {"kind": "watch_result", "origin": "notification", "result_id": row.watch_id, "status": "accepted"}
+        assert live.data == {**receipt, "notification_id": row.watch_id, "tui_presented": False}
+        assert event_contract.notification_payload(live.data) == live.data
+        rendered = render_agent_notification(live)
+        assert rendered is not None and rendered.plain == f"watch {row.watch_id} · accepted"
+
+        # Replay must project even a raw, durable notification, not only a sanitized live event.
+        entry = store.entry(next(ref for ref in store.branch_refs() if ref.id == row.watch_id))
+        raw = entry.data["watch_input"]
+        assert event_contract.notification_payload(raw) == receipt
+        assert history_projection._notification_row(row.watch_id, raw)["notification"] == receipt
+        page, _ = history.page_history(
+            history_projection.history_projection(store), 0,
+            include_delivery_id=False, fidelity=True, content_read=True,
+        )
+        history_rows = json.dumps(page["messages"])
+        assert "handled" in history_rows
+        assert not any(fact in history_rows for fact in (PR.head, grant.repository, grant.issuer))
+        cards = []
+        replay_entry = TUIReplayEntry(entry.seq, entry.id, "notification", raw)
+        replay = HistoryEntryRenderer(
+            (replay_entry,), presenter=SimpleNamespace(project_agent_notification=project_agent_notification),
+            print_unit=lambda card, **_: cards.append(card), print_user=lambda _: None,
+            print_system=lambda _: None, provider=None, offer_retry=False,
+        )
+        assert replay.render(replay_entry) == row.watch_id
+        assert [card.plain for card in cards] == [rendered.plain]
+
+        # The model got the full admitted singleton once, and only current authorized reads recover evidence.
+        [(messages, _)] = backend.calls
+        [singleton] = [m for m in messages if m.metadata.get("zeta.step_delivery")]
+        start, body, end = singleton.content[0].text.splitlines()
+        assert (start, end) == ("[zeta] watch result: <watch_result>", "</watch_result>")
+        assert raw["result"]["head_sha"] == PR.head
+        assert json.loads(body) == {"result_id": row.watch_id, "result": raw["result"]}
+        assert set(store.delivery_fold.watch_results) == {row.watch_id}
+        assert await list_watches(store, sid, None, effects=effects) == ()
+        provider.current = True
+        [projected] = await list_watches(store, sid, None, effects=effects)
+        assert projected["result_id"] == row.watch_id and projected["result"] == raw["result"]
+    finally:
+        await loop.close()
+        store.close()

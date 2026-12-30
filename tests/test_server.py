@@ -60,7 +60,7 @@ from tests.support.owned import await_or_fail
 from tests.support.processes import readline_ready, wait_for_path_command
 from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
-from tests.support.serve_contract import ServeClient
+from tests.support.serve_contract import ServeClient, check_schema
 from tests.support.server_client import (
     EventOwner,
     assert_event_order,
@@ -879,7 +879,16 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        [watch_notice] = [item for item in notifications if item["event"] == "watch_result"]
+        check_schema(watch_notice, "/events/watch_result/params")
+        expected_payloads = {
+            **payloads,
+            "agent_completion": {**payloads["agent_completion"], "model": None},
+            "watch_result": {
+                "kind": "watch_result", "origin": "notification",
+                "result_id": payloads["watch_result"]["result_id"], "status": "accepted",
+            },
+        }
         assert [item["data"] for item in notifications] == [
             {**expected_payloads[kind], "notification_id": entry.id}
             for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
