@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
     from .child_run_owner import ChildRunTransitionOwner
+    from .source_recovery import SourceRecovery
     from .turn_limit import ChildTurnControl
 
 
@@ -89,9 +90,11 @@ async def external_spawn_refusal(loop: AgentLoop, *, controller: bool) -> dict[s
 
 
 def resolve_child_backend(
-    loop: AgentLoop, model: str, *, pinned_context: Any = None
+    loop: AgentLoop | SourceRecovery, model: str, *, pinned_context: Any = None
 ) -> tuple[CompletionBackend | None, str | ChildControlError | None]:
     """Resolve a distinct backend owner, or refuse before construction."""
+    from .source_recovery import SourceRecovery
+
     provider = None
     if model == getattr(loop.backend, "model", None):
         if not is_owned_completion_backend(loop.backend):
@@ -105,6 +108,10 @@ def resolve_child_backend(
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        if isinstance(loop, SourceRecovery):
+            if context is None and provider in {"claude", "codex", "openai"}:
+                return None, "agent error: original account authority required"
+            account_kwargs["home"] = loop.source.home
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
@@ -410,7 +417,7 @@ class ChildRecoveryPolicyError(ValueError):
 
 
 async def _build_child_loop(
-    loop: AgentLoop,
+    loop: AgentLoop | SourceRecovery,
     *,
     child_backend: CompletionBackend | None,
     child_store: ConversationStore,

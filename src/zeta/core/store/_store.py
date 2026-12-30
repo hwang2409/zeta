@@ -144,6 +144,7 @@ class ConversationStore(
         _execution_lease: session_execution.SessionExecutionLease | None = None,
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
+        _child_source: bool = False,
         _mutation_target: bool = False,
         _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
@@ -301,6 +302,7 @@ class ConversationStore(
                         _execution_lease,
                         _owner_surface,
                         _recovery_owner,
+                        _child_source,
                     )
                     lease.callback(self._runtime_lease.close)
                     if self._history_index is None:

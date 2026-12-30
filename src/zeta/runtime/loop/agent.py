@@ -40,6 +40,7 @@ from ...agent.plan_mode import (
     PLAN_MODE_POLICY,
     plan_mode_tool_schemas,
 )
+from ...agent.recovery_lease import close_child_recovery_sources
 from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
@@ -276,6 +277,8 @@ class AgentLoop(
         self._mcp_prompt_refresh: Callable[[MCPMount], None] | None = None
         self._activated = False
         self._children_recovered = False
+        self._child_recovery_sources = ()
+        self._source_recovery_lock = asyncio.Lock()
         self._closed = False
         self._turn_active = False
         self.idle_compaction = IdleCompaction(self)
@@ -609,6 +612,8 @@ class AgentLoop(
                 self._notification_hold.close()
                 await self._close_relay()
                 await self._drain_transcript_refreshes()
+                if self._child_recovery_sources:
+                    await close_child_recovery_sources(self)
                 if cancel_background and self.agent_depth == 0:
                     self.tool_registry.background_tasks.begin_shutdown(
                         background_task_cause

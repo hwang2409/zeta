@@ -69,6 +69,8 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    surface: OwnerSurface
+    child_source: bool = False
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -193,6 +195,7 @@ class SessionExecutionLease:
         owner: OwnerHint,
         recovery: bool = False,
         require_unowned: bool = False,
+        child_source: bool = False,
         home: Path | None = None,
     ) -> SessionExecutionLease:
         """Acquire immediately or raise a typed refusal without mutating the session."""
@@ -208,7 +211,7 @@ class SessionExecutionLease:
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
-                if local.state not in {"owned", "recovery"} or require_unowned:
+                if local.state not in {"owned", "recovery"} or require_unowned or child_source or local.child_source:
                     raise SessionOwnedError(session_id)
                 local.refs += 1
                 return cls(local, local.epoch)
@@ -259,6 +262,8 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
+                surface=owner.surface,
+                child_source=child_source,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
@@ -273,6 +278,7 @@ class SessionExecutionLease:
             owned = _REGISTRY.get(identity)
             if (
                 owned is None
+                or owned.child_source
                 or owned.pid != os.getpid()
                 or owned.state not in {"owned", "recovery"}
             ):
@@ -352,6 +358,17 @@ class SessionExecutionLease:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
 
+    @property
+    def surface(self) -> OwnerSurface:
+        return self._owned.surface
+
+    def claim_child_source_runtime(self) -> None:
+        """Bind a privately acquired source lease to one scheduler until close."""
+        with self.serialize_mutation():
+            if not self._owned.child_source or self._owned.active_runtimes:
+                raise SessionOwnedError("child source")
+            self.activate_runtime()
+
     def activate_runtime(self) -> None:
         """Mark this retained capability as one active runtime."""
 
@@ -366,6 +383,8 @@ class SessionExecutionLease:
         """Compose only for the first runtime, then publish this one as active."""
 
         with self.serialize_mutation():
+            if self._owned.child_source:
+                raise SessionOwnedError("child source")
             should_compose = self._owned.active_runtimes == 0
             try:
                 yield should_compose
@@ -411,6 +430,7 @@ class StoreRuntimeLeaseMixin:
         execution_lease: SessionExecutionLease | None,
         owner_surface: OwnerSurface,
         recovery_owner: bool,
+        child_source: bool,
     ) -> SessionExecutionLease:
         if execution_lease is not None:
             return execution_lease.retain()
@@ -419,6 +439,7 @@ class StoreRuntimeLeaseMixin:
             session_id=session_id,
             owner=OwnerHint(owner_surface),
             recovery=recovery_owner,
+            child_source=child_source,
             home=self._storage_lease.home,
         )
 

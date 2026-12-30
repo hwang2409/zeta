@@ -13,6 +13,7 @@ from typing import Any
 from ..accounts import SessionAccountContext
 from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
+from ..agent.source_recovery import SourceRecovery
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
 from ..core.approval import ApprovalDecision, ApprovalPolicy
@@ -24,6 +25,7 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
 )
 from ..core.session import OpenedSession, SessionManager, account_home
+from ..durable_roles.records import RoleError
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
 from ..memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -131,9 +133,20 @@ def compose_runtime(
     backend: CompletionBackend | None = None,
     account_context: SessionAccountContext | None = None,
     defer_account_context: bool = False,
+    child_recovery_sources: tuple[SourceRecovery, ...] = (),
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if child_recovery_sources:
+        seen = set() if opened is None else {opened.store.session_id}
+        for ctx in child_recovery_sources:
+            source = ctx.source
+            if (
+                opened is None or source.project_id != opened.metadata.project_id
+                or source.home.absolute() != home.absolute() or source.root_id in seen
+            ):
+                raise RoleError("invalid original child recovery source")
+            seen.add(source.root_id)
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
         tool_process_record.check_interrupted_tool_processes(opened.store)
@@ -430,6 +443,7 @@ def compose_runtime(
         loop.manager = manager
         loop.session_metadata = metadata
         loop.account_context = account_context
+        loop._child_recovery_sources = tuple(sorted(child_recovery_sources, key=lambda ctx: ctx.source.root_id))
         if resuming:
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()

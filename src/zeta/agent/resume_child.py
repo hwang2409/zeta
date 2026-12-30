@@ -59,9 +59,10 @@ if TYPE_CHECKING:
     from ..core.delivery_tool_policy import CausalToolPolicyOwner
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
+    from .source_recovery import SourceRecovery
 
 
-def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> Any:
+def _resolve_backend(parent: AgentLoop | SourceRecovery, saved: dict[str, Any], context: Any) -> Any:
     backend, error = resolve_child_backend(parent, saved["model"], pinned_context=context)
     if isinstance(error, ChildControlError):
         raise error
@@ -86,10 +87,15 @@ async def _close_child_approval_history(
 
 
 async def resume_agent_children(
-    loop: AgentLoop, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
+    loop: AgentLoop | SourceRecovery, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
+    *, source: SourceRecovery | None = None,
 ) -> None:
-    for marker in loop.store.agent_children().values():
+    for key, marker in loop.store.agent_children().items():
         if not marker.get("background") or "resume" not in marker:
+            continue
+        if loop._background_owner.owns_running(marker.get("child_instance_id", key)):
+            continue
+        if source is not None and not await await_joined_offload(source.admit, loop.store, key, marker):
             continue
         path = Path(marker["child_session_path"])
         leases = ExitStack()
@@ -97,30 +103,33 @@ async def resume_agent_children(
         retained: set[ConversationStore] = set()
         try:
             acquired = await await_joined_offload(
-                acquire_recovery_subtree, loop.store, path, leases, stores, retained=retained,
+                acquire_recovery_subtree, loop.store, path, leases, stores, retained=retained, source=source,
             )
             if acquired and path in stores:
                 current = loop.store.agent_children().get(marker["child_instance_id"])
                 if current is not None and current["child_session_path"] == str(path) and "resume" in current:
-                    await _resume_child(loop, current, stores[path], stores, retained, bindings)
+                    await _resume_child(loop, current, stores[path], stores, retained, bindings, source=source)
         finally:
             await await_joined_offload(leases.close)
 
 
 async def _resume_child(
-    parent: AgentLoop, marker: dict[str, Any], store: ConversationStore,
+    parent: AgentLoop | SourceRecovery, marker: dict[str, Any], store: ConversationStore,
     stores: dict[Path, ConversationStore], retained: set[ConversationStore],
     bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
+    *, source: SourceRecovery | None = None,
 ) -> None:
     tree = parent._background_owner
     run_id = marker["child_instance_id"]
     if tree.owns_running(run_id) or not await await_joined_offload(_recoverable_marker, marker, store, parent.store):
         return
+    if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
+        return
     # Set before any suspension or recovery row posts progress from this store.
     store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
     saved = marker["resume"]
     if "harness" in saved:
-        await _resume_external_child(parent, marker, store, retained)
+        await _resume_external_child(parent, marker, store, retained, source=source)
         return
     required = child_policy_bounds(saved)
     if any(bound not in bindings for bound in required):
@@ -245,7 +254,9 @@ async def _resume_child(
             await owner.publish_suspension_notice(episode, suspension)
         for descendant in store.agent_children().values():
             if nested := stores.get(Path(descendant["child_session_path"])):
-                await _resume_child(child, descendant, nested, stores, retained, bindings)
+                await _resume_child(child, descendant, nested, stores, retained, bindings, source=source)
+        if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
+            return
         await owner.reconcile_questions()
         await owner.activate_recovered(episode)
         # The resumed loop can assemble as soon as its activation gate opens.
@@ -264,7 +275,8 @@ async def _resume_child(
 
 
 async def _resume_external_child(
-    parent: AgentLoop, marker: dict[str, Any], store: ConversationStore, retained: set[ConversationStore],
+    parent: AgentLoop | SourceRecovery, marker: dict[str, Any], store: ConversationStore, retained: set[ConversationStore],
+    *, source: SourceRecovery | None = None,
 ) -> None:
     saved = marker["resume"]
     run_id = marker["child_instance_id"]
@@ -405,6 +417,8 @@ async def _resume_external_child(
         done, _ = await asyncio.wait((ready, watcher), return_when=asyncio.FIRST_COMPLETED)
         if watcher in done:
             watcher.result()
+            return
+        if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
             return
         await owner.activate_recovered(state["suspension_episode"])
         await store._commit_storage_command(_ChildActivityCommand(state="idle"))
