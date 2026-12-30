@@ -67,8 +67,8 @@ class StorageFeature(StrEnum):
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
-    MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     SESSION_TREE_BUDGET_RESIDENT_CEILINGS = "session_tree_budget_resident_ceilings"
+    MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
 
