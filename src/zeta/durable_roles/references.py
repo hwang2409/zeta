@@ -20,7 +20,8 @@ from ..core.session_files import (
     session_directory,
 )
 from ..core.store._child_runs import child_run_segments
-from .records import RoleError, RoleRecord, RoleRef
+from ._validation import RoleError
+from .records import RoleRecord, RoleRef
 
 MAX_BRIEF_BYTES = 4096
 # The caller supplies current authorization, bound to the principal and action.
