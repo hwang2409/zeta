@@ -189,7 +189,10 @@ def check_children(browser, base, tokens, child_release, artifacts):
         owner.get_by_role("button", name="Send", exact=True).click()
         owner.get_by_role("button", name="Child agents").press("Enter")
         outer = owner.get_by_role("button", name="First child fixture", exact=True)
-        expect(outer).to_be_visible(timeout=15000)
+        try:
+            expect(outer).to_be_visible(timeout=15000)
+        except AssertionError as error:
+            raise AssertionError(owner.locator("#entries").text_content()) from error
         nested = owner.get_by_role("button", name="Nested child fixture", exact=True)
         expect(nested).to_be_visible(timeout=15000)
         toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
