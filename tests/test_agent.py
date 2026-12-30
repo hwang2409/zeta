@@ -18407,7 +18407,7 @@ async def _cancel_idle_fixture(
     "wake_source", ["task", "child", "idle_child", "question"]
 )
 @pytest.mark.asyncio
-async def test_idle_with_open_work_does_not_notify_parent(
+async def test_owned_work_parks_without_notifying_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     wake_source: str,
@@ -18481,9 +18481,14 @@ async def test_idle_with_open_work_does_not_notify_parent(
             if wake_source == "question"
             else ["work"]
         )
-        [idle] = [entry for entry in parent.agent_notifications(pending_only=False)
-                  if entry.data.get("kind") == "child_idle"]
-        assert idle.data["display_only"] is True
+        lifecycle = child.agent_lifecycle()
+        assert lifecycle["state"] == ("idle" if wake_source == "question" else "parked")
+        if wake_source != "question":
+            assert lifecycle["current_step"] == "parked on 1 item"
+        else:
+            [idle] = [entry for entry in parent.agent_notifications(pending_only=False)
+                      if entry.data.get("kind") == "child_idle"]
+            assert idle.data["display_only"] is True
         assert not parent_flow.pending_ids()
         assert not (await parent_flow.prepare_request("idle_start", [])).messages
         assert wakes == []
@@ -18491,9 +18496,6 @@ async def test_idle_with_open_work_does_not_notify_parent(
             marker = child.agent_children()["root:1:1"]
             assert marker["explicit_finish"] is True
             assert owned_child_store.agent_lifecycle()["state"] == "idle"
-        lifecycle = child.agent_lifecycle()
-        assert lifecycle["state"] == "idle"
-        assert lifecycle["current_step"] == "idle, waiting for follow-up"
     finally:
         if owned_child is not None:
             loop._background_owner.cancel_subtree("root:1:1")
@@ -18508,7 +18510,7 @@ async def test_idle_with_open_work_does_not_notify_parent(
 
 @pytest.mark.parametrize("child_instance_id", ["root:1", "root:1:1"])
 @pytest.mark.asyncio
-async def test_owned_idle_is_displayed_without_notifying_parent(
+async def test_owned_task_parks_without_a_finish_reminder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     child_instance_id: str,
@@ -18516,7 +18518,9 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
     parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
         tmp_path
     )
-    # test-contract: seam give the simulated nested child's owner the same stable id as the event.
+    # Explicit finish admission can lack an owned-work callback (e.g. a legacy owner).
+    # The consumer, not nudge admission, must skip the reminder when parking.
+    loop._child_run_owner._owned_work = tuple
     loop._child_run_owner.run_id = child_instance_id
     loop._background_owner._runs[child_instance_id] = loop._child_run_owner
     monkeypatch.setattr(
@@ -18528,26 +18532,16 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
             ),
         ),
     )
-    run, _idle_waiting, _prompts = await _run_until_idle_wait(
+    run, _idle_waiting, prompts = await _run_until_idle_wait(
         loop,
         child,
         monkeypatch,
         child_instance_id=child_instance_id,
     )
     try:
-        idle_events = [
-            event
-            for event in loop.background_events
-            if event.type is StreamEventType.AGENT_NOTIFICATION
-            and event.data.get("kind") == "child_idle"
-        ]
-        assert len(idle_events) == 1
-        assert idle_events[0].data["child_instance_id"] == child_instance_id
-        assert idle_events[0].data["text"] == "last child message"
-        assert idle_events[0].data["display_only"] is True
-        [row] = parent.agent_notifications(pending_only=False)
-        assert idle_events[0].data == {"notification_id": row.id, **row.data}
-        assert idle_events[0].row_seq == row.seq
+        assert prompts == ["work"]
+        assert child.agent_lifecycle()["parked_count"] == 1
+        assert not parent.agent_notifications(pending_only=False)
         assert wakes == []
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)

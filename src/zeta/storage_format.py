@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 26
+WRITER_EPOCH: Final = 27
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -48,6 +48,7 @@ class StorageFeature(StrEnum):
     TRANSCRIPT_TAIL_EVIDENCE = "transcript_tail_evidence"
     EXTERNAL_CHILD_PROCESS = "external_child_process"
     CHILD_RECOVERY = "child_recovery"
+    CHILD_PARK = "child_park"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
@@ -85,6 +86,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
+    StorageFeature.CHILD_PARK: 27,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -412,8 +414,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_question_state.state": CHILD_QUESTION_STATES,
     "notification.child_suspended": frozenset({"child_suspended"}),
     "notification.child_recovered": frozenset({"child_recovered"}),
-    "child_lifecycle.state": frozenset({"running", "idle", "finishing", "completed", "canceled", "failed", "suspended"}),
-    "child_lifecycle.resume_mode": frozenset({"idle", "active"}),
+    "child_lifecycle.state": frozenset({"running", "idle", "parked", "finishing", "completed", "canceled", "failed", "suspended"}),
+    "child_lifecycle.resume_mode": frozenset({"idle", "parked", "active"}),
     "child_lifecycle.suspension_reason": frozenset({"normal_exit", "owner_lost", "provider_unavailable"}),
     "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
     "child_resume.account_pins": frozenset({"pending", "selected"}),

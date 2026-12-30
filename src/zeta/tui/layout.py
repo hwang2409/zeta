@@ -634,7 +634,11 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     return {
         "provider": provider,
         "model": model,
-        "loop_state": "approval" if own_approvals else str(child.get("state") or "running"),
+        "loop_state": (
+            "approval" if own_approvals else
+            str(child["current_step"]) if child.get("state") == "parked" else
+            str(child.get("state") or "running")
+        ),
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
         "budget_label": budget_label,

@@ -233,7 +233,7 @@ async def _resume_child(
             child_policy=policy, child_account_pins=context, external=False, abort_signal=AbortSignal(),
             publisher=None, validate_result=validated_tool_result, error_message=str,
             execution_context=None, activation=activation,
-            resumed_idle=held or state["resume_mode"] == "idle" and (control is None or not control.exhausted),
+            resumed_idle=held or state["resume_mode"] in {"idle", "parked"} and (control is None or not control.exhausted),
         )
         installed = True
         episode = state["suspension_episode"]

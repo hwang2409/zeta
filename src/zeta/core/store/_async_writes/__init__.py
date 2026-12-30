@@ -567,9 +567,13 @@ class _ChildActivityCommand(_StoreMutationCommand):
     turns: int | None = None
 
     current_step: str | None = None
+    parked_count: int | None = None
 
     def apply(self, store: Any) -> None:
-        store.persist_child_activity(state=self.state, turns=self.turns, current_step=self.current_step)
+        store.persist_child_activity(
+            state=self.state, turns=self.turns, current_step=self.current_step,
+            parked_count=self.parked_count,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
