@@ -14,15 +14,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..config.settings import OpenAIEndpoint, load_settings
 from ..core.session import account_home
-from ..models.catalog import OpenAIModelName
+from ..models.catalog import ModelUnavailable, ModelUnavailableError
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from ..runtime.backend_state import PreparedBackendState
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit
 from .home import AccountHome
+from .model_admission import (
+    account_refusal,
+    backend_account,
+    openai_endpoint,
+    select_new_account,
+)
 from .pins import account_pin_key, account_provider, pin_key_provider
 from .static import StaticCredentials
 from .status import (
@@ -73,6 +78,8 @@ class _PreparedAccountState:
     authorize_commit: Callable[[], bool] | None = None
     # a persisted provider rejection of the new active account, read off the loop
     limit_seed: tuple[AccountId, datetime] | None = None
+    # the prepared backend's account cannot serve the new model; nothing is committed
+    refusal: ModelUnavailable | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,25 +191,38 @@ class SessionAccountContext:
                 "or choose another with /accounts in an open session"
             )
 
-    def _openai_endpoint(self, model: str | None) -> OpenAIEndpoint:
-        profile = OpenAIModelName.parse(model or "").profile
-        endpoint = load_settings(home=self.home).settings.openai_endpoints.get(profile)
-        if endpoint is None:
-            raise ValueError("OpenAI endpoint profile is not configured")
-        return endpoint
-
     def _pin_key(self, provider: str, model: str | None) -> str | None:
-        if provider == "openai" and self._openai_endpoint(model).auth == "none":
+        if provider == "openai" and openai_endpoint(self.home, model).auth == "none":
             return None
         return account_pin_key(provider, model)
 
-    def _new_selection(self, provider: str, model: str | None) -> tuple[AccountId, bool]:
-        reference = self._openai_endpoint(model).account if provider == "openai" else None
-        selected = self.store.resolve_account(provider, reference)
-        registered = self.store.contains(selected)
-        if provider == "openai" and not registered:
-            raise StaticCredentials(self.store, selected).login_required_error()
-        return selected, registered
+    @staticmethod
+    def preflight_new(home: Path, store: AccountStore, provider: str, model: str) -> AccountId | None:
+        """Off the event loop, before a session exists: select the account it will pin and admit its model.
+
+        Raises ModelUnavailableError on a refusal. Any other selection problem returns
+        None, so construction reports it exactly as it did before this check.
+        """
+        try:
+            if (
+                api_key_mode(provider) or account_pin_key(provider, model) is None
+                or (provider == "openai" and openai_endpoint(home, model).auth == "none")
+            ):
+                return None
+            selected, registered = select_new_account(store, home, provider, model)
+        except (AccountError, OSError, ValueError):
+            return None
+        if not registered:
+            return None
+        if (refusal := account_refusal(store, home, provider, model, selected)) is not None:
+            raise ModelUnavailableError(refusal)
+        return selected
+
+    def model_refusal(
+        self, provider: str, model: str, account: AccountId | None
+    ) -> ModelUnavailable | None:
+        """Off the event loop: refuse only when ``account``'s fresh complete listing omits ``model``."""
+        return account_refusal(self.store, self.home, provider, model, account)
 
     def resolve(
         self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
@@ -245,15 +265,26 @@ class SessionAccountContext:
             raise AccountError(
                 f"child account snapshot has no {key} account; start a new child"
             )
-        selected, registered = self._new_selection(provider, model)
+        selected, registered = select_new_account(self.store, self.home, provider, model)
         if registered:
-            with self.store.pin_guard({key: selected}):
-                assert self.manager is not None
-                self.manager.record_account_selection(
-                    self.metadata, selected, boundary=0, pin_key=key
-                )
-                self._pins[key] = selected
+            self._pin_selection(key, selected)
         return observed(selected, pinned_before=False, pinned_after=key in self._pins)
+
+    def _pin_selection(self, key: str, selected: AccountId) -> None:
+        with self.store.pin_guard({key: selected}):
+            assert self.manager is not None
+            self.manager.record_account_selection(
+                self.metadata, selected, boundary=0, pin_key=key
+            )
+            self._pins[key] = selected
+
+    def pin_prepared(self, provider: str, model: str | None, account: AccountId) -> None:
+        """Pin the account a launch preflight selected and checked, instead of selecting again."""
+        key = self._pin_key(provider, model or self.metadata.model)
+        if key is None or key in self._pins or self._frozen or api_key_mode(provider):
+            return
+        if self.store.contains(account):
+            self._pin_selection(key, account)
 
     def require_active_available(
         self, provider: str, model: str | None = None, *, recorder: ObservationRecorder | None = None,
@@ -481,7 +512,7 @@ class SessionAccountContext:
             metadata = prepare(metadata)
             key = self._pin_key(metadata.provider, metadata.model)
             if key is not None and not api_key_mode(metadata.provider) and key not in metadata.selected_accounts:
-                selected, registered = self._new_selection(metadata.provider, metadata.model)
+                selected, registered = select_new_account(self.store, self.home, metadata.provider, metadata.model)
                 if registered:
                     assert self.manager is not None
                     return self.manager._apply_account_selection(
@@ -494,6 +525,7 @@ class SessionAccountContext:
             prepare=prepare_selection,
             build_backend=build_backend,
             authorize_model_commit=authorize_commit,
+            admit_model=True,
         )
 
     async def _switch(
@@ -504,6 +536,7 @@ class SessionAccountContext:
         build_backend: Callable[[SessionMetadata], Any],
         authorize_commit: Callable[[], bool] | None = None,
         authorize_model_commit: Callable[[], bool] | None = None,
+        admit_model: bool = False,
     ) -> SessionMetadata:
         async with self._switch_lock:
             if self._account_state_unknown:
@@ -515,11 +548,19 @@ class SessionAccountContext:
                 loop,
                 prepare,
                 build_backend,
+                admit_model,
             )
-            if authorize_commit is not None and not authorize_commit():
+
+            async def discard_prepared() -> None:
                 backend = getattr(new.backend_state, "backend", new.backend_state)
                 if backend is not loop.backend and is_owned_completion_backend(backend):
                     await loop.close_backend(backend, stage="replacement_failure")
+
+            if new.refusal is not None:
+                await discard_prepared()
+                raise ModelUnavailableError(new.refusal)
+            if authorize_commit is not None and not authorize_commit():
+                await discard_prepared()
                 raise asyncio.CancelledError
             if authorize_model_commit is not None:
                 new = replace(new, authorize_commit=authorize_model_commit)
@@ -588,12 +629,18 @@ class SessionAccountContext:
         loop: Any,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
+        admit_model: bool = False,
     ) -> _PreparedAccountState:
         previous = copy.deepcopy(self.metadata)
         metadata = prepare(copy.deepcopy(previous))
-        return self._prepare_from_metadata(
+        state = self._prepare_from_metadata(
             loop, previous, metadata, build_backend
         )
+        backend = getattr(state.backend_state, "backend", state.backend_state)
+        if not admit_model or backend is None or backend is loop.backend:
+            return state  # no new backend: the running model keeps serving
+        refusal = self.model_refusal(metadata.provider, metadata.model, backend_account(backend))
+        return state if refusal is None else replace(state, refusal=refusal)
 
     def _prepare_from_metadata(
         self,

@@ -3787,6 +3787,37 @@ whole home, advance once with `zeta storage-format advance`, and restart
 compatible writers. Epoch-20 binaries refuse an epoch-21 home; rollback
 requires stopping writers and restoring the pre-advance home backup.
 
+### model availability (`model_availability_v1` feature)
+
+A model is refused before anything changes only when the account that would
+serve it has a fresh, complete model list that omits it. No list, a stale or
+advisory list, or an account whose login instance is unknown admits the model;
+the provider then decides. The check reads memory only and makes no network
+call. `set_settings` and `new_session` check the model routes by name only
+while validating, then check availability off the event loop: `new_session`
+before the session is created (on the account it then pins), `set_settings`
+on the account of the prepared backend, before settings change.
+`child_run_spawn` checks the child's account before any child, operation
+reservation, or worktree exists.
+
+With `model_availability_v1` negotiated, a refusal returns `-32005` with
+`message` naming the account and its available models, and closed
+`data`:
+
+```json
+{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a","gpt-b"],"available_count":2,"available_on":["codex:work2"],"checked_at":"2026-12-30T09:14:00Z"}
+```
+
+`available_models` and `available_on` hold at most 12 names;
+`available_count` is the full count. Without the feature, `set_settings` and
+`new_session` return `-32602` (`invalid model or approval mode`, or `invalid
+initial session settings` for an `operation_id` request) and `child_run_spawn`
+returns `-32005 state_unavailable`. A refused `child_run_spawn` whose
+`operation_id` was already reserved records the operation as durable `failed`;
+that refusing call returns the refusal and later retries of the operation
+return `state_unavailable`. A refusal before reservation leaves the operation
+retryable.
+
 ### home settings (`home_settings_v1` feature)
 
 The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
@@ -4849,6 +4880,7 @@ Error descriptors are:
 | `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 | `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
+| `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5593,7 +5625,8 @@ error code and message. Provider status and origin remain internal.
   them as a reset then. `reset_known` and `detail` are additive: older clients
   still receive both reset strings and can ignore the new fields.
 - `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
-  from that catalog and `approval_mode` of `ask`, `allow`, or `deny`), or —
+  a bounded name that routes to a provider, which need not be in that catalog,
+  and `approval_mode` of `ask`, `allow`, or `deny`), or —
   when `relay_assignment_senders_v1` is negotiated — a standalone
   `{session_id, relay_assignment_senders}` full-set replacement, never both in
   one request. Negotiation gates the settings fields, event fields, and slash
@@ -5956,6 +5989,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `model_availability_v1` | none | none | `set_settings`, `new_session`, and `child_run_spawn` refuse a model the serving account cannot use with `-32005` `model_unavailable` and bounded typed data; see [model availability](#model-availability-model_availability_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

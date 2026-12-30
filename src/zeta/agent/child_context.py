@@ -105,6 +105,9 @@ def resolve_child_backend(
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        account = account_kwargs.get("account")
+        if account is not None and (refusal := context.model_refusal(provider, model, account)) is not None:
+            return None, ChildControlError("model_unavailable", detail=refusal.message(), refusal=refusal)
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error

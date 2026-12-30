@@ -542,7 +542,10 @@ async def set_settings(client, request_id, params, controller):
         if mode == "allow" and runtime.enforce_approvals:
             error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
             raise ProtocolError(error, error.meaning)
-    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    changed = await model_selection.apply_rpc(
+        runtime, model, mode, typed_refusal="model_availability_v1" in client.features,
+        authorize_commit=authorize_commit,
+    )
     event_data = settings.settings(runtime, include_relay_assignment_senders=True)
     if changed:
         client.server.publish_session_event(

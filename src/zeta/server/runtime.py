@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from ..accounts import AccountId, account_provider, api_key_mode
+from ..accounts import AccountId, SessionAccountContext, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
 from ..config import home_instruction
 from ..config.settings import (
@@ -510,7 +510,12 @@ class ServerRuntime:
         return self.backend_factory is None and not self._test_scripted_provider
 
     def prepare_session(self, cwd: Path | None, provider: str | None, model: str | None) -> Ready | NeedsSetup:
-        return check(LaunchInput(
+        """Off the event loop: resolve the launch, then select and admit the new session's account.
+
+        Raises ModelUnavailableError before any session exists when that account's
+        fresh model list omits the model; construction pins the admitted account.
+        """
+        ready = check(LaunchInput(
             home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
             user_home=login_home(), cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model, cli_yolo=self.cli_yolo,
@@ -518,6 +523,14 @@ class ServerRuntime:
             cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
             enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
         ))
+        if isinstance(ready, NeedsSetup) or self.backend_factory is not None:
+            return ready  # an injected backend selects no account
+        provider = ready.config.provider
+        account = SessionAccountContext.preflight_new(
+            self.home, self.account_homes.open(account_home(self.home)).store, provider,
+            ready.config.model or default_model(provider) or "unknown",
+        )
+        return replace(ready, account=account)
 
     async def create_session(
         self,
@@ -911,6 +924,7 @@ class ServerRuntime:
             agent_catalog=agent_catalog,
             project_id=project.project_id if project is not None else None,
             project_discovery=discovery,
+            prepared_account=launch.account,
         )
 
     async def _open_and_compose(

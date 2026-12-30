@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from ..protocol.terminal_error import CATALOG_REASON, catalog_terminal_error
+from ..protocol.terminal_error import CATALOG_REASON, MODEL_NOT_FOUND, catalog_terminal_error
 
 
 PROVIDERS = frozenset({"claude", "codex", "ollama", "openai"})
@@ -343,6 +343,32 @@ class ModelUnavailable:
             detail += f" also available on: {', '.join(self.available_on)}."
         return f"{catalog_terminal_error(CATALOG_REASON)['message']}\n{detail}"
 
+    def wire_data(self) -> dict[str, object]:
+        """Bounded public projection: no credential, no provider text, at most 12 names."""
+        return {
+            "reason": CATALOG_REASON,
+            "model": _shown(self.model),
+            "account": self.account,
+            "available_models": [_shown(model) for model in self.available[:_SHOWN_MODELS]],
+            "available_count": len(self.available),
+            "available_on": list(self.available_on[:_SHOWN_MODELS]),
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.checked_at)),
+        }
+
+
+class ModelUnavailableError(ValueError):
+    """A local admission refusal: the serving account's fresh complete listing omits the model.
+
+    Raised before any session, child, or backend state changes. The decision is
+    local, never a provider response, so it must not trigger a listing refresh.
+    """
+
+    code = MODEL_NOT_FOUND
+
+    def __init__(self, refusal: ModelUnavailable) -> None:
+        super().__init__(refusal.message())
+        self.refusal = refusal
+
 
 def model_refusal(
     route: CatalogRoute | None, model: str, *, now: float | None = None
@@ -419,6 +445,7 @@ __all__ = [
     "HomeIdentity",
     "ModelListing",
     "ModelUnavailable",
+    "ModelUnavailableError",
     "default_model",
     "forget_account_listings",
     "known_model_names",

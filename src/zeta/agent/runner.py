@@ -598,6 +598,10 @@ async def _run_child(
                     )
             if external and isinstance(backend_error, ChildControlError):
                 raise backend_error
+            if isinstance(backend_error, ChildControlError) and backend_error.refusal is not None:
+                # the selected account's fresh listing omits the model: nothing is allocated;
+                # the text's first line is the catalog error that receipts and classifiers read
+                return failure(backend_error.detail or backend_error.code, refusal="model_unavailable")
             if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
                 return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable", refusal="backend_resolution")
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
@@ -613,6 +617,8 @@ async def _run_child(
     except ChildControlError as exc:
         if idempotent_op is not None and idempotent_op.is_reserved and exc.code != "operation_busy":
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
+            if exc.refusal is not None:
+                raise  # this call names the refusal; a replay of the failed operation reads state_unavailable
             raise ChildControlError("state_unavailable") from None
         raise
     accepts_follow_ups = has_follow_up_loop(accepts_follow_ups=preset.accepts_follow_ups, background=background)
