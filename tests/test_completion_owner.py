@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import sys
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextvars import copy_context
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from tests.support.completion import ManualDeadlineClock
@@ -19,6 +21,7 @@ from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
 from zeta.accounts.exhaustion import SubscriptionLimit
 from zeta.core.abort import AbortSignal
 from zeta.core.session_tree_budget import AttemptLease, TurnLease
+from zeta.models.catalog import OpenAIModelMetadata
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -26,7 +29,7 @@ from zeta.protocol.types import (
     StreamEventType,
     ToolSchema,
 )
-from zeta.providers.anthropic import AnthropicLoginRequiredError
+from zeta.providers.anthropic import AnthropicLoginRequiredError, _decode_response
 from zeta.providers.completion import (
     AttemptSignal,
     CompletionClock,
@@ -38,8 +41,11 @@ from zeta.providers.completion import (
     ResetPolicy,
     TaskDeadlineExceeded,
     TransportActivity,
+    report_attempt_usage,
     report_transport_activity,
 )
+from zeta.providers.ollama import OllamaBackend
+from zeta.providers.openai_compat import OpenAICompatBackend
 from zeta.tui.render import render_event
 
 
@@ -678,10 +684,12 @@ async def test_cancel_after_queue_wake_settles_terminal_usage_once() -> None:
         owner.cancel()
 
     async def source() -> AsyncIterator[StreamEvent]:
+        report_attempt_usage(stale)
         yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="first", data={"usage": stale})
         # Run after the producer enqueues the end (and wakes the owner), but
         # ahead of the owner's wake callback in the ready queue.
         asyncio.get_running_loop().call_soon(cancel_owner)
+        report_attempt_usage(terminal, terminal=True)
         yield StreamEvent(StreamEventType.MESSAGE_END, data={"usage": terminal})
 
     attempt = IteratorProviderAttempt(source())
@@ -706,6 +714,80 @@ async def test_cancel_after_queue_wake_settles_terminal_usage_once() -> None:
     turn.retire.assert_awaited_once()
     # test-contract: seam settlement is visible at the attempt lease, not in the stream
     lease.settle.assert_awaited_once_with(terminal)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["claude", "openai", "ollama"])
+async def test_cancel_settles_usage_before_terminal_event(provider: str) -> None:
+    lease = AsyncMock(spec=AttemptLease)
+    turn = AsyncMock(spec=TurnLease)
+    turn.admit_attempt.return_value = lease
+    control = replace(_control(), session_tree_turn=turn)
+    parked = asyncio.Event()
+    resume = asyncio.Event()
+    published: list[StreamEvent] = []
+    cumulative = {"input_tokens": 5, "output_tokens": 9}
+    expected = dict(cumulative)
+    if provider == "claude":
+        frames = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}},
+        ]
+    elif provider == "openai":
+        frames = [{"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 9}}]
+        expected.update(frames[0]["usage"])
+    else:
+        frames = [{"message": {"content": "first"}, "prompt_eval_count": 5, "eval_count": 9}]
+        expected.update(prompt_tokens=5, completion_tokens=9)
+
+    class Wire(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for frame in frames:
+                payload = json.dumps(frame)
+                yield (f"{payload}\n" if provider == "ollama" else f"data: {payload}\n\n").encode()
+            parked.set()
+            await _within(resume.wait())
+
+    async def consume(completion: CompletionRun) -> None:
+        async for event in completion:
+            published.append(event)
+            if provider == "ollama" and event.type is StreamEventType.MESSAGE_START:
+                # The decoder is suspended at its first output from the counter frame.
+                parked.set()
+                await _within(resume.wait())
+
+    response = httpx.Response(200, stream=Wire())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+        if provider == "claude":
+            attempt = IteratorProviderAttempt(_decode_response(response))
+            backend = _AttemptBackend([attempt], ManualDeadlineClock())
+        elif provider == "openai":
+            backend = OpenAICompatBackend(
+                model="openai:fixture/vendor/model", base_url="https://fixture.invalid/v1",
+                capabilities=OpenAIModelMetadata(), client=client,
+            )
+        else:
+            backend = OllamaBackend(client=client)
+        completion = backend.complete([], [], control=control)
+        owner = asyncio.create_task(consume(completion))
+        try:
+            await _within(parked.wait())
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _within(owner)
+        finally:
+            owner.cancel()
+            await _within(asyncio.gather(owner, return_exceptions=True))
+            await _within(completion.aclose())
+            if provider != "claude":
+                await _within(backend.aclose())
+    assert not any(event.type is StreamEventType.MESSAGE_END for event in published)
+    # test-contract: seam one admission through the turn lease
+    turn.admit_attempt.assert_awaited_once()
+    # test-contract: seam one retirement through the turn lease
+    turn.retire.assert_awaited_once()
+    # test-contract: seam accounting is visible at the attempt lease, not in the stream
+    lease.settle.assert_awaited_once_with(expected)
 
 
 @pytest.mark.asyncio
@@ -794,6 +876,34 @@ async def test_transport_only_activity_does_not_reset_model_progress_deadline() 
     contexts[0].run(report_transport_activity)
     contexts[0].run(report_transport_activity, TransportActivity.MODEL_PROGRESS)
     assert stalled._queue.qsize() == pending
+
+
+@pytest.mark.asyncio
+async def test_continuous_wire_wakes_cannot_defer_elapsed_model_deadline() -> None:
+    clock = ManualDeadlineClock()
+    reports: list[float] = []
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        for now in [*range(0, 900, 89), *range(900, 916)]:
+            report_transport_activity()
+            reports.append(now)
+            clock.advance(now)
+            # Wake the actual queue read ahead of the expiry callback, then
+            # repeat without leaving an idle turn for the owner timer to win.
+            await asyncio.sleep(0)
+        yield StreamEvent(StreamEventType.MESSAGE_END)
+
+    attempt = IteratorProviderAttempt(source())
+    backend = _AttemptBackend([attempt], clock)
+    completion = backend.complete([], [], control=_control())
+    try:
+        event = await _within(anext(completion))
+    finally:
+        await _within(completion.aclose())
+    assert event.type is StreamEventType.RETRY
+    assert event.data["is_stall"] is True
+    # The last wire wake before expiry was at 890; transport cannot expire before 980.
+    assert 900 <= reports[-1] < 915
 
 
 class _BlockingCloseAttempt(_SequenceAttempt):

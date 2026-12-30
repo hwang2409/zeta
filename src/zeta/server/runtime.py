@@ -74,7 +74,7 @@ from ..protocol.types import (
     StreamEventType,
     TextContent,
 )
-from ..providers.completion import owned_completion
+from ..providers.completion import owned_completion, report_attempt_usage
 from ..runtime import RuntimeComposition, compose_runtime
 from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
@@ -131,10 +131,12 @@ class _TestScriptedBackend(CompletionBackend):
         yield StreamEvent(StreamEventType.MESSAGE_START)
         await asyncio.sleep(0.1)
         yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text)
+        usage = {"input_tokens": len(prompt), "output_tokens": len(text)}
+        report_attempt_usage(usage, terminal=True)
         yield StreamEvent(
             StreamEventType.MESSAGE_END,
             message=Message(MessageRole.ASSISTANT, [TextContent(text)]),
-            data={"usage": {"input_tokens": len(prompt), "output_tokens": len(text)}},
+            data={"usage": usage},
         )
 
 

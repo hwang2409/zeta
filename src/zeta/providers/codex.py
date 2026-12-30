@@ -39,6 +39,7 @@ from .completion import (
     ProviderAttempt,
     complete as own_completion,
     is_completion_sentinel,
+    report_attempt_usage,
     report_provider_record,
 )
 from .codex_arguments import _parse_complete_object
@@ -1089,6 +1090,8 @@ def _decode_terminal_response(
             continue
         content.extend(_complete_item(item))
         output_items.append(dict(item.completed_item))
+    normalized_usage = normalize_usage(usage)
+    report_attempt_usage(normalized_usage, terminal=True)
     return StreamEvent(
         StreamEventType.MESSAGE_END,
         message=Message(
@@ -1097,7 +1100,7 @@ def _decode_terminal_response(
             metadata={CODEX_OUTPUT_ITEMS_METADATA: output_items},
         ),
         data={
-            "usage": normalize_usage(usage),
+            "usage": normalized_usage,
             **response_data,
             "stop_reason": stop_reason,
             **(

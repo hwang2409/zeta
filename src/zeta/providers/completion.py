@@ -423,13 +423,20 @@ def is_completion_sentinel(event: StreamEvent) -> bool:
 class _AttemptUsage:
     latest: Mapping[str, Any] | None = None
 
-    def record(self, event: StreamEvent) -> None:
-        usage = event.data.get("usage")
-        if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
-            self.latest = dict(usage)
-        elif is_completion_sentinel(event) and self.latest is None:
-            # A successful completion must have a complete observation.
-            self.latest = {}
+
+_ATTEMPT_USAGE: ContextVar[_AttemptUsage | None] = ContextVar("provider_attempt_usage", default=None)
+
+
+def report_attempt_usage(usage: Mapping[str, Any], *, terminal: bool = False) -> None:
+    """Capture the latest complete normalized counts before the decoder suspends."""
+    snapshot = _ATTEMPT_USAGE.get()
+    if snapshot is None:
+        return
+    if "input_tokens" in usage and "output_tokens" in usage:
+        snapshot.latest = dict(usage)
+    elif terminal and snapshot.latest is None:
+        # A successful completion must have a complete observation.
+        snapshot.latest = {}
 
 
 _ATTEMPT_END = object()
@@ -484,10 +491,6 @@ class IteratorProviderAttempt:
                 await self._resume.wait()
                 self._resume.clear()
                 event = await self._source.__anext__()
-                if self._usage is not None:
-                    # Account before waking the owner: cancellation may keep it
-                    # from reading this event even after the queue has woken it.
-                    self._usage.record(event)
                 self._transport_pending = False
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
@@ -514,6 +517,7 @@ class IteratorProviderAttempt:
             # exit path (not even a garbage-collected close) has to reset it.
             context = copy_context()
             context.run(_ACTIVITY_REPORTER.set, self._report)
+            context.run(_ATTEMPT_USAGE.set, self._usage)
             self._producer = asyncio.create_task(self._produce(), context=context)
         if self._resume_after_event:
             self._resume_after_event = False
@@ -669,7 +673,9 @@ class ProviderAdapter(Protocol):
         messages: Sequence[Message],
         tool_schemas: Sequence[ToolSchema],
         token: str | None = None,
-    ) -> ProviderAttempt: ...
+    ) -> ProviderAttempt:
+        """Leased decoders run in an IteratorProviderAttempt and report usage there."""
+        ...
 
 
 class PrematureCompletionError(RuntimeError):
@@ -786,6 +792,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             assert self._attempt is not None
             try:
                 signal = await self._read_signal(self._attempt)
+                now = self._clock.now()
+                # A ready progress signal may win an idle tie. Wire activity
+                # proves the transport is alive, not that the model advanced.
+                if (
+                    signal.activity is TransportActivity.TRANSPORT_ONLY
+                    and now >= self._model_deadline
+                ):
+                    raise ProviderStallError("model progress", self._model_idle)
             except StopAsyncIteration:
                 if self._attempt_salvaged:
                     await self._terminate()
@@ -813,7 +827,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     continue
                 await self._terminate(error)
                 raise
-            now = self._clock.now()
             self._transport_deadline = now + self._transport_idle
             if self._model_deadline == float("inf"):
                 self._model_deadline = now + self._model_idle
@@ -923,13 +936,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     try:
                         # test-contract: seam the owner deadline bounds the queue read
                         signal = await anext(attempt)
-                        # Non-iterator adapters only expose the events they return.
-                        if (
-                            self._usage is not None
-                            and signal.event is not None
-                            and not isinstance(attempt, IteratorProviderAttempt)
-                        ):
-                            self._usage.record(signal.event)
                     except TimeoutError as error:
                         provider_timeout = error
                         raise
