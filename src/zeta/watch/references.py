@@ -171,3 +171,22 @@ class WatchOwner:
             "selector": "child", "handle": handle, "state": state,
             "finished_at": raw.value["finished_at"],
         }
+
+
+def pending_watches(lease: WriterLease, session_id: str) -> Iterator[tuple[WatchOwner, Record]]:
+    """Discover only owners in this root's bounded reference index."""
+    with session_directory(lease.home / "sessions", session_id, lifetime=True) as (_, fd):
+        refs = _read(fd)
+        root = current_owner(lease.home, session_id) if refs else None
+        if root is None:
+            return
+        by_run: dict[str | None, set[str]] = {}
+        for watch_id, (run, _) in refs.items():
+            by_run.setdefault(run, set()).add(watch_id)
+        for run, ids in by_run.items():
+            with _open_run(fd, session_id, run) as directory:
+                ledger = Ledger(lease, directory, _owner_key(root, run))
+                rows = ledger.records(lambda row, ids=ids: row.watch_id in ids and row.state == "pending")
+            owner = WatchOwner(root, run)
+            for row in rows:
+                yield owner, row

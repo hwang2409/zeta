@@ -9,6 +9,7 @@ from zeta.core.session_files import SessionInUseError
 from zeta.core.store import ConversationStore
 from zeta.session_incarnation import current_owner
 from zeta.storage_format import open_writer
+from zeta.watch.collector import WatchCollector
 from zeta.watch.ledger import new_operation_id
 from zeta.watch.references import WatchOwner
 
@@ -39,8 +40,14 @@ def test_child_watch_protects_root_on_disk_until_terminal_dispatch_settlement(tm
             child.finish_agent_lifecycle("completed", final_result="done")
         result = owner.child_result(lease, handle)
         assert result is not None and result["state"] == "completed"
-        with owner.open(lease) as ledger:
-            assert ledger.settle(pending, result)
+        hints = []
+        collector = WatchCollector(lease, hints.append)
+        try:
+            collector.step()
+            collector.step()
+        finally:
+            collector.close()
+        assert hints == [owner]
         with pytest.raises(SessionInUseError, match="referenced by an active watch"):
             manager.delete(sid)
         with owner.open(lease) as ledger:
