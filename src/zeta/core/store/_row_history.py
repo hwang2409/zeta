@@ -47,30 +47,36 @@ _DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
 
 
 def history_for_new_session(
-    branch: Sequence[ConversationEntry], *, fleet_notification_ids: set[str],
+    physical_prefix: Sequence[ConversationEntry], *, branch_ids: set[str],
+    fleet_notification_ids: set[str],
 ) -> Iterable[ConversationEntry]:
-    """Copy history, never the source's exact-root delivery journal.
+    """Copy a branch prefix at its original source coordinates, not its delivery journal."""
+    from ._delivery_fold import staged_notification_ids
 
-    Model inputs keep their original provenance. Notification rows and their
-    settlement markers are live journal records, even if the source's current
-    tip is already settled. A prefix can end before that settlement.
-    """
-    parent = None
-    seq = 0
-    for entry in branch:
-        if entry.id in fleet_notification_ids or (
-            entry.type in NOTIFICATION_MARKERS
-            and entry.data["notification_id"] in fleet_notification_ids
-        ):
-            continue
-        data = entry.data
-        if entry.type == "fork":
-            if parent is None:
-                continue
-            data = {**data, "from_entry_id": parent, "from_seq": seq}
-        seq += 1
-        yield replace(entry, seq=seq, parent_id=parent, data=data)
-        parent = entry.id
+    # Fleet acknowledgements follow physical order, even on another branch.
+    acked_fleet = {
+        entry.data["notification_id"] for entry in physical_prefix
+        if entry.type == "notification_ack"
+        and entry.data["notification_id"] in fleet_notification_ids
+    }
+    pending_fleet = fleet_notification_ids - acked_fleet
+    for entry in physical_prefix:
+        excluded = (
+            entry.id not in branch_ids or entry.id in fleet_notification_ids or (
+                entry.type in NOTIFICATION_MARKERS
+                and entry.data["notification_id"] in fleet_notification_ids
+            ) or (
+                entry.type == "message" and pending_fleet.intersection(
+                    staged_notification_ids(entry.data["message"].get("metadata", {}))
+                )
+            )
+        )
+        # Use inert existing rows for gaps. This retains ids, parent links and
+        # source sequences without copying sibling content or registering a
+        # second fleet delivery owner. Settled model inputs keep provenance.
+        if excluded:
+            entry = replace(entry, type="warning", data={"message": "Source row omitted from discussion"})
+        yield entry
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:

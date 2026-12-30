@@ -799,6 +799,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
@@ -957,7 +958,7 @@ class AgentLoop(
                                 host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
-                                retrying_context, overflow_context_tokens,
+                                retrying_context, overflow_context_tokens, fleet_only=fleet_only,
                             ),
                         )) as preparation:
                             async for result in preparation:

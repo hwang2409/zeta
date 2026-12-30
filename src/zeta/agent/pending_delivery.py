@@ -60,6 +60,7 @@ from ..protocol.types import (
 )
 from ._delivery_notifications import (
     _notification_digest,
+    _select_fleet_notification_delivery,
     _select_notification_delivery,
     without_delivered_ordinary_updates,
 )
@@ -385,6 +386,7 @@ class StepDeliveryFlow:
         foreground: DeliveryPolicyBinding | None = None,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        fleet_only: bool = False,
     ) -> DeliveryClaim:
         """Persist exact membership and publish authority in root causal order."""
         self._require_owner_loop()
@@ -392,7 +394,7 @@ class StepDeliveryFlow:
             return self._claim
         try:
             await self.initialize()
-            if cause != "retry" and self._active_steering is None and self._prompt_priority is None:
+            if not fleet_only and cause != "retry" and self._active_steering is None and self._prompt_priority is None:
                 self._active_steering = self.store.claim_client_steering()
             self._edges.clear()
             assembler = self._context_assembler
@@ -401,8 +403,8 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None if assembler is None else assembler.delivery_notification_budget,
                 None if assembler is None else assembler.estimate_messages,
-                _select_notification_delivery,
-                ignore_prompts=self.question_settlement,
+                _select_fleet_notification_delivery if fleet_only else _select_notification_delivery,
+                ignore_prompts=self.question_settlement or fleet_only,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,
             )

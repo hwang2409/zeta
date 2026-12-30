@@ -381,8 +381,13 @@ def _prepare_discussion_fork(
         if anchor_index is None:
             raise ValueError("attention anchor is not on the active branch")
         cut = _fork_cut(branch, anchor_index)
+        prefix = branch[:cut]
+        last_seq = prefix[-1].seq if prefix else 0
+        physical_prefix = tuple(source.store.stream_rows(source.store.resident_refs()[:last_seq]))
         history = tuple(history_for_new_session(
-            branch[:cut], fleet_notification_ids=source.store.delivery_fold.fleet_notification_ids,
+            physical_prefix,
+            branch_ids={entry.id for entry in prefix},
+            fleet_notification_ids=source.store.delivery_fold.fleet_notification_ids,
         ))
     finally:
         source.store.close()

@@ -18,6 +18,7 @@ from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
+from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
 from zeta.fleet import list_active_fleet_roots
 from zeta.fleet.provenance import FleetAttributionClaim, FleetIngress, FleetSendRequest
@@ -294,10 +295,19 @@ async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monke
             async for _ in loop.run_notification_turn():
                 pass
         assert not source.store.agent_notifications()
+        source.store.append_checkpoint("discussion-base")
+        await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("sibling-only input")]))
+        source.store.append_fork("discussion-base")
         request = FleetSendRequest.from_wire({"target": address, "operation_id": "still-pending", "text": "not inherited"})
         receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
         await receiver.poll()
         assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
+        pending_claim = await loop.step_delivery.claim_request("after_tools")
+        assert pending_claim.staged.notification_ids
+        loop.step_delivery.release_active()
+        compacted = await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("old compacted input")]))
+        await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("retained newer input")]))
+        source.store.append_compaction_marker("digest", 1, compacted.seq)
         anchor = await source.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
         record = await asyncio.to_thread(
             AttentionStore(source.store.session_dir, writer_epoch=WRITER_EPOCH).request,
@@ -308,10 +318,20 @@ async def test_discussion_does_not_inherit_source_fleet_delivery(tmp_path, monke
         fork = await asyncio.to_thread(manager.open, fork_id)
         try:
             assert not fork.store.agent_notifications(), "discussion inherited the source root's live delivery"
+            assembler = ContextAssembler(fork.store, token_budget=10_000, retained_tail=8)
+            messages = await assembler.assemble()
+            texts = [block.text for msg in messages for block in msg.content if isinstance(block, TextContent)]
+            assert "retained newer input" in texts, "fork compaction hid newer input outside the source range"
+            assert "old compacted input" not in texts, "fork compaction exposed compacted input"
             notice, = [msg for msg in branch_messages(fork.store) if msg.metadata.get("zeta_event") == "agent_notifications"]
             delivered, = notice.metadata["notifications"]
             assert delivered["event_id"] == first.event_id
             assert delivered["fleet"]["authority"] == "information"
+            assert not fork.store.delivery_fold.fleet_notifications
+            assert not any(
+                block.text == "sibling-only input"
+                for msg in branch_messages(fork.store) for block in msg.content if isinstance(block, TextContent)
+            )
             assert [entry.data["event_id"] for entry in source.store.agent_notifications()] == [receipt.event_id]
         finally:
             await asyncio.to_thread(fork.store.close)

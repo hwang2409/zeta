@@ -17,6 +17,7 @@ from ..core.store.notification_context import (
     STAGED_CONTEXT,
     NotificationContextRegistry,
 )
+from ..fleet.provenance import FLEET_NOTIFICATION_KIND
 from ..project_inbox_sent.notifications import project_inbox_notification
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -359,6 +360,29 @@ def _select_notification_delivery(
     if not include_update_digest or frozen_ids or has_retained_ordinary or not fold.active_ordinary_updates:
         return selected, message, False
     return _stage_ordinary_updates(fold, pending, selected, message, notification_budget, token_counter)
+
+
+def _select_fleet_notification_delivery(
+    store: ConversationStore,
+    pending: Sequence[ConversationEntry],
+    notification_budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+    _include_update_digest: bool,
+) -> tuple[list[ConversationEntry], Message | None, bool]:
+    """Select independent fleet input without reusing mixed staged receipts."""
+    if notification_budget == 0:
+        return [], None, False
+    fleet = {entry.id: entry for entry in pending if entry.data.get("kind") == FLEET_NOTIFICATION_KIND}
+    for batch in store.delivery_fold.staged_notification_batches.newest_first:
+        ids = staged_notification_ids(batch.message.metadata)
+        if ids and all(item in fleet for item in ids) and _notification_fits(
+            batch.message, notification_budget, token_counter,
+        ):
+            return [fleet[item] for item in ids], batch.message, True
+    selected, message = _largest_fitting_notification_delivery(
+        tuple(fleet.values()), notification_budget, token_counter,
+    )
+    return selected, message, False
 
 
 def _stage_ordinary_updates(

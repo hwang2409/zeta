@@ -733,7 +733,7 @@ class ResidentExecutionOwner:
                     for entry in loop.store.delivery_fold.active_notifications.values())
             and loop.schedule_notification_turn()
         ):
-            return await self._execute_notification_turn()
+            return await self._execute_notification_turn(fleet_only=True)
         return False
 
     async def _drain_terminal_records(
@@ -1118,7 +1118,7 @@ class ResidentExecutionOwner:
                 return await _run_commit()
         return await _run_commit()
 
-    async def _execute_notification_turn(self) -> bool:
+    async def _execute_notification_turn(self, *, fleet_only: bool = False) -> bool:
         loop = self._session.loop
         dispatch_before = self._session.backend_owner.dispatch_count
         barrier_state = _TurnBarrierState()
@@ -1127,10 +1127,17 @@ class ResidentExecutionOwner:
         async def before_dispatch(
             prepared: PreparedRequest, flow: StepDeliveryFlow
         ) -> bool:
+            if fleet_only:
+                fleet_ids = {
+                    entry.id for entry in flow.active_publications.notifications
+                    if entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                }
+                if prepared.prompt_id is not None or not fleet_ids.issuperset(prepared.notification_ids):
+                    return False
             return await self._admit_dispatch_barrier(prepared, flow, barrier_state)
 
         turn_task = asyncio.create_task(
-            self._consume_notification_turn(loop, observation, before_dispatch)
+            self._consume_notification_turn(loop, observation, before_dispatch, fleet_only=fleet_only)
         )
         cancelled_ordinarily, unhandled_error = await self._run_turn_task(
             turn_task, barrier_state
@@ -1182,8 +1189,10 @@ class ResidentExecutionOwner:
         loop: Any,
         observation: _TurnObservation,
         before_dispatch: Any,
+        *,
+        fleet_only: bool,
     ) -> _TurnObservation:
-        async for event in loop.run_notification_turn(before_dispatch=before_dispatch):
+        async for event in loop.run_notification_turn(before_dispatch=before_dispatch, fleet_only=fleet_only):
             if event.type is StreamEventType.TURN_START:
                 observation.turn_count += 1
             elif event.type in {
