@@ -282,7 +282,7 @@ def _crash_after_watch_commit(home, sid, owner):
             os._exit(73)
 
     async def run():
-        opened = await asyncio.to_thread(SessionManager(home).open, sid)
+        opened = await asyncio.to_thread(lambda: SessionManager(home).open(sid))
         loop, dispatch = await _fake_watch_loop(opened.store, owner, CrashBeforeProvider([]))
         try:
             await dispatch.reconcile()
