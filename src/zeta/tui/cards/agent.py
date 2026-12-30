@@ -1278,7 +1278,10 @@ class AgentRunCommandMixin:
         try:
             if request == {"action": "list"}:
                 store = self.loop.store
-                rows = await list_watches(store, store.session_id, run)
+                rows = await list_watches(
+                    store, store.session_id, run,
+                    owner=getattr(self.loop, "_background_owner", None),
+                )
             else:
                 loop = self.loop._background_owner.loop_for_run(run) if run is not None else self.loop
                 if loop is None:

@@ -31,11 +31,15 @@ def register(
 
     registry.register_session_tool(
         "watch", watch, binding="loop", requires_approval=False,
-        description="Register, list, or cancel durable watches. A terminal result is delivered independently of this call.",
+        description=(
+            "Register, list, or cancel durable watches. Pass child_run_id with action 'list' "
+            "for read-only status of an exact child run. A terminal result is delivered independently of this call."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {"enum": ["register", "list", "cancel", "retry"]},
+                "child_run_id": {"type": "string", "minLength": 1, "maxLength": 256},
                 "spec": {"type": "object", "properties": {
                     "selector": {"enum": ["child", "pr_checks", "gh_run"]},
                     "handle": {"type": "string", "maxLength": 256},

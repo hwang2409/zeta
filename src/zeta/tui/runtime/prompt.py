@@ -51,10 +51,14 @@ class PromptRuntimeMixin:
         revision = nav.view_owner_revision
         sequence = self._watch_read_sequence = getattr(self, "_watch_read_sequence", 0) + 1
         rows = ()
-        if not nav.child_view_active or nav.published_child_handle is not None:
+        run = nav.published_child_handle if nav.child_view_active else None
+        if not nav.child_view_active or run is not None:
             store = self.loop.store
             try:
-                rows = await list_watches(store, store.session_id, nav.published_child_handle)
+                rows = await list_watches(
+                    store, store.session_id, run,
+                    owner=getattr(self.loop, "_background_owner", None),
+                )
             except (OSError, ValueError, RateLimited):
                 pass
         # A slower read (including one failed or revoked) cannot replace a more
@@ -70,6 +74,9 @@ class PromptRuntimeMixin:
     def _schedule_watch_projection_refresh(self) -> None:
         if getattr(self, "_exit_requested", False):
             return
+        # Invalidate any in-flight read immediately so a stale snapshot cannot
+        # publish after a change notice and before its replacement starts.
+        self._watch_read_sequence = getattr(self, "_watch_read_sequence", 0) + 1
         task = getattr(self, "_watch_projection_task", None)
         if task is not None and not task.done():
             self._watch_projection_dirty = True
