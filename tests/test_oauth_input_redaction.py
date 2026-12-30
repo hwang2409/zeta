@@ -40,6 +40,7 @@ from zeta.protocol.types import (
     with_message_origin,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
@@ -132,7 +133,7 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
 @pytest.mark.platform
 def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback):
     text, code = callback.text, callback.code
-    manager = SessionManager(tmp_path)
+    manager = SessionManager(tmp_path, project_registry_state=ProjectRegistryState(None))
     opened = manager.create(provider="codex", model="offline", auto_project=False)
     directory = opened.store.session_dir
     try:
@@ -183,7 +184,7 @@ def _row_identity(path):
 @pytest.mark.platform
 @pytest.mark.parametrize("refusal", ["live-writer", "runtime-lease", "symlink", "fifo"])
 def test_scrub_refuses_unsafe_or_live_store_without_rewriting(tmp_path, refusal):
-    manager = SessionManager(tmp_path)
+    manager = SessionManager(tmp_path, project_registry_state=ProjectRegistryState(None))
     opened = manager.create(provider="codex", model="offline", auto_project=False)
     directory = opened.store.session_dir
     opened.store.close()
