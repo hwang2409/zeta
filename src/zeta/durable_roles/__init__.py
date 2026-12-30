@@ -133,6 +133,17 @@ def _private_file(info: os.stat_result) -> None:
         raise RoleError("unsafe durable role file")
 
 
+def _read_document(fd: int, project_id: str) -> dict[str, RoleRecord]:
+    """Read authoritative role records while holding the project role domain lock."""
+    try:
+        raw = read_session_file(fd, _NAME, limit=MAX_RECORD_BYTES, check=_private_file)
+    except FileNotFoundError:
+        return {}
+    except (SessionError, OSError):
+        raise RoleError("invalid durable role document") from None
+    return decode(project_id, raw)
+
+
 @contextmanager
 def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iterator[_RoleClaim]:
     """Keep one role flock for the entire context; independent contenders fail immediately."""
@@ -215,15 +226,7 @@ class _RoleClaim:
         self._check_active()
         with self._registry._project_lock(self._project_id, _DOMAIN, exclusive=exclusive) as fd:
             self._check_claim(fd)
-            try:
-                raw = read_session_file(fd, _NAME, limit=MAX_RECORD_BYTES, check=_private_file)
-            except FileNotFoundError:
-                roles = {}
-            except (SessionError, OSError):
-                raise RoleError("invalid durable role document") from None
-            else:
-                roles = decode(self._project_id, raw)
-            yield fd, roles
+            yield fd, _read_document(fd, self._project_id)
 
     def read(self) -> RoleRecord | None:
         with self._document(exclusive=False) as (_, roles):

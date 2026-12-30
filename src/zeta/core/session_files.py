@@ -10,7 +10,7 @@ import os
 import stat
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -594,6 +594,18 @@ def write_session_file(
     """Publish bytes atomically within a pinned directory."""
     if sync_directory is None:
         sync_directory = sync
+    with stage_session_file(
+        directory_fd, name, data, sync=sync, sync_directory=sync_directory,
+    ) as publish:
+        publish()
+
+
+@contextmanager
+def stage_session_file(
+    directory_fd: int, name: str, data: bytes, *,
+    sync: bool = True, sync_directory: bool = True,
+) -> Iterator[Callable[[], None]]:
+    """Stage privately; call publish once under the caller's fence, or discard on exit."""
     _component(name)
     temporary = f".{name}.{uuid.uuid4().hex}.tmp"
     fd = open_session_file(
@@ -610,9 +622,13 @@ def write_session_file(
             handle.flush()
             if sync:
                 os.fsync(handle.fileno())
-        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        if sync_directory:
-            os.fsync(directory_fd)
+
+        def publish() -> None:
+            os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            if sync_directory:
+                os.fsync(directory_fd)
+
+        yield publish
     finally:
         try:
             os.unlink(temporary, dir_fd=directory_fd)
