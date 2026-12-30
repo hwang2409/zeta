@@ -153,10 +153,18 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback
     original_identity = _row_identity(transcript)
     result = _scrub(tmp_path)
     _safe(result.stdout + result.stderr, code, "scrub output")
+    if result.returncode == 1:
+        for stage in (
+            "opening the home", "checking session ownership", "invalidating project indexes",
+            "rewriting session files", "home is in use",
+        ):
+            if stage.encode() in result.stderr:
+                pytest.fail(f"scrub refused: {stage}", pytrace=False)
     _safe((directory / "conversation.jsonl").read_bytes(), code, "offline transcript")
     _safe((directory / "draft").read_bytes(), code, "offline draft")
     assert result.returncode == 0
-    assert b"[OAuth callback redacted]" in transcript.read_bytes()
+    if b"[OAuth callback redacted]" not in transcript.read_bytes():
+        pytest.fail("scrub did not insert the marker", pytrace=False)
     assert _row_identity(transcript) == original_identity
     assert not cache.exists()
     assert not project_cache.exists()

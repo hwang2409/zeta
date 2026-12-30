@@ -45,11 +45,13 @@ def scrub_sessions(home: Path) -> int:
     directory and existing runtime lease, and each project's existing index locks.
     A failure can leave earlier files scrubbed; a retry needs no backup or journal.
     """
+    stage = "opening the home"
     try:
         with (
             offline_maintenance(home) as home_fd,
             _directory(home_fd, "sessions", optional=True) as sessions,
         ):
+            stage = "checking session ownership"
             # Retention owns quarantined generations and their recorded fingerprints.
             with _directory(home_fd, "session-trash", optional=True) as trash:
                 if trash is not None and any(_ROOT_ID.fullmatch(name) for name in os.listdir(trash)):
@@ -57,7 +59,9 @@ def scrub_sessions(home: Path) -> int:
             # Refuse unsafe sources/owners before invalidating even a cache.
             for _ in _sessions(sessions, _check_store):
                 pass
+            stage = "invalidating project indexes"
             with _invalidate_projects(home_fd):
+                stage = "rewriting session files"
                 return sum(_sessions(sessions, _scrub_store))
     except SessionScrubError:
         raise
@@ -65,7 +69,7 @@ def scrub_sessions(home: Path) -> int:
         raise SessionScrubError("home is in use; stop all zeta writers and retry") from None
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         raise SessionScrubError(
-            "scrub stopped: incompatible, unsafe, or unreadable storage; "
+            f"scrub stopped while {stage}: incompatible, unsafe, or unreadable storage; "
             "some files may already be scrubbed"
         ) from None
 
