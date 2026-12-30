@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from functools import partial
 from typing import Literal, TypedDict
 
 from ...attention_records import MAX_ASK_CHARS, MAX_WHY_CHARS, AttentionStore
@@ -16,7 +18,7 @@ class RequestAttentionArguments(TypedDict, total=False):
     options: list[str]
     default: str
     title: str  # old name of ask, still sent by resumed history and older instructions
-    recommendation: str  # old name of default, free text
+    recommendation: str  # free-text advice from the old contract; never a default
     kind: Literal["decision", "answer", "decided", "deferred"]
 
 
@@ -25,20 +27,15 @@ async def _request_attention(
 ) -> StructuredToolResult:
     if "ask" in arguments and "title" in arguments:
         raise ValueError("give either ask or title, not both")
-    if "default" in arguments and "recommendation" in arguments:
-        raise ValueError("give either default or recommendation, not both")
-    legacy = "title" in arguments or "recommendation" in arguments
     ask = arguments.get("ask", arguments.get("title"))
     if ask is None:
         raise ValueError("ask is required")
-    default = arguments.get("default", arguments.get("recommendation"))
+    # identity and anchor are read on the loop; only the durable write leaves it
     store = registry.session_store
     refs = store.branch_refs()
     anchor = refs[-1] if refs else None
-    record = AttentionStore(
-        store.session_dir,
-        writer_epoch=store._storage_lease.observed_epoch,
-    ).request(
+    request = partial(
+        AttentionStore(store.session_dir, writer_epoch=store.observed_storage_epoch).request,
         session_id=store.session_id,
         project_id=registry.project_id,
         entry_id=anchor.id if anchor else None,
@@ -46,10 +43,16 @@ async def _request_attention(
         title=ask,
         why=arguments["why"],
         options=arguments.get("options", ()),
-        recommendation=default,
+        default=arguments.get("default"),
+        recommendation=arguments.get("recommendation"),
         kind=arguments.get("kind", "decision"),
-        legacy=legacy,
+        legacy="title" in arguments or "recommendation" in arguments,
     )
+    # success follows the commit; a cancelled call may still commit, and its retry
+    # returns that same open item instead of filing a second one
+    write = asyncio.create_task(asyncio.to_thread(request))
+    write.add_done_callback(lambda task: task.cancelled() or task.exception())
+    record = await asyncio.shield(write)
     return _success_result(
         text_block(f"Attention requested: {record.title} ({record.id})"),
         structured_content={"attention_id": record.id, "kind": record.kind},
@@ -89,8 +92,8 @@ def register(registry: ToolRegistry) -> None:
                 "default": {
                     "type": "string",
                     "description": (
-                        "The choice you take if the user does not answer; one line, and exactly one of "
-                        "options when options are given. Invalid for answer, decided, or deferred."
+                        "The option you take if the user does not answer; exactly one of options. "
+                        "Invalid for answer, decided, or deferred."
                     ),
                 },
                 "kind": {
@@ -99,7 +102,7 @@ def register(registry: ToolRegistry) -> None:
                     "description": "Item purpose. Omit for a decision that needs the user's answer.",
                 },
                 "title": {"type": "string", "description": "Deprecated; use ask."},
-                "recommendation": {"type": "string", "description": "Deprecated; use default."},
+                "recommendation": {"type": "string", "description": "Deprecated free-text advice; prefer default."},
             },
             "required": ["why"],
             "additionalProperties": False,

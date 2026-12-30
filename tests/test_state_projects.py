@@ -67,7 +67,8 @@ def seed(home):
         # test-contract: seam freeze the writer clock to exercise the public id tie-breaker
         with patch.object(attention_records, "_now", return_value=WHEN):
             attention_ids = [store.request(session_id=session_id, project_id=project_id, entry_id=None,
-                                           entry_seq=None, title="safe title", why=MARKER).id for _ in range(3)]
+                                           entry_seq=None, title=f"safe title {index}", why=MARKER).id
+                             for index in range(3)]
         return project_id, {
             "entries": entry_project,
             "headings": projects[2].project_id,
@@ -331,7 +332,7 @@ def _card_item(home):
     store = attention_records.AttentionStore(home / "sessions" / session_id, writer_epoch=WRITER_EPOCH)
     record = store.request(
         session_id=session_id, project_id=None, entry_id=None, entry_seq=None,
-        title="Ship the fix now?", why="card context", options=["ship now", "wait"], recommendation="wait",
+        title="Ship the fix now?", why="card context", options=["ship now", "wait"], default="wait",
     )
     return session_id, record.id
 
@@ -340,7 +341,7 @@ async def test_state_attention_card_rows_need_feature_and_controller(tmp_path):
     home = tmp_path / "home"
     project_id, ids = await await_or_fail(asyncio.to_thread(seed, home), what="seed state")
     session_id, card_id = await await_or_fail(asyncio.to_thread(_card_item, home), what="card item")
-    card_keys = {*ATTENTION_KEYS.split(), "options", "default", "why"}
+    card_keys = {*ATTENTION_KEYS.split(), "options", "default", "recommendation", "why"}
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
         card = await contract.connect()
@@ -356,10 +357,10 @@ async def test_state_attention_card_rows_need_feature_and_controller(tmp_path):
             "attention_id": card_id, "project_id": None, "session_id": session_id, "kind": "decision",
             "requires_action": True, "status": "open", "title": "Ship the fix now?",
             "created_ns": 0, "updated_ns": 0,
-            "options": ["ship now", "wait"], "default": "wait", "why": "card context",
+            "options": ["ship now", "wait"], "default": 1, "recommendation": None, "why": "card context",
         }
         older = by_id[ids["state_attention"][0]]
-        assert (older["options"], older["default"], older["why"]) == ([], None, MARKER)
+        assert (older["options"], older["default"], older["recommendation"], older["why"]) == ([], None, None, MARKER)
         session = await card.request("session", "state_session", {
             "session_id": session_id, "collection": "attention",
         })

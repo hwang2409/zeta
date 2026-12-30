@@ -312,8 +312,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.ATTENTION_CARD_V1: (
         '`state_attention` and `state_session` `collection: "attention"` rows read by a controller add '
-        '`options`, `default`, and `why`, so a client can show a decision card: the one-line `title` ask, '
-        'options, and default before the context'
+        '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
+        'client can show a decision card: the one-line `title` ask, options, and default before the context'
     ),
 }
 

@@ -195,8 +195,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
-    # SESSION_TREE_BUDGET_RESIDENT_CEILINGS.
-    assert storage_format.writer_epoch() == port + 9
+    # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns ATTENTION_DEFAULT.
+    assert storage_format.writer_epoch() == port + 10
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -226,6 +226,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.EVICTION_VIEW_ZLIB: port + 7,
         feature.OPENAI_ACCOUNTS: port + 8,
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
+        feature.ATTENTION_DEFAULT: port + 10,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -465,6 +466,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
+        storage_format.StorageFeature.ATTENTION_DEFAULT,
     } == set(upgrade.features)
 
 

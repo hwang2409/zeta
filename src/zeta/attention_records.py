@@ -98,7 +98,12 @@ MAX_ASK_CHARS = 160
 MAX_WHY_CHARS = 600
 # Calls that still use the old title/recommendation names keep the old bounds.
 _LEGACY_MAX_WHY_CHARS = 32_000
-_LEGACY_MAX_DEFAULT_CHARS = 8_000
+_MAX_RECOMMENDATION_CHARS = 8_000
+
+
+def _same_request(left: AttentionRecord, right: AttentionRecord) -> bool:
+    fields = ("session_id", "project_id", "lane", "kind", "title", "why", "options", "recommendation", "default")
+    return all(getattr(left, name) == getattr(right, name) for name in fields)
 
 
 def _single_line(value: str) -> str:
@@ -204,6 +209,9 @@ class AttentionRecord:
     kind: AttentionKind = "decision"
     resolved_by: ResolvedBy | None = None
     unverified_replies: tuple[UnverifiedReply, ...] = ()
+    # index into options of the choice the agent takes without an answer; recommendation
+    # stays free-text advice and never implies a default
+    default: int | None = None
 
     @property
     def requires_action(self) -> bool:
@@ -245,6 +253,14 @@ class AttentionRecord:
             or any(
                 not isinstance(option, str) or not option for option in record.options
             )
+            or (
+                record.default is not None
+                and (
+                    type(record.default) is not int
+                    or record.kind != "decision"
+                    or not 0 <= record.default < len(record.options)
+                )
+            )
         ):
             raise ValueError("invalid attention record")
         return record
@@ -265,7 +281,10 @@ class AttentionRecord:
         if self.unverified_replies:
             row["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
         if card:
-            row.update(options=list(self.options), default=self.recommendation, why=self.why)
+            row.update(
+                options=list(self.options), default=self.default,
+                recommendation=self.recommendation, why=self.why,
+            )
         return row
 
     def to_dict(self) -> dict[str, Any]:
@@ -292,6 +311,8 @@ class AttentionRecord:
             result["resolved_by"] = self.resolved_by.to_dict()
         if self.unverified_replies:
             result["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
+        if self.default is not None:
+            result["default"] = self.default
         return result
 
     @property
@@ -318,14 +339,16 @@ class AttentionStore:
         why: str,
         options: list[str] | tuple[str, ...] = (),
         recommendation: str | None = None,
+        default: str | None = None,
         lane: str = "orchestrator",
         kind: AttentionKind = "decision",
         legacy: bool = False,
     ) -> AttentionRecord:
-        """Store one request; ``title`` holds the one-line ask, ``recommendation`` the default.
+        """Store one request, or return the identical open one (a retried call files nothing new).
 
-        ``legacy`` accepts a call made with the old title/recommendation names: the title
-        folds to one line, and why and the recommendation keep their old bounds and meaning.
+        ``title`` holds the one-line ask; ``default`` names one of ``options`` and is stored as
+        its index; ``recommendation`` is free-text advice. ``legacy`` accepts a call made with
+        the old title/recommendation names: the title folds to one line and why keeps its old bound.
         """
         require_closed_variant("attention.kind", kind)
         if kind != "decision" and not feature_enabled(
@@ -337,31 +360,36 @@ class AttentionStore:
                 f"zeta storage-format advance --expected-epoch {self.writer_epoch} "
                 f"--target-epoch {required_epoch}"
             )
-        if kind != "decision" and (options or recommendation is not None):
+        if kind != "decision" and (options or recommendation is not None or default is not None):
             raise ValueError(
-                "non-decision attention kinds cannot have options or a default"
+                "non-decision attention kinds cannot have options, a default, or a recommendation"
             )
         ask = _one_line(_single_line(title) if legacy and isinstance(title, str) else title, "ask")
         why = why.strip() if isinstance(why, str) else ""
         why_limit = _LEGACY_MAX_WHY_CHARS if legacy else MAX_WHY_CHARS
         if not why or len(why) > why_limit:
             raise ValueError(f"why must be nonempty and at most {why_limit} characters")
-        if len(options) > 20 or any(
-            not isinstance(item, str) or not item.strip() or len(item) > 2_000
-            for item in options
-        ):
+        options = tuple(item.strip() if isinstance(item, str) else "" for item in options)
+        if len(options) > 20 or any(not item or len(item) > 2_000 for item in options):
             raise ValueError("options must be 1 to 20 nonempty texts of at most 2000 characters")
-        options = tuple(item.strip() for item in options)
-        if legacy and recommendation is not None:
-            default = recommendation.strip() if isinstance(recommendation, str) else ""
-            if not default or len(default) > _LEGACY_MAX_DEFAULT_CHARS:
+        if recommendation is not None:
+            recommendation = recommendation.strip() if isinstance(recommendation, str) else ""
+            if not recommendation or len(recommendation) > _MAX_RECOMMENDATION_CHARS:
                 raise ValueError(
-                    f"recommendation must be nonempty and at most {_LEGACY_MAX_DEFAULT_CHARS} characters"
+                    f"recommendation must be nonempty and at most {_MAX_RECOMMENDATION_CHARS} characters"
                 )
-        else:
-            default = None if recommendation is None else _one_line(recommendation, "default")
-            if default is not None and options and default not in options:
+        default_index = None
+        if default is not None:
+            selected = default.strip() if isinstance(default, str) else None
+            if selected not in options:
                 raise ValueError("default must equal one of the options")
+            if not feature_enabled(self.writer_epoch, StorageFeature.ATTENTION_DEFAULT):
+                raise ValueError(
+                    "a default needs a newer storage epoch; omit default, or run "
+                    f"zeta storage-format advance --expected-epoch {self.writer_epoch} "
+                    f"--target-epoch {FEATURE_EPOCHS[StorageFeature.ATTENTION_DEFAULT]}"
+                )
+            default_index = options.index(selected)
         record = AttentionRecord(
             id=uuid.uuid4().hex,
             created_at=_now(),
@@ -373,11 +401,23 @@ class AttentionStore:
             title=ask,
             why=why,
             options=options,
-            recommendation=default,
+            recommendation=recommendation,
             status="open",
             kind=kind,
+            default=default_index,
         )
-        self.replace(record, create_directory=True)
+        self._check_epoch(record)
+        with self._resolution_lock(create=True) as attention_fd:
+            for name in sorted(os.listdir(attention_fd)):
+                if not name.endswith(".json") or not _is_hex_id(name[:-5]):
+                    continue
+                try:
+                    existing = self._read_at(attention_fd, name[:-5])
+                except (OSError, ValueError, TypeError):
+                    continue
+                if existing.status == "open" and _same_request(existing, record):
+                    return existing
+            self._write_at(attention_fd, record)
         return record
 
     def _broken(
@@ -444,6 +484,10 @@ class AttentionStore:
             self.writer_epoch, StorageFeature.ATTENTION_MESSAGE_REPLY
         ):
             raise ValueError("attention reply origin needs a newer storage epoch")
+        if record.default is not None and not feature_enabled(
+            self.writer_epoch, StorageFeature.ATTENTION_DEFAULT
+        ):
+            raise ValueError("an attention default needs a newer storage epoch")
 
     def _relative_path(self, path: Path) -> str:
         return path.relative_to(self.session_dir).as_posix()
@@ -482,13 +526,13 @@ class AttentionStore:
                 self._write_at(attention_fd, replace(record, fork_session_id=None))
 
     @contextmanager
-    def _resolution_lock(self) -> Iterator[int]:
+    def _resolution_lock(self, *, create: bool = False) -> Iterator[int]:
         with (
             session_directory(self.session_dir.parent, self.session_dir.name) as (
                 _,
                 session_fd,
             ),
-            child_directory(session_fd, "attention") as attention_fd,
+            child_directory(session_fd, "attention", create=create) as attention_fd,
         ):
             fcntl.flock(attention_fd, fcntl.LOCK_EX)
             try:
@@ -563,14 +607,18 @@ class AttentionStore:
 
     @staticmethod
     def _write_at(attention_fd: int, record: AttentionRecord) -> None:
-        write_session_file(
-            attention_fd,
-            f"{record.id}.json",
-            (
-                json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
-                + "\n"
-            ).encode(),
-        )
+        data = encode_record(record)
+        write_session_file(attention_fd, f"{record.id}.json", data)
+
+
+def encode_record(record: AttentionRecord) -> bytes:
+    """The exact stored bytes; refuse a record the reader would reject as too large or different."""
+    data = (json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if len(data) > _MAX_RECORD_BYTES:
+        raise ValueError(f"attention record is too large: {len(data)} bytes, limit {_MAX_RECORD_BYTES}")
+    if AttentionRecord.from_dict(json.loads(data)) != record:
+        raise ValueError("attention record does not survive a stored round trip")
+    return data
 
 
 def _state_attention_files(session_dir: Path) -> tuple[Path, ...]:

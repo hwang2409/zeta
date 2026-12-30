@@ -116,7 +116,7 @@ def test_request_attention_writes_atomic_record(
     assert len(records) == 1
     record = json.loads(records[0].read_text())
     assert result["content"][0]["text"].startswith("Attention requested:")
-    assert (record["title"], record["recommendation"]) == ("Which database?", "SQLite")
+    assert (record["title"], record["default"], record["recommendation"]) == ("Which database?", 0, None)
     assert record["entry_id"] == entry.id
     assert record["entry_seq"] == entry.seq
     assert entry_reads == 0

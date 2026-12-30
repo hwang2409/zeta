@@ -758,7 +758,7 @@ def test_discussion_fork_decisions_use_source_session(tmp_path: Path) -> None:
 
 
 def _item(
-    session_id: str, title: str, why: str, options=(), recommendation=None
+    session_id: str, title: str, why: str, options=(), recommendation=None, default=None
 ) -> DecisionItem:
     from zeta.attention_records import AttentionRecord
 
@@ -775,6 +775,7 @@ def _item(
         options=tuple(options),
         recommendation=recommendation,
         status="open",
+        default=default,
     )
     return DecisionItem(session_id, "p", "proj", record)
 
@@ -1034,7 +1035,7 @@ async def test_decisions_overflow_indicator_uses_real_float_render(
                 "second option with enough detail to wrap",
                 "third option with enough detail to wrap",
             ],
-            recommendation="first option with enough detail to wrap",
+            default=0,
         )
         await app._open_decisions_panel()
         app._decisions_panel.set_items([item])
@@ -1177,14 +1178,16 @@ def test_decisions_detail_keeps_full_text_and_default() -> None:
                 "A long explanation that should wrap across multiple rows instead of being truncated.",
                 ["The first option has enough text to wrap too."],
                 recommendation="Prefer the first option because it is safer.",
+                default=0,
             )
         ]
     )
     text = _plain(panel.render_lines())
     assert "A very long decision title that must remain readable" in text
     assert "truncated" in text
-    assert "Default: Prefer the first option" in text
-    assert text.index("Options") < text.index("Default:") < text.index("Why:")
+    assert "Default: 1. The first option" in text
+    assert "Recommendation: Prefer the first option" in text, "advice stays advice, never a default"
+    assert text.index("Options") < text.index("Default:") < text.index("Recommendation:") < text.index("Why:")
 
 
 @pytest.mark.platform

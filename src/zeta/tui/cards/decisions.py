@@ -297,9 +297,16 @@ class DecisionsPanel:
             lines.append([overlay.value("Options", theme.ACCENT)])
             for index, option in enumerate(item.record.options, start=1):
                 lines.extend(_option_lines(index, option, width))
+        if item.record.kind == "decision" and item.record.default is not None:
+            lines.extend(
+                _labelled_text(
+                    "Default", f"{item.record.default + 1}. {item.record.options[item.record.default]}",
+                    width, theme.SUCCESS,
+                )
+            )
         if item.record.kind == "decision" and item.record.recommendation:
             lines.extend(
-                _labelled_text("Default", item.record.recommendation, width, theme.SUCCESS)
+                _labelled_text("Recommendation", item.record.recommendation, width, theme.SUCCESS)
             )
         lines.append(overlay.blank())
         lines.extend(_labelled_text("Why", item.record.why, width, theme.DIM))
