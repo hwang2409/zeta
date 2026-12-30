@@ -2323,7 +2323,8 @@ async def test_tool_search_includes_native_and_inactive_mcp(
         with registry.catalog_request(request_schemas):
             scoped = await registry.execute(ToolCall("scoped", "mcp_discover", {"query": "read"}))
         scoped_names = {item["name"] for item in scoped["structuredContent"]["matches"]}
-        assert scoped_names == {"catalog__read_inactive"}
+        # The admitted discovery tool itself matches "read" in its description.
+        assert scoped_names == {"mcp_discover", "catalog__read_inactive"}
 
         # Existing explicit activate behavior remains intact.
         activated = await registry.execute(
