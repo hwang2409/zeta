@@ -259,20 +259,12 @@ async def test_real_tui_and_serve_socket_fleet_send_provenance_retry_activation_
             "text": "fleet send is only available in the local TUI; use fleet.send over serve",
         }
 
-        slash_ok_start = len(pty_output)
         os.write(
             master_fd,
             f"/fleet send {serve_sid}@{serve_addr['activation_id']} local tui note\r".encode("ascii"),
         )
-        await asyncio.to_thread(
-            read_pty_until,
-            master_fd,
-            f"fleet: accepted send to {serve_sid}".encode("ascii"),
-            process=tui_proc,
-            output=pty_output,
-            start=slash_ok_start,
-            timeout=hang_guard(30),
-        )
+        # The recipient event proves acceptance without assuming the terminal
+        # emits its success line as contiguous bytes during a repaint.
         tui_frames = (
             await await_or_fail(ctrl.event("agent_end", collect=True), what="local_tui fleet delivery")
         )["events"]
