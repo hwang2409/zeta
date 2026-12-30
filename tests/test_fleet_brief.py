@@ -345,16 +345,24 @@ def test_brief_lists_live_children_first_and_bounds_finished_ones() -> None:
 
 
 def test_attention_counts_match_the_decisions_list(tmp_path: Path) -> None:
-    from zeta.attention_decisions import open_attention_counts, open_decisions
-    from zeta.attention_records import Broken
-
     home = tmp_path / "home"
     manager = SessionManager(home)
     sessions = {
         name: manager.create(provider="codex", model="fake", cwd=tmp_path, project_id=project, auto_project=False)
         for name, project in (("own", "p1"), ("peer", "p1"), ("other", "p2"), ("loose", None))
     }
-    for name, opened in sessions.items():
+    try:
+        _check_counts(home, sessions)
+    finally:
+        for opened in sessions.values():
+            opened.store.close()
+
+
+def _check_counts(home: Path, sessions: dict) -> None:
+    from zeta.attention_decisions import open_attention_counts, open_decisions
+    from zeta.attention_records import Broken
+
+    for opened in sessions.values():
         _seed_attention(opened.store, opened.metadata.project_id)
     (sessions["peer"].store.session_dir / "attention" / "junk.json").write_bytes(b"{")
     for name in ("own", "loose"):
