@@ -228,6 +228,9 @@ def test_clipped_stream_retains_hyperlink_styles():
     for view in views:
         view.presenter.append_assistant('b')
     _pair(views, 'link extended after paint')
+    for view in views:
+        view.presenter.append_assistant('https://example.test/nested/' + 'c' * 300)
+    _pair(views, 'overlong URL does not expose a nested link')
 
 
 def test_ambiguous_leading_blank_uses_full_frame(monkeypatch):
@@ -270,12 +273,25 @@ _STREAM_PARAGRAPH = (
 )
 
 
-@pytest.mark.parametrize('paragraph_breaks', [True, False], ids=['paragraphs', 'one-paragraph'])
-def test_streaming_delta_wrap_work_stays_bounded(paragraph_breaks, monkeypatch):
+_CJK = '这是一个普通的中文段落，可以继续补充例子。'
+_UNBROKEN_STREAMS = [
+    pytest.param(_CJK, 80, id='cjk'),
+    pytest.param(_CJK + ' zetaWrap' + _CJK + ' ready ', 80, id='mixed-cjk-ascii'),
+    pytest.param('j6a+CO0/Fb=7', 80, id='unbroken-token'),
+    pytest.param('界語🙂界語', 61, id='wide-odd-width'),
+    pytest.param('界語🙂界語', 79, id='wide-near-80'),
+]
+
+
+@pytest.mark.parametrize('pattern,width', [
+    pytest.param(_STREAM_PARAGRAPH, 80, id='paragraphs'),
+    pytest.param(_STREAM_PARAGRAPH.replace('\n', ' '), 80, id='one-paragraph'),
+    *_UNBROKEN_STREAMS,
+])
+def test_streaming_delta_wrap_work_stays_bounded(pattern, width, monkeypatch):
     widget = TranscriptWidget()
-    view = View(widget, widget.window(), (80, 24))
-    paragraph = _STREAM_PARAGRAPH if paragraph_breaks else _STREAM_PARAGRAPH.replace('\n', ' ')
-    value = paragraph * (20_000 // len(paragraph) + 1)
+    view = View(widget, widget.window(), (width, 24))
+    value = (pattern * (20_000 // len(pattern) + 1))[:20_000]
     wrapped_rows = 0
     wrap = Text.wrap
 
@@ -330,3 +346,23 @@ def test_long_ascii_fold_gains_unicode_and_link():
         for view in views:
             view.presenter.append_assistant(delta)
         _pair(views, f'folded ASCII gains context: delta {i}')
+
+
+@pytest.mark.parametrize('pattern,width', _UNBROKEN_STREAMS)
+def test_folded_stream_matches_full_projection(pattern, width):
+    size = (width, 24)
+    views = [View(widget, widget.window(), size) for widget in (TranscriptWidget(), FullTranscript())]
+    text = (pattern * (20_000 // len(pattern) + 1))[:20_000]
+    rng = Random(2604)
+    offset = 0
+    while offset < len(text):
+        end = offset + rng.randint(1, 420)
+        for view in views:
+            view.presenter.append_assistant(text[offset:end])
+        _pair(views, f'folded stream ending at {end}')
+        offset = end
+
+    for delta in ('❤', '\ufe0f', '\u200d', '🙂', ' e\u0301', '\tlate tab', '\nshort final line'):
+        for view in views:
+            view.presenter.append_assistant(delta)
+        _pair(views, f'folded stream gains {delta!r}')
