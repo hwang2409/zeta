@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shlex
@@ -485,6 +486,81 @@ def test_runner_plan_handles_renamed_and_deleted_tests(
     assert plan["targets"] == [
         {"path": "tests/test_renamed.py", "reason": "changed since origin/main merge base"}
     ]
+
+
+def test_runner_plan_reports_git_subcommand_on_failure(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_git = tmp_path / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '    if [ "$arg" = "ls-files" ]; then exit 17; fi\n'
+        "done\n"
+        f"exec {shlex.quote(real_git)} \"$@\"\n"
+    )
+    fake_git.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    result = run_runner(runner_repo, env, tmp_path / "fail.txt", "--plan")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "git ls-files failed (exit 17)" in result.stderr
+    assert "--no-optional-locks" not in result.stderr
+
+
+def test_runner_plan_missing_git_exits_2(tmp_path: Path, runner_repo: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "dirname", "python3"):
+        tool_path = shutil.which(tool)
+        assert tool_path is not None
+        (bin_dir / tool).symlink_to(tool_path)
+    env = {**os.environ, "PATH": str(bin_dir)}
+
+    result = run_runner(runner_repo, env, tmp_path / "nogit.txt", "--plan")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "git rev-parse failed (exit 127)" in result.stderr
+
+
+def test_direct_runner_run_git_many_reaps_children_on_launch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import test_pr
+
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def fake_popen(*_args: object, **_kwargs: object) -> subprocess.Popen[bytes]:
+        if not spawned:
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdout=subprocess.PIPE,
+            )
+            spawned.append(proc)
+            return proc
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(test_pr.subprocess, "Popen", fake_popen)
+    try:
+        with pytest.raises(test_pr.Refused, match=r"git ls-files failed \(exit 126\)"):
+            test_pr.DirectRunner().run_git_many(
+                [
+                    (["--no-optional-locks", "diff", "HEAD"], True),
+                    (["--no-optional-locks", "ls-files"], True),
+                ]
+            )
+        assert len(spawned) == 1
+        assert spawned[0].poll() is not None
+        assert spawned[0].stdout is not None
+        assert spawned[0].stdout.closed
+    finally:
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 @pytest.mark.platform

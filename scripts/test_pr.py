@@ -87,10 +87,17 @@ def remove_scratch(path):
     shutil.rmtree(path)
 
 
+def _git_subcommand(args):
+    for arg in args:
+        if not arg.startswith("-"):
+            return arg
+    return args[0] if args else ""
+
+
 def git(owner, *args, check=True):
     status, out = owner.run(["git", "-C", os.getcwd(), *args], capture=True)
     if status and check:
-        raise Refused(f"git {args[0]} failed (exit {status})")
+        raise Refused(f"git {_git_subcommand(args)} failed (exit {status})")
     return status, out
 
 
@@ -115,26 +122,28 @@ def _parse_name_status_z(data):
     return all_paths, non_deleted
 
 
+def _plan_git_queries(owner, explicit):
+    diff_opts = ("diff", "--diff-filter=ACMRTUXB", "--name-only", "-z")
+    specs = [
+        (["--no-optional-locks", "diff", "HEAD"], True),
+        (["--no-optional-locks", "ls-files", "-z", "--others", "--exclude-standard", "--", "tests", "src"], True),
+    ]
+    if not explicit:
+        specs.extend([
+            (["--no-optional-locks", "merge-base", "origin/main", "HEAD"], False),
+            (["--no-optional-locks", *diff_opts], True),
+        ])
+    if hasattr(owner, "run_git_many"):
+        return owner.run_git_many(specs)
+    return [git(owner, *args, check=check) for args, check in specs]
+
+
 def test_plan(owner, explicit, *, head=None):
     if head is None:
         head = os.fsdecode(git(owner, "rev-parse", "HEAD")[1].strip())
-    diff_opts = ("diff", "--diff-filter=ACMRTUXB", "--name-only", "-z")
-    if isinstance(owner, DirectRunner):
-        batch = [
-            (["--no-optional-locks", "diff", "HEAD"], True),
-            (["--no-optional-locks", "ls-files", "-z", "--others", "--exclude-standard", "--", "tests", "src"], True),
-        ]
-        if not explicit:
-            batch.extend([
-                (["--no-optional-locks", "merge-base", "origin/main", "HEAD"], False),
-                (["--no-optional-locks", *diff_opts], True),
-            ])
-        results = owner.run_git_many(batch)
-        diff_head = results[0][1]
-        untracked = results[1][1]
-    else:
-        diff_head = git(owner, "diff", "HEAD")[1]
-        untracked = git(owner, "ls-files", "-z", "--others", "--exclude-standard", "--", "tests", "src")[1]
+    results = _plan_git_queries(owner, explicit)
+    diff_head = results[0][1]
+    untracked = results[1][1]
     paths = os.fsdecode(untracked).split("\0")[:-1]
     digest = hashlib.sha256(diff_head)
     for path in paths:
@@ -144,12 +153,8 @@ def test_plan(owner, explicit, *, head=None):
     if explicit:
         targets = [(path, "explicit path") for path in explicit]
     else:
-        if isinstance(owner, DirectRunner):
-            rc, base = results[2]
-            uncommitted = results[3][1]
-        else:
-            rc, base = git(owner, "merge-base", "origin/main", "HEAD", check=False)
-            uncommitted = git(owner, *diff_opts)[1]
+        rc, base = results[2]
+        uncommitted = results[3][1]
         if rc:
             raise Refused("no origin/main merge base", prefix="")
         base = os.fsdecode(base.strip())
@@ -176,50 +181,62 @@ def test_plan(owner, explicit, *, head=None):
     }
 
 
+def _reap_procs(procs):
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
 class DirectRunner:
     """Lightweight subprocess runner for --plan (git-only; no untrusted test jobs)."""
 
-    def check(self):
-        pass
-
-    def run(self, cmd, *, env=None, capture=False, log=None):
+    def run(self, cmd, *, capture=False):
         try:
             proc = subprocess.run(
                 cmd,
-                env=env,
                 stdout=subprocess.PIPE if capture else None,
                 check=False,
             )
-        except (FileNotFoundError, PermissionError) as exc:
-            print(f"test-pr: {cmd[0]}: {exc.strerror}", file=sys.stderr)
+        except OSError as exc:
+            print(f"test-pr: {cmd[0]}: {exc.strerror or exc}", file=sys.stderr)
             return (127 if isinstance(exc, FileNotFoundError) else 126), b""
         rc = proc.returncode
         return (rc if rc >= 0 else 128 - rc), (proc.stdout or b"")
 
     def run_git_many(self, specs):
         cwd = os.getcwd()
+        launched = []
         procs = []
         try:
             for args, check in specs:
-                procs.append((
-                    args,
-                    check,
-                    subprocess.Popen(["git", "-C", cwd, *args], stdout=subprocess.PIPE),
-                ))
-            results = []
-            for args, check, proc in procs:
-                out, _ = proc.communicate()
-                rc = proc.returncode
-                status = rc if rc >= 0 else 128 - rc
-                if status and check:
-                    raise Refused(f"git {args[0]} failed (exit {status})")
-                results.append((status, out or b""))
-            return results
+                try:
+                    proc = subprocess.Popen(["git", "-C", cwd, *args], stdout=subprocess.PIPE)
+                except OSError as exc:
+                    print(f"test-pr: git: {exc.strerror or exc}", file=sys.stderr)
+                    status = 127 if isinstance(exc, FileNotFoundError) else 126
+                    if check:
+                        raise Refused(f"git {_git_subcommand(args)} failed (exit {status})") from exc
+                    launched.append((args, check, None, status))
+                    continue
+                procs.append(proc)
+                launched.append((args, check, proc, 0))
+            return [self._collect_git(args, check, proc, status) for args, check, proc, status in launched]
         finally:
-            for _args, _check, proc in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+            _reap_procs(procs)
+
+    @staticmethod
+    def _collect_git(args, check, proc, status):
+        if proc is None:
+            return status, b""
+        out, _ = proc.communicate()
+        rc = proc.returncode
+        status = rc if rc >= 0 else 128 - rc
+        if status and check:
+            raise Refused(f"git {_git_subcommand(args)} failed (exit {status})")
+        return status, out or b""
 
 
 def _prepare_worktree_and_record(owner, options):
