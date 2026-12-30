@@ -22743,34 +22743,35 @@ async def test_finish_returns_only_the_follow_up_not_already_delivered(
     monkeypatch.setitem(
         AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
     )
-    store = ConversationStore(tmp_path)
-    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
-    loop.explicit_finish = True
-
-    await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-    await asyncio.wait_for(backend.child_started.wait(), timeout=2)
-    handle = _run_handle_from_receipt(store)
-    await _send_follow_up(loop, handle, "first follow-up")
-    child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-    backend.release_child.set()
-    await asyncio.wait_for(backend.finish_context_seen.wait(), timeout=10)
-    child_store = ConversationStore(child_path.parent, session_id=child_path.name)
-    assert len(await asyncio.to_thread(child_store.pending_prompts)) == 1
-    await _send_follow_up(loop, handle, "second follow-up")
-    backend.release_finish.set()
-    await asyncio.wait_for(backend.finish_generated.wait(), timeout=2)
-    await wait_background_owner(loop)
-    assert (
-        store.agent_notifications(pending_only=False)[-1].data["status"] == "completed"
-    )
-
-    assert backend.finish_attempts == 1
-    assert backend.child_prompts.count("first follow-up") == 1
-    assert "second follow-up" not in backend.child_prompts
-    with child_store:
-        report = await asyncio.to_thread(child_store.pending_prompt_queue.explicit_finish_report)
-        assert report is not None and report["summary"].startswith("Unhandled follow-ups (1): ")
-    await loop.close()
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        loop.explicit_finish = True
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            await await_or_fail(backend.child_started.wait(), what="child starts")
+            handle = _run_handle_from_receipt(store)
+            await _send_follow_up(loop, handle, "first follow-up")
+            child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
+            backend.release_child.set()
+            await await_or_fail(backend.finish_context_seen.wait(), what="first follow-up in finish context")
+            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
+                assert len(await asyncio.to_thread(child.pending_prompts)) == 1
+            await _send_follow_up(loop, handle, "second follow-up")
+            backend.release_finish.set()
+            await await_or_fail(backend.finish_generated.wait(), what="child generates finish")
+            await wait_background_owner(loop)
+            terminal, = store.agent_notifications(pending_only=False)
+            assert terminal.data["status"] == "completed"
+            assert backend.finish_attempts == 1
+            assert backend.child_prompts.count("first follow-up") == 1
+            assert "second follow-up" not in backend.child_prompts
+            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
+                report = await asyncio.to_thread(child.pending_prompt_queue.explicit_finish_report)
+                assert report is not None and report["summary"].startswith("Unhandled follow-ups (1): ")
+        finally:
+            backend.release_child.set()
+            backend.release_finish.set()
+            await loop.close()
 
 
 class FinishDraftBackend(OfflineBackend):
