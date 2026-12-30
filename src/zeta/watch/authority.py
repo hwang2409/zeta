@@ -23,7 +23,7 @@ from .github import (
     _object,
     _repo,
 )
-from .github_rest import GitHubREST
+from .github_rest import AuthRejected, GitHubREST
 from .polling import Repository
 
 _PR_PERMISSIONS = ("administration", "checks", "contents", "metadata", "pull_requests", "statuses")
@@ -81,9 +81,15 @@ def _matches_repo(raw: object, grant: GitHubGrant) -> bool:
     return _int(row.get("id")) == grant.repository_id and _repo(row.get("full_name")) == grant.repository
 
 
+@dataclass(slots=True)
+class _MintFence:
+    expires: float
+    valid: bool = True
+
+
 @dataclass(frozen=True, slots=True)
 class _Mint:
-    expires: float
+    fence: _MintFence
     token: str = field(repr=False)
 
 
@@ -112,8 +118,16 @@ class GitHubAppIssuer:
         self._generation = 0
 
     def _check_fence(self, generation: int) -> None:
-        if not self._is_current() or generation != self._generation:
+        with self._lock:
+            current_generation = self._generation
+        if not self._is_current() or generation != current_generation:
             raise EvidenceUnavailable("GitHub proof was invalidated")
+
+    def _invalidate_mint(self, fence: _MintFence) -> None:
+        with self._lock:
+            fence.valid = False
+            if self._mint is not None and self._mint.fence is fence:
+                self._mint = None
 
     def _verify(
         self, rest: GitHubREST, deadline: float, generation: int,
@@ -135,7 +149,8 @@ class GitHubAppIssuer:
             raise EvidenceUnavailable("GitHub installation approval is unavailable")
         with self._lock:
             mint = self._mint
-        if mint is None or mint.expires <= self._clock() + _EXPIRY_MARGIN:
+            usable = mint is not None and mint.fence.valid
+        if mint is None or not usable or mint.fence.expires <= self._clock() + _EXPIRY_MARGIN:
             self._check_fence(generation)
             payload, _ = rest.request(
                 f"/app/installations/{grant.installation_id}/access_tokens", jwt, deadline,
@@ -154,12 +169,16 @@ class GitHubAppIssuer:
                 expires = expiry.timestamp()
                 if not self._clock() + _EXPIRY_MARGIN < expires <= self._clock() + _MAX_MINT_LIFETIME:
                     raise ValueError
-                mint = _Mint(expires, _bearer(issued.get("token")))
+                mint = _Mint(_MintFence(expires), _bearer(issued.get("token")))
             except (ValueError, OverflowError, OSError):
                 raise EvidenceUnavailable("invalid GitHub mint response") from None
-        proof_until = min(deadline, self._monotonic() + mint.expires - self._clock() - _EXPIRY_MARGIN)
+        proof_until = min(deadline, self._monotonic() + mint.fence.expires - self._clock() - _EXPIRY_MARGIN)
         self._check_fence(generation)
-        raw, has_next = rest.request("/installation/repositories?per_page=2&page=1", mint.token, proof_until)
+        try:
+            raw, has_next = rest.request("/installation/repositories?per_page=2&page=1", mint.token, proof_until)
+        except AuthRejected:
+            self._invalidate_mint(mint.fence)
+            raise WatchAccessRefused("GitHub watch authorization was rejected") from None
         membership = _object(raw)
         rows = _list(membership.get("repositories"))
         if has_next or _int(membership.get("total_count")) != 1 or len(rows) != 1 or not _matches_repo(rows[0], grant):
@@ -167,7 +186,11 @@ class GitHubAppIssuer:
         with self._lock:
             if generation != self._generation:
                 raise EvidenceUnavailable("GitHub proof was invalidated")
-            self._mint = mint
+            if not mint.fence.valid:
+                raise WatchAccessRefused("GitHub watch authorization was rejected")
+            if (self._mint is None or not self._mint.fence.valid
+                or mint.fence.expires >= self._mint.fence.expires):
+                self._mint = mint
         return mint, proof_until
 
 
@@ -181,14 +204,17 @@ class GitHubProof:
         self._issuer, self._selector = issuer, selector
         self._rest = rest
         self._mint: _Mint | None = mint
-        self._expires = mint.expires
+        self._mint_fence = mint.fence
         self._deadline, self._generation = deadline, generation
         self._usable = True
 
     def require_current(self) -> None:
         issuer = self._issuer
-        if (not self._usable or not issuer._is_current() or self._generation != issuer._generation
-            or issuer._monotonic() >= self._deadline or issuer._clock() + _EXPIRY_MARGIN >= self._expires):
+        with issuer._lock:
+            valid = self._usable and self._mint_fence.valid and self._generation == issuer._generation
+        if (not valid or not issuer._is_current()
+            or issuer._monotonic() >= self._deadline
+            or issuer._clock() + _EXPIRY_MARGIN >= self._mint_fence.expires):
             raise WatchAccessRefused("GitHub watch proof is no longer current")
 
     def __call__(self, path: str) -> object:
@@ -231,8 +257,14 @@ class GitHubProof:
             raise EvidenceUnavailable("invalid GitHub evidence pagination")
         try:
             raw, has_next = self._rest.request(path, mint.token, self._deadline)
+        except AuthRejected:
+            with self._issuer._lock:
+                self._usable = False
+            self._issuer._invalidate_mint(self._mint_fence)
+            raise WatchAccessRefused("GitHub watch authorization was rejected") from None
         except EvidenceUnavailable:
-            self._usable = False
+            with self._issuer._lock:
+                self._usable = False
             raise
         self.require_current()
         if has_next:

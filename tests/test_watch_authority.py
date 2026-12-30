@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 
+from tests.support.owned import hang_guard
 from zeta.watch.authority import (
     GitHubAppIssuer,
     GitHubGrant,
@@ -22,7 +25,8 @@ from zeta.watch.github import (
     collect_pr_checks,
     collect_run_attempt,
 )
-from zeta.watch.polling import Repository
+from zeta.watch.github_rest import GitHubREST
+from zeta.watch.polling import RateLimited, Repository
 
 REPO = Repository("github.com", "acme/widget")
 HEAD = "a" * 40
@@ -51,6 +55,9 @@ class Provider:
         self.force_classic_404 = False
         self.next_rules_page = False
         self.reject_membership = False
+        self.revoked_bearers: set[str] = set()
+        self.reject_status = 401
+        self.on_evidence = None
         self.issuer = GitHubAppIssuer(
             grant, app_jwt=lambda _: "app-fixture", is_current=lambda: self.current,
             clock=lambda: self.now, monotonic=lambda: self.now, transport=httpx.MockTransport(self.respond),
@@ -76,7 +83,16 @@ class Provider:
                 "permissions": self.effective, "token": f"installation-fixture-{self.issued}",
                 "expires_at": datetime.fromtimestamp(self.now + 60, UTC).isoformat(),
             })
-        assert request.method == "GET" and auth == f"Bearer installation-fixture-{self.issued}"
+        token = auth.removeprefix("Bearer ")
+        assert request.method == "GET" and (
+            auth == f"Bearer installation-fixture-{self.issued}" or token in self.revoked_bearers
+        )
+        if self.on_evidence is not None and path.startswith(PREFIX):
+            custom = self.on_evidence(request)
+            if custom is not None:
+                return custom
+        if token in self.revoked_bearers:
+            return httpx.Response(self.reject_status)
         if path == "/installation/repositories":
             if self.reject_membership:
                 return httpx.Response(401)
@@ -236,3 +252,160 @@ def test_run_uses_its_separate_grant_and_scopes_reads_to_the_exact_attempt():
     assert (result["run_id"], result["attempt"], result["head_sha"]) == (7, 2, HEAD)
     assert all("/actions/" not in path or path.startswith(f"{PREFIX}/actions/runs/7/attempts/2")
                for _, path, _ in provider.requests)
+
+
+def test_redirect_is_single_call_and_suppresses_httpcore_header_logs(caplog):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpcore.http11")
+    location = "https://redirect.invalid/watch?token=synthetic-location-literal"
+    cookie = "watch_session=synthetic-cookie-literal; HttpOnly"
+    headers = {"Location": location, "Set-Cookie": cookie}
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        # Match httpcore's DEBUG header trace on raw responses.
+        logging.getLogger("httpcore.http11").debug("receive_response_headers.complete headers=%r", headers)
+        return httpx.Response(302, headers=headers)
+
+    with GitHubREST.open(httpx.MockTransport(handle), lambda: 0.0, lambda: 0.0) as rest, pytest.raises(
+        EvidenceUnavailable,
+    ) as caught:
+        rest.request(f"{PREFIX}/pulls/17", "bearer-fixture", 10.0)
+    logging.getLogger("httpcore.http11").debug("outside-private-io")
+
+    assert len(calls) == 1
+    assert location not in caplog.text and cookie not in caplog.text
+    assert "synthetic-location-literal" not in caplog.text and "synthetic-cookie-literal" not in caplog.text
+    assert "Location" not in caplog.text and "Set-Cookie" not in caplog.text
+    assert location not in str(caught.value) and cookie not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "outside-private-io" in caplog.text
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_proof_auth_rejection_invalidates_shared_mint_without_inline_retry(status):
+    provider = Provider()
+    with provider.open() as (grant, proof_closed):
+        saved = grant.binding()
+    with provider.open(expected=saved) as (_, proof_a), provider.open(expected=saved) as (_, proof_b):
+        assert provider.issued == 1
+        provider.revoked_bearers.add("installation-fixture-1")
+        provider.reject_status = status
+        before = len(provider.requests)
+        with pytest.raises(WatchAccessRefused):
+            proof_a(f"{PREFIX}/pulls/17")
+        assert provider.requests[before:] == [("GET", f"{PREFIX}/pulls/17", "Bearer installation-fixture-1")]
+        assert provider.issued == 1
+        with pytest.raises(WatchAccessRefused):
+            proof_a.require_current()
+        with pytest.raises(WatchAccessRefused):
+            proof_b.require_current()
+        with pytest.raises(WatchAccessRefused):
+            proof_closed.require_current()
+        after = len(provider.requests)
+        with pytest.raises(WatchAccessRefused):
+            proof_b(f"{PREFIX}/pulls/17")
+        assert len(provider.requests) == after
+    with provider.open(expected=saved) as (_, proof_next):
+        proof_next.require_current()
+        assert proof_next(f"{PREFIX}/pulls/17")["number"] == 17
+    assert provider.issued == 2
+
+
+def test_cached_bearer_rejection_during_verify_evicts_mint_for_next_open():
+    provider = Provider()
+    with provider.open() as (grant, proof_a):
+        saved = grant.binding()
+    provider.revoked_bearers.add("installation-fixture-1")
+    before = len(provider.requests)
+    with pytest.raises(WatchAccessRefused), provider.open(expected=saved):
+        pytest.fail("revoked cached bearer must not open a reader")
+    assert [method for method, _, _ in provider.requests[before:]] == ["GET", "GET"]
+    assert provider.issued == 1
+    with pytest.raises(WatchAccessRefused):
+        proof_a.require_current()
+    with provider.open(expected=saved) as (_, proof_b):
+        proof_b.require_current()
+        assert proof_b(f"{PREFIX}/pulls/17")["number"] == 17
+    assert provider.issued == 2
+
+
+def test_stale_mint_rejection_does_not_revoke_successor_mint_or_installation():
+    provider = Provider()
+    with provider.open() as (grant, proof_0):
+        saved = grant.binding()
+        in_flight = threading.Event()
+        release = threading.Event()
+        captured: list[Exception] = []
+        stale_proof = []
+
+        def hold_first(request):
+            if request.headers["authorization"] == "Bearer installation-fixture-1" and not in_flight.is_set():
+                in_flight.set()
+                assert release.wait(hang_guard())
+                return httpx.Response(401)
+            return None
+
+        provider.on_evidence = hold_first
+
+        def run_stale():
+            with provider.open(expected=saved) as (_, proof_1):
+                stale_proof.append(proof_1)
+                try:
+                    proof_1(f"{PREFIX}/pulls/17")
+                except (WatchAccessRefused, EvidenceUnavailable) as exc:
+                    captured.append(exc)
+
+        worker = threading.Thread(target=run_stale)
+        worker.start()
+        try:
+            assert in_flight.wait(hang_guard())
+            assert provider.issued == 1
+            provider.revoked_bearers.add("installation-fixture-1")
+            with pytest.raises(WatchAccessRefused):
+                proof_0(f"{PREFIX}/pulls/17")
+            assert provider.issued == 1
+            with provider.open(expected=saved) as (_, proof_2):
+                assert provider.issued == 2
+                release.set()
+                worker.join(hang_guard())
+                assert not worker.is_alive()
+                assert len(captured) == 1 and isinstance(captured[0], WatchAccessRefused)
+                proof_2.require_current()
+                assert proof_2(f"{PREFIX}/pulls/17")["number"] == 17
+                with provider.open(expected=saved) as (_, proof_3):
+                    proof_3.require_current()
+                assert provider.issued == 2
+        finally:
+            release.set()
+            worker.join(hang_guard())
+    with pytest.raises(WatchAccessRefused):
+        proof_0.require_current()
+    with pytest.raises(WatchAccessRefused):
+        stale_proof[0].require_current()
+
+
+def test_non_auth_error_only_invalidates_its_own_proof_not_shared_mint():
+    provider = Provider()
+    with provider.open() as (grant, proof_a):
+        saved = grant.binding()
+        with provider.open(expected=saved) as (_, proof_b):
+            responses = iter([
+                httpx.Response(500),
+                None,
+                httpx.Response(403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000120"}),
+            ])
+            provider.on_evidence = lambda _request: next(responses, None)
+            with pytest.raises(EvidenceUnavailable):
+                proof_a(f"{PREFIX}/pulls/17")
+            with pytest.raises(WatchAccessRefused):
+                proof_a.require_current()
+            proof_b.require_current()
+            assert proof_b(f"{PREFIX}/pulls/17")["number"] == 17
+            with pytest.raises(RateLimited):
+                proof_b(f"{PREFIX}/pulls/17")
+            proof_b.require_current()
+    with provider.open(expected=saved) as (_, proof_c):
+        proof_c.require_current()
+    assert provider.issued == 1

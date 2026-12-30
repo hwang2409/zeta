@@ -302,7 +302,9 @@ def _policy(repo: _RepoEvidence, pull: _Pull) -> _Policy:
 
 
 def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str, Any]]:
-    checks: dict[tuple[str, int], dict[str, Any]] = {}
+    suites: dict[tuple[str, int], dict[int, dict[str, Any]]] = {}
+    seen_ids: set[int] = set()
+    incomplete_suites: set[tuple[str, int, int]] = set()
     for row in repo.pages(f"/commits/{sha}/check-runs?filter=all", key="check_runs"):
         name = _text(row.get("name"))
         if name not in names:
@@ -310,21 +312,34 @@ def _check_rows(repo: _RepoEvidence, sha: str, names: set[str]) -> list[dict[str
         if _sha(row.get("head_sha")) != sha:
             raise EvidenceUnavailable("check commit mismatch")
         check_id = _int(row.get("id"))
-        app = _int(_object(row.get("app")).get("id"))
-        key = name, app
-        if check_id == checks.get(key, {}).get("id"):
+        if check_id in seen_ids:
             raise EvidenceUnavailable("duplicate check id")
-        if check_id < checks.get(key, {}).get("id", 0):
-            continue
+        seen_ids.add(check_id)
+        app = _int(_object(row.get("app")).get("id"))
+        suite_id = _int(_object(row.get("check_suite")).get("id"))
         status = _text(row.get("status"), 48)
         conclusion = row.get("conclusion") if status == "completed" else None
         if status == "completed" and (not isinstance(conclusion, str) or conclusion not in _CONCLUSIONS):
             raise EvidenceUnavailable("check conclusion unavailable")
-        checks[key] = {
-            "kind": "check", "name": name, "app_id": app, "id": check_id,
-            "suite_id": _int(_object(row.get("check_suite")).get("id")), "conclusion": conclusion,
-            "status": status,
-        }
+        if status != "completed":
+            incomplete_suites.add((name, app, suite_id))
+        key = name, app
+        by_suite = suites.setdefault(key, {})
+        existing = by_suite.get(suite_id)
+        if existing is None or check_id > existing["id"]:
+            by_suite[suite_id] = {
+                "kind": "check", "name": name, "app_id": app, "id": check_id,
+                "suite_id": suite_id, "conclusion": conclusion, "status": status,
+            }
+    checks: dict[tuple[str, int], dict[str, Any]] = {}
+    for key, by_suite in suites.items():
+        name, app = key
+        latest = max(by_suite.values(), key=lambda entry: entry["id"])
+        conclusions = {entry["conclusion"] for entry in by_suite.values()}
+        if (any((name, app, sid) in incomplete_suites for sid in by_suite)
+            or len(conclusions) != 1 or None in conclusions):
+            latest = {**latest, "conclusion": None}
+        checks[key] = latest
     statuses: dict[str, dict[str, Any]] = {}
     for row in repo.pages(f"/commits/{sha}/statuses"):
         name = _text(row.get("context"))
