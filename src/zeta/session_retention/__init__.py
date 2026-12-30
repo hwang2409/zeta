@@ -45,6 +45,8 @@ from ..storage_format import (
     WriterLease,
     feature_enabled,
     open_reader,
+)
+from ._format import (
     validate_retention_arm,
     validate_retention_history,
     validate_retention_state,

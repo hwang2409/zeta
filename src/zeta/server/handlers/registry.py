@@ -145,7 +145,6 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.BACKGROUND_TASK_CANCEL: _F,
     _M.CHILD_RUN_LIST: _S,
     _M.CHILD_RUN_SEND: _O,
-    _M.WATCH: _O,
     _M.MCP_REFRESH_TOOLS: _F,
     _M.STATE_SESSIONS: _N,
     _M.STATE_SESSION: _N,
@@ -214,6 +213,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
     ("session_compact_v1", "session_compact"): _O,
+    ("watch_v1", "watch"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -739,44 +739,6 @@ async def child_run_send(client, request_id, params, controller):
     return await child_runs.send(params, controller)
 
 
-async def watch(client, request_id, params, controller):
-    from ...core.store._child_runs import parse_child_run_id
-    from ...runtime.role_resume import RoleOpenedSession
-    from ...watch.authority import WatchAccessRefused
-    from ...watch.polling import RateLimited
-    from ...watch.reader import list_watches
-    from ..session_visibility import read_watch_references
-
-    runtime = controller.runtime
-    _require_attached_session(runtime, params)
-    target = params.get("child_run_id")
-    loop = runtime.loop
-    if loop is None:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
-    store = loop.store
-    arguments = {key: value for key, value in params.items() if key not in {"session_id", "child_run_id"}}
-    try:
-        if target is not None:
-            parse_child_run_id(store.session_id, target)
-        if arguments == {"action": "list"}:
-            rows = await list_watches(store, store.session_id, target, owner=getattr(loop, "_background_owner", None))
-            opened = getattr(loop, "_role_opened", None)
-            if target is None and isinstance(opened, RoleOpenedSession):
-                rows += await read_watch_references(runtime, opened, local=client._peer.transport == "unix")
-            return {"watches": list(rows)}
-        if target is not None:
-            loop = loop._background_owner.loop_for_run(target)
-            if loop is None:
-                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
-        return {"watches": await loop.watch_action(arguments)}
-    except WatchAccessRefused as exc:
-        raise ProtocolError(ErrorDescriptor.WATCH_ACCESS_REFUSED, ErrorDescriptor.WATCH_ACCESS_REFUSED.meaning) from exc
-    except ValueError as exc:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from exc
-    except (OSError, RateLimited) as exc:
-        raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "watch state is unavailable") from exc
-
-
 async def mcp_refresh_tools(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
@@ -855,7 +817,6 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.BACKGROUND_TASK_CANCEL: cancel_background_task,
     MethodDescriptor.CHILD_RUN_LIST: child_run_list,
     MethodDescriptor.CHILD_RUN_SEND: child_run_send,
-    MethodDescriptor.WATCH: watch,
     MethodDescriptor.MCP_REFRESH_TOOLS: mcp_refresh_tools,
     MethodDescriptor.STATE_SESSIONS: state_sessions,
     MethodDescriptor.STATE_SESSION: state_session,

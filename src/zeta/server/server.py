@@ -51,8 +51,8 @@ from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
-from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
+from .home_approval import HomeApproval
 from .parking import ParkedPairs
 from .protocol import (
     MAX_FRAME_BYTES,
