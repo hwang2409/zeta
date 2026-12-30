@@ -25,6 +25,8 @@ from ...core.session_files import (
 )
 from ...storage_format import WriterLease, mapping_mutations
 
+from ...input_redaction import redact_oauth_callbacks
+
 DRAFT_WRITE_DELAY = 0.2
 PERSISTENCE_FLUSH_TIMEOUT = 2.0
 _LOGGER = logging.getLogger(__name__)
@@ -300,7 +302,7 @@ class DraftPersistence:
         if next_image_token is None:
             next_image_token = 1
         self._revision += 1
-        self._pending_text = text
+        self._pending_text = redact_oauth_callbacks(text)
         self._pending_revision = self._revision
         self._pending_attachment_tokens = tuple(
             (token, str(Path(path))) for token, path in attachment_tokens.items()

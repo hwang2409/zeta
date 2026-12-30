@@ -21,6 +21,7 @@ from rich.text import Text
 
 from ..core.abort import AbortSignal
 from ..core.slash import compaction_row_text
+from ..input_redaction import redact_oauth_callbacks
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
     FAILED_TURN_ERROR,
@@ -907,7 +908,7 @@ class SubmissionMixin:
         # Any submission retires an open model picker: its card would otherwise
         # linger with keys that no longer do anything.
         self._dismiss_model_picker()
-        text, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(redact_oauth_callbacks(value))
         if passthrough is not None:
             self._draft.mark_submitted()
             task = asyncio.create_task(self._run_shell_passthrough(passthrough))
@@ -940,7 +941,7 @@ class SubmissionMixin:
             self._submit_input(value, steer=steer)
             await asyncio.sleep(0)
             return
-        text, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(redact_oauth_callbacks(value))
         if passthrough is not None:
             self._draft.mark_submitted()
             await self._run_shell_passthrough(passthrough)

@@ -597,9 +597,11 @@ async def slash_list(client, request_id, params, controller):
 
 
 async def slash_run(client, request_id, params, controller):
+    from ...input_redaction import redact_oauth_callbacks
+
     runtime = controller.runtime
     validation.active(runtime, params)
-    text = validation.required_string(params, "text")
+    text = redact_oauth_callbacks(validation.required_string(params, "text"))
     registry = await slash_commands.registry_for_request(runtime, features=frozenset(client.features))
     control = controller.control
     busy = control.state_change_busy()

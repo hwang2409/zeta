@@ -38,6 +38,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
+from ..input_redaction import redact_oauth_callbacks
 from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
@@ -1153,7 +1154,9 @@ class TUIApp(
         asyncio.create_task(load())
 
     def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
-        self._agent_navigation.transcript_control.prompt_history.append(self._viewed_session_path(), value)
+        self._agent_navigation.transcript_control.prompt_history.append(
+            self._viewed_session_path(), redact_oauth_callbacks(value)
+        )
         if draft_revision is None:
             self._draft.clear()
         else:
@@ -1176,6 +1179,7 @@ class TUIApp(
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
         if not internal and self._open_panel_command(value):
             return True
+        value = redact_oauth_callbacks(value)
         if self._startup_replay_active and self._input_loop_active:
             self._startup_submissions.append((value, internal, steer))
             return True
