@@ -1049,12 +1049,14 @@ def _run_tui_lifecycle_captured(
                 restart_requested, restart_cancels_work = run_tui_session(
                     run_app, args, _run_tui, retention_owner
                 )
-                new_session_requested = run_app.new_session_requested
+                # A first-screen resume row reopens through the same path as --resume.
+                resume_requested = run_app.resume_choices.requested
+                new_session_requested = run_app.new_session_requested or resume_requested is not None
                 if new_session_requested:
                     _retain_active_draft(app, retained_drafts)
                     app = None
                     args.continue_session = False
-                    args.resume = None
+                    args.resume = resume_requested
             except terminal_render_error as exc:
                 _tui_print(f"zeta: {exc}")
                 _print_exit_hint(app)

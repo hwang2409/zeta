@@ -20,10 +20,7 @@ from rich.console import Console, RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
-from ..config.settings import (
-    DEFAULT_VOICE_ENGINE,
-    DEFAULT_VOICE_MODEL,
-)
+from ..config.settings import DEFAULT_VOICE_ENGINE, DEFAULT_VOICE_MODEL
 from ..core.approval import ApprovalPolicy
 from ..core.process_env import subprocess_env
 from ..core.project_context import (
@@ -78,6 +75,7 @@ from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
 from .runtime.overlay_opener import OverlayOpenerMixin
 from .runtime.prompt import PromptRuntimeMixin
+from .runtime.resume_choices import ResumeChoices
 from .runtime.stream import StreamEventMixin
 from .runtime.voice import VoiceInputMixin
 from .runtime_close import RuntimeCloseMixin
@@ -94,10 +92,7 @@ from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
 from .theme import RICH_THEME
 from .todo import TodoWidget
-from .transcript import (
-    TranscriptPresenter,
-    TranscriptWidget,
-)
+from .transcript import TranscriptPresenter, TranscriptWidget
 from .transcript.finder_runtime import FinderRuntimeMixin
 from .transcript.history_finder import HistoryFinder
 from .transcript.paged_history import PagedTranscriptHistory, TUIHistoryUnit
@@ -450,6 +445,7 @@ class TUIApp(
         self._external_tools = external_tools
         self._ephemeral_root = ephemeral_root
         self._new_session_requested = False
+        self.resume_choices = ResumeChoices()
         self._session_name = session_name
         self._on_name_change = on_name_change
         self._key_remap: dict[str, str] = dict(key_remap or {})
@@ -664,6 +660,8 @@ class TUIApp(
                 app.composer_can_focus_agent_list()
             ),
             interaction_ready=lambda: app.interaction_ready(),
+            resume_choice_count=lambda: app.resume_choices.count(app.composer_empty),
+            on_resume_choice=lambda index: app.resume_choices.choose(index, app.request_exit),
             key_remap=self._key_remap,
         )
         session = FullScreenPromptSession(

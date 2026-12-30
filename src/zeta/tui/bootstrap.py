@@ -28,6 +28,7 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
     resolve_prompt_argument,
 )
+from ..core.resume_candidates import resume_candidates
 from ..core.session import (
     SessionError,
     SessionManager,
@@ -64,6 +65,7 @@ from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
 from .layout import content_width, resume_picker_line
 from .render import render_event
+from .runtime.resume_choices import ResumeChoices
 
 if TYPE_CHECKING:
     from .app import TUIApp
@@ -721,6 +723,10 @@ def _create_app_with_root(
     if composition.memory_reconciler is not None:
         composition.memory_reconciler.notice = app._print_system
     subscribe_tui_update_notice(app)
+    if not resuming and not ephemeral and getattr(args, "prompt", None) is None:
+        app.resume_choices = ResumeChoices(lambda: resume_candidates(
+            manager, project_id=metadata.project_id, cwd=metadata.cwd, exclude=metadata.session_id,
+        ))
     return app
 
 
