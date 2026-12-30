@@ -881,14 +881,20 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
         assert "untrusted-wire-marker" not in json.dumps(list(client.buffered))
 
 
+async def _tui_completion_history(tui):
+    # Serve publishes child_ended when the receipt commits. TUI completion cards
+    # appear at a turn boundary or on history load, not on that wire event.
+    await tui._rebuild_transcript_async()
+    return Text.from_ansi(tui._transcript.render(160)).plain
+
+
 @pytest.mark.asyncio
 @pytest.mark.platform
 async def test_external_frame_failure_preserves_partial_work(tmp_path):
     async with _external_session(tmp_path, "partial-frame-failure") as (
-        _server, client, scope, run_id, output, tui,
+        _server, client, scope, run_id, _output, tui,
     ):
-        ended = await client.event("child_ended", {"run_id": run_id})
-        child = ended["child"]
+        child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
         assert child["turns_used"] == 0
         assert child["tool_count"] == 1
@@ -896,33 +902,43 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
         assert (tmp_path / "inspection.txt").read_text() == "fixture artifact"
         assert "Inspection reached the artifact." in child["final_result"]
         assert str(tmp_path) in child["final_result"]
-        if tui._background_drain is not None:
-            await await_or_fail(tui._background_drain, what="render partial ACP handoff")
-        assert "Inspection reached the artifact." in output.getvalue()
-        assert "acp_limit: inbound frame" in output.getvalue()
         listed = await client.request(5, "child_run_list", scope)
-        assert "Inspection reached the artifact." in json.dumps(listed["result"])
+        assert listed["result"]["runs"][0]["final_result"] == child["final_result"]
+        parent_history = await client.request(6, "session_history", scope)
+        receipt = _completion(parent_history, run_id)
+        assert "report_status" not in receipt
+        card = await _tui_completion_history(tui)
+        for projected in (child["final_result"], receipt["text"], card):
+            assert "Partial report (unconfirmed): Inspection reached the artifact." in projected
+            assert "acp_limit: inbound frame" in projected
+            assert "[secret omitted]" in projected
+            assert "fixturecredentialcanary1234" not in projected
+            assert "reply-tail-canary" not in projected
+            assert "raw-wire-canary" not in projected
+        assert len(child["final_result"].encode()) < 2_000
+        history = await client.request(7, "child_run_history", {**scope, "run_id": run_id})
+        assert "Inspection reached the artifact." not in json.dumps(history["result"]["messages"])
         pid = next(row["pid"] for row in _journal(tmp_path) if "pid" in row)
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
 async def test_external_report_survives_normalized_reply_truncation(tmp_path):
     async with _external_session(tmp_path, "long-report") as (
-        _server, client, scope, run_id, output, tui,
+        _server, client, scope, run_id, _output, tui,
     ):
         child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
         assert child["turns_used"] == 1
         assert "Closing report after long output." in child["final_result"]
-        if tui._background_drain is not None:
-            await await_or_fail(tui._background_drain, what="render closing ACP report")
-        assert "Closing report after long output." in output.getvalue()
+        assert "Closing report after long output." in await _tui_completion_history(tui)
         history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
         messages = json.dumps(history["result"]["messages"], ensure_ascii=False)
         assert messages.count("Retained opening.") == 1
         assert messages.count("[ACP reply truncated]") == 1
+        assert messages.count("é") == (10_000 - len("Retained opening.\n")) // 2
         assert "Closing report after long output." not in messages
 
 
