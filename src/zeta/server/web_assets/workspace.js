@@ -30,6 +30,12 @@ export function workspace(catalogChanged) {
   let receiver;
   let busy = false;
   let generation = 0;
+  let reclaimTimer;
+  const reclaimMaxTries = 6;
+  const cancelReclaim = () => {
+    clearTimeout(reclaimTimer);
+    reclaimTimer = undefined;
+  };
   const active = (s) => selected === s;
   const controller = () => catalog?.role === "controller";
   const close = () => {
@@ -73,11 +79,12 @@ export function workspace(catalogChanged) {
     $("steer").disabled = !canSubmit || !running || !has(link, "steer");
     $("stop").disabled = !write || !running || !has(link, "abort") || s.stopping;
     $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
-      !["uncertain", "queued"].includes(value?.pending?.state);
+      value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
     view.update(s.older ?? s.model, s.model ? "No messages on this page." : s.note || "No transcript loaded.", reset);
   }
   function initialize(row, note) {
+    cancelReclaim();
     close();
     generation++;
     receiver = undefined;
@@ -147,6 +154,13 @@ export function workspace(catalogChanged) {
         if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
         if (frame.event === "user_message" && frame.mode === "send") s.turn = "running";
         delivery.event(id, frame);
+        if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
+          if (s.authority === "owner" && has(target, "delivery_status", "delivery_id")) {
+            void delivery.check({rpc: target.rpc, id}, s.draft);
+          } else {
+            delivery.turnEnd(id);
+          }
+        }
       }
       paint();
     });
@@ -171,6 +185,11 @@ export function workspace(catalogChanged) {
     s.approvals = feed.approvalCount;
     s.authority = kind === "reader" ? null : kind;
     paint(true);
+    const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
+    delivery.reconcile(id, page.messages, {checkPending: !canCheck, idle: s.turn === "idle"});
+    if (canCheck && active(s) && link === target) {
+      await delivery.check({rpc: target.rpc, id}, s.draft);
+    }
   }
   function invalidate(s, target, kind, reason) {
     if (!active(s) || link !== target) return;
@@ -195,7 +214,14 @@ export function workspace(catalogChanged) {
       if (link === source && active(s)) receiver?.(frame);
     }, reclaim?.id);
     link = target;
-    await target.ready;
+    let upgraded = false;
+    const upgrade = target.rpc.ready.then(() => { upgraded = true; }, () => {});
+    try { await target.ready; }
+    catch (error) {
+      await upgrade;
+      if (!upgraded) throw Object.assign(error instanceof Error ? error : new Error("Upgrade failed"), {upgrade: true});
+      throw error;
+    }
     if (!active(s) || link !== target) return;
     if (!canReplay(target) || (kind !== "reader" && !reclaimable(target)) ||
         (reclaim && target.instance !== reclaim.instance)) throw new Error("Server or capabilities changed");
@@ -211,9 +237,29 @@ export function workspace(catalogChanged) {
       catalogChanged(true);
     }
     await join(s, target, kind);
-    if (active(s) && link === target && kind === "owner" && has(target, "delivery_status", "delivery_id")) {
-      await delivery.check({rpc: target.rpc, id: s.session_id}, s.draft);
-    }
+  }
+  function scheduleReclaim(s, instance, attempt = 0) {
+    cancelReclaim();
+    const epoch = generation;
+    const delay = Math.min(5000, 300 * 2 ** attempt);
+    reclaimTimer = setTimeout(() => {
+      reclaimTimer = undefined;
+      if (epoch !== generation || !active(s) || link || !catalog || !s.interrupted || busy) return;
+      void lock(s, async () => {
+        s.note = "Reconnecting to the resident session…";
+        paint();
+        try { await connect(s, "owner", null, {id: s.session_id, instance}); }
+        catch (error) {
+          close();
+          if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
+            s.note = "Reconnecting to the resident session…";
+            scheduleReclaim(s, instance, attempt + 1);
+          } else {
+            s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
+          }
+        }
+      });
+    }, delay);
   }
   function lost(s, target, kind) {
     if (!active(s) || target !== link) return;
@@ -229,21 +275,11 @@ export function workspace(catalogChanged) {
     s.authority = null;
     if (!reclaimable(target) || !catalog) { paint(); return; }
     // A close rejects in-flight requests first; let their handlers mark uncertainty.
-    setTimeout(() => {
-      if (!active(s) || link || !catalog || !s.interrupted || busy) return;
-      void lock(s, async () => {
-        s.note = "Reconnecting to the resident session…";
-        paint();
-        try { await connect(s, "owner", null, {id: s.session_id, instance: target.instance}); }
-        catch {
-          close();
-          s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
-        }
-      });
-    }, 300);
+    scheduleReclaim(s, target.instance, 0);
     paint();
   }
   function acquire(s, kind, method) {
+    cancelReclaim();
     void lock(s, async () => {
       s.note = method === "new_session" ? "Opening a new session…" : "Acquiring the selected session…";
       paint();
@@ -363,6 +399,7 @@ export function workspace(catalogChanged) {
     attach(state) { catalog = state; paint(); },
     offline() {
       catalog = undefined;
+      cancelReclaim();
       generation++;
       busy = false;
       close();
