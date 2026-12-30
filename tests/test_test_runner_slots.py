@@ -195,7 +195,7 @@ def test_legacy_and_repo_share_three_live_slots(tmp_path, slot_repo, shim):
         cancel = start(stack, slot_repo, starts[3], runner(tmp_path, "cancel"))
         _read_until(cancel.stderr, b"all 3 test slots busy")
         cancel.send_signal(signal.SIGINT)
-        assert cancel.wait(timeout=hang_guard(10)) == -signal.SIGINT
+        assert cancel.wait(timeout=hang_guard(10)) == -signal.SIGINT, cancel.stderr.read()
         assert not (tmp_path / "cancel.txt").exists()
         queued = start(stack, slot_repo, starts[3], [*shim, *runner(tmp_path, "nested")])
         _read_until(queued.stderr, b"all 3 test slots busy")
@@ -237,10 +237,11 @@ def test_group_keeps_lease_after_leader_dies(tmp_path, slot_repo):
             stack.callback(os.close, pidfd)
         try:
             os.kill(leader, signal.SIGKILL)
-            assert holder.wait(timeout=hang_guard(10)) == -signal.SIGKILL
+            holder.wait(timeout=hang_guard(10))
             os.kill(worker, 0)
             queued = start(stack, slot_repo, env, runner(tmp_path, "queued"))
             _assert_queued(queued, "a surviving worker still owns the slot")
+            assert holder.returncode == -signal.SIGKILL, holder.stderr.read()
             assert int((root / "slot.1/pgid").read_text()) == os.getpgid(worker) == leader
         finally:
             os.write(fd, b"go\n")
@@ -306,7 +307,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         assert not (root / "slot.1").exists()
         os.write(release_delete, b"go\n")
         _read_until(first.stdout, b"FIRST\n")
-        assert second.poll() is None and (root / "slot.1/pgid").is_file()
+        assert second.poll() is None, second.stderr.read()
+        assert (root / "slot.1/pgid").is_file()
         os.write(release_hold, b"go\n")
         _read_until(second.stdout, b"SECOND\n")
         assert [p.wait(timeout=hang_guard(10)) for p in (first, second)] == [0, 0]

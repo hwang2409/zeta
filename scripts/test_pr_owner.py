@@ -203,8 +203,8 @@ def _child_wakeup():
         previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
         cleanup.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
 
-        def wait():
-            if selector.select():
+        def wait(timeout=None):
+            if selector.select(timeout):
                 os.read(read_fd, 4096)
 
         yield wait
@@ -406,7 +406,8 @@ def relay(entry, argv, *, env=None, pool=None):
                         print(f"test-slot: could not release {slot}: {exc}", file=sys.stderr)
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
-        signal.signal(sig, signal.SIG_DFL)
+        if sig != signal.SIGKILL:
+            signal.signal(sig, signal.SIG_DFL)
         os.kill(os.getpid(), sig)
     return rc
 
