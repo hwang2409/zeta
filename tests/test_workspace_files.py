@@ -348,10 +348,10 @@ async def test_recursive_search_refuses_restricted_descendants(tmp_path, restric
         "read(sub/secret)" if restriction == "read" else "search(sub/secret)",
     )}
     policy = ApprovalPolicy(always_allow=("search(sub)", "search(plain)"), default="deny", **rules)
-    async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True,
-                           approval_store=ConversationStore(tmp_path / "sessions", cwd=tmp_path)) as registry:
-        mixed = await registry.execute(ToolCall("mixed", "search", {"paths": ["plain", "sub"], "pattern": "needle"}))
-        plain = await registry.execute(ToolCall("plain", "search", {"paths": ["plain"], "pattern": "needle"}))
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True, approval_store=store) as registry:
+            mixed = await registry.execute(ToolCall("mixed", "search", {"paths": ["plain", "sub"], "pattern": "needle"}))
+            plain = await registry.execute(ToolCall("plain", "search", {"paths": ["plain"], "pattern": "needle"}))
     assert mixed["isError"] and "restricted path" in mixed["content"][0]["text"]
     assert "needle public" not in mixed["content"][0]["text"]
     assert plain["structuredContent"]["match_count"] == 1
@@ -372,9 +372,9 @@ async def test_search_refuses_substituted_approved_root(tmp_path, monkeypatch):
 
     monkeypatch.setattr(search_tool, "open_search_root", swap)
     policy = ApprovalPolicy(always_allow=("search(sub)",), default="deny")
-    async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True,
-                           approval_store=ConversationStore(tmp_path / "sessions", cwd=tmp_path)) as registry:
-        result = await registry.execute(ToolCall("swap", "search", {"paths": ["sub"], "pattern": "needle"}))
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        async with registry_at(tmp_path, approval_policy=policy, enforce_approvals=True, approval_store=store) as registry:
+            result = await registry.execute(ToolCall("swap", "search", {"paths": ["sub"], "pattern": "needle"}))
     assert result["isError"] and "identity changed" in result["content"][0]["text"], result
 
 
@@ -422,7 +422,8 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path):
         ScriptedTurn(tool_calls=[ToolCall("m", "edit", {"files": [edit("input", "needle old", "retry")]})]),
         ScriptedTurn([TextContent("done")]),
     ])
-    loop = AgentLoop(backend, ConversationStore(tmp_path / "sessions", cwd=tmp_path), skill_catalog=SkillCatalog.empty())
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     widget = TranscriptWidget()
     presenter = TranscriptPresenter(widget, Console(file=StringIO(), width=120), lambda: True, widget.append)
 
@@ -438,4 +439,7 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path):
         assert "needle old" in screen and "match cap" in screen
         assert "+edited line" in screen and "current excerpt" in screen
     finally:
-        await loop.close()
+        try:
+            await loop.close()
+        finally:
+            store.close()
