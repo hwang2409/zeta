@@ -2965,7 +2965,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 assert child.store.agent_lifecycle().get("current_step") != "watch_no_capacity"
 
                 # Suspension changes lifecycle state/step to suspended, yet durable watch refusal stays visible.
-                suspended = await child.store._commit_storage_command(_ChildSuspensionCommand(reason="shutdown"))
+                suspended = await child.store._commit_storage_command(_ChildSuspensionCommand(reason="normal_exit"))
                 assert suspended is not None and suspended["state"] == "suspended"
                 session.app.invalidate()
                 assert "watch_no_capacity" in await _terminal_text(app)
