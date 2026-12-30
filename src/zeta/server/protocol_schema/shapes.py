@@ -375,6 +375,9 @@ NOTICES: dict[str, dict[str, object]] = {
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING},
     ),
+    "watch_result": _notice("watch_result", {
+        "result_id": _TEXT, "owner": OBJECT, "scope": OBJECT, "result": OBJECT,
+    }),
     "project_inbox_notification": _notice("project_inbox", {
         "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
         "text": _TEXT,

@@ -150,11 +150,13 @@ class Serve:
         return events
 
 
-async def _open(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
+async def _open(
+    tmp_path: Path, transport: Transport, backend: Any, *, extra: tuple[str, ...] = (),
+) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
-    await negotiate(controller, extra=FEATURES, protocol_version="1.2")
+    await negotiate(controller, extra=(*FEATURES, *extra), protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
     return Serve(server, transport, controller, created["result"]["session"]["session_id"])
 
@@ -1358,7 +1360,7 @@ async def test_live_and_rejoined_child_projection_keeps_park_scoped(tmp_path: Pa
         "owner-work": [ScriptedTurn(tool_calls=[_agent("owner-spawn", "owned-work", True)]), _text("waiting"), _text("done")],
         "owned-work": [_text("owned result")],
     }, gate=("owned-work",))
-    serve = await _open(home, "unix", backend)
+    serve = await _open(home, "unix", backend, extra=("watch_v1",))
     try:
         run = f"{serve.session_id}:1"
         observer = await serve.observer()
@@ -1376,6 +1378,25 @@ async def test_live_and_rejoined_child_projection_keeps_park_scoped(tmp_path: Pa
 
         parked = await await_or_fail(parked_event(), what="parked child lifecycle over serve")
         assert parked["parked_count"] == 1
+        registered = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "register", "child_run_id": run,
+            "spec": {"selector": "child", "handle": f"{run}:1"},
+        })
+        [watch] = registered["result"]["watches"]
+        assert watch["state"] == "pending" and "result" not in watch
+        listed = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "list", "child_run_id": run,
+        })
+        assert listed["result"]["watches"] == [watch]
+        denied = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "register", "child_run_id": run,
+            "spec": {"selector": "gh_run", "repo": "octocat/hello-world", "run_id": 7, "attempt": 2},
+        })
+        assert denied["error"]["data"]["code"] == "watch_access_refused", denied
+        canceled = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "cancel", "child_run_id": run, "watch_id": watch["watch_id"],
+        })
+        assert canceled["result"]["watches"][0]["state"] == "canceled"
         assert not any(row.get("event") == "child_progress" for row in await serve.drain(plain))
         rejoined = await serve.observer()
         await serve.join(rejoined, None)

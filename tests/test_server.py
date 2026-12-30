@@ -850,11 +850,12 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
 async def test_protocol_1_2_client_receives_explicit_notification_events(
     tmp_path: Path,
 ) -> None:
+    initialize_storage_home(tmp_path)
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
         hello = (
-            await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["child_runs", "child_recovery"]})
+            await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["child_runs", "child_recovery", "watch_v1"]})
         )[-1]["result"]
         assert hello["protocol_version"] == "1.2"
         await _request(reader, writer, 2, "new_session", {"provider": "codex"})

@@ -62,6 +62,7 @@ class ErrorDescriptor(Enum):
     SESSION_TREE_BUDGET_STORAGE_ERROR = (
         -32603, "session_tree_budget_storage_error", "session tree budget storage failure",
     )
+    WATCH_ACCESS_REFUSED = (-32012, "watch_access_refused", "watch is unavailable to this caller")
     NOTIFICATION_CONTEXT_INVALID = (-32602, "notification_context_invalid", "invalid notification context registration")
     NOTIFICATION_CONTEXT_TOO_LARGE = (-32602, "notification_context_too_large", "notification context is too large")
     NOTIFICATION_CONTEXT_WORK_NOT_FOUND = (-32012, "notification_context_work_not_found", "notification context work was not found")
@@ -385,6 +386,7 @@ class FeatureDescriptor(StrEnum):
     SESSION_GRANTS = "session_grants"
     PATH_COMPLETION = "path_completion"
     CHILD_RUNS = "child_runs"
+    WATCH_V1 = "watch_v1", ("child_runs",)
     CHILD_RECOVERY = "child_recovery", ("child_runs",)
     DELIVERY_SESSION_GUARD = "delivery_session_guard"
     RUN_WORK = "run_work"
@@ -451,6 +453,7 @@ if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDesc
 
 # hello offers each of these only on a home whose epoch has the stored feature it needs
 STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.WATCH_V1: StorageFeature.CHILD_PARK,
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
     FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
@@ -544,6 +547,7 @@ class EventDescriptor(StrEnum):
     CHILD_HOLD = "child_hold"
     CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
+    WATCH_RESULT = "watch_result", _EventRoute(("watch_v1",))
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"
     CHILD_QUESTION = "child_question"
@@ -737,6 +741,7 @@ class MethodDescriptor(Enum):
     )
     CHILD_RUN_LIST = ("child_run_list", None, "child_runs", Access.READ)
     CHILD_RUN_SEND = ("child_run_send", None, "child_runs", Access.CONTROLLER_WRITE)
+    WATCH = ("watch", "1.2", "watch_v1", Access.CONTROLLER_WRITE)
     MCP_REFRESH_TOOLS = (
         "mcp_refresh_tools",
         None,

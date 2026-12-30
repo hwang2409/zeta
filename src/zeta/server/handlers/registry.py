@@ -145,6 +145,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.BACKGROUND_TASK_CANCEL: _F,
     _M.CHILD_RUN_LIST: _S,
     _M.CHILD_RUN_SEND: _O,
+    _M.WATCH: _O,
     _M.MCP_REFRESH_TOOLS: _F,
     _M.STATE_SESSIONS: _N,
     _M.STATE_SESSION: _N,
@@ -738,6 +739,31 @@ async def child_run_send(client, request_id, params, controller):
     return await child_runs.send(params, controller)
 
 
+async def watch(client, request_id, params, controller):
+    from ...watch.authority import WatchAccessRefused
+    from ...watch.polling import RateLimited
+
+    runtime = controller.runtime
+    _require_attached_session(runtime, params)
+    target = params.get("child_run_id")
+    loop = runtime.loop
+    if target is not None:
+        if type(target) is not str or not target.startswith(f"{runtime.session_id}:"):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
+        loop = loop._background_owner.loop_for_run(target)
+        if loop is None:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "watch owner is unavailable")
+    arguments = {key: value for key, value in params.items() if key not in {"session_id", "child_run_id"}}
+    try:
+        return {"watches": await loop.watch_action(arguments)}
+    except WatchAccessRefused as exc:
+        raise ProtocolError(ErrorDescriptor.WATCH_ACCESS_REFUSED, ErrorDescriptor.WATCH_ACCESS_REFUSED.meaning) from exc
+    except ValueError as exc:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from exc
+    except (OSError, RateLimited) as exc:
+        raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "watch state is unavailable") from exc
+
+
 async def mcp_refresh_tools(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
@@ -816,6 +842,7 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.BACKGROUND_TASK_CANCEL: cancel_background_task,
     MethodDescriptor.CHILD_RUN_LIST: child_run_list,
     MethodDescriptor.CHILD_RUN_SEND: child_run_send,
+    MethodDescriptor.WATCH: watch,
     MethodDescriptor.MCP_REFRESH_TOOLS: mcp_refresh_tools,
     MethodDescriptor.STATE_SESSIONS: state_sessions,
     MethodDescriptor.STATE_SESSION: state_session,

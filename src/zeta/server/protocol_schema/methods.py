@@ -739,6 +739,13 @@ _SESSION = {
     "child_run_list": (
         _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
     ),
+    "watch": (
+        _object({"action": {"enum": ["register", "list", "cancel"]}}, {
+            "session_id": STRING, "child_run_id": STRING, "spec": OBJECT,
+            "operation_id": STRING, "watch_id": STRING,
+        }),
+        _object({"watches": _array(OBJECT)}),
+    ),
     "child_run_send": (
         _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
         _object({"accepted": BOOLEAN, "run_id": STRING}),
