@@ -12,6 +12,14 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from test_pr_slots import (
+    SLOT_HELD_ENV,
+    SlotConfigError,
+    acquire_slot,
+    cap_xdist_env,
+    needs_slot,
+)
+
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
 
 
@@ -316,7 +324,8 @@ class Owner:
 def relay():
     # A caller can exec test-pr with its own live children. Start the owner in
     # a new process so neither backend can mistake those children for test jobs.
-    # The relay owns no test state; it only routes signals and exit status.
+    # The relay owns no test state; it only routes signals, exit status, and
+    # the host-wide test slot.
     first = None
 
     def receive(sig, _frame):
@@ -326,16 +335,36 @@ def relay():
 
     for sig in CATCHABLE:
         signal.signal(sig, receive)
-    forwarded = False
-    entry = Path(__file__).with_name("test_pr.py")
-    with subprocess.Popen(
-        [sys.executable, "-E", "-S", str(entry), *sys.argv[1:]], start_new_session=True,
-    ) as owner, _child_wakeup() as wait:
-        while (rc := owner.poll()) is None:
-            if first is not None and not forwarded:
-                owner.send_signal(first)
-                forwarded = True
-            wait()
+
+    argv = sys.argv[1:]
+    env = cap_xdist_env(os.environ)
+    slot = None
+    rc = 0
+    try:
+        if needs_slot(argv):
+            try:
+                slot = acquire_slot(argv, interrupted=lambda: first)
+            except SlotConfigError as exc:
+                print(f"test-pr: refusing: {exc}", file=sys.stderr)
+                return 2
+        if first is None:
+            if slot is not None and slot.held_env_value:
+                env[SLOT_HELD_ENV] = slot.held_env_value
+            forwarded = False
+            entry = Path(__file__).with_name("test_pr.py")
+            with subprocess.Popen(
+                [sys.executable, "-E", "-S", str(entry), *argv],
+                start_new_session=True,
+                env=env,
+            ) as owner, _child_wakeup() as wait:
+                while (rc := owner.poll()) is None:
+                    if first is not None and not forwarded:
+                        owner.send_signal(first)
+                        forwarded = True
+                    wait()
+    finally:
+        if slot is not None:
+            slot.release()
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
         signal.signal(sig, signal.SIG_DFL)
