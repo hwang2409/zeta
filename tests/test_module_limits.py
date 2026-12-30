@@ -12,7 +12,8 @@ ROOT = Path(__file__).parents[1] / "src" / "zeta"
 # server/approval_lifecycle.py (_publish_end extracted from _finish_record and
 # the _settlement_for_end helper that gives the runtime routes one owner).
 # Bumped to 1508 for the bounded-payload row index and derived history sidecar.
-MAX_FILE_LINES = 1508
+# 1510 for the peer-lost signal in server/connections.py (ZETA-619 resume_candidates).
+MAX_FILE_LINES = 1510
 # Built-in todo state and tool modules keep their layer-specific boundaries.
 # Bumped on 2026-08-27 for the dedicated TUI agent-card seam and again on
 # 2026-09-06 for the ZETA-77 external tool discovery seam.
