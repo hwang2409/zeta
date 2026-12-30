@@ -17,6 +17,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import stat
 import sys
@@ -109,15 +110,17 @@ def _run_locked(directory: Path, marker_dir: int, idle_exit: bool, listener: soc
             guard.start()
             clean = False
             try:
-                code, clean = _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
-                return code
+                code, clean, exit_signal = _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
             finally:
                 guard.finish(clean=clean)
+            if exit_signal is not None:
+                signal.raise_signal(exit_signal)  # preserve the CLI signal exit status, now that the guard disarmed
+            return code
     finally:
         os.close(lock)  # closing the descriptor releases the lock
 
 
-def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> tuple[int, bool]:
+def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> tuple[int, bool, int | None]:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
@@ -135,7 +138,7 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
     server.run(sockets=[listener])
     # A failed migration fails the lifespan startup, but can still shut down cleanly.
-    return (0 if server.started else 1), app.state.write_owners_stopped
+    return (0 if server.started else 1), app.state.write_owners_stopped, server.exit_signal
 
 
 def running_health(host: str, port: int) -> dict[str, Any] | None:
