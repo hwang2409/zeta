@@ -396,19 +396,18 @@ def test_retry_reason_case_inventory():
 async def test_retry_wait_source_mirror(source_projection, reason, event_kind):
     from contextlib import aclosing
 
+    from tests.support.completion import ManualDeadlineClock
     from tests.test_completion_owner import (
         _AttemptBackend,
-        _ManualClock,
         _SequenceAttempt,
     )
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ResetPolicy,
-        TransportActivity,
     )
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
@@ -430,7 +429,7 @@ async def test_retry_wait_source_mirror(source_projection, reason, event_kind):
     elif reason != 'backend_error':
         failure.code = reason
     sentinel = AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END))
-    backend = _AttemptBackend([_SequenceAttempt(failure), _SequenceAttempt(sentinel)], _ManualClock(), wait=wait)
+    backend = _AttemptBackend([_SequenceAttempt(failure), _SequenceAttempt(sentinel)], ManualDeadlineClock(), wait=wait)
     control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
     with logical_call_scope(recorder=recorder, logical_owner_class='session'):
         async with aclosing(backend.complete([], [], control=control)) as run:
@@ -645,9 +644,9 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
 
+    from tests.support.completion import ManualDeadlineClock
     from tests.test_completion_owner import (
         _AttemptBackend,
-        _ManualClock,
         _SequenceAttempt,
     )
     from tests.test_rate_limit_hold import LongRateLimitError
@@ -655,14 +654,13 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     from zeta.accounts.store import AccountId
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ProviderAccountSwitched,
         ResetPolicy,
-        TransportActivity,
     )
     from zeta.providers.rate_limit_hold import caller_outwaited, credential_fingerprint
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
@@ -694,7 +692,7 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
         error.subscription_limit = SubscriptionLimit(AccountId('codex', 'test'), datetime.now(UTC) + timedelta(seconds=1), 300)
     failure = _SequenceAttempt(error)
     success = _SequenceAttempt(AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END)))
-    backend = _AttemptBackend([failure, success], _ManualClock(), wait=wait)
+    backend = _AttemptBackend([failure, success], ManualDeadlineClock(), wait=wait)
     backend.token_store = token_store
     control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None, account_generation=lambda: account)
     with logical_call_scope(recorder=recorder, logical_owner_class='session', group_id='held-call'):
@@ -793,9 +791,9 @@ async def test_protected_session_denial_mirror(source_projection, tmp_path, cut)
 @pytest.mark.parametrize('branch', ['open', 'refused', 'exhausted'])
 async def test_request_admission_and_dispatch_mirror(source_projection, branch):
     refused = branch == 'refused'
+    from tests.support.completion import ManualDeadlineClock
     from tests.test_completion_owner import (
         _AttemptBackend,
-        _ManualClock,
         _SequenceAttempt,
     )
     from zeta.core.context_parts.admission import (
@@ -810,16 +808,15 @@ async def test_request_admission_and_dispatch_mirror(source_projection, branch):
         TextContent,
     )
     from zeta.providers.completion import (
-        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
         ResetPolicy,
-        TransportActivity,
     )
+    from zeta.providers.stream_attempt import AttemptSignal, TransportActivity
 
     recorder, rows = source_projection
     end = AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END))
-    backend = _AttemptBackend([_SequenceAttempt(end)], _ManualClock())
+    backend = _AttemptBackend([_SequenceAttempt(end)], ManualDeadlineClock())
     started = []
     messages = [Message(MessageRole.USER, [TextContent('ready')])]
     admission = SessionRequestAdmission(
@@ -964,18 +961,18 @@ async def test_compaction_phases_and_summary_terminal_mirror(source_projection, 
 async def test_model_cancel_source_mirror(source_projection):
     import asyncio
 
+    from tests.support.completion import ManualDeadlineClock
     from tests.support.owned import await_or_fail
     from tests.test_completion_owner import (
         _AttemptBackend,
         _BlockedAttempt,
         _deadline_control,
-        _ManualClock,
     )
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
     attempt = _BlockedAttempt()
-    backend = _AttemptBackend([attempt], _ManualClock())
+    backend = _AttemptBackend([attempt], ManualDeadlineClock())
     with logical_call_scope(recorder=recorder, logical_owner_class='session', group_id='cancel-model'):
         run = backend.complete([], [], control=_deadline_control(30.0))
         read = asyncio.create_task(run.__anext__())
