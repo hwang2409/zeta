@@ -793,9 +793,7 @@ class ConnectionRegistry(ReplayOutput):
     def _phase_allows_writes(output: _OutputState) -> bool:
         return output.phase in {"flushing", "ready"}
 
-    def _enqueue(
-        self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True
-    ) -> None:
+    def _enqueue(self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True) -> None:
         output.drained.clear()
         self._receipts.hold(frame.receipt)
         output.queue.append(frame)
@@ -825,9 +823,7 @@ class ConnectionRegistry(ReplayOutput):
         except Exception:
             # a dead writer strands every caller and the controller slot: fail closed
             logger.exception(
-                "serve output writer failed; closing the connection (role=%s phase=%s)",
-                state.role,
-                output.phase,
+                "serve output writer failed; closing the connection (role=%s phase=%s)", state.role, output.phase
             )
             self._fail_dead_writer(state, output, item)
 
