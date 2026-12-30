@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Self
 
 from ...core.store import ConversationStore
+from ...core.store._history_index import StaleHistorySnapshot
 from ...core.store._row_history import starts_next_group
 from ...core.store.notification_context import STAGED_CONTEXT
 from ..protocol import MAX_FRAME_BYTES, FrameCodec
@@ -61,7 +62,10 @@ class JoinTail:
     def extend(self, store: object, old: tuple, new: tuple, features: dict) -> Self | None:
         if not isinstance(store, ConversationStore):
             return None
-        entries = store.linear_history_append(old[0], old[2][1], new[0], new[2][1])
+        try:
+            entries = store.linear_history_append(old[0], old[2][1], new[0], new[2][1])
+        except StaleHistorySnapshot:
+            return None
         if not entries:
             return None
         end, endpoint = self.end, self.endpoint

@@ -208,10 +208,8 @@ async def test_warm_join_replays_message_appended_after_cached_read(
         first = (await observer.request(window.request_id(), method, params))["result"]
         if changed:
             store.append_message(Message(MessageRole.ASSISTANT, [TextContent("already durable")]))
-            # test-contract: seam force a full-projection oracle for the same durable head
             with monkeypatch.context() as patch:
                 # test-contract: seam force a full-projection oracle for this join
-
                 patch.setattr(history_handler, "_legacy_join_key", lambda *_: None)
                 oracle = (await observer.request(window.request_id(), method, params))["result"]
         connections = window.server.connections
