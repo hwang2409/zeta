@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,6 +185,22 @@ class SessionExecutionLease:
         self.epoch = epoch
         self._closed = False
         self._runtime_active = False
+        self._close_callbacks: list[Callable[[], None]] = []
+
+    def add_close_callback(self, callback: Callable[[], None]) -> bool:
+        """Run ``callback`` when this capability closes; return False if already closed."""
+        with _REGISTRY_LOCK:
+            if self._closed:
+                return False
+            self._close_callbacks.append(callback)
+            return True
+
+    def remove_close_callback(self, callback: Callable[[], None]) -> None:
+        with _REGISTRY_LOCK:
+            try:
+                self._close_callbacks.remove(callback)
+            except ValueError:
+                pass
 
     @classmethod
     def acquire(
@@ -398,24 +414,31 @@ class SessionExecutionLease:
             if self._closed:
                 return
             self._closed = True
+            callbacks = tuple(self._close_callbacks)
+            self._close_callbacks.clear()
             owned = self._owned
             if self._runtime_active:
                 owned.active_runtimes -= 1
                 self._runtime_active = False
             owned.refs -= 1
-            if owned.refs:
-                return
-            owned.state = "releasing"
-            fd = owned.fd
-            try:
-                os.ftruncate(fd, 0)
-            except OSError:
-                pass
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            if _REGISTRY.get(owned.identity) is owned:
-                del _REGISTRY[owned.identity]
-            owned.fd = -1
-        os.close(fd)
+            release_fd = -1
+            if not owned.refs:
+                owned.state = "releasing"
+                release_fd = owned.fd
+                try:
+                    os.ftruncate(release_fd, 0)
+                except OSError:
+                    pass
+                fcntl.flock(release_fd, fcntl.LOCK_UN)
+                if _REGISTRY.get(owned.identity) is owned:
+                    del _REGISTRY[owned.identity]
+                owned.fd = -1
+        try:
+            if release_fd >= 0:
+                os.close(release_fd)
+        finally:
+            for callback in callbacks:
+                callback()
 
 
 class StoreRuntimeLeaseMixin:

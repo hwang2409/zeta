@@ -109,6 +109,7 @@ class _DeliveryTarget:
     loop: asyncio.AbstractEventLoop
     flow: StepDeliveryFlow
     accepted: set[asyncio.Future[Any]] = field(default_factory=set)
+    fence: Callable[[], None] | None = None
 
 
 def has_follow_up_loop(*, accepts_follow_ups: bool, background: bool) -> bool:
@@ -471,22 +472,36 @@ class ConversationChannel:
         """Take the deliveries still producing into ``store``'s released target."""
         return tuple(self._released_deliveries.pop(store, ()))
 
+    def has_delivery_flow(self, instance_id: str | None) -> bool:
+        return instance_id in self._delivery_targets
+
     def register_delivery_flow(
         self,
         instance_id: str | None,
         flow: StepDeliveryFlow,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        fence: Callable[[], None] | None = None,
     ) -> None:
         if instance_id in self._delivery_targets:
             raise RuntimeError(f"delivery flow already registered: {instance_id!r}")
         self._delivery_targets[instance_id] = _DeliveryTarget(
-            loop or asyncio.get_running_loop(), flow
+            loop or asyncio.get_running_loop(), flow, fence=fence,
         )
 
-    async def unregister_delivery_flow(self, instance_id: str | None) -> None:
-        target = self._delivery_targets.pop(instance_id, None)
-        if target is not None and target.accepted:
+    def _evict_delivery_flow(self, instance_id: str | None, flow: StepDeliveryFlow) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is not None and target.flow is flow:
+            self._delivery_targets.pop(instance_id, None)
+
+    async def unregister_delivery_flow(
+        self, instance_id: str | None, *, flow: StepDeliveryFlow | None = None,
+    ) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is None or (flow is not None and target.flow is not flow):
+            return
+        self._delivery_targets.pop(instance_id, None)
+        if target.accepted:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
     async def produce_to(
@@ -500,12 +515,15 @@ class ConversationChannel:
     async def _produce_to_target(
         self, target: _DeliveryTarget, item: DeliveryInput, /
     ) -> ProducerResult:
+        async def deliver() -> ProducerResult:
+            if target.fence is not None:
+                target.fence()
+            return await target.flow.produce(item)
+
         if target.loop is asyncio.get_running_loop():
-            result = await target.flow.produce(item)
+            result = await deliver()
         else:
-            concurrent = asyncio.run_coroutine_threadsafe(
-                target.flow.produce(item), target.loop
-            )
+            concurrent = asyncio.run_coroutine_threadsafe(deliver(), target.loop)
             future = asyncio.wrap_future(concurrent)
             target.accepted.add(future)
             try:

@@ -12,9 +12,12 @@ from ..core.store._child_runs import child_run_segments
 from ..durable_roles.records import RoleError, RoleRef
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
+from .pending_delivery import StepDeliveryFlow
 from .result_payload import ChildResultPayloadMixin
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..core.session_execution import OwnerSurface
     from ..core.store import ConversationStore
     from ..durable_roles.references import Permit
@@ -30,7 +33,9 @@ class SourceRecovery(ChildResultPayloadMixin):
     original source policy/registry. It keeps the store and role fence alive
     until the successor has closed and joined this tree. Permission covers
     exact runs (including any descendants admitted); it is not inherited from
-    presence in a role document. No root delivery flow or event bridge is installed.
+    presence in a role document. Claiming installs one root StepDeliveryFlow on
+    the original store for child receipts and notices, with no wake sink, root
+    runtime, or event bridge; closing or releasing the source lease unregisters it.
     """
 
     agent_instance_id = backend = configured_model = capture_recorder = telemetry = None
@@ -75,6 +80,12 @@ class SourceRecovery(ChildResultPayloadMixin):
         self._children_recovered = False
         self._scheduler: AgentLoop | None = None
         self._budget_recovered = False
+        self._step_delivery: StepDeliveryFlow | None = None
+        self._lease_close_callback: Callable[[], None] | None = None
+        self._closed = False
+
+    def is_claimed_by(self, scheduler: AgentLoop) -> bool:
+        return self._scheduler is scheduler
 
     def assert_authorized(self) -> None:
         if self._permit(self.source.root_id, None) is not True:
@@ -100,53 +111,149 @@ class SourceRecovery(ChildResultPayloadMixin):
         except (KeyError, TypeError, ValueError):
             return False
 
+    async def _install_delivery_flow(self) -> bool:
+        if self._step_delivery is not None:
+            return False
+        channel = self._background_owner.conversation_channel
+        if channel.has_delivery_flow(None):
+            raise RoleError("child source already has a root delivery flow")
+        flow = StepDeliveryFlow(
+            self.store,
+            causal_episodes=self._background_owner.causal_episodes,
+            deferred_policies=self._background_owner.deferred_policies,
+        )
+        try:
+            await flow.initialize()
+            await await_joined_offload(self.assert_authorized)
+            loop = asyncio.get_running_loop()
+
+            def on_lease_close() -> None:
+                def evict() -> None:
+                    if self._step_delivery is flow:
+                        self._step_delivery = None
+                        self._lease_close_callback = None
+                    channel._evict_delivery_flow(None, flow)
+
+                try:
+                    current = asyncio.get_running_loop()
+                except RuntimeError:
+                    current = None
+                if current is loop:
+                    evict()
+                elif not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(evict)
+                    except RuntimeError:
+                        evict()
+                else:
+                    evict()
+
+            if not self.source.execution.add_close_callback(on_lease_close):
+                raise RoleError("role source recovery unavailable")
+            try:
+                channel.register_delivery_flow(
+                    None, flow, loop=loop, fence=self.source.assert_owned,
+                )
+            except BaseException:
+                self.source.execution.remove_close_callback(on_lease_close)
+                raise
+            self._step_delivery = flow
+            self._lease_close_callback = on_lease_close
+            return True
+        except BaseException:
+            await await_joined_offload(self.store.release_durable_writer)
+            raise
+
+    async def _unregister_delivery_flow(self) -> None:
+        flow = self._step_delivery
+        callback = self._lease_close_callback
+        self._step_delivery = None
+        self._lease_close_callback = None
+        if callback is not None:
+            self.source.execution.remove_close_callback(callback)
+        if flow is not None:
+            await self._background_owner.conversation_channel.unregister_delivery_flow(
+                None, flow=flow,
+            )
+
     async def claim(self, scheduler: AgentLoop, surface: OwnerSurface) -> None:
+        if self._closed:
+            raise RoleError("role source recovery unavailable")
         if self._scheduler is not None and self._scheduler is not scheduler:
             raise RoleError("child source already scheduled")
 
-        def claim() -> None:
+        def claim_runtime() -> None:
             self.assert_authorized()
             self.source.execution.claim_child_source_runtime()
 
+        installed_flow = False
+
         # Register cleanup inside the joined task even if activation is canceled.
         async def install() -> None:
+            nonlocal installed_flow
             if self._scheduler is None:
-                await await_joined_offload(claim)
+                if self._background_owner.conversation_channel.has_delivery_flow(None):
+                    raise RoleError("child source already has a root delivery flow")
+                await await_joined_offload(claim_runtime)
                 self._scheduler = scheduler
                 self._background_owner.child_owner_surface = surface
                 self.store.bind_owner_thread()
-            if self._budget_recovered:
-                return
-            budget = self.source.tree_budget
-            if budget is None:
-                probe = SessionTreeBudget(self.source.home, self.source.root_id, self.source.execution.epoch)
-                if (await probe.durable_state()).owner_required:
-                    raise RoleError("original child budget authority required")
-            else:
-                await budget.recover(self.source.execution)
-            self._budget_recovered = True
+            if not self._budget_recovered:
+                budget = self.source.tree_budget
+                if budget is None:
+                    probe = SessionTreeBudget(self.source.home, self.source.root_id, self.source.execution.epoch)
+                    if (await probe.durable_state()).owner_required:
+                        raise RoleError("original child budget authority required")
+                else:
+                    await budget.recover(self.source.execution)
+                self._budget_recovered = True
+            installed_flow = await self._install_delivery_flow()
 
         from .background_lifecycle import _complete_despite_cancellation
 
         task = asyncio.create_task(install())
         if await _complete_despite_cancellation(task):
+            if installed_flow:
+                async def rollback() -> None:
+                    try:
+                        await self._unregister_delivery_flow()
+                    finally:
+                        await await_joined_offload(self.store.release_durable_writer)
+
+                await _complete_despite_cancellation(asyncio.create_task(rollback()))
             raise asyncio.CancelledError
 
     async def close(self, scheduler: AgentLoop) -> None:
         if self._scheduler is not scheduler:
             return
+
         # Never close the borrowed root store or release the external role fence.
-        try:
-            await self._background_owner.close_children()
-        finally:
+        async def shutdown() -> None:
+            self._closed = True
             try:
-                await self._background_owner.wait_for_store_closes()
+                await self._background_owner.close_children()
             finally:
-                await await_joined_offload(self._background_owner.store_leases.close)
-                tasks = tuple(self._tracked_tasks)
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                try:
+                    await self._background_owner.wait_for_store_closes()
+                finally:
+                    try:
+                        await self._unregister_delivery_flow()
+                    finally:
+                        try:
+                            tasks = tuple(self._tracked_tasks)
+                            for task in tasks:
+                                task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        finally:
+                            try:
+                                await await_joined_offload(self._background_owner.store_leases.close)
+                            finally:
+                                await await_joined_offload(self.store.release_durable_writer)
+
+        from .background_lifecycle import _complete_despite_cancellation
+
+        if await _complete_despite_cancellation(asyncio.create_task(shutdown())):
+            raise asyncio.CancelledError
 
     def _skill_prompt_base(self) -> RuntimePrompt:
         return self._child_prompt

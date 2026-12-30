@@ -158,15 +158,42 @@ def _has_recovery_work(loop: AgentLoopForRecovery) -> bool:
     )
 
 
+async def _close_sources(loop: AgentLoop, sources: tuple[SourceRecovery, ...]) -> None:
+    results = await asyncio.gather(*(
+        source.close(loop) for source in sources
+    ), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
 async def activate_agent_children(loop: AgentLoop) -> None:
     await _activate_tree(loop)
     if loop._child_recovery_sources:
         async with loop._source_recovery_lock:
             if loop._closed:
                 return
-            for source in loop._child_recovery_sources:
-                await source.claim(loop, loop.store.execution_lease.surface)
-                await _activate_tree(source, source=source)
+            newly_claimed: list[SourceRecovery] = []
+            try:
+                for source in loop._child_recovery_sources:
+                    was_claimed = source.is_claimed_by(loop)
+                    try:
+                        await source.claim(loop, loop.store.execution_lease.surface)
+                    finally:
+                        if not was_claimed and source.is_claimed_by(loop):
+                            newly_claimed.append(source)
+                    await _activate_tree(source, source=source)
+            except BaseException:
+                if newly_claimed:
+                    from .background_lifecycle import _complete_despite_cancellation
+
+                    try:
+                        await _complete_despite_cancellation(
+                            asyncio.create_task(_close_sources(loop, tuple(newly_claimed)))
+                        )
+                    except asyncio.CancelledError:
+                        pass
+                raise
 
 
 async def close_child_recovery_sources(loop: AgentLoop) -> None:
@@ -174,12 +201,7 @@ async def close_child_recovery_sources(loop: AgentLoop) -> None:
 
     async def join() -> None:
         async with loop._source_recovery_lock:
-            results = await asyncio.gather(*(
-                source.close(loop) for source in loop._child_recovery_sources
-            ), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            await _close_sources(loop, loop._child_recovery_sources)
 
     if await _complete_despite_cancellation(asyncio.create_task(join())):
         raise asyncio.CancelledError

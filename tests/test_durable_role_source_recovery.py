@@ -22,7 +22,7 @@ from zeta.agent import run_consumer, runner
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.child_context import resolve_child_backend
 from zeta.agent.child_run_owner import ChildControlError
-from zeta.agent.pending_delivery import StepDeliveryFlow
+from zeta.agent.pending_delivery import NotificationInput, StepDeliveryFlow
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.agent.source_recovery import SourceRecovery
 from zeta.config.settings import ResolvedConfig
@@ -185,6 +185,10 @@ async def test_original_sources_recover_same_leaf_once_on_frontend_activation(tm
             assert parent.store.agent_children() == {}
             assert parent.store.agent_notifications() == []
             for ctx in sources:
+                assert ctx.source.owner.conversation_channel.has_delivery_flow(None)
+                assert ctx._step_delivery is not None
+                assert ctx._step_delivery.store is ctx.store
+                assert ctx._step_delivery._wake_sink is None
                 notices = [row for row in ctx.store.agent_notifications(pending_only=False)
                            if row.data.get("kind") == "child_recovered"]
                 assert len(notices) == 1
@@ -202,6 +206,7 @@ async def test_original_sources_recover_same_leaf_once_on_frontend_activation(tm
             for registry in registries:
                 await registry.close()
         assert all(not ctx.source.owner.running for ctx in sources)
+        assert all(not ctx.source.owner.conversation_channel.has_delivery_flow(None) for ctx in sources)
 
 
 def _acp_fixture() -> Path:
@@ -357,13 +362,6 @@ async def test_original_source_acp_recovery_refuses_env_fallback_and_revoked_per
             stores, source_home, project_registry, project, meta_no_cfg.session_id,
             allowed={run_no_cfg}, with_budget=False,
         )
-        source_flow = StepDeliveryFlow(
-            source_ctx.store,
-            causal_episodes=source_ctx.source.owner.causal_episodes,
-            deferred_policies=source_ctx.source.owner.deferred_policies,
-        )
-        await source_flow.initialize()
-        source_ctx.source.owner.conversation_channel.register_delivery_flow(None, source_flow)
         successor = await asyncio.to_thread(_create, manager, source_home, project)
         stores.enter_context(successor.store)
         pair = await asyncio.to_thread(
@@ -381,12 +379,72 @@ async def test_original_source_acp_recovery_refuses_env_fallback_and_revoked_per
             assert "not enabled in home acp.json" in (exc_info.value.detail or "")
             await await_or_fail(pair.loop.activate(), what="activate without source acp.json")
             assert run_no_cfg not in source_ctx.source.owner.active_instance_ids
-            notices = source_ctx.store.agent_notifications(pending_only=False)
-            assert any("external_session_nonrecoverable" in str(row.data.get("text", "")) for row in notices)
+            assert run_no_cfg not in source_ctx.store.agent_children()
+            channel = source_ctx.source.owner.conversation_channel
+            assert channel.has_delivery_flow(None)
+            assert source_ctx._step_delivery is not None
+            assert source_ctx._step_delivery.store is source_ctx.store
+            assert source_ctx._step_delivery._wake_sink is None
+            assert successor.store.agent_notifications(pending_only=False) == []
+            assert successor.store.agent_children() == {}
+            notices = [
+                row for row in source_ctx.store.agent_notifications(pending_only=False)
+                if row.data.get("kind") == "agent_completion"
+                and row.data.get("child_instance_id") == run_no_cfg
+            ]
+            assert len(notices) == 1
+            assert "external_session_nonrecoverable" in str(notices[0].data.get("text", ""))
+            # Durable dedup through the installed flow must not duplicate the terminal receipt.
+            deduped = await channel.produce_to(
+                None,
+                NotificationInput("child_completion", dict(notices[0].data), dedupe_key=run_no_cfg),
+            )
+            assert deduped.changed is False
+            await activate_agent_children(pair.loop)
+            assert len([
+                row for row in source_ctx.store.agent_notifications(pending_only=False)
+                if row.data.get("kind") == "agent_completion"
+                and row.data.get("child_instance_id") == run_no_cfg
+            ]) == 1
         finally:
             await await_or_fail(pair.loop.close(), what="close no-config successor")
-            await source_ctx.source.owner.conversation_channel.unregister_delivery_flow(None)
             await registry.close()
+        assert not source_ctx.source.owner.conversation_channel.has_delivery_flow(None)
+        assert source_ctx.store._durable_writer is None
+
+        # Close and reopen from disk to confirm terminal refusal durability and duplicate-free replay.
+        stores.close()
+        reopen_stores = stack.enter_context(ExitStack())
+        reopened_ctx, reopened_registry = await _open_source_recovery(
+            reopen_stores, source_home, project_registry, project, meta_no_cfg.session_id,
+            allowed={run_no_cfg}, with_budget=False,
+        )
+        reopened_successor = await asyncio.to_thread(_create, manager, source_home, project)
+        reopen_stores.enter_context(reopened_successor.store)
+        replay_pair = await asyncio.to_thread(
+            compose_runtime, home=source_home, cwd=source_home, manager=manager,
+            config=ResolvedConfig("codex", "gpt-5.6-sol", True, None, None, (), (), (), {}, memory_auto=False),
+            provider="codex", model="gpt-5.6-sol", project_context=ProjectContext("successor-replay", ()),
+            backend_builder=lambda *a, **kw: (_backend(), "gpt-5.6-sol"), backend=_backend(),
+            opened=reopened_successor, require_selected_account=False, skill_catalog=SkillCatalog.empty(),
+            agent_catalog=AgentCatalog.empty(), child_recovery_sources=(reopened_ctx,),
+        )
+        try:
+            assert run_no_cfg not in reopened_ctx.store.agent_children()
+            await await_or_fail(replay_pair.loop.activate(), what="replay activation after durable refusal")
+            assert run_no_cfg not in reopened_ctx.source.owner.active_instance_ids
+            assert reopened_successor.store.agent_notifications(pending_only=False) == []
+            replayed_notices = [
+                row for row in reopened_ctx.store.agent_notifications(pending_only=False)
+                if row.data.get("kind") == "agent_completion"
+                and row.data.get("child_instance_id") == run_no_cfg
+            ]
+            assert len(replayed_notices) == 1
+            assert "external_session_nonrecoverable" in str(replayed_notices[0].data.get("text", ""))
+        finally:
+            await await_or_fail(replay_pair.loop.close(), what="close replay successor")
+            await reopened_registry.close()
+        assert not reopened_ctx.source.owner.conversation_channel.has_delivery_flow(None)
 
         # Revoked permit must raise RoleError before reading acp.json and never terminate the child.
         _write_acp_config(source_home, sys.executable, [str(_acp_fixture()), "recover-load"])
@@ -396,7 +454,7 @@ async def test_original_source_acp_recovery_refuses_env_fallback_and_revoked_per
             return authorized[0] and root_id == meta_revoked.session_id and (ref is None or ref.item_id == run_revoked)
 
         revoked_ctx, revoked_registry = await _open_source_recovery(
-            stores, source_home, project_registry, project, meta_revoked.session_id,
+            reopen_stores, source_home, project_registry, project, meta_revoked.session_id,
             permit=revocable_permit, with_budget=False,
         )
         try:
@@ -596,6 +654,8 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
                     await await_or_fail(closing, what="join cancelled compaction close")
 
             assert not source_ctx.source.owner.running
+            assert not source_ctx.source.owner.conversation_channel.has_delivery_flow(None)
+            assert source_ctx.store._durable_writer is None
             # The child store lease must be released so a subsequent open succeeds cleanly.
             with await asyncio.to_thread(
                 ConversationStore, child_path.parent, session_id=child_path.name, _must_exist=True,
@@ -609,4 +669,175 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
             await await_or_fail(pair.loop.close(), what="idempotent close for owner accounting")
             if source_ctx.source.owner.running:
                 await source_ctx.close(pair.loop)
+            await registry.close()
+
+
+@pytest.mark.parametrize("case", ["foreign_flow", "flow_init_error", "claim_cancel", "second_source_failure"])
+async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel(tmp_path, monkeypatch, case):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    initialize_storage_home(home)
+    manager = await asyncio.to_thread(SessionManager, home)
+    project_registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    project = (await asyncio.to_thread(project_registry.create_project, "role", f"early-{case}", str(home))).project_id
+
+    opened_a = await asyncio.to_thread(_create, manager, home, project)
+    opened_a.store.close()
+    opened_b = await asyncio.to_thread(_create, manager, home, project)
+    opened_b.store.close()
+    first_id, second_id = sorted((opened_a.metadata.session_id, opened_b.metadata.session_id))
+
+    async with AsyncExitStack() as stack:
+        stores = stack.enter_context(ExitStack())
+        ctx_a, reg_a = await _open_source_recovery(
+            stores, home, project_registry, project, first_id, with_budget=False,
+        )
+        registries = [reg_a]
+        sources = [ctx_a]
+        foreign_flow = None
+        if case == "foreign_flow":
+            foreign_flow = StepDeliveryFlow(
+                ctx_a.store,
+                causal_episodes=ctx_a.source.owner.causal_episodes,
+                deferred_policies=ctx_a.source.owner.deferred_policies,
+            )
+            ctx_a.source.owner.conversation_channel.register_delivery_flow(None, foreign_flow)
+        elif case == "second_source_failure":
+            # Authorize the second root only while constructing SourceExecution, then revoke before claim.
+            second_allowed = [True]
+            ctx_b, reg_b = await _open_source_recovery(
+                stores, home, project_registry, project, second_id,
+                permit=lambda _root, _ref: second_allowed[0], with_budget=False,
+            )
+            second_allowed[0] = False
+            registries.append(reg_b)
+            sources.append(ctx_b)
+
+        successor = await asyncio.to_thread(_create, manager, home, project)
+        stores.enter_context(successor.store)
+        pair = await asyncio.to_thread(
+            compose_runtime, home=home, cwd=home, manager=manager,
+            config=ResolvedConfig("codex", "gpt-5.6-sol", True, None, None, (), (), (), {}, memory_auto=False),
+            provider="codex", model="gpt-5.6-sol", project_context=ProjectContext("successor", ()),
+            backend_builder=lambda *a, **kw: (_backend(), "gpt-5.6-sol"), backend=_backend(),
+            opened=successor, require_selected_account=False, skill_catalog=SkillCatalog.empty(),
+            agent_catalog=AgentCatalog.empty(), child_recovery_sources=tuple(sources),
+        )
+        try:
+            if case == "foreign_flow":
+                with pytest.raises(RoleError, match="already has a root delivery flow"):
+                    await await_or_fail(pair.loop.activate(), what="refuse second root delivery owner")
+                # Must refuse without overwriting or removing the pre-existing owner.
+                assert ctx_a.source.owner.conversation_channel._delivery_targets[None].flow is foreign_flow
+            elif case == "flow_init_error":
+                async def fail_warm():
+                    raise OSError("writer warm boom")
+
+                # test-contract: seam inject a durable writer warm failure before registration.
+                monkeypatch.setattr(ctx_a.store, "warm_step_delivery_writer", fail_warm)
+                with pytest.raises(OSError, match="writer warm boom"):
+                    await await_or_fail(pair.loop.activate(), what="fail during delivery writer warm")
+                assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
+                assert ctx_a.store._durable_writer is None
+            elif case == "claim_cancel":
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                real_warm = ctx_a.store.warm_step_delivery_writer
+
+                async def slow_warm():
+                    entered.set()
+                    await release.wait()
+                    await real_warm()
+
+                # test-contract: seam pause writer warm to cancel activation during claim.
+                monkeypatch.setattr(ctx_a.store, "warm_step_delivery_writer", slow_warm)
+                activating = asyncio.create_task(pair.loop.activate())
+                await await_or_fail(entered.wait(), what="enter source claim warm")
+                activating.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_or_fail(activating, what="join cancelled activation")
+                assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
+                assert ctx_a.store._durable_writer is None
+            else:
+                with pytest.raises(RoleError):
+                    await await_or_fail(pair.loop.activate(), what="fail on second unauthorized source")
+                assert ctx_a.is_claimed_by(pair.loop)
+                assert ctx_a._closed
+                assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
+                assert ctx_a.store._durable_writer is None
+                assert not sources[1].source.owner.conversation_channel.has_delivery_flow(None)
+        finally:
+            monkeypatch.undo()
+            await await_or_fail(pair.loop.close(), what="close successor after early failure")
+            if foreign_flow is not None:
+                await ctx_a.source.owner.conversation_channel.unregister_delivery_flow(None, flow=foreign_flow)
+            for registry in registries:
+                await registry.close()
+
+
+async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path, monkeypatch):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    initialize_storage_home(home)
+    manager = await asyncio.to_thread(SessionManager, home)
+    project_registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    project = (await asyncio.to_thread(project_registry.create_project, "role", "lease-end", str(home))).project_id
+
+    opened = await asyncio.to_thread(_create, manager, home, project)
+    opened.store.close()
+
+    async with AsyncExitStack() as stack:
+        stores = stack.enter_context(ExitStack())
+        source_ctx, registry = await _open_source_recovery(
+            stores, home, project_registry, project, opened.metadata.session_id, with_budget=False,
+        )
+        successor = await asyncio.to_thread(_create, manager, home, project)
+        stores.enter_context(successor.store)
+        pair = await asyncio.to_thread(
+            compose_runtime, home=home, cwd=home, manager=manager,
+            config=ResolvedConfig("codex", "gpt-5.6-sol", True, None, None, (), (), (), {}, memory_auto=False),
+            provider="codex", model="gpt-5.6-sol", project_context=ProjectContext("successor", ()),
+            backend_builder=lambda *a, **kw: (_backend(), "gpt-5.6-sol"), backend=_backend(),
+            opened=successor, require_selected_account=False, skill_catalog=SkillCatalog.empty(),
+            agent_catalog=AgentCatalog.empty(), child_recovery_sources=(source_ctx,),
+        )
+        try:
+            await await_or_fail(pair.loop.activate(), what="activate source before lease close")
+            channel = source_ctx.source.owner.conversation_channel
+            assert channel.has_delivery_flow(None)
+            target = channel._delivery_targets[None]
+            assert target.fence is not None
+
+            # Releasing the source store lease must immediately evict registration and trip the fence.
+            source_ctx.store.close()
+            assert not channel.has_delivery_flow(None)
+            with pytest.raises(RoleError):
+                target.fence()
+            with pytest.raises(LookupError):
+                await channel.produce_to(
+                    None,
+                    NotificationInput(
+                        "child_completion",
+                        ConversationStore._agent_notification_data(
+                            f"{opened.metadata.session_id}:1",
+                            child_session_path=str(source_ctx.store.session_dir / "agents" / "1"),
+                            description="after lease",
+                            status="error",
+                            text="must not land",
+                            stats=None,
+                            killed_task_ids=None,
+                            killed_task_count=None,
+                            killed_task_ids_truncated=False,
+                        ),
+                        dedupe_key=f"{opened.metadata.session_id}:1",
+                    ),
+                )
+            # The underlying source lease must be free to reopen cleanly.
+            with await asyncio.to_thread(
+                ConversationStore, home / "sessions", session_id=opened.metadata.session_id, _must_exist=True,
+            ) as reopened:
+                assert reopened.agent_notifications(pending_only=False) == []
+        finally:
+            await await_or_fail(pair.loop.close(), what="close successor after lease close")
             await registry.close()
