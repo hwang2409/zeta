@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shlex
@@ -636,3 +637,41 @@ def test_runner_owns_lifecycle(
                 os.kill(int(marker.read_text()), signal.SIGKILL)
             except (FileNotFoundError, ProcessLookupError, ValueError):
                 pass
+
+
+def test_linux_tree_live_parses_non_utf8_proc_stat_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "test_pr_owner_bytes_probe", ROOT / "scripts" / "test_pr_owner.py"
+    )
+    assert spec is not None and spec.loader is not None
+    owner_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(owner_mod)
+
+    proc_root = tmp_path / "proc"
+
+    def fake_path(raw: str) -> Path:
+        if raw.startswith("/proc/"):
+            return proc_root / raw.removeprefix("/proc/")
+        return Path(raw)
+
+    monkeypatch.setattr(owner_mod, "Path", fake_path)
+    tree = owner_mod.LinuxTree.__new__(owner_mod.LinuxTree)
+
+    cases = [
+        (4242, b"4242 (bad\xff)comm) S 1 2 3\n", True),
+        (4243, b"4243 (bad\xfe)comm) Z 1 2 3\n", False),
+        (4244, b"4244 (bad\x80) X 1 2 3\n", False),
+        (4245, b"4245 (bad\x80) x 1 2 3\n", False),
+        (4246, b"4246 (truncated\xff", False),
+        (4247, b"4247 (empty\xff) \n", False),
+    ]
+    for pid, payload, expected in cases:
+        stat_path = proc_root / str(pid) / "stat"
+        stat_path.parent.mkdir(parents=True, exist_ok=True)
+        stat_path.write_bytes(payload)
+        assert tree._live(pid) is expected
+
+    # Missing /proc/<pid>/stat (process exited racing the scan) stays False.
+    assert tree._live(9999) is False

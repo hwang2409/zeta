@@ -33,14 +33,14 @@ class LinuxTree:
 
     def _live(self, pid):
         try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
         except OSError:
             return False
-        _, sep, rest = stat.rpartition(")")
+        _, sep, rest = stat.rpartition(b")")
         if not sep:
             return False
         fields = rest.split()
-        return bool(fields) and fields[0] not in ("Z", "X", "x")
+        return bool(fields) and fields[0] not in (b"Z", b"X", b"x")
 
     def clean(self):
         leaked = set()
