@@ -974,14 +974,20 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun(
     elif case == "duplicate verify":
         a = gate.start("run", "12", "--lane", "a")
         a.wait_for(reran)
-        # a concurrent verify of the same merge never polls it, so it cannot rerun it again
-        code, output = gate.run("verify", main)
-        assert code == 2 and "duplicate" in output, output
-        # Kill the actual lock holder, not its caller. The next verifier must honor the durable rerun record.
-        worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+        lock = gate.state / "receipts" / f"{main}.lock"
+        worker = int(lock.read_text())
         assert worker != a.proc.pid
+        assert f"verifying main in pid {worker}: {main}" in a.output
+        a.proc.send_signal(signal.SIGKILL)
+        assert a.finish() == -signal.SIGKILL
+        # The detached worker still owns the receipt and has already recorded the one allowed rerun.
+        code, output = gate.run("verify", main)
+        assert code == 2 and f"owned by pid {worker}" in output, output
+        assert reruns() == [["run", "rerun", "504", "--failed"]]
         os.kill(worker, signal.SIGKILL)
-        assert a.finish() == 5 and "verifier exited -9" in a.output, a.output
+        # The worker is no longer our child. Wait for the kernel to release its lock, not for a guessed delay.
+        subprocess.run([sys.executable, "-c", "import fcntl, sys; fcntl.flock(open(sys.argv[1], 'a'), fcntl.LOCK_EX)",
+                        str(lock)], check=True, timeout=GUARD)
         code, output = gate.run("verify", "--deadline-min", WAITS)
         assert code == 5 and reran not in output, output
         go.touch()
@@ -1578,10 +1584,12 @@ def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
     assert gate.receipt(main) | times == {
         "schema_version": 1, "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+    worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+    assert worker != a.proc.pid
     a.proc.send_signal(signal.SIGKILL)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")
-    assert code == 0 and f"{main} verifying #12 (a) verifier pid " in output, output
+    assert code == 0 and f"{main} verifying #12 (a) verifier pid {worker}" in output, output
     assert "recovery started" not in output
     go.touch()
     gate.until("status", done=lambda out: main not in out)
@@ -2387,7 +2395,7 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
     fix.wait_for("#30 is #1 in the queue; lock owner #12")
     if case == "re-run without the flag":
         fix.proc.kill()
-        fix.finish()
+        assert fix.finish() == -signal.SIGKILL
         fix = gate.start("run", "30", "--lane", "c", "--head", heads[30])
         fix.wait_for("#30 is #2 in the queue; lock owner #12")
     runs[30] = fix
