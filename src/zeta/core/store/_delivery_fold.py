@@ -120,6 +120,7 @@ class DeliveryFold:
         "staged_notification_batches",
         "tool_result_receipts",
         "tool_result_seqs",
+        "watch_results",
     )
 
     def __init__(self) -> None:
@@ -134,6 +135,7 @@ class DeliveryFold:
         self.notification_ids: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
+        self.watch_results: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
         self.report_status_by_child: dict[str, str] = {}
         self.active_ordinary_updates: dict[str, ConversationEntry] = {}
@@ -193,6 +195,7 @@ class DeliveryFold:
         new.notification_ids = set(self.notification_ids)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
+        new.watch_results = dict(self.watch_results)
         new.completions_by_child = dict(self.completions_by_child)
         new.report_status_by_child = dict(self.report_status_by_child)
         new.active_ordinary_updates = dict(self.active_ordinary_updates)
@@ -389,6 +392,8 @@ class DeliveryFold:
         handle = entry.data.get("child_instance_id")
         child_path = entry.data.get("child_session_path")
         kind = entry.data.get("kind")
+        if kind == "watch_result":
+            self.watch_results.setdefault(entry.data["result_id"], entry)
         if kind == "child_question":
             self.question_cards[handle, entry.data["question_id"]] = entry
         elif kind == "child_question_withdrawn":

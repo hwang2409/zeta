@@ -9,6 +9,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
+from ...session_incarnation import SessionOwner, current_owner
+from ...storage_format import StorageFeature, feature_enabled
 from ..checkpoints import ConversationEntry
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
@@ -34,6 +36,7 @@ type JSONValue = (
 )
 type DeliveryKind = Literal[
     "task_exit",
+    "watch_result",
     "inbox",
     "child_idle",
     "child_hold",
@@ -114,6 +117,7 @@ TERMINAL_DISPOSITION: Mapping[str, TerminalRoute] = MappingProxyType(
         CHILD_STALL_NOTIFICATION_KIND: TerminalRoute("keep", "reroute"),
         PROJECT_INBOX_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
         TASK_EXITED_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
+        "watch_result": TerminalRoute("keep", "keep"),
         CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
     }
 )
@@ -222,6 +226,10 @@ def _commit_delivery_input(
     added = 0
     with store._append_lock(deadline=item.deadline):
         store.pending_prompt_queue._check_deadline(item.deadline)
+        if kind == "watch_result":
+            _require_watch_owner(store, data)
+            if store.pending_prompt_queue._queue_closed_unlocked():
+                raise TerminalTargetSealedError("watch owner is terminal")
         if (
             store.pending_prompt_queue.seal.drained
             and TERMINAL_DISPOSITION[durable_kind].late == "reroute"
@@ -237,6 +245,8 @@ def _commit_delivery_input(
             return ProducerResult((), False)
         existing = _existing_notification(store, kind, data, item.dedupe_key)
         if existing is not None:
+            if kind == "watch_result" and existing.data != data:
+                raise ValueError("watch result conflicts with the accepted input")
             if (
                 existing.data.get("display_only") is True
                 and data.get("display_only") is not True
@@ -293,6 +303,26 @@ def _commit_delivery_input(
     return ProducerResult(result_entries, changed, added)
 
 
+def _require_watch_owner(store: ConversationStore, data: Mapping[str, Any]) -> None:
+    """Call under the execution-fenced append lock before reading duplicates."""
+    if not feature_enabled(store.observed_storage_epoch, StorageFeature.CHILD_PARK):
+        raise ValueError("watch acceptance requires a newer home epoch")
+    owner = data["owner"]
+    expected = SessionOwner(owner["session_id"], owner["incarnation_id"])
+    home = store._storage_lease.home
+    if expected != current_owner(home, expected.source_session_id):
+        raise ValueError("watch owner generation changed")
+    target = home / "sessions" / expected.source_session_id
+    if owner["run_id"] is not None:
+        from ._child_runs import child_run_segments, verify_child_run_directory
+
+        for segment in child_run_segments(expected.source_session_id, owner["run_id"]):
+            target = target / "agents" / str(segment)
+        verify_child_run_directory(store.directory_fd, owner["run_id"])
+    if target.absolute() != store.session_dir.absolute():
+        raise ValueError("watch result is scoped to another destination")
+
+
 def _existing_notification(
     store: ConversationStore,
     kind: DeliveryKind,
@@ -305,6 +335,8 @@ def _existing_notification(
             return store._delivery_fold.completions_by_child.get(child_id)
     if dedupe_key is None:
         return None
+    if kind == "watch_result":
+        return store._delivery_fold.watch_results.get(dedupe_key)
     if kind == "task_exit":
         task_id = data.get("task_id")
         if type(task_id) is str:
@@ -652,6 +684,7 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         raise TypeError("delivery input must be PromptInput or NotificationInput")
     if item.kind not in {
         "task_exit",
+        "watch_result",
         "inbox",
         "child_idle",
         "child_hold",
@@ -671,6 +704,8 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         and not item.dedupe_key
     ):
         raise ValueError(f"{item.kind} requires a dedupe key")
+    if item.kind == "watch_result" and (not item.dedupe_key or item.dedupe_key != item.data.get("result_id")):
+        raise ValueError("watch result must have one stable result ID")
     if item.after_commit is not None and item.kind not in {
         "inbox",
         "child_completion",
