@@ -57,6 +57,7 @@ from .references import (
 from .watch_handoff import (
     RoleWatches,
     require_transfer_continuity,
+    retired_transfers,
     strict_store,
     watch_refs,
 )
@@ -216,7 +217,8 @@ class RoleClaim:
         previous = expected.current_root if expected else None
         canonical = canonical_refs(refs)
         carried = set(expected.handoff.refs) if expected else set()
-        if not carried.issubset(canonical):
+        # Only an incoming transfer may retire; bind proves it closed under the same CAS.
+        if not {ref for ref in carried if ref.kind != "watch_transfer"}.issubset(canonical):
             raise RoleConflict("replacement would drop carried references")
         if any(ref.source_root != (previous or new_root) for ref in canonical if ref not in carried):
             raise RoleConflict("new references must belong to the explicit source root")
@@ -284,6 +286,7 @@ class RoleClaim:
                 if original.delivery_fold.staged_watch_inputs:
                     raise RoleBusy("role_busy")
                 lease = self._registry._storage_lease
+                authorize_roots((), retired_transfers(current, record), permit)
                 try:
                     require_transfer_continuity(lease, self._project_id, current, record, original)
                     if protected:

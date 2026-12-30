@@ -38,13 +38,42 @@ def strict_store(lease: WriterLease, root: str, fd: int) -> ConversationStore:
     )
 
 
+def retired_transfers(previous: RoleRecord, successor: RoleRecord) -> tuple[RoleRef, ...]:
+    return tuple(ref for ref in watch_refs(previous)
+                 if ref.kind == "watch_transfer" and ref not in successor.handoff.refs)
+
+
+def _require_closed(lease: WriterLease, project: str, previous: RoleRecord, ref: RoleRef, store: ConversationStore) -> None:
+    """A transfer retires only after its ledger row is terminal and nothing remains to deliver."""
+    target = current_owner(lease.home, previous.current_root)
+    if ref.incarnation is None or target is None:
+        raise RoleError(_UNAVAILABLE)
+    stamp = TransferDestination(project, previous.role_id, previous.generation - 1, previous.handoff.switch_id,
+                                previous.current_root, target.source_incarnation_id)
+    with WatchOwner(SessionOwner(ref.source_root, ref.incarnation)).open(lease) as ledger:
+        rows = ledger.records(lambda row: row.watch_id == ref.item_id)
+    fold = store.delivery_fold
+    delivered = fold.watch_results.get(ref.item_id)
+    if len(rows) != 1 or rows[0].destination != stamp or rows[0].state != "settled":
+        raise RoleError(_UNAVAILABLE)
+    row = rows[0]
+    if row.result is None:
+        closed = delivered is None and row.admission == "watch_evidence_too_large"
+    else:
+        closed = (delivered is not None and row.admission is None and ref.item_id not in fold.active_notifications
+                  and ref.item_id not in fold.staged_watch_inputs)
+    if not closed:
+        raise RoleError(_UNAVAILABLE)
+
+
 def require_transfer_continuity(
     lease: WriterLease, project: str, previous: RoleRecord, successor: RoleRecord, store: ConversationStore,
 ) -> None:
-    """Do not abandon a live incoming transfer or supersede an interrupted CAS."""
-    if any(ref.kind == "watch_transfer" and ref.item_id not in store.delivery_fold.watch_results
-           for ref in watch_refs(previous)):
+    """Retire an incoming transfer only when closed; never supersede an interrupted CAS."""
+    if any(ref.kind == "watch_transfer" for ref in watch_refs(previous) if ref in successor.handoff.refs):
         raise RoleError(_UNAVAILABLE)
+    for ref in retired_transfers(previous, successor):
+        _require_closed(lease, project, previous, ref, store)
     if not Ledger.present(store.directory_fd):
         return
     owner = current_owner(lease.home, previous.current_root)
