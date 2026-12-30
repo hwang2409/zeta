@@ -108,6 +108,7 @@ class DeliveryFold:
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
+        "fleet_frontier",
         "fleet_notifications",
         "last_digest_at",
         "last_digested_update_by_child",
@@ -140,6 +141,7 @@ class DeliveryFold:
         self.agent_receipts: list[tuple[str, str]] = []
         self.notification_ids: set[str] = set()
         self.fleet_notifications: dict[str, FleetNotificationReceipt] = {}
+        self.fleet_frontier: tuple[str, int] | None = None
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
@@ -200,6 +202,7 @@ class DeliveryFold:
         new.agent_receipts = list(self.agent_receipts)
         new.notification_ids = set(self.notification_ids)
         new.fleet_notifications = dict(self.fleet_notifications)
+        new.fleet_frontier = self.fleet_frontier
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
@@ -270,6 +273,8 @@ class DeliveryFold:
                 raise ConversationIntegrityError(
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
+            if self.active_notifications[notification_id].data.get("kind") == "fleet_message":
+                self.fleet_frontier = (entry.id, entry.seq)
             del self.active_notifications[notification_id]
             self.staged_notification_batches = self.staged_notification_batches.acknowledged(
                 notification_id
@@ -404,6 +409,7 @@ class DeliveryFold:
             event_id = entry.data["event_id"]
             if event_id in self.fleet_notifications:
                 raise ConversationIntegrityError("duplicate fleet notification event")
+            self.fleet_frontier = (entry.id, entry.seq)
             self.fleet_notifications[event_id] = FleetNotificationReceipt(
                 entry.id, fleet_notification_fingerprint(entry.data),
             )

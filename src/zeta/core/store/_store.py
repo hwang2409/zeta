@@ -852,6 +852,7 @@ class ConversationStore(
             else:
                 fold.apply_validated(entry, approvals, validated_message)
         else:
+            self._require_fleet_frontier(entry.parent_id)
             # A fork re-selects the active branch, so the active-branch
             # index cannot seed a sibling branch. Validate the whole
             # candidate branch before any bytes reach disk.
@@ -1167,6 +1168,22 @@ class ConversationStore(
                 append_data.pop("approval_requests", None)
             entry = self._append_row_unlocked("message", append_data, parent_id)
             return self._snapshot_entry(entry)
+
+    def _require_fleet_frontier(self, parent_id: str | None) -> None:
+        # The spool addresses the session, not a branch. Re-anchoring may not
+        # hide a pending receipt or resurrect one whose ack already committed.
+        frontier = self._delivery_fold.fleet_frontier
+        if frontier is None:
+            return
+        row_id, seq = frontier
+        while parent_id is not None:
+            if parent_id == row_id:
+                return
+            ref = self._resident_rows.row_by_id(parent_id)
+            if ref is None or ref.seq <= seq:
+                break
+            parent_id = ref.parent_id
+        raise ValueError("cannot switch to a point before the session's last fleet delivery change")
 
     def _branch_to_parent(self, parent_id: str | None) -> list[ConversationEntry]:
         if parent_id is None:

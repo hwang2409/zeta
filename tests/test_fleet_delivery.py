@@ -69,6 +69,7 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
         assert "inbox" not in first.tool_registry.registered_names
         wake = asyncio.Event()
         first.set_background_wake_callback(wake.set)
+        first.store.append_checkpoint("before-fleet")
         # Account holds prevent dispatch, not admission to the transcript.
         until = datetime.now(UTC) + timedelta(hours=1)
         with monkeypatch.context() as mp:
@@ -80,6 +81,8 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
             assert not first.schedule_notification_turn()
         row, = first.store.agent_notifications()
         assert row.data["event_id"] == receipt.event_id
+        with pytest.raises(ValueError, match="last fleet delivery change"):
+            await first.store.append_fork_async("before-fleet")
         assert (await asyncio.to_thread(pending_fleet_sends, home, owner)).items[0].receipt == receipt
         await close_latest()
 
@@ -120,6 +123,10 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
         assert not (await asyncio.to_thread(pending_fleet_sends, home, owner)).items
         assert [entry.id for entry in third.store.agent_notifications(pending_only=False)] == [row.id]
         assert not third.schedule_notification_turn()
+        with pytest.raises(ValueError, match="last fleet delivery change"):
+            await third.store.append_fork_async("before-fleet")
+        third.store.append_checkpoint("after-fleet")
+        await third.store.append_fork_async("after-fleet")
         assert await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER) == receipt
     finally:
         while live:
