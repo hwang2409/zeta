@@ -108,8 +108,10 @@ async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, f
         await asyncio.to_thread(store.close)
 
 
-async def test_off_loop_ack_rebuilds_after_live_transcript_replacement(tmp_path):
-    store = await _new_store(tmp_path / "live", epoch=17)
+@pytest.mark.parametrize("route", ["ack", "ordinary-append", "legacy-sidecar"])
+async def test_off_loop_append_rebuilds_after_transcript_replacement(tmp_path, route):
+    home = tmp_path / "live"
+    store = await _new_store(home, epoch=17)
     try:
         source = await _notice(store)
         prefix = store.path.read_bytes()
@@ -137,6 +139,34 @@ async def test_off_loop_ack_rebuilds_after_live_transcript_replacement(tmp_path)
         swapped = store.path.with_suffix(".replacement")
         swapped.write_bytes(replacement_log)
         swapped.replace(store.path)
+        if route == "ordinary-append":
+            await store.append_message_async(Message(
+                MessageRole.USER, [TextContent("after replacement")], metadata={"zeta.origin": "user"},
+            ))
+            # Inspect before a history read can repair a stale direct apply.
+            rows = map(json.loads, store.path.read_bytes().splitlines()[1:])
+            expected = [(row["seq"], row["id"], row["type"]) for row in rows]
+            with closing(sqlite3.connect(index_path)) as db:
+                assert db.execute("SELECT seq, id, type FROM entries ORDER BY seq").fetchall() == expected
+            return
+        if route == "legacy-sidecar":
+            # Simulate an old writer stamping the replacement's facts over the
+            # previous index rows. Reopen as an upgrade would.
+            await asyncio.to_thread(store._sync_log_without_waiting)
+            replacement_facts = store._history_index_facts()
+            assert replacement_facts["prefix_digest"] != old_facts["prefix_digest"]
+            session_id = store.session_id
+            await asyncio.to_thread(store.close)
+            with closing(sqlite3.connect(index_path)) as db, db:
+                db.execute("UPDATE meta SET value = ? WHERE key = 'facts'", (
+                    json.dumps({**old_facts, **replacement_facts, "schema_version": 15}),
+                ))
+
+            def reopen():
+                with open_writer(home) as lease:
+                    return ConversationStore(home / "sessions", session_id=session_id, _storage_lease=lease)
+
+            store = await asyncio.to_thread(reopen)
         await asyncio.to_thread(store._acknowledge_staged_delivery, None, (source.id,))
         ack = store.branch_refs()[-1]
         assert ack.type == "notification_ack"

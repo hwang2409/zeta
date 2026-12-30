@@ -101,7 +101,8 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 15
+    # Version 15 writers could stamp current transcript facts on stale rows.
+    SCHEMA_VERSION = 16
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
@@ -809,6 +810,7 @@ class HistoryIndex:
                     return
             finally:
                 connection.close()
+            # A schema mismatch is a cache miss, even if all log facts match.
             self._rebuild(source_facts, refs, rows())
         except (
             HistoryIndexError,
@@ -903,7 +905,10 @@ class HistoryIndex:
     def _apply_unlocked(
         self, facts: object, entries: tuple[object, ...], predecessor: Mapping[str, object],
     ) -> bool:
-        """Append a post-fsync delta only to its validated predecessor."""
+        """Prove the predecessor for every direct post-fsync delta.
+
+        Even an ordinary append would bless stale rows by stamping new facts.
+        """
         try:
             with closing(self._connection(write=True)) as connection, connection:
                 # A different store can write the sidecar. Keep the prefix check,
