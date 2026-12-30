@@ -2,11 +2,12 @@
 
 import asyncio
 import multiprocessing
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent.pending_delivery import NotificationInput, StepDeliveryFlow
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
@@ -89,13 +90,13 @@ async def test_hintless_cross_process_result_reconciles_on_existing_owner_and_re
             with ConversationStore(opened.store.session_dir / "agents", session_id="1") as child:
                 child.start_agent_lifecycle(model="offline", handle=handle, started_at="2026-01-01T00:00:00+00:00",
                                             depth=1, agent_type="worker", description="work")
-            service = WatchService(lease, owner, WatchAccess("local", False, lambda source: source == handle))
+            service = WatchService(lease, owner, WatchAccess("local", lambda source: source == handle))
             result, = service.register(new_operation_id(), {"selector": "child", "handles": [handle]})
             return result, service
 
         record, service = await asyncio.to_thread(register)
         flow = StepDeliveryFlow(opened.store, wake_sink=wakes.append)
-        dispatch = WatchDispatch(owner, lease, flow, service.access.permits)
+        dispatch = WatchDispatch(owner, lease, flow, service.prepare)
         assert await dispatch.reconcile()
         assert flow.store.agent_notifications(pending_only=False) == []
         ctx = multiprocessing.get_context("spawn")
@@ -127,12 +128,18 @@ async def test_hintless_cross_process_result_reconciles_on_existing_owner_and_re
         flow = StepDeliveryFlow(reopened.store, wake_sink=wakes.append)
         lease = await asyncio.to_thread(open_writer, home)
         try:
-            assert not await WatchDispatch(owner, lease, flow, service.access.permits).reconcile()
+            assert not await WatchDispatch(owner, lease, flow, service.prepare).reconcile()
         finally:
             lease.close()
         assert [row.id for row in reopened.store.agent_notifications(pending_only=False)] == [accepted.id]
     finally:
         reopened.store.close()
+
+
+def _unfenced_fixture_projection(service, render):
+    # These admission/size tests seed synthetic rows, not provider grants.
+    with service.owner.open(service.lease) as ledger:
+        return tuple(render(row, None) for row in ledger.records(lambda _: True))
 
 
 @pytest.mark.asyncio
@@ -150,7 +157,7 @@ async def test_external_result_is_not_accepted_by_reconcile(tmp_path):
             assert ledger.settle(row, {**spec, "head": "a" * 40, "conclusion": "failure",
                                        "jobs": [], "first_failing_test": "unavailable"})
         flow = StepDeliveryFlow(opened.store)
-        await WatchDispatch(owner, lease, flow, lambda _: True).reconcile()
+        await WatchDispatch(owner, lease, flow, lambda _: nullcontext()).reconcile()
         assert not flow.store.delivery_fold.watch_results, "reconcile accepted without a provider request"
     finally:
         opened.store.close()
@@ -162,7 +169,7 @@ async def _fake_watch_loop(store, owner, backend, *, token_budget=32_000):
 
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, token_budget=token_budget)
     flow = await loop._ensure_step_delivery()
-    dispatch = WatchDispatch(owner, store._storage_lease, flow, lambda _: True)
+    dispatch = WatchDispatch(owner, store._storage_lease, flow, lambda _: nullcontext())
     return loop, dispatch
 
 
@@ -225,7 +232,7 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, monkeyp
             assert dispatch.ready is None and not loop.schedule_notification_turn()
             runtime_watches = loop._runtime_watches
             assert runtime_watches is not None
-            monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
+            monkeypatch.setattr(WatchService, "project", _unfenced_fixture_projection)
             projection = await serve_watch(None, None, {"action": "list"},
                                            SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
             assert projection == {"watches": [{"watch_id": watch_id, "state": "watch_no_capacity",
@@ -454,15 +461,16 @@ async def test_abandoned_watch_reconciles_on_same_owner(tmp_path, monkeypatch, i
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkeypatch, oversized):
     import json
-    from contextlib import contextmanager
     from types import SimpleNamespace
 
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.test_watch_authority import ATTEMPT, RUN_GRANT, Provider
     from zeta.core.store._validation import validate_watch_result_data
     from zeta.protocol.types import StreamEventType, TextContent
     from zeta.server.handlers.registry import watch as serve_watch
-    from zeta.watch import service
+    from zeta.watch import collector as collector_module
     from zeta.watch.collector import WatchCollector
+    from zeta.watch.effects import WatchEffects
     from zeta.watch.input import WatchInputTooLarge, result_message
     from zeta.watch.ledger import (
         MAX_RESULT_BYTES,
@@ -479,7 +487,7 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
         root = current_owner(home, sid)
         assert root is not None
         owner = WatchOwner(root)
-        spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+        spec = {"selector": "gh_run", "repo": ATTEMPT.repo, "run_id": ATTEMPT.run_id, "attempt": ATTEMPT.attempt}
         evidence = {**spec, "head_sha": "a" * 40, "conclusion": "failure", "first_failing_test": "unavailable",
                     "jobs": [{"job_id": i, "name": "\\" * 256 if oversized else "é" * 128, "conclusion": "failure"}
                              for i in range(1, 41)]}
@@ -488,20 +496,17 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
             assert len(encode_watch_result(evidence)) <= MAX_RESULT_BYTES
         visits = []
 
-        @contextmanager
-        def authority(*_, **__):
-            yield None, None
-
         def collect(*_):
             visits.append(1)
             return evidence
 
-        monkeypatch.setattr(service, "github_authority", authority)
-        monkeypatch.setattr(service, "collect_run_attempt", collect)
+        provider = Provider(RUN_GRANT)
+        effects = WatchEffects(lambda target, selector: provider.issuer if (target, selector) == (owner, ATTEMPT) else None)
+        monkeypatch.setattr(collector_module, "collect_run_attempt", collect)
         lease = store._storage_lease
-        row, = await asyncio.to_thread(owner.register, lease, new_operation_id(), (spec,),
-                                       {"github": {}, "audience": "host_owner"})
-        collector = WatchCollector(lease)
+        watch_service = WatchService(lease, owner, WatchAccess.for_owner(sid, None), effects)
+        row, = await asyncio.to_thread(watch_service.register, new_operation_id(), spec)
+        collector = WatchCollector(lease, effects=effects)
         try:
             await asyncio.to_thread(collector.step, clock=lambda: 100.0)
             with owner.open(lease) as ledger:
@@ -541,7 +546,7 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
             loop, dispatch = await _fake_watch_loop(store, owner, backend)
             try:
                 assert loop._runtime_watches is not None
-                monkeypatch.setattr(WatchAccess, "permits", lambda *_: True)
+                monkeypatch.setattr(WatchService, "project", _unfenced_fixture_projection)
                 projection = await serve_watch(None, None, {"action": "list"},
                                                SimpleNamespace(runtime=SimpleNamespace(loop=loop)))
                 by_id = {item["watch_id"]: item for item in projection["watches"]}
@@ -652,9 +657,9 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
             if block_auth:
                 auth_entered.set()
                 assert release_auth.wait(hang_guard()), "blocked authorization was not released"
-            return True
+            return nullcontext()
 
-        dispatch.authorize = gated_authorize
+        dispatch.prepare = gated_authorize
 
         async def run_turn():
             return [event async for event in loop.run_notification_turn()]
@@ -670,7 +675,7 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
         first_turn.cancel()
         release_auth.set()
         with pytest.raises(asyncio.CancelledError):
-            await first_turn
+            await await_or_fail(first_turn, what="cancelled watch turn")
         assert not backend.calls
         assert dispatch.ready is None and not loop.schedule_notification_turn(), "cancelled claim triggered a busy turn"
 
@@ -691,7 +696,7 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
 
         block_auth = False
         release_auth.set()
-        await second_turn
+        await await_or_fail(second_turn, what="released watch turn")
         assert in_flight_checked and len(backend.calls) == 1
         assert dispatch.ready is None and not loop.schedule_notification_turn()
         await dispatch.reconcile()

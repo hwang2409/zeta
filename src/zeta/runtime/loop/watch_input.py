@@ -89,8 +89,7 @@ async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared:
     try:
         if claim.route is None and claim.row.watch_id not in flow.store.delivery_fold.watch_results:
             await dispatch.commit(claim, request_route(loop), generation)
-        elif not await dispatch.authorize_claim(claim):
-            raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch grant or candidate changed"))
+        publication = await dispatch.authorize_claim(claim)
     except ConversationGenerationConflict as exc:
         raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch request generation changed")) from exc
     except OSError as exc:
@@ -103,4 +102,8 @@ async def commit_for_dispatch(loop: AgentLoop, flow: StepDeliveryFlow, prepared:
         raise WatchDispatchRefused(await refuse(flow, prepared))
     if loop._abort_admitted:
         raise WatchDispatchRefused(ErrorInfo("watch_delivery_interrupted", "watch dispatch was interrupted"))
-    flow.activate_watch(prepared)
+    try:
+        with publication:
+            flow.activate_watch(prepared)
+    except ValueError as exc:
+        raise WatchDispatchRefused(ErrorInfo("watch_access_refused", "watch grant or candidate changed")) from exc

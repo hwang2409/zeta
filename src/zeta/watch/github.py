@@ -135,15 +135,20 @@ class _RepoEvidence:
                 raise EvidenceUnavailable("evidence page missing")
         raise EvidenceUnavailable("evidence page bound")
 
+    def attempt_identity(self, spec: RunAttempt) -> Mapping[str, Any]:
+        row = _object(self.get(f"/actions/runs/{spec.run_id}/attempts/{spec.attempt}"))
+        if _int(row.get("id")) != spec.run_id or _int(row.get("run_attempt")) != spec.attempt:
+            raise EvidenceUnavailable("workflow run identity mismatch")
+        if _repo(_object(row.get("repository")).get("full_name")) != spec.repo:
+            raise EvidenceUnavailable("workflow repository identity mismatch")
+        _sha(row.get("head_sha"))
+        return row
+
     def run_attempt(self, spec: RunAttempt) -> dict[str, Any] | None:
         path = f"/actions/runs/{spec.run_id}/attempts/{spec.attempt}"
 
         def read_run() -> tuple[str, str, str] | None:
-            row = _object(self.get(path))
-            if _int(row.get("id")) != spec.run_id or _int(row.get("run_attempt")) != spec.attempt:
-                raise EvidenceUnavailable("workflow run identity mismatch")
-            if _repo(_object(row.get("repository")).get("full_name")) != spec.repo:
-                raise EvidenceUnavailable("workflow repository identity mismatch")
+            row = self.attempt_identity(spec)
             if row.get("status") != "completed":
                 return None
             conclusion = row.get("conclusion")
@@ -427,3 +432,24 @@ def collect_pr_checks(spec: PullRequestChecks, read: ReadREST) -> dict[str, Any]
         raise
     except EvidenceUnavailable:
         return None
+
+
+def verify_selector(
+    spec: RunAttempt | PullRequestChecks, read: ReadREST, result: Mapping[str, Any] | None,
+) -> None:
+    """Prove current access to this selector, not just the repository."""
+    repo = _RepoEvidence(spec.repo, read)
+    if isinstance(spec, RunAttempt):
+        attempt = repo.attempt_identity(spec)
+        if result is not None and attempt["head_sha"] != result.get("head_sha"):
+            raise EvidenceUnavailable("workflow result head changed")
+    elif result is not None:
+        if collect_pr_checks(spec, read) != result:
+            raise EvidenceUnavailable("pinned pull request result changed")
+    else:
+        pull = _read_pull(repo, spec.pr)
+        if pull.state != "open" or pull.head != spec.head:
+            raise EvidenceUnavailable("pinned pull request is unavailable")
+        _policy(repo, pull)
+        if _read_pull(repo, spec.pr) != pull:
+            raise EvidenceUnavailable("pinned pull request changed")

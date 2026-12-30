@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -206,7 +207,7 @@ class AdmittedWatchInput:
     message: Message
     route: tuple[str, str]
     generation: int
-    authorize: Callable[[], bool]
+    authorize: Callable[[], AbstractContextManager[None]]
 
 
 def _commit_watch_input(store: ConversationStore, item: AdmittedWatchInput) -> ProducerResult:
@@ -217,16 +218,15 @@ def _commit_watch_input(store: ConversationStore, item: AdmittedWatchInput) -> P
         _require_watch_owner(store, data)
         if store.pending_prompt_queue._queue_closed_unlocked():
             raise TerminalTargetSealedError("watch owner is terminal")
-        if not item.authorize():
-            raise ValueError("watch grant or candidate changed")
-        if data["result_id"] in store._delivery_fold.watch_results:
-            raise ValueError("watch input is already committed")
-        entry = store._append_row_unlocked(
-            "message", {"message": item.message.to_dict(), "watch_input": data, "watch_route": list(item.route)},
-            row_id=data["result_id"],
-        )
-        notice = store._delivery_fold.active_notifications[entry.id]
-        return ProducerResult((store._snapshot_entry(notice),), True, 1)
+        with item.authorize():
+            if data["result_id"] in store._delivery_fold.watch_results:
+                raise ValueError("watch input is already committed")
+            entry = store._append_row_unlocked(
+                "message", {"message": item.message.to_dict(), "watch_input": data, "watch_route": list(item.route)},
+                row_id=data["result_id"],
+            )
+            notice = store._delivery_fold.active_notifications[entry.id]
+            return ProducerResult((store._snapshot_entry(notice),), True, 1)
 
 
 def _commit_delivery_input(

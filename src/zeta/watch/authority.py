@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from threading import Lock
+from threading import RLock
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -114,8 +114,14 @@ class GitHubAppIssuer:
         self._monotonic = monotonic
         self._transport = transport
         self._mint: _Mint | None = None
-        self._lock = Lock()
+        self._lock = RLock()
         self._generation = 0
+
+    def invalidate(self) -> None:
+        """Fence in-flight operations; the host owns durable grant revocation."""
+        with self._lock:
+            self._generation += 1
+            self._mint = None
 
     def _check_fence(self, generation: int) -> None:
         with self._lock:
@@ -216,6 +222,26 @@ class GitHubProof:
             or issuer._monotonic() >= self._deadline
             or issuer._clock() + _EXPIRY_MARGIN >= self._mint_fence.expires):
             raise WatchAccessRefused("GitHub watch proof is no longer current")
+
+    @contextmanager
+    def effect(self) -> Iterator[None]:
+        """Serialize local invalidation with a short, synchronous effect (no provider I/O)."""
+        lock = self._issuer._lock
+        if not lock.acquire(blocking=False):
+            raise WatchAccessRefused("GitHub watch proof is being updated")
+        try:
+            self.require_current()
+            yield
+        finally:
+            lock.release()
+
+    @contextmanager
+    def effect_with(self, evidence: GitHubProof) -> Iterator[None]:
+        if self._issuer is not evidence._issuer or self._generation != evidence._generation:
+            raise WatchAccessRefused("GitHub watch admission changed")
+        with self.effect():
+            evidence.require_current()
+            yield
 
     def __call__(self, path: str) -> object:
         mint = self._mint

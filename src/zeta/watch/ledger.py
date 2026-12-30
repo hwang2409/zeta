@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -273,7 +273,9 @@ class Ledger:
             rows.save(self._fd)
             return tuple(watches)
 
-    def settle(self, record: Record, result: Mapping[str, Any]) -> bool:
+    def settle(
+        self, record: Record, result: Mapping[str, Any], *, effect: AbstractContextManager[None] | None = None,
+    ) -> bool:
         """CAS pending to terminal; return true only after fsync. Do not hint here."""
         if not isinstance(result, Mapping) or not result:
             raise ValueError("watch result is empty")
@@ -300,12 +302,13 @@ class Ledger:
             current = rows.records.get(record.watch_id)
             if current != record or current.state != "pending":
                 return False
-            saved = rows.watches[record.watch_id]
-            saved.update(state="settled", result=None if oversized else canonical)
-            if oversized:
-                saved["admission"] = "watch_evidence_too_large"
-            rows.save(self._fd)
-            return True
+            with effect if effect is not None else nullcontext():
+                saved = rows.watches[record.watch_id]
+                saved.update(state="settled", result=None if oversized else canonical)
+                if oversized:
+                    saved["admission"] = "watch_evidence_too_large"
+                rows.save(self._fd)
+                return True
 
     def cancel(self, watch_id: str, authorize: Callable[[Record], bool]) -> Record | None:
         """Do not reveal an unauthorized watch or replace a terminal result."""

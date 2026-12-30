@@ -11,6 +11,7 @@ from ..session_incarnation import current_owner
 from .authority import WatchAccessRefused
 from .collector import WatchCollector
 from .dispatch import RECONCILE_SECONDS, WatchDispatch
+from .effects import WatchEffects
 from .ledger import new_operation_id
 from .reader import watch_status
 from .references import WatchOwner
@@ -32,13 +33,14 @@ class RuntimeWatches:
     def __init__(
         self, flow: StepDeliveryFlow, session_id: str, run_id: str | None,
         refresh: Callable[[], None],
-        on_change: Callable[[], None],
+        on_change: Callable[[], None], *, effects: WatchEffects | None = None,
     ) -> None:
         self.flow = flow
         self.session_id = session_id
         self.run_id = run_id
         self._refresh = refresh
         self._on_change = on_change
+        self._effects = effects
         self.service: WatchService | None = None
         self.pending_count = 0
         self._stop = asyncio.Event()
@@ -51,14 +53,14 @@ class RuntimeWatches:
             return
         owner = WatchOwner(root, self.run_id)
         access = WatchAccess.for_owner(self.session_id, self.run_id)
-        self.service = WatchService(lease, owner, access)
-        dispatch = WatchDispatch(owner, lease, self.flow, access.permits, on_change=self._notify_change)
+        self.service = WatchService(lease, owner, access, self._effects)
+        dispatch = WatchDispatch(owner, lease, self.flow, self.service.prepare, on_change=self._notify_change)
         await self._reconcile(dispatch)
         if self._stop.is_set():
             return
         self._tasks = (asyncio.create_task(self._deliver(dispatch)),)
         if self.run_id is None:
-            self._tasks += (asyncio.create_task(self._collect(WatchCollector(lease))),)
+            self._tasks += (asyncio.create_task(self._collect(WatchCollector(lease, effects=self._effects))),)
 
     async def _notify_change(self) -> None:
         self._on_change()
@@ -77,8 +79,8 @@ class RuntimeWatches:
             rows = await asyncio.to_thread(service.register, operation, spec)
             # Count synchronously with admission: there may be no other event
             # between registration and this child's last streamed token.
-            current = await asyncio.to_thread(service.list)
-            self._set_pending(sum(row.state == "pending" for row in current))
+            current = await asyncio.to_thread(service.project, lambda row, _: row.state)
+            self._set_pending(current.count("pending"))
             self._on_change()
             # Registration only acknowledges; it never presents old results.
             return [watch_status(row) for row in rows]
@@ -92,8 +94,8 @@ class RuntimeWatches:
             if type(watch_id) is str:
                 row = await asyncio.to_thread(service.cancel, watch_id)
                 if row is not None:
-                    current = await asyncio.to_thread(service.list)
-                    self._set_pending(sum(item.state == "pending" for item in current))
+                    current = await asyncio.to_thread(service.project, lambda row, _: row.state)
+                    self._set_pending(current.count("pending"))
                     self._on_change()
                     return [watch_status(row)]
                 raise WatchAccessRefused("watch is unavailable")

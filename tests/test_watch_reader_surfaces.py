@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from contextlib import contextmanager
+from contextlib import nullcontext
 from contextvars import ContextVar
 from io import StringIO
 from threading import Event, get_ident
@@ -24,6 +24,7 @@ from tests.test_tui_child_view import (
     _wait_for_screen,
     _wait_until,
 )
+from tests.test_watch_authority import ATTEMPT, RUN_GRANT, Provider
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import AdmittedWatchInput
@@ -32,8 +33,8 @@ from zeta.runtime.loop import AgentLoop
 from zeta.session_incarnation import current_owner
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
-from zeta.watch import service
-from zeta.watch.authority import WatchAccessRefused
+from zeta.watch import reader, service
+from zeta.watch.effects import WatchEffects
 from zeta.watch.input import result_message
 from zeta.watch.ledger import new_operation_id
 from zeta.watch.references import WatchOwner
@@ -54,9 +55,9 @@ def _seed_detached(store):
     root = current_owner(lease.home, session_id)
     assert root is not None
     owner = WatchOwner(root, run)
-    spec = {"selector": "gh_run", "repo": "owner/repo", "run_id": 7, "attempt": 1}
+    spec = {"selector": "gh_run", "repo": ATTEMPT.repo, "run_id": ATTEMPT.run_id, "attempt": ATTEMPT.attempt}
     pending = {"selector": "child", "handle": f"{run}:1"}
-    grant = {"principal": "host", "audience": "host_owner", "github": {"current": True}}
+    grant = {"principal": "host", "audience": "host_owner", "github": RUN_GRANT.binding()}
     result = {**spec, "head_sha": "a" * 40, "conclusion": "failure",
               "first_failing_test": "unavailable", "jobs": []}
     with owner.open(lease) as ledger:
@@ -80,7 +81,7 @@ def _seed_detached(store):
                 "scope": grant, "result": result}
         child._commit_delivery_input(AdmittedWatchInput(
             data, result_message(accepted.watch_id, result), ("codex", "offline"),
-            child.conversation_generation, lambda: True,
+            child.conversation_generation, nullcontext,
         ))
     return run, {child_row.watch_id: "pending", awaiting.watch_id: "awaiting_admission",
                  refused.watch_id: "watch_no_capacity", accepted.watch_id: "accepted",
@@ -89,13 +90,15 @@ def _seed_detached(store):
 
 @pytest.fixture
 def offline_grant(monkeypatch):
-    @contextmanager
-    def revalidate(repo, *, host_owner, expected):
-        if expected != {"current": True}:
-            raise WatchAccessRefused("grant revoked")
-        yield None, None
+    provider = Provider(RUN_GRANT)
+    project = reader._project_owner
 
-    monkeypatch.setattr(service, "github_authority", revalidate)
+    def admitted(lease, session_id, run_id, **kwargs):
+        effects = WatchEffects(lambda owner, spec: provider.issuer if owner.run == run_id and spec == ATTEMPT else None)
+        return project(lease, session_id, run_id, effects=effects)
+
+    # test-contract: seam supply fixture authority at the protected watch-side entry.
+    monkeypatch.setattr(reader, "_project_owner", admitted)
 
 
 @pytest.mark.platform
@@ -109,7 +112,7 @@ async def test_serve_lists_detached_exact_owner_without_result_or_mutation(tmp_p
         assert "result" in reply, "serve must list a durable child with no loop"
         rows = reply["result"]["watches"]
         assert {row["watch_id"]: row["state"] for row in rows} == expected
-        assert all(set(row) <= {"watch_id", "spec", "state", "result_id"} for row in rows)
+        assert all(set(row) <= {"watch_id", "spec", "state", "result_id", "result"} for row in rows)
         root = await serve.controller.request(serve.request_id(), "watch", {"action": "list"})
         assert root["result"]["watches"] == []
         refused = await serve.controller.request(serve.request_id(), "watch", {
@@ -189,10 +192,10 @@ async def test_terminal_cannot_publish_old_watch_read_last(tmp_path, monkeypatch
     output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
     old_read = ContextVar("old watch read", default=False)
     read_captured, release = Event(), Event()
-    real_list = service.WatchService.list
+    real_list = service.WatchService.project
 
-    def list_with_gate(watches):
-        rows = real_list(watches)
+    def list_with_gate(watches, render):
+        rows = real_list(watches, render)
         if old_read.get():
             read_captured.set()
             assert release.wait(hang_guard()), "test did not release the old watch read"
@@ -205,7 +208,7 @@ async def test_terminal_cannot_publish_old_watch_read_last(tmp_path, monkeypatch
             [row] = ledger.records(lambda row: row.watch_id == blocked)
             assert ledger.set_admission(row, None) is not None
 
-    monkeypatch.setattr(service.WatchService, "list", list_with_gate)
+    monkeypatch.setattr(service.WatchService, "project", list_with_gate)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
         session = app._make_session()
         task = asyncio.create_task(app.run(session))
