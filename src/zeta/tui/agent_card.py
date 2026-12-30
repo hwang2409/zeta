@@ -30,7 +30,6 @@ from ..core.checkpoints import ConversationIntegrityError
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
-from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import Message
 from . import theme
 from .agent_view_state import (
@@ -42,6 +41,7 @@ from .agent_view_state import (
     _durable_agent_metadata,
     agent_navigation_style_rules,
     capture_inactive_view,
+    child_breadcrumb_failure,
     read_agent_transcript,
 )
 from .agent_view_state import InactiveViewState as _InactiveViewState
@@ -1432,9 +1432,8 @@ class AgentNavigation:
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
-        terminal_error = read_terminal_error(metadata.get("terminal_error"))
         model = child_model_label(metadata) if metadata else None
-        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
+        return _PreparedNavigation(tuple(entries), child_breadcrumb_failure(metadata), model)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
