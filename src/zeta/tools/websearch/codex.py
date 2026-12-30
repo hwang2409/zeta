@@ -15,11 +15,13 @@ from ...accounts import AccountId
 from ...accounts.home import AccountHome
 from ...codex import (
     DEFAULT_CODEX_MODEL,
+    CodexBackendError,
+    CodexHTTPError,
     CodexStreamError,
 )
 from ...core.abort import AbortSignal
 from .. import _codex_side_call
-from .._codex_side_call import CodexAccounts
+from .._codex_side_call import CodexAccounts, CodexSideCallError
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -227,6 +229,16 @@ async def search(
             adapter="codex-websearch",
             model=CODEX_SEARCH_MODEL,
         )
+    except CodexSideCallError as exc:
+        if exc.reason == "timeout":
+            raise CodexBackendError("Codex search timed out") from exc
+        if exc.reason == "transport":
+            raise CodexBackendError("Codex search request failed") from exc
+        if exc.reason == "limited":
+            raise CodexBackendError(str(exc)) from exc
+        raise CodexHTTPError(
+            f"Codex search failed with HTTP {exc.status}", status_code=exc.status
+        ) from exc
     finally:
         if owns_web_clients:
             await web_clients.close()

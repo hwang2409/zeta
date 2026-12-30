@@ -238,14 +238,13 @@ def _http_cause(status: int, *, codex_login: bool = False) -> str:
 
 
 def _codex_cause(exc: Exception) -> str:
-    if isinstance(exc, CodexSideCallError):
-        if exc.reason == "status" and exc.status is not None:
-            return _http_cause(exc.status, codex_login=True)
-        if exc.reason == "timeout":
+    cause = exc.__cause__
+    if isinstance(cause, CodexSideCallError):
+        if cause.reason == "timeout":
             return "timed out; try again later"
-        if exc.reason == "transport":
+        if cause.reason == "transport":
             return "connection failed; check network access"
-        if exc.reason == "limited":
+        if cause.reason == "limited":
             return "all Codex accounts reached their usage limit; wait for quota reset"
     if isinstance(exc, CodexHTTPError) and exc.status_code is not None:
         return _http_cause(exc.status_code, codex_login=True)
@@ -300,13 +299,16 @@ async def _ddg_search(
                     web_clients=web_clients,
                 )
             _check_abort(signal)
-            return parse(response_text(response), max_results=max_results)
+            try:
+                return parse(response_text(response), max_results=max_results)
+            except (SearchProviderChallengeError, SearchParserError) as exc:
+                _check_abort(signal)
+                # Only the existing HTML page failures have evidence for using Lite.
+                causes.append(f"DuckDuckGo {route}: {_ddg_cause(exc)} (HTTP {response.status_code})")
         except (ValueError, TimeoutError, httpx.RequestError) as exc:
             _check_abort(signal)
             causes.append(f"DuckDuckGo {route}: {_ddg_cause(exc)}")
-            # Only the existing HTML page failures have evidence for using Lite.
-            if not isinstance(exc, (SearchProviderChallengeError, SearchParserError)):
-                break
+            break
     raise WebsearchError("\n".join(causes))
 
 

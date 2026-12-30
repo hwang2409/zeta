@@ -16,6 +16,7 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta.accounts.store import AccountCredentials
 from zeta.codex import CodexLoginRequiredError
+from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
 from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
@@ -2188,10 +2189,10 @@ async def test_get_response_skips_identity_retry_when_caller_pins_encoding(
 
 
 @pytest.mark.asyncio
-async def test_websearch_parser_failure_error_carries_status_and_body_preview(
+async def test_websearch_parser_failure_error_carries_safe_route_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    body = "<html><body>the backend was temporarily blocked, please try later</body></html>"
+    body = "<html><body>synthetic-private response text</body></html>"
 
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -2204,13 +2205,15 @@ async def test_websearch_parser_failure_error_carries_status_and_body_preview(
     _mock_client(monkeypatch, handler)
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
     try:
-        with pytest.raises(websearch.SearchParserError) as excinfo:
-            await websearch._ddg_search("zeta", 1, registry.web_clients)
+        with pytest.raises(websearch.WebsearchError) as excinfo:
+            await websearch._ddg_search("zeta", 1, registry.web_clients, AbortSignal())
 
         message = str(excinfo.value)
-        assert "search backend failed" in message
-        assert "HTTP 200" in message
-        assert "temporarily blocked" in message
+        assert message.splitlines() == [
+            "DuckDuckGo HTML: could not parse results; check provider status (HTTP 200)",
+            "DuckDuckGo Lite: could not parse results; check provider status (HTTP 200)",
+        ]
+        assert "synthetic-private" not in message
     finally:
         await registry.close()
 
