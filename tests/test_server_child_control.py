@@ -1049,11 +1049,14 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert "ordinary follow-up" in prompts[2]["prompt"][0]["text"]
             assert prompts[0]["sessionId"] == prompts[1]["sessionId"]
             assert "pick blue" in prompts[1]["prompt"][0]["text"]
-        elif case == "truncated":
+        elif case == "non-final":
             assert not questions
             assert len(prompts) == 1
+            assert ended["child"]["turns_used"] == 0
+            assert "acp_limit: agent stopped: max_tokens" in ended["child"]["final_result"]
         else:
-            # a reply with no report block leaves the child idle; its one reminder gets the report
+            # A complete reply, including a truncated display prefix, can get
+            # a finish reminder but must not be mistaken for a question.
             assert not questions
             assert len(prompts) == 2
             assert "zeta-report" in prompts[1]["prompt"][0]["text"]
