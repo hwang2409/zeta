@@ -75,6 +75,7 @@ from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
 from zeta.project_registry import ProjectRegistry
 from zeta.project_schema import validate_project_record
+from zeta.protocol.terminal_error import read_provider_cause
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -2039,6 +2040,12 @@ def test_strict_production_validators_are_bound_to_registry(
                 ],
             },
             frozenset({"schema_version", "records"}),
+        ),
+        ShapeCase(
+            "provider_cause",
+            lambda row: read_provider_cause(row) is not None,
+            {"code": "usage_limit", "resets_at": "2026-12-31T00:00:00Z"},
+            frozenset({"code"}),
         ),
     ]
 
