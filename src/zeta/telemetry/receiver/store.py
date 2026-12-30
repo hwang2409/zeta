@@ -567,6 +567,11 @@ class Writer:
         """True while the writer thread runs and is not stopping; the receiver is not ready without it."""
         return self._thread.is_alive() and not self._exited.is_set() and not self._stopping.is_set()
 
+    @property
+    def stopped(self) -> bool:
+        """True only once neither the writer nor its capacity timer can write."""
+        return not self._thread.is_alive() and not self._capacity_timer.running
+
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
         self._thread.start(); self._ready.wait()

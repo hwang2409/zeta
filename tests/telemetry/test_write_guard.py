@@ -1,0 +1,208 @@
+"""Receiver write accounting, hard stop, and per-home auto-start admission."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.support.owned import hang_guard
+from zeta.telemetry import OTLP_URL
+from zeta.telemetry.receiver import autostart, process
+from zeta.telemetry.receiver import write_guard as guard
+
+
+def test_rolling_counter_window_and_inclusive_limit() -> None:
+    rate = guard._Rate(100)
+    assert rate.sample(0, 9000) is None  # startup uses a baseline, not the process total
+    assert rate.sample(59.75, 9040) is None
+    assert rate.sample(60, 9099) is None
+    assert rate.sample(60.25, 9100) is None  # the startup sample is outside the window
+    assert rate.sample(60.5, 9140) == ("write_budget_exceeded", 100)
+
+    quiet = guard._Rate(100)
+    for tick in range(1000):
+        assert quiet.sample(tick * guard.INTERVAL, 9140) is None
+    assert len(quiet.samples) == 241
+
+
+def test_counter_failure_preserves_history_and_fails_closed() -> None:
+    rate = guard._Rate(100)
+    assert rate.sample(0, None) == ("write_counter_unavailable", 0)
+    assert rate.sample(1, 500) is None
+    assert rate.sample(1.25, None) is None
+    assert rate.sample(1.50, 600) == ("write_budget_exceeded", 100)
+    assert rate.sample(2, 599) == ("write_counter_unavailable", 0)
+    assert rate.sample(3.49, None) is None
+    assert rate.sample(3.50, None) == ("write_counter_unavailable", 0)
+
+
+def _home(home: Path) -> Path:
+    home.mkdir()
+    (home / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
+    directory = home / "telemetry"
+    directory.mkdir(mode=0o700)
+    return directory
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("artifact", ["symlink", "hardlink", "fifo", "malformed", "oversized", "unknown"])
+def test_unsafe_records_fail_closed_without_mutation(tmp_path: Path, artifact: str) -> None:
+    home = tmp_path / "home"
+    directory = _home(home)
+    marker = directory / guard.MARKER
+    target = tmp_path / "untouched"
+    target.write_bytes(b"unchanged")
+    target.chmod(0o600)
+    if artifact == "symlink":
+        marker.symlink_to(target)
+    elif artifact == "hardlink":
+        os.link(target, marker)
+    elif artifact == "fifo":
+        os.mkfifo(marker, 0o600)
+    else:
+        marker.write_bytes({"malformed": b"{", "oversized": b" " * 513, "unknown": b'{"v":2,"state":"armed"}'}[artifact])
+        marker.chmod(0o600)
+    before = marker.lstat()
+    assert "inspect permissions" in (guard.blocked_detail(directory) or "")
+    with guard.open_directory(directory) as fd, pytest.raises(OSError, match="receiver write-stop record"):
+        guard.WriteGuard(fd).admission_error(auto=False)
+    after = marker.lstat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (before.st_ino, before.st_mode, before.st_mtime_ns)
+    assert target.read_bytes() == b"unchanged"
+
+
+def test_cooldown_is_shared_by_supervisors_and_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    directory = _home(home)
+    with guard.open_directory(directory) as fd:
+        # test-contract: durability seed a measured cooldown without writing GiBs
+        guard._write(fd, guard._stop_record("write_budget_exceeded", guard.LIMIT, guard.LIMIT))
+    starters = [autostart.supervisor_for(home, OTLP_URL) for _ in range(2)]
+    # test-contract: seam both launch paths must distinguish a cooldown from a failed launch
+    monkeypatch.setattr(autostart, "_launch", lambda _: pytest.fail("cooldown allowed a launch"))
+    monkeypatch.setattr(autostart, "retire_receiver", lambda *_: pytest.fail("cooldown allowed retirement"))
+    for starter in starters:
+        assert starter._launch_once() is autostart._Launch.BLOCKED
+        assert starter._replace() is autostart._Launch.BLOCKED
+        assert not starter._check_version({"home_id": starter.home_id})
+        # test-contract: seam blocking the replacement must not consume the relaunch allowance
+        assert starter.home_id not in autostart._replaced_homes
+        assert starter.snapshot().state == "error"
+        assert "write_budget_exceeded" in starter.snapshot().error
+    monkeypatch.setattr(process, "running_health", lambda *_: None)
+    assert process.home_health(home) == starters[0].snapshot()
+    assert guard.blocked_detail(tmp_path / "another" / "telemetry") is None
+
+
+def test_only_lock_owner_converts_stale_arm_and_expiry_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = _home(tmp_path / "home")
+    marker = directory / guard.MARKER
+    monkeypatch.setattr(guard.time, "time", lambda: 1000)
+    with guard.open_directory(directory) as fd:
+        guard._write(fd, {"v": 1, "state": "armed"})
+        assert guard.blocked_detail(directory) is None
+        watch = guard.WriteGuard(fd)
+        detail = watch.admission_error(auto=True)
+        assert detail is not None and detail.startswith("unclean_receiver_stop")
+        assert watch.admission_error(auto=False) is None
+        record = marker.read_bytes()
+        assert guard.blocked_detail(directory) == detail
+        monkeypatch.setattr(guard.time, "time", lambda: 999)
+        assert guard.blocked_detail(directory) == detail
+        monkeypatch.setattr(guard.time, "time", lambda: 1900)
+        assert watch.admission_error(auto=True) is None
+        assert marker.read_bytes() == record
+
+
+# Real receiver ownership and actual Writer.start call site, but bounded disk writes
+# instead of a migration. Never use the shared port, real home or a production knob.
+_RUN = """
+import os, socket, sys, threading
+from functools import partial
+from pathlib import Path
+from zeta.telemetry.receiver import process, write_guard
+from zeta.telemetry.receiver.store import Writer
+home, mode = Path(sys.argv[1]), sys.argv[2]
+if mode == 'retry':
+    def no_bind(*args, **kwargs):
+        raise AssertionError('auto admission reached bind')
+    process.socket.create_server = no_bind
+    sys.exit(process.run_receiver(home, idle_exit=True))
+write_guard.WriteGuard = partial(write_guard.WriteGuard, limit=2 * 2**20)
+if mode == 'wedged-marker':
+    write = write_guard._write
+    def stall(fd, record):
+        if record['state'] == 'cooldown':
+            print('marker write wedged', flush=True)
+            threading.Event().wait(30)
+            raise AssertionError('hard exit did not interrupt marker I/O')
+        write(fd, record)
+    write_guard._write = stall
+if mode == 'no-counter':
+    def unavailable():
+        raise OSError('native counter unavailable')
+    write_guard._native_counter = unavailable
+
+def startup(self):
+    assert mode != 'no-counter', 'Writer started without a native baseline'
+    with (home / 'synthetic').open('wb') as file:
+        for _ in range(4):
+            file.write(os.urandom(2**20))
+        file.flush()
+        os.fsync(file.fileno())
+    print('startup write complete', flush=True)
+    threading.Event().wait(30)
+    raise AssertionError('hard exit did not stop a blocked Writer.start')
+
+Writer.start = startup
+with socket.create_server(('127.0.0.1', 0)) as listener:
+    sys.exit(process.run_receiver(home, listener=listener))
+"""
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="requires native process I/O accounting")
+@pytest.mark.parametrize("mode", ["native", "wedged-marker", "no-counter"])
+def test_hard_stop_during_writer_start_and_refusal_before_bind(tmp_path: Path, mode: str) -> None:
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("starlette")
+    home = tmp_path / "home"
+    directory = _home(home)
+    db = directory / "telemetry.sqlite3"
+    db.write_bytes(b"must not be migrated")
+    before = db.stat()
+    env = {**os.environ, "ZETA_HOME": str(home)}
+    started = time.monotonic()
+    stopped = subprocess.run([sys.executable, "-c", _RUN, str(home), mode], env=env, capture_output=True, check=False, timeout=hang_guard(20))
+    assert stopped.returncode == guard.EXIT_CODE, stopped
+    elapsed = time.monotonic() - started
+    marker = directory / guard.MARKER
+    if mode == "wedged-marker":
+        assert b"marker write wedged" in stopped.stdout
+        # test-contract: latency the independent deadline fired rather than returning from marker I/O
+        assert elapsed >= guard.HARD_TIMEOUT
+        assert json.loads(marker.read_bytes())["state"] == "armed"
+        reason = "unclean_receiver_stop"
+    elif mode == "no-counter":
+        assert not (home / "synthetic").exists()
+        reason = "write_counter_unavailable"
+    else:
+        record = json.loads(marker.read_bytes())
+        assert record["limit"] == 2 * 2**20
+        assert record["bytes"] >= record["limit"]
+        reason = "write_budget_exceeded"
+        assert reason.encode() in stopped.stderr
+    for _ in range(2):
+        retry = subprocess.run([sys.executable, "-c", _RUN, str(home), "retry"], env=env, capture_output=True, check=False, timeout=hang_guard(10))
+        assert retry.returncode == guard.EXIT_CODE, retry
+        assert reason.encode() in retry.stderr
+        assert json.loads(marker.read_bytes())["reason"] == reason
+        assert db.stat() == before
+        assert sorted(p.name for p in directory.glob("telemetry.sqlite3*")) == [db.name]
+    assert db.read_bytes() == b"must not be migrated"
