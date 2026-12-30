@@ -21,7 +21,11 @@ from tests.support.processes import child_handshake
 from zeta.attention_records import AttentionRecord
 from zeta.core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease
-from zeta.core.session_files import reservation_path, session_directory
+from zeta.core.session_files import (
+    reservation_path,
+    session_directory,
+    unlink_session_file,
+)
 from zeta.core.session_metadata import SessionMetadata
 from zeta.durable_roles import (
     LaneMutationAck,
@@ -1104,3 +1108,226 @@ def test_authorized_absent_lane_retires_only_its_generated_entry(digest_lane):
     assert refresh_lane_digest(registry, project, absent_lane, permit=permit_retire) is None
     assert not retired.exists()
     assert path.exists()
+
+
+def test_digest_refresh_syncs_role_directory_inside_final_fence_after_role_fsync_failure(digest_lane, monkeypatch):
+    registry, project, path = digest_lane
+    permit = _digest_permit(project)
+    refresh_lane_digest(registry, project, LANE, permit=permit)
+    before = path.read_bytes()
+    role_dir = registry.root / project
+    role_stat = os.stat(role_dir)
+    role_identity = (role_stat.st_dev, role_stat.st_ino)
+    real_project_lock = registry._project_lock
+    real_fsync = os.fsync
+    real_replace = os.replace
+    held_locks: list[tuple[str, str, bool]] = []
+    events: list[tuple[str, tuple[tuple[str, str, bool], ...]]] = []
+    fail_role_fsync = 2
+
+    @contextmanager
+    def tracked_project_lock(project_id, domain, *, exclusive):
+        entry = (project_id, domain, exclusive)
+        with real_project_lock(project_id, domain, exclusive=exclusive) as fd:
+            held_locks.append(entry)
+            try:
+                yield fd
+            finally:
+                held_locks.pop()
+
+    def tracked_fsync(fd):
+        nonlocal fail_role_fsync
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == role_identity:
+            events.append(("role-fsync", tuple(held_locks)))
+            if fail_role_fsync > 0:
+                fail_role_fsync -= 1
+                raise OSError("role directory fsync failed")
+        return real_fsync(fd)
+
+    def tracked_replace(src, dst, **kwargs):
+        if dst == path.name:
+            events.append(("digest-replace", tuple(held_locks)))
+        return real_replace(src, dst, **kwargs)
+
+    # test-contract: durability inject role-directory fsync faults across commit and digest refresh
+    monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+    monkeypatch.setattr(os, "replace", tracked_replace)
+
+    with (
+        claim_role(registry, project, ROLE) as claim,
+        pytest.raises(OSError, match="role directory fsync failed"),
+    ):
+        claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+    committed = (role_dir / "durable_roles.json").read_bytes()
+    assert events == [("role-fsync", ((project, "durable-roles", True),))]
+    events.clear()
+
+    with pytest.raises(LaneDigestUnavailable):
+        refresh_lane_digest(registry, project, LANE, permit=permit)
+    assert events == [("role-fsync", ((project, "durable-roles", True),))]
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+    events.clear()
+
+    digest = refresh_lane_digest(registry, project, LANE, permit=permit)
+    assert digest.queue_preview == (SECOND,)
+    assert events == [
+        ("role-fsync", ((project, "durable-roles", True),)),
+        ("digest-replace", ((project, "durable-roles", True),)),
+    ]
+    assert path.read_bytes() == digest.markdown().encode("utf-8")
+    assert (role_dir / "durable_roles.json").read_bytes() == committed
+
+
+def test_digest_retirement_retry_syncs_directory_after_unlink_fsync_failure(digest_lane, monkeypatch):
+    registry, project, path = digest_lane
+    refresh_lane_digest(registry, project, LANE, permit=_digest_permit(project))
+    absent_lane = "8" * 32
+    retired = path.with_name(f"{absent_lane}.md")
+    retired.touch(mode=0o600)
+    retired.write_bytes(b"obsolete cache")
+    role_stat = os.stat(registry.root / project)
+    role_identity = (role_stat.st_dev, role_stat.st_ino)
+    digest_stat = os.stat(path.parent)
+    digest_identity = (digest_stat.st_dev, digest_stat.st_ino)
+    real_project_lock = registry._project_lock
+    real_fsync = os.fsync
+    held_locks: list[tuple[str, str, bool]] = []
+    role_fsyncs: list[tuple[tuple[str, str, bool], ...]] = []
+    digest_fsyncs: list[tuple[tuple[str, str, bool], ...]] = []
+    fail_digest_fsync = 2
+
+    @contextmanager
+    def tracked_project_lock(project_id, domain, *, exclusive):
+        entry = (project_id, domain, exclusive)
+        with real_project_lock(project_id, domain, exclusive=exclusive) as fd:
+            held_locks.append(entry)
+            try:
+                yield fd
+            finally:
+                held_locks.pop()
+
+    def tracked_fsync(fd):
+        nonlocal fail_digest_fsync
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            ident = (info.st_dev, info.st_ino)
+            if ident == role_identity:
+                role_fsyncs.append(tuple(held_locks))
+            elif ident == digest_identity:
+                digest_fsyncs.append(tuple(held_locks))
+                if fail_digest_fsync > 0:
+                    fail_digest_fsync -= 1
+                    raise OSError("digest directory fsync failed")
+        return real_fsync(fd)
+
+    def permit_retire(project_id, lane_id, role_id, root):
+        return (project_id, lane_id, role_id, root) == (project, absent_lane, None, None)
+
+    # test-contract: durability inject digest-directory fsync faults across unlink and ENOENT retry
+    monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+
+    with pytest.raises(LaneDigestUnavailable):
+        refresh_lane_digest(registry, project, absent_lane, permit=permit_retire)
+    assert not retired.exists()
+    assert len(digest_fsyncs) == 1
+
+    with pytest.raises(LaneDigestUnavailable):
+        refresh_lane_digest(registry, project, absent_lane, permit=permit_retire)
+    assert len(digest_fsyncs) == 2
+
+    assert refresh_lane_digest(registry, project, absent_lane, permit=permit_retire) is None
+    assert len(digest_fsyncs) == 3
+    assert len(role_fsyncs) == 3
+    assert all((project, "durable-roles", True) in locks for locks in digest_fsyncs)
+    assert all((project, "durable-roles", True) in locks for locks in role_fsyncs)
+    assert path.exists()
+
+    before_helper = len(digest_fsyncs)
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        unlink_session_file(dir_fd, "never-existed.md")
+    finally:
+        os.close(dir_fd)
+    assert len(digest_fsyncs) == before_helper
+
+
+@pytest.mark.parametrize("mode", ["publish", "retire"])
+def test_digest_refresh_rechecks_permit_at_final_fence_before_side_effects(digest_lane, monkeypatch, mode):
+    registry, project, path = digest_lane
+    refresh_lane_digest(registry, project, LANE, permit=_digest_permit(project))
+    before = path.read_bytes()
+    absent_lane = "8" * 32
+    retired = path.with_name(f"{absent_lane}.md")
+    if mode == "publish":
+        with claim_role(registry, project, ROLE) as claim:
+            claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+        target_lane = LANE
+        expected_args = (project, LANE, ROLE, SOURCE)
+    else:
+        retired.touch(mode=0o600)
+        retired.write_bytes(b"obsolete cache")
+        target_lane = absent_lane
+        expected_args = (project, absent_lane, None, None)
+    committed = (registry.root / project / "durable_roles.json").read_bytes()
+    real_project_lock = registry._project_lock
+    real_fsync = os.fsync
+    real_replace = os.replace
+    real_unlink = os.unlink
+    held_locks: list[tuple[str, str, bool]] = []
+    fence_effects: list[str] = []
+    permit_calls: list[tuple[str, str, str | None, str | None]] = []
+
+    @contextmanager
+    def tracked_project_lock(project_id, domain, *, exclusive):
+        entry = (project_id, domain, exclusive)
+        with real_project_lock(project_id, domain, exclusive=exclusive) as fd:
+            held_locks.append(entry)
+            try:
+                yield fd
+            finally:
+                held_locks.pop()
+
+    def in_exclusive_fence() -> bool:
+        return (project, "durable-roles", True) in held_locks
+
+    def tracked_fsync(fd):
+        if in_exclusive_fence():
+            fence_effects.append("fsync")
+        return real_fsync(fd)
+
+    def tracked_replace(src, dst, **kwargs):
+        if in_exclusive_fence():
+            fence_effects.append("replace")
+        return real_replace(src, dst, **kwargs)
+
+    def tracked_unlink(target, **kwargs):
+        if in_exclusive_fence():
+            fence_effects.append("unlink")
+        return real_unlink(target, **kwargs)
+
+    def revoking_permit(project_id, lane_id, role_id, root):
+        args = (project_id, lane_id, role_id, root)
+        permit_calls.append(args)
+        return len(permit_calls) == 1 and args == expected_args
+
+    # test-contract: durability verify permit revocation before final-fence sync or filesystem mutation
+    monkeypatch.setattr(registry, "_project_lock", tracked_project_lock)
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+    monkeypatch.setattr(os, "replace", tracked_replace)
+    monkeypatch.setattr(os, "unlink", tracked_unlink)
+
+    with pytest.raises(RoleError, match="access denied"):
+        refresh_lane_digest(registry, project, target_lane, permit=revoking_permit)
+    assert permit_calls == [expected_args, expected_args]
+    assert fence_effects == []
+    if mode == "publish":
+        assert path.read_bytes() == before
+        assert list(path.parent.iterdir()) == [path]
+    else:
+        assert retired.read_bytes() == b"obsolete cache"
+        assert path.exists()
+    assert (registry.root / project / "durable_roles.json").read_bytes() == committed

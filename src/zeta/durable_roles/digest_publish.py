@@ -103,9 +103,14 @@ def refresh_lane_digest(
             identity = _identity(os.fstat(fd))
             snapshot = _find_lane(_read_document(fd, project_id), lane_id)
         owner = snapshot[0] if snapshot is not None else None
-        if permit(project_id, lane_id, owner.role_id if owner else None,
-                  owner.current_root if owner else None) is not True:
-            raise RoleError("lane digest access denied")
+        role_id = owner.role_id if owner is not None else None
+        root = owner.current_root if owner is not None else None
+
+        def check_permit() -> None:
+            if permit(project_id, lane_id, role_id, root) is not True:
+                raise RoleError("lane digest access denied")
+
+        check_permit()
 
         digest = None
         if snapshot is not None:
@@ -118,15 +123,20 @@ def refresh_lane_digest(
             staged = (stage_session_file(directory, name, data)
                       if directory is not None and data is not None else nullcontext())
             with staged as publish, registry._project_lock(project_id, _DOMAIN, exclusive=True) as fd:
+                check_permit()
                 if (
                     _identity(os.fstat(fd)) != identity
                     or _find_lane(_read_document(fd, project_id), lane_id) != snapshot
                 ):
                     raise RoleConflict("lane changed during digest refresh")
+                # Finish durability of an un-synced role document replace before
+                # publishing, retiring, or returning a projection for it.
+                os.fsync(fd)
                 if directory is not None:
                     if data is None:
                         # Unlink only this dir-relative cache entry; never follow it.
-                        unlink_session_file(directory, name)
+                        # Also finish a prior unlink whose directory fsync failed.
+                        unlink_session_file(directory, name, sync_missing=True)
                     elif _matches(directory, name, data):
                         # Also finish a prior replace whose directory fsync failed.
                         os.fsync(directory)

@@ -685,13 +685,16 @@ def write_json_file(
     )
 
 
-def unlink_session_file(directory_fd: int, name: str) -> None:
+def unlink_session_file(
+    directory_fd: int, name: str, *, sync_missing: bool = False
+) -> None:
     """Unlink one session file and durably publish the directory change."""
     _component(name)
     try:
         os.unlink(name, dir_fd=directory_fd)
     except FileNotFoundError:
-        return
+        if not sync_missing:
+            return
     os.fsync(directory_fd)
 
 
