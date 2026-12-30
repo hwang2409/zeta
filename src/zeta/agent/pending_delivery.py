@@ -857,8 +857,11 @@ class StepDeliveryFlow:
         return self.has_pending_edge and (history_retry or self.wake_inputs() != self._stalled_wake)
 
     def settle_wake(self, attempted: WakeInputs, *, retryable: bool) -> None:
-        """Block only an automatic wake for the exact same attempted inputs."""
-        self._stalled_wake = attempted if attempted and not retryable else None
+        """Block an unchanged automatic inbox wake, including any mixed inputs."""
+        # Non-inbox wakes keep the turn loop's existing no-progress policy.
+        self._stalled_wake = (
+            attempted if not retryable and any(kind == "inbox" for kind, _ in attempted) else None
+        )
 
     def capacity_changed(self) -> None:
         """Recheck deferred notifications after a model or account change."""
