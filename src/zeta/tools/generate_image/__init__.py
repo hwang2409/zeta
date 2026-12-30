@@ -10,11 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ...accounts import AccountError
-from ...accounts.home import AccountHome
-from ...accounts.store import AccountStore
 from ...codex import CodexAuthError
 from ...core.abort import AbortSignal
-from ...core.session import account_home
 from ...core.session_files import child_directory
 from ...media.image_normalization import prepare_image
 from ...protocol.types import StructuredToolResult
@@ -44,21 +41,16 @@ async def _generate_image(
             if context is not None
             else {}
         )
-        runtime = account_kwargs.get("account_runtime")
-        if not isinstance(runtime, AccountHome):
-            home = account_kwargs.get("home")
-            runtime = AccountHome(AccountStore(account_home(home if isinstance(home, Path) else None)))
-        store = await asyncio.to_thread(runtime.credentials, "codex", account_kwargs.get("account"))
         with logical_call_scope(
             recorder=current_tool_recorder(), logical_owner_class="model_tool"
         ):
             image = await codex.generate(
                 arguments["prompt"],
                 abort_signal,
-                store,
                 registry.web_clients,
                 size=arguments.get("size"),
                 quality=arguments.get("quality"),
+                **account_kwargs,
             )
     except ImageGenerationError as exc:
         return _error_result(str(exc), kind=exc.kind)
