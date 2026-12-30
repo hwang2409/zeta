@@ -38,9 +38,9 @@ with the worktree. Run it from a checkout outside the worktrees it cleans.
 
 `sweep` reports clean worktrees whose current HEAD is an ancestor of the
 local origin/main ref. Refresh that ref before planning. --apply requires one
-exact name and its receipt owner. It rechecks under the cleanup lock but
-refuses removal: a dead receipt PID does not prove a resumed lane is idle.
-After confirming the lane is finished, use explicit owner `cleanup` instead.
+exact name and its receipt owner. It rechecks under the per-name lock but
+never removes worktrees: the original receipt PID does not tell us whether
+the lane has resumed.
 
 `list` prints each receipt with its state (present, dirty, mismatched,
 missing, gone, invalid) and each orphan. cleanup refuses every state but
@@ -81,10 +81,7 @@ SYNC_COMMAND = ("uv", "sync", "--locked")
 LAUNCHERS = {"sh", "bash", "zsh", "dash", "fish", "uv", "env", "timeout", "gtimeout", "xargs", "time", "nohup", "caffeinate", "script", "make", "gmake"}
 # stale keeps a receipt younger than this, so a wrong owner_pid (for example a python helper that ran prepare) cannot remove a fresh worktree
 GRACE_HOURS = 6
-SWEEP_UNCERTAIN = (
-    "cannot verify that the lane is inactive; after confirming it is finished, "
-    "use cleanup <name> --owner <id> --apply"
-)
+SWEEP_UNCERTAIN = "cannot verify that the lane is inactive; sweep is report-only and does not remove worktrees"
 
 
 def owner_pid() -> int:
@@ -282,7 +279,7 @@ def sweep(repo: Repo, name: str | None, owner: str | None, apply: bool) -> None:
             raise Refused(f"{facts}; {SWEEP_UNCERTAIN}")
 
         try:
-            remove(repo, name, True, allowed)
+            remove(repo, name, False, allowed)
         except OSError as error:
             raise Refused(f"cannot check {name}: {error}") from None
         return
@@ -342,7 +339,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     scan = commands.add_parser("sweep", help="report worktrees merged into origin/main without removing ambiguous lanes")
     scan.add_argument("name", nargs="?")
     scan.add_argument("--owner")
-    scan.add_argument("--apply", action="store_true")
+    scan.add_argument("--apply", action="store_true", help="recheck one owned worktree under lock; never removes it")
     commands.add_parser("list", help="show receipts with their state, and orphans")
     args = parser.parse_args(argv)
     if args.command == "sweep" and args.apply and (not args.name or not args.owner):

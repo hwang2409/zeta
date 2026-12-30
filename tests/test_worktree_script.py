@@ -395,6 +395,7 @@ def test_sweep_reports_exact_head_but_will_not_remove_an_unobserved_lane(repo: P
     assert f"dry run: w1: HEAD {head} merged into origin/main ({head})" in dry.stdout
     assert "kept other: other is owned by 'lead-b'" in dry.stdout
     assert "kept legacy: no receipt" in dry.stdout
+    assert "sweep is report-only" in dry.stdout and "use cleanup" not in dry.stdout
     for selection in ((), ("w1",), ("--owner", "lead-a")):
         assert run(repo, "sweep", *selection, "--apply").returncode == 2
     assert run(repo, "sweep", "w*", "--owner", "lead-a", "--apply").returncode == 2
@@ -402,6 +403,7 @@ def test_sweep_reports_exact_head_but_will_not_remove_an_unobserved_lane(repo: P
     assert wrong_owner.returncode == 1 and "is owned by 'lead-a'" in wrong_owner.stderr
     applied = run(repo, "sweep", "w1", "--owner", "lead-a", "--apply")
     assert applied.returncode == 1 and "cannot verify that the lane is inactive" in applied.stderr
+    assert "sweep is report-only" in applied.stderr and "use cleanup" not in applied.stderr
     assert f"HEAD {head}" in applied.stderr
     assert git(repo, "worktree", "list", "--porcelain") == before
     assert {p: p.read_bytes() for p in receipt(repo).parent.iterdir()} == receipts_before

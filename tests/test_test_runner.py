@@ -145,26 +145,49 @@ def test_runner_prunes_only_expired_default_artifacts(tmp_path: Path, runner_rep
         os.utime(path, (mtime, mtime))
         return path
 
-    expired = [artifact(f"expired-abcd-20000101T000000Z-{dead}{suffix}") for suffix in (".txt", ".plan.json")]
-    kept = [artifact(f"active-abcd-20000101T000000Z-{os.getpid()}{suffix}") for suffix in (".txt", ".plan.json")]
+    seed = run_with_default_record(tmp_path, runner_repo, home)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    (record,) = records.glob("repo-*.txt")
+    plan = record.with_suffix(".plan.json")
+    expired = [record, plan]
+    for path in expired:
+        os.utime(path, (cutoff - 60, cutoff - 60))
+    raw_record, raw_plan = record.read_bytes(), plan.read_bytes()
+    removed_bytes = sum(path.stat().st_size for path in expired)
+
+    def candidate(label: str, pid: int, log: bytes | None, plan_bytes: bytes | None, *, recent: bool = False):
+        stem = f"{label}-abcd-20000101T000000Z-{pid}"
+        result = []
+        for suffix, raw in ((".txt", log), (".plan.json", plan_bytes)):
+            if raw is not None:
+                path = records / (stem + suffix)
+                path.write_bytes(raw)
+                mtime = cutoff + 60 if recent and suffix == ".txt" else cutoff - 60
+                os.utime(path, (mtime, mtime))
+                result.append(path)
+        return result
+
     notes = artifact("notes.txt")
-    kept.extend([
-        artifact(f"recent-abcd-20000101T000000Z-{dead}.txt", cutoff + 60),
-        artifact(f"recent-abcd-20000101T000000Z-{dead}.plan.json"),
-        notes,
-        artifact("note.plan.json"),
-        artifact(f"../sibling-abcd-20000101T000000Z-{dead}.txt"),
-    ])
+    kept = [notes, artifact("note.plan.json"), artifact(f"../sibling-abcd-20000101T000000Z-{dead}.txt")]
+    kept += candidate("active", os.getpid(), raw_record, raw_plan)
+    kept += candidate("recent", dead, raw_record, raw_plan, recent=True)
+    kept += candidate("log-orphan", dead, raw_record, None)
+    kept += candidate("plan-orphan", dead, None, raw_plan)
+    kept += candidate("incomplete", dead, raw_record.rsplit(b"\n", 2)[0] + b"\n", raw_plan)
+    kept += candidate("mismatched", dead, raw_record, raw_plan + b"\n")
+    kept += candidate("unrecognized", dead, b"unrelated log", b"unrelated plan")
     nested = records / f"directory-abcd-20000101T000000Z-{dead}.txt"
     nested.mkdir()
     kept.append(artifact(f"{nested.name}/nested-abcd-20000101T000000Z-{dead}.txt"))
     link = records / f"link-abcd-20000101T000000Z-{dead}.txt"
     link.symlink_to(notes)
+    retained = {path: path.read_bytes() for path in kept}
     result = run_with_default_record(tmp_path, runner_repo, home)
     assert result.returncode == 0, result.stdout + result.stderr
     assert all(not p.exists() for p in expired)
-    assert all(p.read_text() == "keep or prune" for p in kept)
+    assert all(path.is_file() and path.read_bytes() == data for path, data in retained.items())
     assert link.is_symlink()
+    print(f"retention fixture: {removed_bytes} bytes removed, {sum(map(len, retained.values()))} bytes retained")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=runner_repo, text=True).strip()
     (new_record,) = records.glob("repo-*.txt")
     assert f"head sha: {head}\n" in new_record.read_text()
@@ -177,19 +200,22 @@ def test_runner_does_not_prune_other_directories(tmp_path: Path, runner_repo: Pa
     home = tmp_path.resolve() / "home"
     default_records = home / ".zeta/scratch/test-runs"
     outside = tmp_path / "outside/test-runs"
-    outside.mkdir(parents=True)
+    seed = run_with_default_record(tmp_path, runner_repo, home)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    outside.parent.mkdir()
+    default_records.rename(outside)
+    pair = {path: path.read_bytes() for path in outside.iterdir()}
+    assert len(pair) == 2
+    for path in pair:
+        os.utime(path, (1, 1))
     if destination == "symlink-parent":
-        default_records.parent.parent.mkdir(parents=True)
+        default_records.parent.rmdir()
         default_records.parent.symlink_to(outside.parent, target_is_directory=True)
     elif destination == "symlink-root":
-        default_records.parent.mkdir(parents=True)
         default_records.symlink_to(outside, target_is_directory=True)
-    artifact = outside / "expired-abcd-20000101T000000Z-2000000000.txt"
-    artifact.write_text("keep me")
-    os.utime(artifact, (1, 1))
     result = run_with_default_record(tmp_path, runner_repo, home, outside if destination == "custom" else None)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert artifact.read_text() == "keep me"
+    assert all(path.is_file() and path.read_bytes() == data for path, data in pair.items())
 
 
 def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
