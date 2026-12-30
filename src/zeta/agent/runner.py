@@ -17,6 +17,7 @@ from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.checkpoints import _now
 from ..core.child_spawn_operation import ChildSpawnLockKind, track_child_spawn_lock
 from ..core.context_parts.code_audit import nested_call_data
+from ..core.process.os_sandbox import describe_sandbox
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
@@ -1342,6 +1343,7 @@ async def _run_installed_child(
         loop._tracked_tasks.discard(watcher)
         if activation is not None:
             return child_instance_id
+        scope = child_loop.tool_registry.write_scope
         running_result = child_result(
             (
                 f"background agent started: handle={child_instance_id} "
@@ -1349,10 +1351,13 @@ async def _run_installed_child(
                 "while you run, after your current tool call and before your "
                 "next model call; while you are idle, at your next turn. Use "
                 "agent_status or agent_output only for on-demand inspection."
+                + (f"\nsandbox: {describe_sandbox(scope.state, scope.reason)}" if scope is not None else "")
             ),
             error=False,
             status="running",
         )
+        if scope is not None and isinstance(structured := running_result.get("structuredContent"), dict):
+            structured["sandbox"] = scope.wire()
         running_tool_result = validate_result(running_result, tool_call.id)
         await _publish_background_start(
             loop, tool_call, running_tool_result, child_instance_id, child_path, child_depth,

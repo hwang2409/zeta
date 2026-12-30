@@ -98,7 +98,7 @@ from ._shared.process import (
     background_tasks_for_session,
     bind_background_tasks_to_session,
 )
-from ._shared.sandbox import SandboxPolicy
+from ._shared.sandbox import ChildWriteScope, SandboxPolicy
 from ._spill import SpillByteBudget, SpillStore
 from ._validation import (
     MAX_STRUCTURED_CONTENT_DEPTH,  # noqa: F401 - preserve the registry import
@@ -228,6 +228,7 @@ def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
 
 class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegistryMixin):
     """One provider-neutral registry for built-in and custom tools."""
+    write_scope: ChildWriteScope | None = None  # a child agent's OS write sandbox; roots have none
     def __init__(
         self,
         cwd: str | Path,
@@ -698,6 +699,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         profile_tool_allow: Sequence[str] | None = None,
         cwd: str | Path | None = None,
         image_policy: ImagePolicy | None = None,
+        write_scope: ChildWriteScope | None = None,
     ) -> ToolRegistry:
         if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
@@ -707,11 +709,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         clone._tool_starts = {}
         # Descendant sessions charge the root session's spill budget.
         clone._owns_spill_budget = False
-        clone._profile_tool_allow = (
-            frozenset(profile_tool_allow)
-            if profile_tool_allow is not None
-            else None
-        )
+        clone._profile_tool_allow = frozenset(profile_tool_allow) if profile_tool_allow is not None else None
+        clone.write_scope = write_scope
         if image_policy is not None:
             clone.image_policy = image_policy
         if cwd is not None:
@@ -770,7 +769,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             allow_outside=not clone.tool_policy.restricted,
         )
         clone.background_tasks = background_tasks_for_session(
-            store, command_niceness=clone.command_niceness
+            store, command_niceness=clone.command_niceness, write_scope=write_scope
         )
         clone.bash_cwd = store.bash_cwd
         clone.abort_signal = clone._abort_registry.new_generation()
@@ -907,6 +906,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 self._tools.pop(name, None)
             self._mcp_owned.clear()
             self._mcp_hidden.clear()
+            if self.write_scope is not None:  # off the loop: socket probes, unlink, rmdir
+                await asyncio.to_thread(self.write_scope.release)
         return killed
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:

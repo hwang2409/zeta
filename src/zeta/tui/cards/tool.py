@@ -12,6 +12,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ...core.context_parts.code_audit import code_projection
+from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
 from ..hyperlinks import linked_lines
@@ -562,12 +563,25 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     )
     if body is None:
         body = Text("no output", style=theme.DIM)
+    if (sandbox := sandbox_status_line(structured.get("sandbox"))) is not None:
+        body = Group(body, Text(strip_terminal_controls(sandbox), style=theme.WARNING))
     status_text = Text(f"· {status}", style=theme.ERROR if failed else theme.DIM)
     return tool_panel(
         call,
         body,
         header=header_with_status(tool_header(call), status_text),
     )
+
+
+def sandbox_status_line(record: object) -> str | None:
+    """A child bash card's sandbox line; a plain ``on`` needs none."""
+
+    if not isinstance(record, dict) or not isinstance(state := record.get("state"), str):
+        return None
+    reason = record.get("reason")
+    if state == "on" and not reason:
+        return None
+    return f"sandbox: {describe_sandbox(state, reason if isinstance(reason, str) else None)}"
 
 
 def code_label(event: StreamEvent) -> str:

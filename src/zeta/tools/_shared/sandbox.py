@@ -10,21 +10,35 @@ recover through heredoc-bash after a refusal.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
+import hashlib
 import os
+import socket
 import stat
 import sys
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from ...core.process.os_sandbox import (
+    SANDBOX_EXEC,
+    OsSandbox,
+    SandboxLayer,
+    darwin_user_dir,
+    describe_sandbox,
+    process_is_sandboxed,
+)
 from ...runtime.execution import ToolExecutionContext
 from .cwd_state import require_bash_cwd
 
 if TYPE_CHECKING:
+    from ...config.settings import Settings
     from ...core.approval import ApprovedPathExecution
     from ..registry import ToolRegistry
 
@@ -620,3 +634,411 @@ def open_target(
             create_parents=create_parents,
         ) as target_info:
             yield target_info
+
+
+# ---------------------------------------------------------------------------
+# The child write scope: which real paths a child agent's processes may write.
+#
+# One rule on both OSes: the deepest entry that contains a path decides it (a root
+# allows, a protected entry denies, no entry denies). A derived root (cwd, $TMPDIR,
+# cache dirs, a plain repository's git dir) is kept only when the deepest
+# non-derived entry that contains or equals it is a root, so a caller-chosen cwd
+# never re-opens a protected tree. macOS expresses the rule as ordered Seatbelt
+# layers (last match wins) and ends with literal denies on every writable
+# directory that is an ancestor of a protected entry, so a rename cannot move a
+# protected tree.
+
+_HARD_ZETA_HOME_ENTRIES = (
+    "sessions", "accounts", "accounts.json", "account-locks", "secrets", "settings.toml",
+    "hooks.toml", "tools", "agents", "skills", "commands", "mcp.json", "acp.json",
+    "storage-format.json", "run", "projects", "telemetry", "AGENTS.md",
+)
+_CREDENTIAL_DIRS = (
+    ".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".config/gh", ".kube", ".docker",
+    "Library/Keychains", ".config/git", "Library/LaunchAgents",
+)
+_CREDENTIAL_FILES = (
+    ".netrc", ".git-credentials", ".pypirc", ".npmrc", ".zshrc", ".zprofile", ".zshenv",
+    ".bashrc", ".bash_profile", ".profile", ".gitconfig",
+)
+_CACHE_DIRS = (
+    ".cache", "Library/Caches", ".npm", ".cargo/registry", ".cargo/git", "go/pkg/mod",
+    ".gradle/caches", ".m2/repository", ".local/share/uv/python",
+)
+_CACHE_ENV = ("UV_CACHE_DIR", "XDG_CACHE_HOME", "npm_config_cache")
+# Every child gets these: git cannot record tracking config or gc from inside the sandbox.
+_CHILD_GIT_CONFIG = (
+    ("branch.autoSetupMerge", "false"), ("gc.auto", "0"), ("maintenance.auto", "false"),
+)
+_MAX_LAYER = 4
+SandboxState = Literal["on", "inherited", "unavailable", "off"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    path: str
+    allow: bool
+    literal: bool = False
+    derived: bool = False
+    # Equal paths: a hard protected entry beats a `write` extra, which beats a
+    # protected entry, which beats a built-in root.
+    rank: int = 0
+    label: str = ""
+
+    def covers(self, path: str) -> bool:
+        if self.literal or path == self.path:
+            return path == self.path
+        return self.path == "/" or path.startswith(self.path + "/")
+
+
+def _governing(path: str, entries: Iterable[_Entry]) -> _Entry | None:
+    covering = [entry for entry in entries if entry.covers(path)]
+    return max(covering, key=lambda e: (e.path.count("/"), e.literal, e.rank), default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class ChildWriteScope:
+    """One child's write scope; built once per spawn or resume, live only."""
+
+    state: SandboxState
+    reason: str | None
+    entries: tuple[_Entry, ...] = ()
+    layers: tuple[tuple[_Entry, ...], ...] = ()
+    ancestors: tuple[str, ...] = ()
+    tmux_dir: str | None = None
+    fence_dir: str = "/private/tmp"
+    worktree_hint: str | None = None
+
+    def os_payload(self) -> OsSandbox | None:
+        """The launcher's layered rules, or ``None`` when the child runs unsandboxed."""
+
+        if self.state != "on":
+            return None
+        layers = [
+            SandboxLayer(
+                allow=index % 2 == 0,
+                subpaths=tuple(entry.path for entry in layer if not entry.literal),
+                literals=tuple(entry.path for entry in layer if entry.literal),
+            )
+            for index, layer in enumerate(self.layers)
+        ]
+        layers.append(SandboxLayer(allow=False, literals=self.ancestors))
+        return OsSandbox(tuple(layers), self.fence_dir)
+
+    def apply_env(self, environment: dict[str, str]) -> None:
+        """Append the child git config after the user's and point tmux at the child's dir."""
+
+        try:
+            count = max(0, int(environment.get("GIT_CONFIG_COUNT", "0")))
+        except ValueError:
+            count = 0
+        for index, (key, value) in enumerate(_CHILD_GIT_CONFIG, start=count):
+            environment[f"GIT_CONFIG_KEY_{index}"] = key
+            environment[f"GIT_CONFIG_VALUE_{index}"] = value
+        environment["GIT_CONFIG_COUNT"] = str(count + len(_CHILD_GIT_CONFIG))
+        if self.tmux_dir is not None:
+            environment["TMUX_TMPDIR"] = self.tmux_dir
+
+    def allows_write(self, path: str | os.PathLike[str]) -> bool:
+        """The kernel's answer for a real path when the state is ``on``."""
+
+        real = os.path.realpath(path)
+        if real in self.ancestors:
+            return False
+        entry = _governing(real, self.entries)
+        return entry is not None and entry.allow
+
+    def wire(self) -> dict[str, str | None]:
+        return {"state": self.state, "reason": self.reason}
+
+    def model_line(self) -> str | None:
+        """The one model-facing line, when the state is worth telling the model."""
+
+        if self.state == "on" and self.reason is None:
+            return None
+        line = f"zeta sandbox: {describe_sandbox(self.state, self.reason)}"
+        if self.state in {"unavailable", "off"}:
+            return f"{line}; writes are not restricted."
+        if self.worktree_hint is not None:
+            return f"{line}. use a worktree under {self.worktree_hint} for writes."
+        return f"{line}."
+
+    def release(self) -> None:
+        """Remove the child's tmux dir unless a server still listens in it (blocking)."""
+
+        if self.tmux_dir is None:
+            return
+        live = False
+        with contextlib.suppress(OSError):
+            for socket_dir in os.scandir(self.tmux_dir):
+                if not socket_dir.is_dir(follow_symlinks=False):
+                    continue
+                for entry in os.scandir(socket_dir.path):
+                    if entry.is_socket():
+                        if _socket_is_live(entry.path):
+                            live = True
+                        else:
+                            with contextlib.suppress(OSError):
+                                os.unlink(entry.path)
+                with contextlib.suppress(OSError):
+                    os.rmdir(socket_dir.path)
+            if not live:
+                os.rmdir(self.tmux_dir)
+
+
+def _socket_is_live(path: str) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(path)
+        except (ConnectionRefusedError, FileNotFoundError):
+            return False
+        except OSError:
+            return True
+    return True
+
+
+def production_temp_roots() -> tuple[str, ...]:
+    """The OS temp roots children may write (the per-user folder holds macOS ``$TMPDIR``)."""
+
+    if sys.platform == "darwin":
+        user = darwin_user_dir()
+        return ("/private/tmp", "/private/var/tmp", *((user,) if user else ()))
+    return ("/tmp", "/var/tmp", "/dev/shm")
+
+
+@cache
+def _zeta_checkout(zeta_file: str) -> tuple[str | None, str | None, str | None]:
+    """(main checkout, running linked worktree, reason) for the zeta that runs; cached per file."""
+
+    from ...worktrees import Refused, Repo, git
+
+    directory = Path(zeta_file).parent
+    try:
+        main = str(Repo(directory).root)
+    except Refused:
+        try:
+            top = git(directory, "rev-parse", "--show-toplevel").strip()
+        except (Refused, OSError):
+            return None, None, None  # an installed wheel: no checkout to protect
+        return None, None, f"zeta checkout {top} not protected: its git dir is not named .git"
+    try:
+        top = os.path.realpath(git(directory, "rev-parse", "--show-toplevel").strip())
+    except (Refused, OSError):
+        top = main
+    return main, (top if top != main else None), None
+
+
+def _git_layout(cwd: str) -> tuple[str, str, str] | None:
+    from ...worktrees import Refused, git
+
+    try:
+        output = git(
+            Path(cwd), "rev-parse", "--path-format=absolute",
+            "--git-dir", "--git-common-dir", "--show-toplevel",
+        ).splitlines()
+    except (Refused, OSError):
+        return None
+    if len(output) != 3:
+        return None
+    gitdir, common, top = (os.path.realpath(line) for line in output)
+    return gitdir, common, top
+
+
+def _private_dir(path: str) -> bool:
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(path)
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def _tmux_dir(tmux_root: str, child_key: str) -> tuple[str, bool]:
+    """The child's short ``TMUX_TMPDIR`` and whether siblings are kept out of it."""
+
+    base = os.path.join(tmux_root, f"zt-{os.getuid()}")
+    try:
+        if _private_dir(base):
+            own = os.path.join(base, hashlib.sha256(child_key.encode()).hexdigest()[:10])
+            if _private_dir(own):
+                return own, True
+    except OSError:
+        pass
+    return tempfile.mkdtemp(prefix="zt-", dir=tmux_root), False
+
+
+def _refused_extra(path: str, home: str, zeta_home: str) -> str | None:
+    if path in {"/", home, zeta_home}:
+        return "it is /, $HOME, or $ZETA_HOME"
+    for name in _HARD_ZETA_HOME_ENTRIES:
+        hard = os.path.join(zeta_home, name)
+        if path == hard or path.startswith(hard + "/") or hard.startswith(path + "/"):
+            return f"it overlaps {hard}"
+    return None
+
+
+def child_write_scope(
+    cwd: str | os.PathLike[str],
+    home: str | os.PathLike[str],
+    zeta_home: str | os.PathLike[str],
+    settings: Settings,
+    zeta_file: str | None,
+    temp_roots: Sequence[str],
+    child_key: str,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    platform: str = sys.platform,
+    tmux_root: str = "/private/tmp",
+) -> ChildWriteScope:
+    """Build one child's write scope. Blocking (git, mkdir): call it in a worker thread."""
+
+    if not settings.sandbox_children:
+        return ChildWriteScope("off", None)
+    if platform == "linux":
+        return ChildWriteScope("unavailable", "linux support not shipped")
+    if platform != "darwin":
+        return ChildWriteScope("unavailable", f"{platform} not supported")
+    if not os.path.exists(SANDBOX_EXEC):
+        return ChildWriteScope("unavailable", "no sandbox-exec")
+    if process_is_sandboxed():
+        return ChildWriteScope("inherited", "outer sandbox; zeta scope not applied")
+    real = os.path.realpath
+    cwd, home, zeta_home = real(cwd), real(home), real(zeta_home)
+    reasons: list[str] = []
+    fixed: list[_Entry] = []
+    derived: list[_Entry] = [_Entry(cwd, True, derived=True, label="cwd")]
+
+    def protect(path: str, *, literal: bool = False) -> None:
+        fixed.append(_Entry(real(path), False, literal=literal, rank=1))
+
+    def allow(path: str, *, literal: bool = False, rank: int = 0) -> None:
+        fixed.append(_Entry(real(path), True, literal=literal, rank=rank))
+
+    protect(zeta_home)
+    allow(os.path.join(zeta_home, "scratch"))
+    allow(os.path.join(home, ".zeta", "scratch"))
+    main, running, checkout_reason = (
+        _zeta_checkout(zeta_file) if zeta_file is not None else (None, None, None)
+    )
+    if checkout_reason is not None:
+        reasons.append(checkout_reason)
+    for checkout in (main, running):
+        if checkout is not None:
+            protect(checkout)
+    if main is not None:
+        protect(os.path.join(main, ".git"))
+    for name in (f"tmux-{os.getuid()}", f"zt-{os.getuid()}"):
+        protect(os.path.join(tmux_root, name))
+    for name in _CREDENTIAL_DIRS:
+        protect(os.path.join(home, name))
+    for name in _CREDENTIAL_FILES:
+        protect(os.path.join(home, name), literal=True)
+    for root in (*temp_roots, "/dev"):
+        allow(root)
+    layout = _git_layout(cwd)
+    if layout is not None:
+        gitdir, common, top = layout
+        if gitdir != common:
+            protect(common)
+            primary = os.path.dirname(common) if os.path.basename(common) == ".git" else None
+            if primary is not None:
+                allow(os.path.join(primary, ".worktrees"))
+            allow(gitdir)
+            for name in ("worktrees", "worktree-receipts", "objects", "refs", "logs/refs", "merge-gate"):
+                allow(os.path.join(common, name))
+            for name in ("packed-refs", "packed-refs.lock", "packed-refs.new"):
+                allow(os.path.join(common, name), literal=True)
+        elif top not in {main, running}:
+            derived.append(_Entry(common, True, derived=True, label=f"git dir {common}"))
+            protect(os.path.join(common, "config"), literal=True)
+            protect(os.path.join(common, "hooks"))
+            protect(os.path.join(common, "info"))
+    tmux_dir, isolated = _tmux_dir(tmux_root, child_key)
+    if not isolated:
+        reasons.append("tmux dir not isolated")
+    allow(tmux_dir, rank=2)
+    for raw in settings.sandbox_write:
+        extra = real(home + raw[1:] if raw == "~" or raw.startswith("~/") else os.path.expanduser(raw))
+        if (refusal := _refused_extra(extra, home, zeta_home)) is not None:
+            reasons.append(f"write extra {raw} refused: {refusal}")
+        else:
+            allow(extra, rank=2)
+    tmpdir = environ.get("TMPDIR")
+    candidates = [
+        *([(tmpdir, "$TMPDIR")] if tmpdir else []),
+        *((environ[name], f"${name}") for name in _CACHE_ENV if environ.get(name)),
+        *((os.path.join(home, name), f"~/{name}") for name in _CACHE_DIRS),
+    ]
+    for path, label in candidates:
+        if os.path.isdir(path):
+            derived.append(_Entry(real(path), True, derived=True, label=label))
+    kept: list[_Entry] = []
+    dropped: list[str] = []
+    for entry in derived:
+        governing = _governing(entry.path, fixed)
+        if governing is None or governing.allow:
+            kept.append(entry)
+        else:
+            dropped.append(f"{entry.label} not writable: inside protected {governing.path}")
+    reasons[:0] = dropped
+    entries = _deduplicated([*fixed, *kept])
+    layers = _layers(entries)
+    if layers is None:
+        with contextlib.suppress(OSError):
+            os.rmdir(tmux_dir)
+        return ChildWriteScope("unavailable", "scope too deep")
+    ancestors = sorted({
+        parent
+        for entry in entries
+        if not entry.allow
+        for parent in _proper_ancestors(entry.path)
+        if (governing := _governing(parent, entries)) is not None
+        and governing.allow
+        and os.path.isdir(parent)
+    })
+    return ChildWriteScope(
+        "on",
+        "; ".join(reasons) or None,
+        entries=tuple(entries),
+        layers=layers,
+        ancestors=tuple(ancestors),
+        tmux_dir=tmux_dir,
+        fence_dir=real(tmpdir or tempfile.gettempdir()),
+        worktree_hint=(
+            os.path.join(main, ".worktrees/") if main is not None and kept[:1] != derived[:1] else None
+        ),
+    )
+
+
+def _deduplicated(entries: Sequence[_Entry]) -> list[_Entry]:
+    best: dict[tuple[str, bool], _Entry] = {}
+    for entry in entries:
+        key = (entry.path, entry.literal)
+        if key not in best or entry.rank > best[key].rank:
+            best[key] = entry
+    return list(best.values())
+
+
+def _layers(entries: Sequence[_Entry]) -> tuple[tuple[_Entry, ...], ...] | None:
+    """Group entries into alternating allow (1, 3) and deny (2, 4) layers; None if deeper."""
+
+    placed: list[tuple[_Entry, int]] = []
+    for entry in sorted(entries, key=lambda e: (e.path.count("/"), e.literal, e.rank)):
+        base = max(
+            (layer for other, layer in placed if other.allow != entry.allow and other.covers(entry.path)),
+            default=0,
+        )
+        layer = base + 1 if (base % 2 == 0) == entry.allow else base + 2
+        if layer > _MAX_LAYER:
+            return None
+        placed.append((entry, layer))
+    return tuple(
+        tuple(entry for entry, layer in placed if layer == number)
+        for number in range(1, _MAX_LAYER + 1)
+    )
+
+
+def _proper_ancestors(path: str) -> Iterator[str]:
+    while (parent := os.path.dirname(path)) != path:
+        yield parent
+        path = parent
