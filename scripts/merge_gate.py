@@ -169,7 +169,10 @@ MAIN_WORKFLOW = "CI"
 NO_RUN_SECONDS = 20 * 60  # a main commit's workflow with no run, or no jobs, this long never gives a result
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most
 # Files that shape the macOS test run itself: a main change to one needs a fresh macOS run (fnmatch: * spans /).
-MACOS_ENV_FILES = (".github/*", "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "*/conftest.py",
+# Files that change how PR macOS tests run. Workflow routing (runs-on, fallback, concurrency) does not; the label
+# workflow's test steps and the shared pytest and stored-format actions do (ZETA-639).
+MACOS_ENV_FILES = (".github/workflows/ci-macos-label.yml", ".github/workflows/pytest/*",
+                   ".github/workflows/stored-format/*", "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "*/conftest.py",
                    "tests/support/*", "scripts/smoke_old_home.py", "scripts/storage_format_compatibility.py")
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600

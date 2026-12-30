@@ -1106,6 +1106,8 @@ COVERED_SKIP = runs_reply(("pytest (macos-latest, shard ${{ matrix.shard }}/2)",
     ("covered past a covered skip", True),
     ("main merge touches a PR file", False),
     ("main merge touches an environment file", False),
+    ("main merge touches the shared pytest action", False),
+    ("main merge touches only main or fallback workflows", True),
     ("main merge touches tests/support", False),
     ("no green ancestor", False),
     ("green ancestor red later", False),
@@ -1128,9 +1130,13 @@ def test_macos_cover_skips_only_a_green_head_plus_main_merges_that_touch_nothing
         tip = gate.repo.pull(12, {"d.txt": "d"}, base=mac)
         gate.set(f"GET commits/{tip}/check-runs", runs_reply((MAC, "completed", "cancelled")))
     (gate.repo.work / "tests/support").mkdir(parents=True, exist_ok=True)
+    (gate.repo.work / ".github/workflows/pytest").mkdir(parents=True, exist_ok=True)
     gate.repo.advance_main({
         "main merge touches a PR file": {"a.txt": "1\n2\n3\n4\nmain\n"},
         "main merge touches an environment file": {"pyproject.toml": "x"},
+        "main merge touches the shared pytest action": {".github/workflows/pytest/action.yml": "x"},
+        "main merge touches only main or fallback workflows": {
+            ".github/workflows/ci-macos-main.yml": "x", ".github/workflows/ci-macos-fallback.yml": "x"},
         "main merge touches tests/support": {"tests/support/owned.py": "x"},
     }.get(case, {"e.txt": "e"}))
     final = gate.repo.merge_main_into(12, tip)
