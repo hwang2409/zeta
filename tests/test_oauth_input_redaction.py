@@ -1,8 +1,12 @@
 """Only synthetic callback inputs; failure messages never interpolate their values."""
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import secrets
+import subprocess
+import sys
 from io import StringIO
 
 import pytest
@@ -10,7 +14,7 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.tui_render import render_full_screen
 from tests.test_server_delivery import (
@@ -20,7 +24,6 @@ from tests.test_server_delivery import (
     _request,
     _socket_path,
 )
-from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -107,9 +110,8 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
 
 
 @pytest.mark.platform
-def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, monkeypatch, capsys, callback):
+def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback):
     text, code = callback
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     manager = SessionManager(tmp_path)
     opened = manager.create(provider="codex", model="offline", auto_project=False)
     directory = opened.store.session_dir
@@ -121,13 +123,72 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, monkeypa
         opened.store.close()
         manager._storage_lease.close()
     (directory / "draft").write_text(text)
-    try:
-        result = main(["session", "scrub"])
-    except SystemExit as exc:
-        result = exc.code
-    captured = capsys.readouterr()
-    _safe(captured.out + captured.err, code, "scrub output")
+    cache = directory / "history-index.sqlite3"
+    cache.touch(exist_ok=True)
+    project = tmp_path / "projects" / ("p_" + "1" * 32)
+    project.mkdir(parents=True, exist_ok=True)
+    project_cache = project / "transcript-index-v6.sqlite3"
+    project_cache.touch()
+    transcript = directory / "conversation.jsonl"
+    original_identity = _row_identity(transcript)
+    result = _scrub(tmp_path)
+    _safe(result.stdout + result.stderr, code, "scrub output")
     _safe((directory / "conversation.jsonl").read_bytes(), code, "offline transcript")
     _safe((directory / "draft").read_bytes(), code, "offline draft")
-    assert result == 0
-    assert b"[OAuth callback redacted]" in (directory / "conversation.jsonl").read_bytes()
+    assert result.returncode == 0
+    assert b"[OAuth callback redacted]" in transcript.read_bytes()
+    assert _row_identity(transcript) == original_identity
+    assert not cache.exists()
+    assert not project_cache.exists()
+    scrubbed_inode = transcript.stat().st_ino
+    assert _scrub(tmp_path).returncode == 0
+    assert transcript.stat().st_ino == scrubbed_inode
+
+
+def _row_identity(path):
+    return [
+        (row["id"], row["parent_id"], row["seq"], row["type"])
+        for row in map(json.loads, path.read_bytes().splitlines())
+    ]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("refusal", ["live-writer", "runtime-lease", "symlink", "fifo"])
+def test_scrub_refuses_unsafe_or_live_store_without_rewriting(tmp_path, refusal):
+    manager = SessionManager(tmp_path)
+    opened = manager.create(provider="codex", model="offline", auto_project=False)
+    directory = opened.store.session_dir
+    opened.store.close()
+    draft = directory / "draft"
+    try:
+        if refusal != "live-writer":
+            manager._storage_lease.close()
+        if refusal == "symlink":
+            target = tmp_path / "untouched"
+            target.write_text("unrelated")
+            draft.symlink_to(target)
+        elif refusal == "fifo":
+            os.mkfifo(draft)
+        if refusal == "runtime-lease":
+            with (directory / "runtime.lease").open("rb") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = _scrub(tmp_path)
+        else:
+            result = _scrub(tmp_path)
+        assert result.returncode == 1
+        assert result.stdout == b""
+        assert not list(directory.glob(".oauth-scrub-*.tmp"))
+        if refusal == "symlink":
+            assert draft.is_symlink()
+            assert target.read_text() == "unrelated"
+    finally:
+        manager._storage_lease.close()
+
+
+
+def _scrub(home):
+    return subprocess.run(
+        [sys.executable, "-c", "from zeta.cli.main import main; raise SystemExit(main())", "session", "scrub"],
+        env={**os.environ, "ZETA_HOME": str(home)},
+        capture_output=True, check=False, timeout=hang_guard(30),
+    )
