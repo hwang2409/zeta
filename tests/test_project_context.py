@@ -1415,6 +1415,7 @@ def test_injected_context_names_instruction_file_presence(
     assert "<zeta-root-instructions" not in ctx_override.system_prompt
 
 
+@pytest.mark.platform
 @pytest.mark.asyncio
 async def test_root_instruction_presence_reaches_tui_and_serve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1443,25 +1444,18 @@ async def test_root_instruction_presence_reaches_tui_and_serve(
     args = build_parser().parse_args(["--provider", "codex"])
     app = await asyncio.to_thread(create_app, args)
     resolved_repo = repo.resolve()
+
+    def assert_root_prompt(prompt: str) -> None:
+        assert f"Checked root: {resolved_repo}" in prompt
+        assert prompt.count("<zeta-root-instructions ") == 1
+        assert prompt.count("- AGENTS.md: present=yes, loaded=yes") == 1
+        assert prompt.count("- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)") == 1
+        assert prompt.count("repo agents content") == 1
+        assert "repo claude shadowed" not in prompt
+
     async with owned_app(app):
-        tui_prompt = app.loop.context_assembler.system_prompt.content[0].text
-        assert f"Checked root: {resolved_repo}" in tui_prompt
-        assert "- AGENTS.md: present=yes, loaded=yes" in tui_prompt
-        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in tui_prompt
-        assert "repo claude shadowed" not in tui_prompt
-        tui_status = _format_status(
-            SlashStatus(
-                session_id=app.session_id,
-                provider=app.provider,
-                model=app.model,
-                retained_tail=8,
-                tokens_used_this_session=0,
-                tokens_in_current_context=None,
-                compaction_marker_count=0,
-                pending_approvals=(),
-                context_files=app._context_files,
-            )
-        )
+        assert_root_prompt(app.loop.context_assembler.system_prompt.content[0].text)
+        tui_status = _format_status(app.slash_status())
         assert str((repo / "AGENTS.md").resolve()) in tui_status
         assert str((repo / "CLAUDE.md").resolve()) not in tui_status
 
@@ -1495,10 +1489,6 @@ async def test_root_instruction_presence_reaches_tui_and_serve(
         assert "result" in created, created
         state = server.controllers.attached().runtime.state
         assert state is not None
-        serve_prompt = state.loop.context_assembler.system_prompt.content[0].text
-        assert f"Checked root: {resolved_repo}" in serve_prompt
-        assert "- AGENTS.md: present=yes, loaded=yes" in serve_prompt
-        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in serve_prompt
-        assert "repo claude shadowed" not in serve_prompt
+        assert_root_prompt(state.loop.context_assembler.system_prompt.content[0].text)
     finally:
         await close_serve(server, writer)
