@@ -23,6 +23,7 @@ import pytest
 
 import zeta.transcript_search.index as index_module
 import zeta.transcript_search.refresh as refresh_module
+import zeta.transcript_search.source as source_module
 from tests.support.branch_reads import branch_entries
 from tests.support.owned import await_or_fail
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, reap_process, wait_readable
@@ -3111,6 +3112,21 @@ def _rewrite_prefix(source: TranscriptSource, rows: list[dict], read: int) -> No
     _write_rows(source, rows)
 
 
+def _rewrite_last_read_row_in_place(source: TranscriptSource, rows: list[dict], read: int) -> None:
+    old = json.dumps(rows[read - 1]) + "\n"
+    text = rows[read - 1]["data"]["message"]["content"][0]["text"]
+    rows[read - 1]["data"]["message"]["content"][0]["text"] = text.upper()
+    new = json.dumps(rows[read - 1]) + "\n"
+    assert len(new) == len(old)
+    content = source.conversation_path.read_bytes()
+    start = content.index(old.encode())
+    assert start > source_module.PREFIX_DIGEST_BYTES, "the rewrite must lie past the prefix digest"
+    with source.conversation_path.open("r+b") as handle:
+        handle.seek(start)
+        handle.write(new.encode())
+    _append_rows(source, rows[read:])
+
+
 def _replace_file(source: TranscriptSource, rows: list[dict], read: int) -> None:
     replacement = source.conversation_path.with_name("replacement.jsonl")
     replacement.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -3118,15 +3134,18 @@ def _replace_file(source: TranscriptSource, rows: list[dict], read: int) -> None
 
 
 @pytest.mark.parametrize(
-    "change", [_rewrite_last_read_row, _rewrite_prefix, _replace_file], ids=lambda f: f.__name__
+    "change",
+    [_rewrite_last_read_row, _rewrite_last_read_row_in_place, _rewrite_prefix, _replace_file],
+    ids=lambda f: f.__name__,
 )
 def test_growth_that_is_not_a_pure_append_rereads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change
 ) -> None:
     rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
     for turn in range(10):
-        _writer_turn(rows, f"history{turn}")
+        _writer_turn(rows, f"history{turn} " + "padding " * 1000)
     source = _source(tmp_path / "sessions", "one", rows)
+    assert source.conversation_path.stat().st_size > source_module.PREFIX_DIGEST_BYTES
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     renders: list[int] = []
     original = index_module.render_transcript
