@@ -537,13 +537,14 @@ class BackgroundAgentOwner:
     def parent_store(self, instance_id: str, default: ConversationStore) -> ConversationStore:
         return self.parent_edge(instance_id, default)[0]
 
-    async def close_children(self) -> None:
+    async def close_children(self, *, join_registrations: bool = False) -> None:
         """Stop admission and cancel and join the whole child tree.
 
         A failure does not stop the join: the caller closes the child-store
         leases next, so every watcher must end first. The first failure is
         raised after the join. A registration still stuck at the timeout is
-        not waited on; its setup is canceled and the timeout is raised.
+        not waited on unless releasing an exclusive role claim; otherwise its
+        setup is canceled and the timeout is raised.
         """
         self._setup_closed = True
         if not self._child_recovery_enabled:
@@ -558,7 +559,8 @@ class BackgroundAgentOwner:
         # asyncio.wait never propagates shutdown cancellation into a marker commit.
         if self._registrations:
             _, pending = await asyncio.wait(
-                tuple(self._registrations), timeout=_CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
+                tuple(self._registrations),
+                timeout=None if join_registrations else _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
             )
             if pending:
                 errors.append(TimeoutError("child registration did not settle at shutdown"))

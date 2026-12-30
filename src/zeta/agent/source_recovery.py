@@ -122,7 +122,11 @@ class SourceRecovery(ChildResultPayloadMixin):
 
         async def retain() -> None:
             nonlocal lease
-            lease = await asyncio.to_thread(self.source.retain_delivery_lease)
+            def admit() -> SessionExecutionLease:
+                self.assert_authorized()
+                return self.source.retain_delivery_lease()
+
+            lease = await asyncio.to_thread(admit)
 
         try:
             await lifetime.join("source delivery admission", retain())
@@ -251,7 +255,7 @@ class SourceRecovery(ChildResultPayloadMixin):
         # Never close the borrowed root store or release the external role fence.
         async def shutdown() -> None:
             self._closed = True
-            await outcome.step("source child close", self._background_owner.close_children())
+            await outcome.step("source child close", self._background_owner.close_children(join_registrations=True))
             await outcome.step("source store close wait", self._background_owner.wait_for_store_closes())
             await outcome.step("source delivery flow unregister", self._unregister_delivery_flow(outcome))
             tasks = tuple(self._tracked_tasks)

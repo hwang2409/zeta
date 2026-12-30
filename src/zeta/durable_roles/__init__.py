@@ -1,8 +1,9 @@
-"""Independent durable-role checkpoint; not wired to runtime or any surface.
+"""Durable role record and exclusive claim authority.
 
 A caller must authorize the project/role before obtaining a claim and bind each
-Permit to the current principal and action. This module neither joins a live
-controller nor starts one. Claims are synchronous, off-loop and thread-affine.
+Permit to the current principal and action. This module does not start or join controllers. Claim operations are
+synchronous, off-loop and thread-affine; the lifetime may be closed off-thread
+after the caller transfers it to a runtime that performs no further claim operations.
 """
 
 from __future__ import annotations
@@ -15,7 +16,12 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from ..core.session_execution import OwnerHint, SessionExecutionLease, SessionOwnedError
+from ..core.session_execution import (
+    OwnerHint,
+    OwnerSurface,
+    SessionExecutionLease,
+    SessionOwnedError,
+)
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,
@@ -47,7 +53,7 @@ from .references import (
     resolve_refs,
 )
 
-__all__ = ["RoleBusy", "RoleConflict", "RoleError", "RoleRecord", "RoleRef", "claim_role"]
+__all__ = ["RoleBusy", "RoleClaim", "RoleConflict", "RoleError", "RoleRecord", "RoleRef", "claim_role"]
 
 _NAME = "durable_roles.json"
 _DOMAIN = "durable-roles"
@@ -72,7 +78,7 @@ def _private_file(info: os.stat_result) -> None:
 
 
 @contextmanager
-def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iterator[_RoleClaim]:
+def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iterator[RoleClaim]:
     """Keep one role flock for the entire context; independent contenders fail immediately."""
     require_off_loop_lock("durable role claim", RoleError)
     validate_project_id(project_id)
@@ -108,7 +114,7 @@ def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iter
                 except BlockingIOError as exc:
                     raise RoleBusy("role_busy") from exc
                 # Never unlink the lock file. Closing releases the kernel claim.
-                claim = _RoleClaim(registry, project_id, role_id, identity, lock_name, lock_fd, writer.home)
+                claim = RoleClaim(registry, project_id, role_id, identity, lock_name, lock_fd, writer.home)
                 try:
                     yield claim
                 finally:
@@ -120,7 +126,7 @@ def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iter
                 _local_claims.remove(key)
 
 
-class _RoleClaim:
+class RoleClaim:
     def __init__(
         self, registry: ProjectRegistry, project_id: str, role_id: str,
         identity: tuple[int, int], lock_name: str, lock_fd: int, home: Path,
@@ -183,11 +189,20 @@ class _RoleClaim:
         refs: tuple[RoleRef, ...],
         permit: Permit,
     ) -> RoleRecord:
-        """Adopt with expected=None or replace exactly expected; retry the latest switch.
+        """Publish a switch without opening a runtime."""
+        record = self.switch_record(expected, switch_id, new_root, refs)
+        anchors = self.anchors(record)
+        authorize_roots(anchors, record.handoff.refs, permit)
+        current = self.read()
+        if current == record:
+            return self._confirm_replay(record, anchors, record.handoff.refs, permit)
+        with ExitStack() as lifetime:
+            self.bind(lifetime, record, permit, surface="recovery", switch_from=(expected,))
+        return record
 
-        The target root must already exist. Replacement contains the full set
-        of explicit carried refs; this checkpoint has no ref settlement path.
-        """
+    def switch_record(
+        self, expected: RoleRecord | None, switch_id: str, new_root: str, refs: tuple[RoleRef, ...],
+    ) -> RoleRecord:
         if expected is not None and (type(expected) is not RoleRecord or expected.role_id != self._role_id):
             raise RoleConflict("invalid expected role")
         previous = expected.current_root if expected else None
@@ -197,42 +212,68 @@ class _RoleClaim:
             raise RoleConflict("replacement would drop carried references")
         if any(ref.source_root != (previous or new_root) for ref in canonical if ref not in carried):
             raise RoleConflict("new references must belong to the explicit source root")
-        next_record = RoleRecord(
+        return RoleRecord(
             self._role_id, new_root, expected.generation + 1 if expected else 1,
             Handoff(switch_id, previous or new_root, previous, canonical),
         )
-        anchors = (previous, new_root) if previous is not None else (new_root,)
-        current = self.read()
-        if current is not None and current.handoff.switch_id == switch_id:
-            if current != next_record:
-                raise RoleConflict("role CAS conflict")
-            return self._confirm_replay(next_record, anchors, canonical, permit)
-        if current != expected:
-            raise RoleConflict("role CAS conflict")
 
-        # Pin originals and take *fresh* execution leases in root order, without
-        # holding the project-domain lock. A resident owner is not our owner.
-        with open_roots(self._home, self._project_id, anchors, canonical, permit) as fds, ExitStack() as execution:
-            leases = []
-            for root, root_fd in fds.items():
-                try:
-                    lease = SessionExecutionLease.acquire(
-                        root_fd, session_id=root, owner=OwnerHint("recovery"),
-                        require_unowned=True, home=self._home,
-                    )
-                except SessionOwnedError as exc:
-                    raise RoleBusy("role source or target is busy") from exc
-                execution.callback(lease.close)
-                leases.append(lease)
-            resolve_refs(fds, canonical, self._project_id)
-            for lease in leases:
-                lease.assert_owned()
-            with self._document(exclusive=True) as (fd, roles):
-                if roles.get(self._role_id) != expected:
-                    raise RoleConflict("role CAS conflict")
-                roles[self._role_id] = next_record
+    @staticmethod
+    def anchors(record: RoleRecord) -> tuple[str, ...]:
+        return (record.handoff.source_root, record.current_root)
+
+    def bind(
+        self, lifetime: ExitStack, record: RoleRecord, permit: Permit, *, surface: OwnerSurface,
+        switch_from: tuple[RoleRecord | None] | None = None,
+    ) -> dict[str, SessionExecutionLease]:
+        """Pin the exact generation's roots before CAS; the caller owns all leases.
+
+        A runtime keeps the same stack (including the claim) through activation
+        and join. A retry takes fresh leases even if the CAS already committed.
+        """
+        anchors, refs = self.anchors(record), record.handoff.refs
+        if switch_from is not None and record != self.switch_record(
+            switch_from[0], record.handoff.switch_id, record.current_root, refs,
+        ):
+            raise RoleConflict("invalid role successor")
+        authorize_roots(anchors, refs, permit)
+        current = self.read()
+        if record.role_id != self._role_id or (
+            current != record and (
+                switch_from is None or current != switch_from[0]
+                or current is not None and current.handoff.switch_id == record.handoff.switch_id
+            )
+        ):
+            raise RoleConflict("role CAS conflict")
+        # The previous anchor is needed for the transition, not for a cold
+        # incarnation after commit when no reference retains it.
+        owned_roots = (record.current_root,) if current == record else anchors
+        fds = lifetime.enter_context(open_roots(self._home, self._project_id, owned_roots, refs, permit))
+        leases = {}
+        child_sources = {ref.source_root for ref in refs if ref.kind == "child"}
+        for root, root_fd in fds.items():
+            try:
+                lease = SessionExecutionLease.acquire(
+                    root_fd, session_id=root, owner=OwnerHint(surface),
+                    private=True, child_source=root != record.current_root and root in child_sources,
+                    home=self._home,
+                )
+            except SessionOwnedError as exc:
+                raise RoleBusy("role source or target is busy") from exc
+            lifetime.callback(lease.close)
+            leases[root] = lease
+        resolve_refs(fds, refs, self._project_id)
+        authorize_roots(anchors, refs, permit)
+        for lease in leases.values():
+            lease.assert_owned()
+        with self._document(exclusive=True) as (fd, roles):
+            if roles.get(self._role_id) != current:
+                raise RoleConflict("role CAS conflict")
+            if current != record:
+                roles[self._role_id] = record
                 atomic_publish_file(fd, _NAME, encode(self._project_id, roles), sync_directory=True)
-            return next_record
+            else:
+                os.fsync(fd)
+        return leases
 
     def brief(self, permit: Permit) -> RoleBrief:
         record = self.read()

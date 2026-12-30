@@ -51,6 +51,7 @@ from .backend_state import prepare_session_budget
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
+from .role_resume import RoleOpenedSession
 
 BackendBuilder = Callable[..., tuple[CompletionBackend, str]]
 BackgroundEventSink = Callable[[StreamEvent], None]
@@ -137,6 +138,8 @@ def compose_runtime(
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if isinstance(opened, RoleOpenedSession) and child_recovery_sources:
+        raise RoleError("role resume owns its original child recovery sources")
     if child_recovery_sources:
         seen = set() if opened is None else {opened.store.session_id}
         for ctx in child_recovery_sources:
@@ -443,6 +446,7 @@ def compose_runtime(
         loop.manager = manager
         loop.session_metadata = metadata
         loop.account_context = account_context
+        loop._role_opened = opened if isinstance(opened, RoleOpenedSession) else None
         loop._child_recovery_sources = tuple(sorted(child_recovery_sources, key=lambda ctx: ctx.source.root_id))
         if resuming:
             bootstrap_agent_children(loop, manager.observed_storage_epoch)

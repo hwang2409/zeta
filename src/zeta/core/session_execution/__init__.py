@@ -71,6 +71,7 @@ class _OwnedLease:
     state: Literal["owned", "recovery", "releasing"]
     surface: OwnerSurface
     child_source: bool = False
+    private: bool = False
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -212,6 +213,7 @@ class SessionExecutionLease:
         recovery: bool = False,
         require_unowned: bool = False,
         child_source: bool = False,
+        private: bool = False,
         home: Path | None = None,
     ) -> SessionExecutionLease:
         """Acquire immediately or raise a typed refusal without mutating the session."""
@@ -227,7 +229,7 @@ class SessionExecutionLease:
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
-                if local.state not in {"owned", "recovery"} or require_unowned or child_source or local.child_source:
+                if local.state not in {"owned", "recovery"} or require_unowned or child_source or private or local.private:
                     raise SessionOwnedError(session_id)
                 local.refs += 1
                 return cls(local, local.epoch)
@@ -280,6 +282,7 @@ class SessionExecutionLease:
                 state="recovery" if recovery else "owned",
                 surface=owner.surface,
                 child_source=child_source,
+                private=private or child_source,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
@@ -294,7 +297,7 @@ class SessionExecutionLease:
             owned = _REGISTRY.get(identity)
             if (
                 owned is None
-                or owned.child_source
+                or owned.private
                 or owned.pid != os.getpid()
                 or owned.state not in {"owned", "recovery"}
             ):

@@ -361,6 +361,24 @@ class SessionStartupMixin:
 
     async def activate(self) -> None:
         """Run frontend startup hooks after the frontend installs its sinks."""
+        if self._role_opened is None:
+            await self._activate_session()
+        elif self._role_close is None:
+            if self._role_activation is None:
+                self._role_activation = asyncio.create_task(self._activate_role())
+            await self._role_activation
+
+    async def _activate_role(self) -> None:
+        from ..offload import join_offload
+
+        for prepare in self._role_opened.sources:
+            source, cancelled = await join_offload(prepare)
+            self._child_recovery_sources += (source,)
+            if cancelled is not None:
+                raise cancelled
+        await self._activate_session()
+
+    async def _activate_session(self) -> None:
         if self._activated:
             return
         budget = await self.prepare_session_tree_budget()

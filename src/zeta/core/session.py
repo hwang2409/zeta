@@ -533,12 +533,15 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         session_id: str,
         *,
         _read_only: bool = False,
+        _execution_lease: SessionExecutionLease | None = None,
         _reference_authority: SessionReferenceAuthority | None = None,
     ) -> OpenedSession:
         validate_session_id(session_id)
         if _reference_authority is not None and not _read_only:
             raise SessionError("an already-gated open must be read-only")
         if _read_only:
+            if _execution_lease is not None:
+                raise SessionError("a read-only open cannot use execution authority")
             if _reference_authority is not None:
                 _reference_authority.validate((session_id,))
             metadata = self.read_metadata(session_id)
@@ -561,19 +564,22 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return OpenedSession(metadata, store)
 
         with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
-            return self._open_with_authority(session_id, attempt.reference(self.home, session_id))
+            return self._open_with_authority(
+                session_id, attempt.reference(self.home, session_id), execution=_execution_lease,
+            )
 
-    def _open_with_authority(self, session_id, authority):
+    def _open_with_authority(self, session_id, authority, *, execution=None):
         with pin_directory(self, session_id) as fd:
             if fd is None:
                 raise SessionNotFoundError(f"session {session_id} was not found")
             generation, _ = read_operation(session_id, fd)
-            opened, _ = self._open_published(session_id, fd, authority, generation)
+            opened, _ = self._open_published(session_id, fd, authority, generation, execution=execution)
             return opened
 
     def _open_published(
         self, session_id: str, fd: int, authority: SessionReferenceAuthority,
         generation: SessionGeneration,
+        *, execution: SessionExecutionLease | None = None,
     ) -> tuple[OpenedSession, SessionGeneration]:
         artifact = prove(self, session_id, fd, generation)
         if artifact is not None:
@@ -583,9 +589,16 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if artifact.state == "pending":
                 replace(artifact, state="complete").encode()
         existing_metadata = self._read(session_id, directory_fd=fd)
-        execution_lease = SessionExecutionLease.acquire(
-            fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
-        )
+        if execution is None:
+            execution_lease = SessionExecutionLease.acquire(
+                fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
+            )
+        else:
+            info = os.fstat(fd)
+            execution.assert_owned()
+            if execution._owned.identity != (info.st_dev, info.st_ino):
+                raise SessionError("execution authority does not own this root")
+            execution_lease = execution.retain()
         opened_metadata: SessionMetadata | None = None
 
         def initialize(store: ConversationStore) -> None:

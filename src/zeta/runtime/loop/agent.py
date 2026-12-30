@@ -279,6 +279,9 @@ class AgentLoop(
         self._activated = False
         self._children_recovered = False
         self._child_recovery_sources = ()
+        self._role_opened = None
+        self._role_activation = None
+        self._role_close = None
         self._recovery_source: Any = None
         self._source_recovery_lock = asyncio.Lock()
         self._closed = False
@@ -604,7 +607,20 @@ class AgentLoop(
         if self._runtime_watches is not None:
             await lifetime.step("runtime watches close", self._runtime_watches.close())
         await lifetime.step("idle compaction close", self.idle_compaction.close())
-        if lifetime.error is None:
+        if self._role_opened is not None:
+            # Role teardown must still quiesce root producers if an earlier component failed.
+            await lifetime.step("role project recovery close", self._close_project_context_recovery())
+            if self.memory_reconciler is not None:
+                await lifetime.step("role memory close", self.memory_reconciler.close())
+            self._background_owner.set_wake_callback(None)
+            self._notification_hold.close()
+            await lifetime.step("role relay close", self._close_relay())
+            await lifetime.step("role transcript refresh close", self._drain_transcript_refreshes())
+            self.tool_registry.background_tasks.begin_shutdown(background_task_cause)
+            await lifetime.step(
+                "role root child close", self._background_owner.close_children(join_registrations=True),
+            )
+        elif lifetime.error is None:
             try:
                 await self._close_project_context_recovery()
                 if self.memory_reconciler is not None:

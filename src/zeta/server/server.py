@@ -70,7 +70,7 @@ from .protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
-from .runtime import BackendFactory, ServerRuntime
+from .runtime import BackendFactory, RoleResume, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
     ResidentReleasePolicy,
@@ -136,11 +136,14 @@ class ZetaServer:
         approval_reconnect_grace: int = 90,
         backend_factory: BackendFactory | None = None,
         runtime: ServerRuntime | None = None,
+        role_resume: RoleResume | None = None,
         foreground_event_publisher: ForegroundEventPublisher | None = None,
         max_role: str = "controller",
         prebound_socket: socket.socket | None = None,
         telemetry: Telemetry | None = None,
     ) -> None:
+        if runtime is not None and role_resume is not None:
+            raise ValueError("role resume must be bound by the owning runtime")
         if socket_path is not None and port is not None:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
@@ -189,6 +192,7 @@ class ZetaServer:
             cli_yolo=cli_yolo,
             max_turns=max_turns,
             backend_factory=backend_factory,
+            role_resume=role_resume,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
