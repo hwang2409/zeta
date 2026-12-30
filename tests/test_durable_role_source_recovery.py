@@ -679,6 +679,7 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
 @pytest.mark.parametrize("case", [
     "foreign_flow", "flow_init_error", "flow_init_error_then_writer_release_failure",
     "claim_cancel", "claim_cancel_then_rollback_failure", "second_source_failure",
+    "claim_cancel_before_warm_error", "claim_warm_error_before_cancel",
 ])
 async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel(tmp_path, monkeypatch, case):
     home = tmp_path / "isolated"
@@ -755,6 +756,53 @@ async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel
                     await await_or_fail(pair.loop.activate(), what="fail during delivery writer warm")
                 if case == "flow_init_error_then_writer_release_failure":
                     assert any("writer release boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+                assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
+                assert ctx_a.store._durable_writer is None
+            elif case in {"claim_cancel_before_warm_error", "claim_warm_error_before_cancel"}:
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                error = OSError("writer warm boom")
+                payload = "cancel source claim during warm failure"
+                failure_first = case == "claim_warm_error_before_cancel"
+                real_release = ctx_a.store.release_durable_writer
+
+                async def fail_warm():
+                    entered.set()
+                    await asyncio.wait_for(release.wait(), hang_guard(10))
+                    if failure_first:
+                        # The nested failure is recorded inline, before this callback runs.
+                        asyncio.get_running_loop().call_soon(activating.cancel, payload)
+                    raise error
+
+                def fail_release():
+                    real_release()
+                    raise RuntimeError("writer release boom")
+
+                # test-contract: seam fail inside claim's nested installation cleanup.
+                monkeypatch.setattr(ctx_a.store, "warm_step_delivery_writer", fail_warm)
+                monkeypatch.setattr(ctx_a.store, "release_durable_writer", fail_release)
+                activating = asyncio.create_task(pair.loop.activate())
+                try:
+                    await await_or_fail(entered.wait(), what="enter source claim warm")
+                    # Wake the already-waiting worker before the cancelled waiter.
+                    release.set()
+                    if not failure_first:
+                        assert activating.cancel(payload)
+                    with pytest.raises((OSError, asyncio.CancelledError)) as exc_info:
+                        await await_or_fail(activating, what="join source claim with warm failure and cancel")
+                    primary = exc_info.value
+                    if failure_first:
+                        assert primary is error
+                    else:
+                        assert isinstance(primary, asyncio.CancelledError), "cancel request preceded nested warm failure"
+                        assert primary.args == (payload,)
+                    notes = "\n".join(primary.__notes__)
+                    assert (payload if failure_first else "writer warm boom") in notes
+                    assert "writer release boom" in notes
+                finally:
+                    release.set()
+                    await await_or_fail(asyncio.gather(activating, return_exceptions=True), what="drain activation")
+                    monkeypatch.setattr(ctx_a.store, "release_durable_writer", real_release)
                 assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
                 assert ctx_a.store._durable_writer is None
             elif case in {"claim_cancel", "claim_cancel_then_rollback_failure"}:
@@ -932,6 +980,7 @@ async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path
         "watches_error_and_source_join_error",
         "watches_cancel_and_compaction_error",
         "cancel_during_source_join_then_join_failure",
+        "source_join_failure_before_cancel",
         "compaction_cancel_and_source_join_error",
     ],
 )
@@ -1033,20 +1082,37 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
                     await await_or_fail(closing, what="join cancelled watches close with failing compaction")
                 assert closing.cancelled()
                 assert any("compaction close boom" in note for note in getattr(exc_info.value, "__notes__", ()))
-            elif case == "cancel_during_source_join_then_join_failure":
-                async def gated_source_close():
-                    await block_close()
-                    await close_children_then_fail()
+            elif case in {"cancel_during_source_join_then_join_failure", "source_join_failure_before_cancel"}:
+                error = RuntimeError("source join boom")
+                payload = "cancel inherited source join"
+                failure_first = case == "source_join_failure_before_cancel"
 
-                # test-contract: seam cancel the successor while it is joining the inherited source.
+                async def gated_source_close():
+                    await real_close_children()
+                    entered.set()
+                    await asyncio.wait_for(release.wait(), hang_guard(10))
+                    if failure_first:
+                        # The nested failure is recorded inline, before this callback runs.
+                        asyncio.get_running_loop().call_soon(closing.cancel, payload)
+                    raise error
+
+                # test-contract: seam fail after real child close, inside the inherited source join.
                 monkeypatch.setattr(source_ctx.source.owner, "close_children", gated_source_close)
                 closing = asyncio.create_task(pair.loop.close())
                 await await_or_fail(entered.wait(), what="enter inherited source join")
-                closing.cancel("cancel inherited source join")
+                # Wake the already-waiting worker before the cancelled waiter.
                 release.set()
-                with pytest.raises(asyncio.CancelledError, match="cancel inherited source join") as exc_info:
-                    await await_or_fail(closing, what="join cancelled shutdown with failing source close")
-                assert any("source join boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+                if not failure_first:
+                    assert closing.cancel(payload)
+                with pytest.raises((RuntimeError, asyncio.CancelledError)) as exc_info:
+                    await await_or_fail(closing, what="join shutdown with source close failure and cancel")
+                primary = exc_info.value
+                if failure_first:
+                    assert primary is error
+                else:
+                    assert isinstance(primary, asyncio.CancelledError), "cancel request preceded nested source close failure"
+                    assert primary.args == (payload,)
+                assert any((payload if failure_first else "source join boom") in note for note in primary.__notes__)
             else:
                 # test-contract: seam pause compaction close for cancel and inject failing source join cleanup.
                 monkeypatch.setattr(pair.loop.idle_compaction, "close", block_close)
