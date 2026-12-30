@@ -369,11 +369,9 @@ class RecoveryRequired(RuntimeError):
     """The selected handoff has no compatible terminal outcome; do not admit writers."""
 
 
-def _verified_outcome(home: Path) -> tuple[Attempt, Outcome, Build, FinishProof]:
-    handoff = _handoff
-    build = _actual_build()
-    if handoff is None or build is None or not handoff.is_current():
-        raise ValueError("no verified launch handoff")
+def _terminal_outcome(home: Path, handoff: Handoff) -> tuple[Attempt, Outcome, FinishProof]:
+    if not handoff.is_current():
+        raise ValueError("upgrade holder identity changed")
     with _receipt.home_dir(home) as (fd, identity), _receipt.records(fd) as records:
         raw = _receipt.read(records, f"{handoff.attempt_id}.json")
         if (type(raw) is not dict or set(raw) != {"version", "attempt", "outcome", "hosts"}
@@ -382,9 +380,8 @@ def _verified_outcome(home: Path) -> tuple[Attempt, Outcome, Build, FinishProof]
         attempt = _decode_attempt(raw["attempt"])
         _check_home(attempt, identity)
         outcome = raw["outcome"]
-        if (attempt.attempt_id != handoff.attempt_id or _receipt.epoch(fd) != _outcome_epoch(attempt, outcome)
-                or build != (attempt.target_build if outcome == "done" else attempt.old_build)):
-            raise ValueError("upgrade launch does not match terminal outcome")
+        if attempt.attempt_id != handoff.attempt_id or _receipt.epoch(fd) != _outcome_epoch(attempt, outcome):
+            raise ValueError("upgrade epoch does not match terminal outcome")
         hosts = []
         for entry in raw["hosts"]:
             if set(entry) != {"finished", "parked"}:
@@ -396,8 +393,19 @@ def _verified_outcome(home: Path) -> tuple[Attempt, Outcome, Build, FinishProof]
         _validate_holders(attempt, tuple(hosts))
         for host in hosts:
             if host.handoff == handoff:
-                return attempt, outcome, build, host
+                return attempt, outcome, host
     raise ValueError("receipt did not prove this holder")
+
+
+def _verified_outcome(home: Path) -> tuple[Attempt, Outcome, Build, FinishProof]:
+    handoff = _handoff
+    build = _actual_build()
+    if handoff is None or build is None:
+        raise ValueError("no verified launch handoff")
+    attempt, outcome, host = _terminal_outcome(home, handoff)
+    if build != (attempt.target_build if outcome == "done" else attempt.old_build):
+        raise ValueError("upgrade launch does not match terminal outcome")
+    return attempt, outcome, build, host
 
 
 def pending_reopens(*, home: Path, surface: Surface) -> tuple[ReopenClaim, ...]:

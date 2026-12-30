@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.owned import hang_guard
+from tests.support.processes import wait_for_path_command
 from zeta.cli.upgrade import lifecycle as life
 
 pytestmark = pytest.mark.platform
@@ -274,14 +277,14 @@ def test_invalid_receipts_are_not_upgrade_context_or_ordinary_startup_errors(upg
     assert f.resolve() is None
 
 
-def test_process_provenance_is_source_verified_and_launch_pinned(tmp_path):
+def make_builds(tmp_path):
     # A deliberately tiny source fixture, not a checkout of the product repo.
     package = tmp_path.resolve() / "src" / "zeta"
     package.mkdir(parents=True)
     source = Path(life.__file__).resolve().parents[2]
     for name in ("__init__.py", "_unix_permissions.py", "cli/__init__.py", "session_incarnation/__init__.py",
                  "subscription_proxy/status.py", "cli/upgrade/__init__.py", "cli/upgrade/_receipt.py",
-                 "cli/upgrade/_provenance.py", "cli/upgrade/lifecycle.py"):
+                 "cli/upgrade/_provenance.py", "cli/upgrade/lifecycle.py", "cli/upgrade/_waiter.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
@@ -300,6 +303,11 @@ def test_process_provenance_is_source_verified_and_launch_pinned(tmp_path):
     run_git(*commit, "--allow-empty", "-m", "target")
     target = run_git("rev-parse", "HEAD")
     run_git("update-ref", "HEAD", old)
+    return package, env, run_git, old, target
+
+
+def test_process_provenance_is_source_verified_and_launch_pinned(tmp_path):
+    package, env, _, old, target = make_builds(tmp_path)
     script = """
 import os, subprocess, sys
 from pathlib import Path
@@ -320,3 +328,89 @@ assert life._actual_build().sha == old != os.environ['ZETA_BUILD_SHA']
     subprocess.run([sys.executable, "-B", "-c",
                     "from zeta.cli.upgrade import lifecycle as life; assert not life._capture_launch()"],
                    cwd=tmp_path, env=env, check=True, timeout=hang_guard(20))
+
+
+@pytest.mark.parametrize("case", ["done", "aborted", "wrong_build", "corrupt"])
+def test_parked_waiter_exec_preserves_identity_and_checks_outcome(tmp_path, upgrade_home, case):
+    fixture = upgrade_home("serve")
+    _, env, run_git, old, target = make_builds(tmp_path)
+    program = tmp_path / "console.py"
+    program.write_text("""
+import asyncio, fcntl, json, os, sys, time
+from dataclasses import asdict, replace
+from pathlib import Path
+from zeta.cli.upgrade import lifecycle as life, _waiter
+
+home = Path('home').resolve()
+root = life.Root('lead', '1' * 32)
+try:
+    handoff = _waiter.take_handoff()
+    assert life._capture_launch(inherited_handoff=handoff)
+    if handoff is not None:
+        claim, = life.pending_reopens(home=home, surface='serve')
+        assert claim.root == root
+        with Path('writer.lock').open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            assert life.record_activation(home=home, claim=claim)
+            context = life.resolve_resume(home=home, root_session_id='lead', surface='serve')
+        print(json.dumps({'pid': os.getpid(), 'birth': handoff.birth, 'cwd': os.getcwd(),
+                          'args': sys.argv[1:], 'context': asdict(context) if context else None}))
+        sys.exit(0)
+except life.RecoveryRequired:
+    sys.exit('fresh console rejected upgrade handoff')
+
+handoff = life.Handoff('a' * 32, 'serve', *life.process_identity(), 'c' * 32)
+old = life._actual_build()
+attempt = life.Attempt(handoff.attempt_id, life.identify_home(home), old, replace(old, sha=sys.argv[1]), 26, 26)
+with Path('writer.lock').open('wb') as writer:
+    fcntl.flock(writer, fcntl.LOCK_SH)
+    snapshot = life.RootDrain(root, True, True, True, ())
+    proof = asyncio.run(life.prove_finish(home=home, attempt=attempt, handoff=handoff, roots=(snapshot,),
+                                         deadline=time.monotonic() + 10))
+    assert proof is not None
+    life.publish_finish(home=home, proof=proof)
+_waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, '-B', *sys.argv),
+                    deadline=time.monotonic() + float(sys.argv[2]))
+""", encoding="utf-8")
+    timeout = hang_guard(20)
+    args = [target, str(timeout), "--original-flag=unchanged"]
+    with subprocess.Popen([sys.executable, "-B", str(program), *args], env=env, cwd=tmp_path,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as host:
+        try:
+            parked_path = fixture.terminal.parent / f"{fixture.handoff.key}.parked.json"
+            ready = subprocess.run(shlex.split(wait_for_path_command(parked_path, timeout=timeout)),
+                                   timeout=hang_guard(30), check=False)
+            if ready.returncode != 0:
+                if host.poll() is not None:
+                    pytest.fail(f"fixture host exited before parking: {host.communicate()[1]}")
+                pytest.fail("fixture host did not park before deadline")
+            handoff = life.Handoff(**json.loads(parked_path.read_text(encoding="utf-8"))["handoff"])
+            assert handoff.pid == host.pid
+            with (tmp_path / "writer.lock").open("rb") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with life._receipt.home_dir(fixture.home) as (fd, _), life._receipt.records(fd) as records:
+                proof = life._receipt.read(records, f"{handoff.key}.finish.json")
+            attempt = life._decode_attempt(proof["attempt"])
+            assert attempt.old_build.sha == old
+            if case == "done":
+                run_git("update-ref", "HEAD", target)
+            if case == "corrupt":
+                state_file(fixture.terminal, "{}")
+            else:
+                outcome = "aborted" if case == "aborted" else "done"
+                life.publish_outcome(home=fixture.home, attempt=attempt, outcome=outcome, parked=(handoff,))
+            stdout, stderr = host.communicate(timeout=timeout)
+        finally:
+            if host.poll() is None:
+                host.kill()
+                host.communicate(timeout=timeout)
+
+    if case in {"corrupt", "wrong_build"}:
+        diagnostic = "upgrade recovery required" if case == "corrupt" else "fresh console rejected upgrade handoff"
+        assert host.returncode != 0 and not stdout and diagnostic in stderr
+        return
+    assert host.returncode == 0, stderr
+    result = json.loads(stdout)
+    assert result == {"pid": host.pid, "birth": handoff.birth, "cwd": str(tmp_path.resolve()), "args": args,
+                      "context": {"attempt_id": attempt.attempt_id, "target_sha": target, "actual_sha": target}
+                      if case == "done" else None}
