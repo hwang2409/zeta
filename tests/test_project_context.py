@@ -1470,13 +1470,16 @@ async def test_root_instruction_presence_reaches_tui_and_serve(
     )
     reader, writer = await _connect(server)
     try:
-        await _request(
-            reader,
-            writer,
-            "hello",
-            "hello",
-            {"protocol_version": "1.2", "features": ["serve_observers"]},
-        )
+        hello = (
+            await _request(
+                reader,
+                writer,
+                "hello",
+                "hello",
+                {"protocol_version": "1.2", "features": ["session_cwd"]},
+            )
+        )[-1]
+        assert "session_cwd" in hello["result"]["features"]
         created = (
             await _request(
                 reader,
