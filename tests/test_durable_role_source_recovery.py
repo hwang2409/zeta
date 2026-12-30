@@ -841,3 +841,139 @@ async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path
         finally:
             await await_or_fail(pair.loop.close(), what="close successor after lease close")
             await registry.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "watches_error_and_compaction_error",
+        "watches_error_and_source_join_error",
+        "watches_cancel_and_compaction_error",
+        "compaction_cancel_and_source_join_error",
+    ],
+)
+async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(tmp_path, monkeypatch, case):
+    home = tmp_path / "isolated"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    initialize_storage_home(home)
+    manager = await asyncio.to_thread(SessionManager, home)
+    project_registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    project = (await asyncio.to_thread(project_registry.create_project, "role", f"close-both-{case}", str(home))).project_id
+
+    active = asyncio.Queue()
+    held = asyncio.Event()
+
+    async def consume(_consume, child, prompt, **kwargs):
+        active.put_nowait(child)
+        await await_or_fail(held.wait(), what="child waits for shutdown")
+
+    # test-contract: seam use an offline backend and hold only child provider work.
+    monkeypatch.setattr(run_consumer, "consume_run", consume)
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (_backend(), None))
+
+    opened = await asyncio.to_thread(_create, manager, home, project)
+    with opened.store as store:
+        loop = AgentLoop(_backend(), store, skill_catalog=SkillCatalog.empty())
+        try:
+            run_id = await await_or_fail(
+                runner.spawn_child(loop, agent_type="general", task="concurrent close lease", cwd=None),
+                what="create original child",
+            )
+            await await_or_fail(active.get(), what="original child dispatched")
+        finally:
+            await await_or_fail(loop.close(), what="suspend original child")
+        child_path = Path(store.agent_children()[run_id]["child_session_path"])
+
+    async with AsyncExitStack() as stack:
+        stores = stack.enter_context(ExitStack())
+        source_ctx, registry = await _open_source_recovery(
+            stores, home, project_registry, project, opened.metadata.session_id,
+            allowed={run_id},
+        )
+        successor = await asyncio.to_thread(_create, manager, home, project)
+        stores.enter_context(successor.store)
+        pair = await asyncio.to_thread(
+            compose_runtime, home=home, cwd=home, manager=manager,
+            config=ResolvedConfig("codex", "gpt-5.6-sol", True, None, None, (), (), (), {}, memory_auto=False),
+            provider="codex", model="gpt-5.6-sol", project_context=ProjectContext("successor", ()),
+            backend_builder=lambda *a, **kw: (_backend(), "gpt-5.6-sol"), backend=_backend(),
+            opened=successor, require_selected_account=False, skill_catalog=SkillCatalog.empty(),
+            agent_catalog=AgentCatalog.empty(), child_recovery_sources=(source_ctx,),
+        )
+        try:
+            await await_or_fail(pair.loop.activate(), what="activate successor for concurrent close failure test")
+            await await_or_fail(active.get(), what="original child recovered and running")
+            assert source_ctx.source.owner.running
+            assert source_ctx.source.owner.conversation_channel.has_delivery_flow(None)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            real_close_children = source_ctx.source.owner.close_children
+
+            async def fail_watch():
+                raise RuntimeError("watch close boom")
+
+            async def fail_compaction():
+                raise RuntimeError("compaction close boom")
+
+            async def block_close():
+                entered.set()
+                await release.wait()
+
+            async def close_children_then_fail():
+                await real_close_children()
+                raise RuntimeError("source join boom")
+
+            if case == "watches_error_and_compaction_error":
+                pair.loop._runtime_watches = SimpleNamespace(close=fail_watch)
+                # test-contract: seam inject compaction failure alongside an earlier watch close error.
+                monkeypatch.setattr(pair.loop.idle_compaction, "close", fail_compaction)
+                with pytest.raises(RuntimeError, match="watch close boom") as exc_info:
+                    await await_or_fail(pair.loop.close(), what="close with watch and compaction errors")
+                assert any("compaction close boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+            elif case == "watches_error_and_source_join_error":
+                pair.loop._runtime_watches = SimpleNamespace(close=fail_watch)
+                # test-contract: seam inject source-join failure after real child close alongside watch error.
+                monkeypatch.setattr(source_ctx.source.owner, "close_children", close_children_then_fail)
+                with pytest.raises(RuntimeError, match="watch close boom") as exc_info:
+                    await await_or_fail(pair.loop.close(), what="close with watch and source join errors")
+                assert any("source join boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+            elif case == "watches_cancel_and_compaction_error":
+                pair.loop._runtime_watches = SimpleNamespace(close=block_close)
+                # test-contract: seam inject compaction failure after an earlier watch close cancellation.
+                monkeypatch.setattr(pair.loop.idle_compaction, "close", fail_compaction)
+                closing = asyncio.create_task(pair.loop.close())
+                await await_or_fail(entered.wait(), what="enter watches close")
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError) as exc_info:
+                    await await_or_fail(closing, what="join cancelled watches close with failing compaction")
+                assert closing.cancelled()
+                assert any("compaction close boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+            else:
+                # test-contract: seam pause compaction close for cancel and inject failing source join cleanup.
+                monkeypatch.setattr(pair.loop.idle_compaction, "close", block_close)
+                monkeypatch.setattr(source_ctx.source.owner, "close_children", close_children_then_fail)
+                closing = asyncio.create_task(pair.loop.close())
+                await await_or_fail(entered.wait(), what="enter compaction close")
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError) as exc_info:
+                    await await_or_fail(closing, what="join cancelled compaction close with failing source join")
+                assert closing.cancelled()
+                assert any("source join boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+
+            assert not source_ctx.source.owner.running
+            assert not source_ctx.source.owner.conversation_channel.has_delivery_flow(None)
+            assert source_ctx.store._durable_writer is None
+            with await asyncio.to_thread(
+                ConversationStore, child_path.parent, session_id=child_path.name, _must_exist=True,
+            ) as reopened:
+                assert reopened.session_dir == child_path
+        finally:
+            held.set()
+            release.set()
+            pair.loop._runtime_watches = None
+            monkeypatch.undo()
+            await await_or_fail(pair.loop.close(), what="idempotent close for owner accounting")
+            if source_ctx.source.owner.running:
+                await source_ctx.close(pair.loop)
+            await registry.close()

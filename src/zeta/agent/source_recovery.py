@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from ..durable_roles.source_execution import SourceExecution
     from ..runtime.loop import AgentLoop
     from ..tools.registry import ToolRegistry
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class SourceRecovery(ChildResultPayloadMixin):
@@ -230,25 +234,43 @@ class SourceRecovery(ChildResultPayloadMixin):
         # Never close the borrowed root store or release the external role fence.
         async def shutdown() -> None:
             self._closed = True
-            try:
-                await self._background_owner.close_children()
-            finally:
+            first_error: BaseException | None = None
+
+            def record(stage: str, error: BaseException) -> None:
+                nonlocal first_error
+                if first_error is None:
+                    first_error = error
+                    return
+                message = f"{stage} also failed during source close: {error!r}"
+                first_error.add_note(message)
+                _LOGGER.warning("%s", message, exc_info=error)
+
+            for stage, step in (
+                ("source child close", self._background_owner.close_children),
+                ("source store close wait", self._background_owner.wait_for_store_closes),
+                ("source delivery flow unregister", self._unregister_delivery_flow),
+            ):
                 try:
-                    await self._background_owner.wait_for_store_closes()
-                finally:
-                    try:
-                        await self._unregister_delivery_flow()
-                    finally:
-                        try:
-                            tasks = tuple(self._tracked_tasks)
-                            for task in tasks:
-                                task.cancel()
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                        finally:
-                            try:
-                                await await_joined_offload(self._background_owner.store_leases.close)
-                            finally:
-                                await await_joined_offload(self.store.release_durable_writer)
+                    await step()
+                except BaseException as exc:  # noqa: BLE001 - preserve first failure across cleanup
+                    record(stage, exc)
+            try:
+                tasks = tuple(self._tracked_tasks)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except BaseException as exc:  # noqa: BLE001 - preserve first failure across cleanup
+                record("source tracked task cleanup", exc)
+            for stage, fn in (
+                ("source store lease close", self._background_owner.store_leases.close),
+                ("source durable writer release", self.store.release_durable_writer),
+            ):
+                try:
+                    await await_joined_offload(fn)
+                except BaseException as exc:  # noqa: BLE001 - preserve first failure across cleanup
+                    record(stage, exc)
+            if first_error is not None:
+                raise first_error
 
         from .background_lifecycle import _complete_despite_cancellation
 

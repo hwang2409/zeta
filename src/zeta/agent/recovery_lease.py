@@ -162,9 +162,17 @@ async def _close_sources(loop: AgentLoop, sources: tuple[SourceRecovery, ...]) -
     results = await asyncio.gather(*(
         source.close(loop) for source in sources
     ), return_exceptions=True)
+    first_error: BaseException | None = None
     for result in results:
         if isinstance(result, BaseException):
-            raise result
+            if first_error is None:
+                first_error = result
+            else:
+                message = f"another child recovery source close also failed: {result!r}"
+                first_error.add_note(message)
+                _LOGGER.warning("%s", message, exc_info=result)
+    if first_error is not None:
+        raise first_error
 
 
 async def activate_agent_children(loop: AgentLoop) -> None:
@@ -183,7 +191,7 @@ async def activate_agent_children(loop: AgentLoop) -> None:
                         if not was_claimed and source.is_claimed_by(loop):
                             newly_claimed.append(source)
                     await _activate_tree(source, source=source)
-            except BaseException:
+            except BaseException as exc:
                 if newly_claimed:
                     from .background_lifecycle import _complete_despite_cancellation
 
@@ -191,8 +199,10 @@ async def activate_agent_children(loop: AgentLoop) -> None:
                         await _complete_despite_cancellation(
                             asyncio.create_task(_close_sources(loop, tuple(newly_claimed)))
                         )
-                    except asyncio.CancelledError:
-                        pass
+                    except BaseException as cleanup_error:
+                        message = f"child recovery source rollback also failed: {cleanup_error!r}"
+                        exc.add_note(message)
+                        _LOGGER.warning("%s", message, exc_info=cleanup_error)
                 raise
 
 

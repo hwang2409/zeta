@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -163,6 +164,7 @@ from .watch_input import finalize as finalize_watch
 from .watch_input import refuse as refuse_watch
 
 TaskResult = TypeVar("TaskResult")
+_LOGGER = logging.getLogger(__name__)
 
 
 class AgentLoop(
@@ -599,14 +601,29 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
-        try:
-            # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
+        first_error: BaseException | None = None
+
+        def record(stage: str, error: BaseException) -> None:
+            nonlocal first_error
+            if first_error is None:
+                first_error = error
+                return
+            message = f"{stage} also failed during close: {error!r}"
+            first_error.add_note(message)
+            _LOGGER.warning("%s", message, exc_info=error)
+
+        async def run_step(stage: str, step: Callable[[], Awaitable[Any]]) -> Any:
             try:
-                try:
-                    if self._runtime_watches is not None:
-                        await self._runtime_watches.close()
-                finally:
-                    await self.idle_compaction.close()
+                return await step()
+            except BaseException as exc:  # noqa: BLE001 - preserve first failure across cleanup
+                record(stage, exc)
+                return None
+
+        if self._runtime_watches is not None:
+            await run_step("runtime watches close", self._runtime_watches.close)
+        await run_step("idle compaction close", self.idle_compaction.close)
+        if first_error is None:
+            try:
                 await self._close_project_context_recovery()
                 if self.memory_reconciler is not None:
                     await self.memory_reconciler.close()
@@ -625,17 +642,21 @@ class AgentLoop(
                         cancel()
                     watchers = tuple(self._background_child_watchers.values())
                     await asyncio.gather(*watchers, return_exceptions=True)
-            finally:
-                try:
-                    if self._child_recovery_sources:
-                        await close_child_recovery_sources(self)
-                finally:
-                    await self._close_runtime_tasks(cancel_background)
-        finally:
-            await self.close_backend_owners(stage="runtime_close")
-            killed = await self._close_delivery_resources(
-                background_task_cause=background_task_cause
-            )
+            except BaseException as exc:  # noqa: BLE001 - preserve first failure across cleanup
+                record("session shutdown", exc)
+        # A failed child close must not strand sources, hooks, or MCP servers in a long-lived serve process.
+        if self._child_recovery_sources:
+            await run_step("child recovery source close", partial(close_child_recovery_sources, self))
+        await run_step("runtime tasks close", partial(self._close_runtime_tasks, cancel_background))
+        await run_step("backend owner close", partial(self.close_backend_owners, stage="runtime_close"))
+        result = await run_step(
+            "delivery resource close",
+            partial(self._close_delivery_resources, background_task_cause=background_task_cause),
+        )
+        if result is not None:
+            killed = result
+        if first_error is not None:
+            raise first_error
         return killed
 
     async def _close_runtime_tasks(self, cancel_background: bool) -> None:
