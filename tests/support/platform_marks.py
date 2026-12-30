@@ -71,6 +71,7 @@ _MODULES = {
     "zeta.telemetry.receiver.autostart": PROCESSES,
     "zeta.telemetry.health": PROCESSES,
     "zeta.telemetry.receiver.process": PROCESSES,
+    "zeta.telemetry.receiver.write_guard": PROCESSES,
     "zeta.telemetry.receiver.reclaim": FILE_LOCKS,
     "zeta.telemetry.spool": FILESYSTEM,
     "zeta.telemetry.attempt_output": SOCKETS,
