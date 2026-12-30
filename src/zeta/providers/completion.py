@@ -85,6 +85,10 @@ _TERMINAL_ERROR_CODES = {
 }
 
 
+class CompletionClock(DeadlineClock, Protocol):
+    def call_at(self, deadline: float, callback: Callable[[], None]) -> Callable[[], None]: ...
+
+
 class ResetPolicy(Enum):
     ALLOW_ASSISTANT_RESET = auto()
     NO_RESET = auto()
@@ -416,6 +420,7 @@ def is_completion_sentinel(event: StreamEvent) -> bool:
 
 
 _ATTEMPT_END = object()
+_TRANSPORT_SIGNAL = AttemptSignal(TransportActivity.TRANSPORT_ONLY)
 
 
 # how long an attempt close may run before its owner stops it; below the
@@ -437,6 +442,8 @@ class IteratorProviderAttempt:
         self._resume = asyncio.Event()
         self._resume.set()
         self._resume_after_event = False
+        self._transport_pending = False
+        self._accept_activity = True
         self._producer_error: BaseException | None = None
         self._error_delivered = False
 
@@ -444,7 +451,17 @@ class IteratorProviderAttempt:
         return self
 
     def _report(self, activity: TransportActivity) -> None:
-        self._queue.put_nowait(AttemptSignal(activity))
+        if not self._accept_activity:
+            return
+        if activity is TransportActivity.TRANSPORT_ONLY:
+            # One marker for adjacent wire activity. Keep its order relative to
+            # model progress and output, and allow another once it is consumed.
+            if not self._transport_pending:
+                self._transport_pending = True
+                self._queue.put_nowait(_TRANSPORT_SIGNAL)
+        else:
+            self._transport_pending = False
+            self._queue.put_nowait(AttemptSignal(activity))
 
     async def _produce(self) -> None:
         try:
@@ -453,6 +470,7 @@ class IteratorProviderAttempt:
                 await self._resume.wait()
                 self._resume.clear()
                 event = await self._source.__anext__()
+                self._transport_pending = False
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
@@ -462,6 +480,7 @@ class IteratorProviderAttempt:
                 # attempt unclosed: nobody reads the queue, and a close never waits.
                 raise
             self._producer_error = error
+            self._accept_activity = False
             await self._queue.put(error)
         await self._queue.put(_ATTEMPT_END)
 
@@ -488,6 +507,8 @@ class IteratorProviderAttempt:
             self._error_delivered = True
             raise item
         assert isinstance(item, AttemptSignal)
+        if item is _TRANSPORT_SIGNAL and self._queue.empty():
+            self._transport_pending = False
         if item.event is not None:
             self._resume_after_event = True
         return item
@@ -497,6 +518,7 @@ class IteratorProviderAttempt:
         # client disconnect, server close) cannot stop it before the source
         # closes and releases what it holds (an HTTP lease borrow); it only
         # tells the close not to wait on slow transport closes.
+        self._accept_activity = False
         self._close.start(self._close_source)
         if task_is_cancelling():
             self._close.abort()
@@ -684,7 +706,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         tool_schemas: Sequence[ToolSchema],
         control: CompletionControl,
         *,
-        clock: DeadlineClock | None = None,
+        clock: CompletionClock | None = None,
         wait: Callable[[float], Awaitable[None]] | None = None,
         transport_idle: float = TRANSPORT_IDLE_SECONDS,
         model_idle: float = MODEL_PROGRESS_IDLE_SECONDS,
@@ -860,33 +882,53 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._model_deadline,
             float("inf") if task_deadline is None else task_deadline,
         )
-        if task_deadline is not None and task_deadline <= min(
-            self._transport_deadline, self._model_deadline
-        ):
-            deadline_error: BaseException = TaskDeadlineExceeded(
-                "finish-gate task safety bound expired"
-            )
-        else:
-            kind = (
-                "model progress"
-                if self._model_deadline < self._transport_deadline
-                else "transport"
-            )
-            seconds = (
-                self._model_idle
-                if kind == "model progress"
-                else self._transport_idle
-            )
-            deadline_error = ProviderStallError(kind, seconds)
+        task_bound = task_deadline is not None and task_deadline == deadline
+        loop = asyncio.get_running_loop()
+        timeout = asyncio.timeout_at(None)
+        deferred: asyncio.Handle | None = None
+
+        def expire() -> None:
+            nonlocal deferred
+            # The old idle wait let a ready read beat the timer in the same
+            # loop turn. Let its queue wake run before requesting cancellation.
+            deferred = loop.call_soon(timeout.reschedule, loop.time())
+
+        provider_timeout = None
         with use_logical_call(self._logical_call):
-            return await self._await_step(
-                self._read_observed_signal(attempt) if self._lease is not None else attempt.__anext__(),
-                deadline=deadline,
-                deadline_error=deadline_error,
-                deadline_wins_tie=(
-                    task_deadline is not None and task_deadline == deadline
-                ),
-            )
+            try:
+                async with timeout:
+                    disarm = self._clock.call_at(deadline, expire)
+                    try:
+                        # test-contract: seam the owner deadline bounds the queue read
+                        signal = await self._read_observed_signal(attempt) if self._lease is not None else await anext(attempt)
+                    except TimeoutError as error:
+                        provider_timeout = error
+                        raise
+                    finally:
+                        disarm()
+                        if deferred is not None:
+                            deferred.cancel()
+            except TimeoutError as error:
+                if error is provider_timeout or not timeout.expired():
+                    if task_bound and self._clock.now() >= deadline:
+                        raise TaskDeadlineExceeded("finish-gate task safety bound expired") from None
+                    raise
+            except Exception:
+                if task_bound and self._clock.now() >= deadline:
+                    raise TaskDeadlineExceeded("finish-gate task safety bound expired") from None
+                raise
+            else:
+                if not task_bound or self._clock.now() < deadline:
+                    return signal
+
+        # Unlike an idle timer, the turn deadline beats a ready read. A
+        # caller's cancellation propagates past both (asyncio.timeout owns
+        # only its own cancel request).
+        if task_bound:
+            raise TaskDeadlineExceeded("finish-gate task safety bound expired")
+        if self._model_deadline < self._transport_deadline:
+            raise ProviderStallError("model progress", self._model_idle)
+        raise ProviderStallError("transport", self._transport_idle)
 
     async def _read_observed_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         signal = await anext(attempt)
@@ -1134,7 +1176,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         deadline: float | None,
         deadline_error: BaseException,
         abort: AbortSignal | None = None,
-        deadline_wins_tie: bool = True,
     ) -> Any:
         if deadline is None and abort is None:
             # test-contract: seam caller cancellation directly owns this step
@@ -1153,9 +1194,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         try:
             # test-contract: seam timer or abort bounds the owned step tasks
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if timer_task is not None and timer_task in done and (
-                deadline_wins_tie or step_task not in done
-            ):
+            if timer_task is not None and timer_task in done:
                 raise deadline_error
             if abort_task is not None and abort_task in done:
                 raise asyncio.CancelledError
@@ -1394,7 +1433,7 @@ def complete(
     tool_schemas: Sequence[ToolSchema],
     *,
     control: CompletionControl,
-    clock: DeadlineClock | None = None,
+    clock: CompletionClock | None = None,
     wait: Callable[[float], Awaitable[None]] | None = None,
     transport_idle: float = TRANSPORT_IDLE_SECONDS,
     max_stall_retries: int = MAX_STALL_RETRIES,

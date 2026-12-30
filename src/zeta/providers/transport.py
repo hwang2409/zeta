@@ -356,7 +356,7 @@ class StreamProgressDiagnostics:
 
 
 async def sse_lines(response: httpx.Response) -> AsyncIterator[str]:
-    """Yield low-level SSE lines while the completion owner tracks activity."""
+    """Report wire activity even when no complete SSE record is ready."""
     async for line in response.aiter_lines():
         report_transport_activity()
         yield line
