@@ -64,12 +64,14 @@ def recover_completion_mirrors(
     child_instance_id: str,
     fallback_data: dict[str, object] | None = None,
     *,
-    finalize: Callable[[ConversationEntry], Mapping[str, object] | None] | None = None,
+    finalize: Callable[[Mapping[str, object]], Mapping[str, object] | None] | None = None,
     show: Callable[[ConversationEntry], None] | None = None,
 ) -> ConversationEntry | None:
-    """Restore durable recipients before finalizing lifecycle and publishing the end.
+    """Finalize the lifecycle, then restore durable recipients and publish the end.
 
-    ``show`` receives a root receipt this created that only a client frame shows.
+    ``finalize`` gets the receipt data before any receipt installs, so no reader
+    sees an installed receipt next to a running lifecycle. ``show`` receives a
+    root receipt this created that only a client frame shows.
     """
 
     root_notification = root_store.sync_agent_completion_notification(child_instance_id)
@@ -84,6 +86,7 @@ def recover_completion_mirrors(
     data = source.data if source is not None else fallback_data
     assert data is not None
     receipt = {key: value for key, value in data.items() if key != "display_only"}
+    child_lifecycle = finalize(receipt) if finalize is not None else None
     root_created = False
     if root_notification is None:
         mirror = receipt if direct else {**receipt, "display_only": True}
@@ -113,7 +116,6 @@ def recover_completion_mirrors(
         )
     else:
         parent_created = False
-    child_lifecycle = finalize(parent_notification) if finalize is not None else None
     if parent_created:
         publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
     if root_created and show is not None and owes_client_frame(root_notification):

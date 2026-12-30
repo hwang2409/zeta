@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -315,10 +315,12 @@ def _settle_recovered_child(
         parent.close_child_questions(child_instance_id, reason=reason)
         if notification_store is not parent:
             notification_store.close_child_questions(child_instance_id, reason=reason)
-        def finalize(receipt: ConversationEntry) -> dict[str, object] | None:
+        def finalize(receipt: Mapping[str, object]) -> dict[str, object] | None:
             if run_owner is None:
                 return None
-            run_owner.repair_terminal(receipt.data["status"], str(receipt.data["text"]))
+            run_owner.repair_terminal(
+                str(receipt["status"]), str(receipt["text"]), lost=receipt.get(CHILD_CATEGORY) == "lost",
+            )
             return run_owner.lifecycle()
 
         show = loop._background_owner.show_recovered_receipt
@@ -352,7 +354,12 @@ def _settle_recovered_child(
             ),
         )
         canceled = child_store is not None and child_store.pending_prompt_queue.terminal_transition() == "cancel"
-        known_terminal = (lifecycle or {}).get("state") in {"completed", "failed", "canceled"}
+        # A lifecycle this recovery finalized for a lost child keeps that outcome,
+        # so an interruption before the receipt cannot make it an ordinary cancel.
+        known_terminal = (
+            (lifecycle or {}).get("state") in {"completed", "failed", "canceled"}
+            and (lifecycle or {}).get("lost") is not True
+        )
         data[CHILD_CATEGORY] = (
             "lost" if accepted_report is None and not known_terminal and not canceled
             else completion_category(data)
@@ -362,8 +369,6 @@ def _settle_recovered_child(
             data = run_owner.lifecycle_notice(data)
         if (bounds := child_policy_bounds(marker.get("resume", {}))) and parent.deferred_delivery_policy_enabled:
             data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in bounds]
-        # Record the typed outcome before repairing the lifecycle. Otherwise
-        # interruption here turns a lost child into an ordinary cancellation.
         conversation_channel.recover_completion_mirrors(
             notification_store, parent, child_instance_id, data, finalize=finalize, show=show,
         )
