@@ -241,6 +241,33 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/errors/session_tree_budget_set_operation_conflict/data", {"code": "session_tree_budget_set_operation_conflict"}),
     ("/errors/session_tree_budget_set_operation_limit/data", {"code": "session_tree_budget_set_operation_limit"}),
     ("/errors/session_tree_budget_storage_error/data", {"code": "session_tree_budget_storage_error"}),
+    # ZETA-628 slice 1: fleet_read_v1 fleet.list params and result
+    ("/methods/fleet.list/params", {}),
+    ("/methods/fleet.list/params", {"limit": 25, "cursor": None, "project_id": f"p_{_HEX}", "role": "root"}),
+    ("/methods/fleet.list/result", {
+        "machine_id": _HEX,
+        "hostname": "dev-host",
+        "items": [{
+            "machine_id": _HEX,
+            "hostname": "dev-host",
+            "session_id": _HEX,
+            "project_id": None,
+            "role": "root",
+            "surface": "tui",
+            "name": None,
+            "cwd": "/tmp/work",
+            "activation_id": _HEX,
+            "execution_epoch": _HEX,
+            "activated_at": "2026-12-30T05:00:00Z",
+            "address": {
+                "machine_id": _HEX,
+                "session_id": _HEX,
+                "activation_id": _HEX,
+                "execution_epoch": _HEX,
+            },
+        }],
+        "next_cursor": None,
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema

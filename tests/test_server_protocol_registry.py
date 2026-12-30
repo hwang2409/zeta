@@ -123,6 +123,7 @@ _EXPECTED_OWNERSHIP = {
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health
+        fleet_read_v1:fleet.list
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -275,6 +276,10 @@ _OWNER_FAILURE_CASES = {
     "resident_health": (
         "zeta.server.handlers.resources.resident_health.read_resident_health",
         {"session_id": "0" * 32},
+    ),
+    "fleet.list": (
+        "zeta.server.handlers.resources.fleet.read_fleet_list_page",
+        {},
     ),
     "telemetry_operation_evidence": (
         "zeta.server.session_visibility.require_session_visible",
@@ -605,6 +610,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     assert safe == {
         "accounts",
         "decisions",
+        "fleet",
         "help",
         "inbox",
         "memory",

@@ -1012,6 +1012,38 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
         "result": _ref("ResidentHealth"),
     },
+    "fleet.list": {
+        "params": _params(optional={
+            "limit": _PAGE,
+            "cursor": _CURSOR,
+            "project_id": _nullable(_TEXT),
+            "role": _nullable(_TEXT),
+        }),
+        "result": _object({
+            "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "hostname": _nullable(STRING),
+            "items": _array(_object({
+                "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "hostname": _nullable(STRING),
+                "session_id": _TEXT,
+                "project_id": _nullable(STRING),
+                "role": _TEXT,
+                "surface": _enum("tui", "serve", "headless"),
+                "name": _nullable(STRING),
+                "cwd": STRING,
+                "activation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "execution_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "activated_at": STRING,
+                "address": _object({
+                    "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "session_id": _TEXT,
+                    "activation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "execution_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                }),
+            })),
+            "next_cursor": _CURSOR,
+        }),
+    },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,
     }.items()},
