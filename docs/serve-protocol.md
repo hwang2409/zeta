@@ -585,6 +585,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -2041,6 +2042,44 @@ owner's, or a different relation), a series with no stored unit or a
 returns `session_not_found`; a deletion between the visibility check and the
 end of the read returns `owner_state: "deleted"` and `state: "deleted"` with
 no text.
+
+### retained usage (`usage_read_v1` feature)
+
+`usage_query` sums retained native completions, as `zeta usage` and the TUI
+`/usage` panel do. It needs the controller role (`controller_read`). Serve has
+no home-owner authority, so no request covers the whole home:
+
+- without `session_id`: only the stored root sessions that this connection's
+  read scope can see (see "Session visibility"), with their children;
+- with `session_id` (a root id or a child handle `root:1:2`): that root must be
+  visible or resident here. A hidden and a missing session both return
+  `session_not_found` with `data.session_id`.
+
+Params: `since` (`30m`, `24h`, `7d`, `2w`, at most `365d`; default `7d`;
+`null` or `"all"` is lifetime and needs `session_id`), `by` (`session`,
+`model`, or `project`; default `session`; there is no account grouping
+because historical account attribution is not recorded), `limit` (1-200,
+default 50), and `cursor`.
+
+```json
+{"scope":"project","since":"7d","start":"2026-12-23T00:00:00+00:00","as_of":"2026-12-30T00:00:00+00:00","by":"model","rows":[{"key":{"provider":"codex","model":"example-model"},"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0}],"total":{"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0},"coverage":{"readable_logs":3,"unreadable_logs":0,"capped_logs":0,"directory_gaps":0,"metadata_gaps":0,"inherited_rows":0,"unverified_origin_rows":0,"undated":0,"unknown_model":0,"unknown_project":0,"partial":false},"account_attribution":"unavailable","next_cursor":null}
+```
+
+Rows sort by observed input plus output tokens, then by key, both descending.
+`total` and `coverage` describe the whole filter on every page. When
+`coverage.partial` is true (unreadable or capped logs, gaps, undated rows in a
+window, missing counters, or a root whose visibility could not be resolved)
+every `total_tokens` is `null` and the known counters are lower bounds. A
+cursor binds the method, every param, and the scope, and pins the first page's
+`as_of`; when the retained usage changes under it, the next page returns
+`-32602`. Scope is checked again on every page. A request with no visible
+roots returns zero rows, not an error. Rows hold only typed counters and
+identifier labels: no account, path, prompt, or message text.
+
+`slash_run` `/usage [fleet] [--since 7d] [--by session|model|project]` is
+listed and runs only when `usage_read_v1` is negotiated. It reads the attached
+session, or with `fleet` the same scoped roots as `usage_query`, through the
+same read, and returns `output` text with at most 20 rows.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -5956,6 +5995,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

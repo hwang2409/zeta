@@ -7,6 +7,7 @@ fields stay valid. Legacy methods read only the params they know, so their param
 
 from __future__ import annotations
 
+from ...cli import usage
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
@@ -232,6 +233,11 @@ DEFS: dict[str, dict[str, object]] = {
 
 _PAGE = {"type": "integer", "minimum": 1, "maximum": 200}
 _CURSOR = _nullable(STRING)
+_USAGE_HANDLE = "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(:[1-9][0-9]{0,17}){0,16}$"
+_USAGE_STATS = {
+    name: INTEGER if name in ("requests", "missing_input", "missing_output") else _nullable(INTEGER)
+    for name in usage.STAT_FIELDS
+}
 _ROWS = _array(OBJECT)
 
 
@@ -517,6 +523,21 @@ _TELEMETRY = {
             "as_of_sequence": _nullable(INTEGER),
             "items": _array(_DETAIL_OPERATION),
             "next_cursor": _CURSOR,
+        }),
+    ),
+    "usage_query": (
+        _params(optional={
+            "since": _nullable({"type": "string", "pattern": "^(all|[1-9][0-9]{0,4}[mhdw])$"}),
+            "by": _enum("session", "model", "project"),
+            "session_id": {"type": "string", "pattern": _USAGE_HANDLE},
+            "limit": _PAGE, "cursor": _CURSOR,
+        }),
+        _object({
+            "scope": _enum("session", "project"), "since": STRING, "start": _nullable(STRING), "as_of": STRING,
+            "by": _enum("session", "model", "project"),
+            "rows": _array(_object({"key": OBJECT, **_USAGE_STATS})), "total": _object(_USAGE_STATS),
+            "coverage": _object({"partial": BOOLEAN, **{name: INTEGER for name in usage.COVERAGE_FIELDS}}),
+            "account_attribution": {"const": "unavailable"}, "next_cursor": _CURSOR,
         }),
     ),
     "telemetry_operation_evidence": (

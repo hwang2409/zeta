@@ -435,6 +435,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    USAGE_READ_V1 = "usage_read_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -768,6 +769,7 @@ class MethodDescriptor(Enum):
     TELEMETRY_SERIES = ("telemetry_series", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_SESSION_DETAIL = ("telemetry_session_detail", None, "telemetry_read_v1", Access.READ)
+    USAGE_QUERY = ("usage_query", None, "usage_read_v1", Access.CONTROLLER_READ)
 
     def __init__(
         self, wire: str, since: str | None, feature: str | None, access: Access,
