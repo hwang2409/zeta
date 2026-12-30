@@ -560,3 +560,55 @@ def test_resume_ack_without_registrations_extends_history_index(
             stored = history_status.stored_facts(connection)
             assert stored is not None and stored["last_seq"] == last.seq
             assert stored["prefix_digest"] == resumed._entry_prefix_digest.hex()
+
+
+def test_successful_ack_index_work_does_not_scan_history(tmp_path, monkeypatch):
+    class CountedRefs(list):
+        visits = 0
+
+        def __iter__(self):
+            for ref in super().__iter__():
+                self.visits += 1
+                yield ref
+
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            self.visits += len(result) if isinstance(index, slice) else 1
+            return result
+
+    sql = []
+    connect = HistoryIndex._connection
+
+    def trace_connection(index, **kwargs):
+        db = connect(index, **kwargs)
+        db.set_trace_callback(sql.append)
+        return db
+
+    def work(size):
+        with ConversationStore(tmp_path, session_id=f"s-{size}") as store:
+            store.append_many([("message", {"message": _user("prefix").to_dict()})] * size)
+            card = seed_completion(
+                store, "root:1", child_session_path=str(tmp_path / "child"),
+                description="worker", status="completed", text="child done",
+            )
+            index_path = store.session_dir / _SIDECAR
+        index_path.unlink()
+        with ConversationStore(tmp_path, session_id=f"s-{size}", _must_exist=True) as store:
+            refs = CountedRefs(store._resident_rows.rows)
+            # test-contract: seam count actual physical refs touched and trace SQLite writes
+            with monkeypatch.context() as patch:
+                patch.setattr(store._resident_rows, "rows", refs)
+                # test-contract: seam record SQL issued by the live ack
+                patch.setattr(HistoryIndex, "_connection", trace_connection)
+                sql.clear()
+                (ack,) = store.append_many([("notification_ack", {"notification_id": card.id})])
+            # test-contract: durability sidecar must be available immediately after ack
+            assert store._history_index.available
+            assert any(s.startswith("INSERT INTO entries(") and ack.id in s for s in sql)
+            assert not any(s.startswith("CREATE TABLE") for s in sql), "ack must not rebuild or catch up"
+            return refs.visits, len(sql), tuple(s for s in sql if "COUNT(*) FROM entries" in s)
+
+    small, large = work(100), work(10_000)
+    assert small[:2] == large[:2], "ack ref visits and SQL statement count must not grow with history"
+    assert small[0] <= 10, "ack must touch only a bounded number of refs"
+    assert not small[2] and not large[2], "ack must not run a full SQL row count"

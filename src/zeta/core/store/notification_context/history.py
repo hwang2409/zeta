@@ -27,7 +27,7 @@ def affects_ownership(entry: ConversationEntry) -> bool:
 
 
 def requires_rebuild(
-    entries: Iterable[ConversationEntry], proves_no_type: Callable[[str], bool],
+    entries: Iterable[ConversationEntry], proves_no_registrations: Callable[[], bool],
 ) -> bool:
     has_ack = False
     for entry in entries:
@@ -36,8 +36,8 @@ def requires_rebuild(
         elif affects_ownership(entry):
             return True
     # An ack can consume an existing registration, but it cannot create one.
-    # Use validated physical row references, not a negative lookup in the cache.
-    return has_ack and not proves_no_type(_ROW)
+    # Use the pinned fact from physical ingestion, not a negative cache lookup.
+    return has_ack and not proves_no_registrations()
 
 
 def public_entry_data(kind: str, data: dict) -> dict:

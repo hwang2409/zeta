@@ -324,7 +324,7 @@ class HistoryPageStoreMixin:
             self.directory_fd,
             facts,
             index.generation,
-            resident.lazy_branch(entries),
+            resident.lazy_branch(entries, tail_validated=True),
             entries,
             predecessor=before,
             catch_up=rebuild_unavailable,

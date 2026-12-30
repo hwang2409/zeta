@@ -196,20 +196,20 @@ def _open_existing(home, session_id):
         return ConversationStore(home / "sessions", session_id=session_id, _storage_lease=lease)
 
 
-@pytest.mark.parametrize("damage", ["row-count", "tip-id", "inactive-card"])
+@pytest.mark.parametrize("damage", ["missing-predecessor", "tip-id", "inactive-card"])
 async def test_ack_rebuilds_sidecar_with_matching_facts_but_wrong_rows(tmp_path, damage):
     store = await _new_store(tmp_path, epoch=17)
     try:
-        earlier = await store.append_message_async(Message(
+        card = await _notice(store)
+        predecessor = await store.append_message_async(Message(
             MessageRole.USER, [TextContent("earlier")], metadata={"zeta.origin": "user"},
         ))
-        card = await _notice(store)
         tip = await store.append_message_async(Message(
             MessageRole.USER, [TextContent("tip")], metadata={"zeta.origin": "user"},
         ))
         assert store._history_index.available
         statements = {
-            "row-count": ("DELETE FROM entries WHERE id=?", earlier.id),
+            "missing-predecessor": ("DELETE FROM entries WHERE id=?", predecessor.id),
             "tip-id": ("UPDATE entries SET id='wrong-tip' WHERE id=?", tip.id),
             "inactive-card": ("UPDATE entries SET history_group=NULL WHERE id=?", card.id),
         }

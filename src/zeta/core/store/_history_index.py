@@ -669,6 +669,32 @@ class HistoryIndex:
                     (data["delivery_id"], self._value(accepted)),
                 )
 
+    def _check_ack_predecessor(
+        self,
+        connection: sqlite3.Connection,
+        stored: Mapping[str, object],
+        branch: _LazyBranch,
+        ack_targets: tuple[str, ...],
+        indexed_last_seq: int,
+    ) -> None:
+        # The direct predecessor or checked suffix has already proven the
+        # prefix digest. Check the physical boundary too: MAX(seq) in the
+        # caller guards the tip, and these primary-key probes guard its rows.
+        # This is not an audit for arbitrary damage inside a disposable cache.
+        last_seq = stored.get("last_seq")
+        tip = branch.physical_ref(last_seq) if type(last_seq) is int else None
+        if tip is None or tip.seq != indexed_last_seq or tip.id != stored.get("last_id"):
+            raise HistoryIndexUnavailableError("ack has no validated history index predecessor")
+        for seq in range(max(1, tip.seq - 1), tip.seq + 1):
+            ref = tip if seq == tip.seq else branch.physical_ref(seq)
+            row = connection.execute(
+                "SELECT id,parent_id,lane,type FROM entries WHERE seq=?", (seq,)
+            ).fetchone()
+            if ref is None or row != (ref.id, ref.parent_id, ref.lane, ref.type):
+                raise HistoryIndexUnavailableError("ack does not match history index predecessor rows")
+        if not _row_history.ack_targets_pending(connection, ack_targets):
+            raise HistoryIndexUnavailableError("ack target is not pending in the history index")
+
     def _append_entries(
         self,
         connection: sqlite3.Connection,
@@ -686,25 +712,14 @@ class HistoryIndex:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
         if stored.get("schema_version") != self.SCHEMA_VERSION:
             raise HistoryIndexUnavailableError("outdated history index schema")
-        if association_history.requires_rebuild(entries, branch.proves_no_type):
+        if association_history.requires_rebuild(entries, branch.proves_no_registrations):
             raise HistoryIndexUnavailableError("association ownership requires a rebuild")
         ack_targets = tuple(
             entry.data["notification_id"] for entry in entries if entry.type == "notification_ack"
         )
         if ack_targets:
-            # These are the direct predecessor facts, or the boundary proven by
-            # the checked suffix digest. Check the physical rows too, before any
-            # writes: the disposable sidecar uses journal_mode=OFF.
-            seq, entry_id = connection.execute(
-                "SELECT seq,id FROM entries ORDER BY seq DESC LIMIT 1"
-            ).fetchone() or (0, None)
-            (count,) = connection.execute("SELECT COUNT(*) FROM entries").fetchone()
-            last_seq = stored.get("last_seq")
-            if (
-                count != last_seq or seq != last_seq or entry_id != stored.get("last_id")
-                or not _row_history.ack_targets_pending(connection, ack_targets)
-            ):
-                raise HistoryIndexUnavailableError("ack does not match history index predecessor rows")
+            # Check before writes: the disposable sidecar uses journal_mode=OFF.
+            self._check_ack_predecessor(connection, stored, branch, ack_targets, expected_seq - 1)
         projected, total, tui_total = self._project_entries(
             entries,
             int(stored.get("history_groups", 0)),
