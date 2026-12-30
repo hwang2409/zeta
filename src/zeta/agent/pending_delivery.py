@@ -836,10 +836,12 @@ class StepDeliveryFlow:
 
     def inbox_only_wake(self) -> frozenset[str]:
         """Message identities, not notification rows or expiring wake claims."""
-        if self.has_prompt_edge:
+        fold = self.store.delivery_fold
+        # Terminal admission can arm both edges even for a notification-only batch.
+        if self.has_prompt_edge and fold.active_prompts:
             return frozenset()
         ids: set[str] = set()
-        for entry in self.store.delivery_fold.active_notifications.values():
+        for entry in fold.active_notifications.values():
             if entry.data.get("display_only") is True:
                 continue
             if entry.data.get("kind") != "project_inbox":
