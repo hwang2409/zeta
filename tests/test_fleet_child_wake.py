@@ -123,7 +123,9 @@ async def test_completion_mirror_and_receipt_survive_recovery_without_duplicate_
     async with _store(tmp_path) as store:
         recovered = await asyncio.to_thread(recover_completion_mirrors, store, store, child)
         assert recovered is not None
-        assert (recovered.id != mirror.entries[0].id) == urgent
+        # Recovery upgrades the mirror to the recipient's row; a board-only one stays board-only.
+        assert recovered.id != mirror.entries[0].id
+        assert (recovered.data.get("child_disposition") == "board_only") != urgent
         channel, flow = _channel(store, wakes)
         flow.initialize_resident_edges()
         assert flow.has_pending_edge == urgent
@@ -222,3 +224,141 @@ async def test_recovery_retries_lost_child_when_receipt_write_is_interrupted(tmp
         await flow.acknowledge_active()
         await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
         assert not root.agent_notifications()
+
+
+def _root_tree(store, child_store, *, lead_store=None):
+    """A live root (and optional lead) with one registered child, recording frames and wakes."""
+    from tests.support.notification_fixtures import bind_notice_owner
+
+    tree = BackgroundAgentOwner(store)
+    frames, wakes = [], []
+    tree.event_sink = frames.append
+    channel = tree.conversation_channel
+    channel.register_delivery_flow(None, StepDeliveryFlow(store, wake_sink=wakes.append))
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    if lead_store is not None:
+        channel.register_delivery_flow("lead", StepDeliveryFlow(lead_store))
+        channel.register_loop("lead")
+        tree.register("lead", lambda: None, done, parent_store=store)
+    tree.register(
+        "root:1", lambda: None, done, parent_store=lead_store or store,
+        parent_instance_id="lead" if lead_store is not None else None,
+    )
+    bind_notice_owner(tree, child_store, "root:1")
+    return channel, frames, wakes
+
+
+_ARGS = {"child_instance_id": "root:1", "child_session_path": "/sessions/root/agents/1", "description": "worker"}
+
+
+async def _complete(channel, status, text="done"):
+    return await channel.publish_completion(
+        **_ARGS, marker_key="call", status=status, text=text, stats=None,
+        killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
+    )
+
+
+async def _produce(case, channel, store, lead_store):
+    """Produce the row twice where the producer dedupes; return the client-visible root row id."""
+    if case in {"completed", "canceled", "turn_limit", "failed"}:
+        from zeta.agent.receipt import build_agent_receipt
+        from zeta.agent.turn_limit import build_turn_limit_result
+
+        status = {"failed": "error", "turn_limit": "completed"}.get(case, case)
+        text = "done"
+        if case == "turn_limit":
+            receipt = build_agent_receipt("completed", text, {"turns_used": 1, "elapsed": 0.1, "tool_calls": 0})
+            text = build_turn_limit_result(receipt["content"][0]["text"], _ARGS["child_session_path"])
+        first = await _complete(channel, status, text)
+        assert (await _complete(channel, status, "duplicate")).id == first.id
+        return first.id
+    if case == "restart":
+        return (await _complete(channel, "completed")).id
+    if case in {"idle", "note", "blocker"}:
+        if case == "idle":
+            entry = await channel.publish_idle(**_ARGS, text="idle", category="idle", priority=False)
+        else:
+            entry = await channel.publish_note(
+                child_instance_id="root:1", child_session_path=_ARGS["child_session_path"],
+                note="still working", note_kind=case,
+            )
+            entry, = [row for row in store.agent_notifications(pending_only=False) if row.data["kind"] == "child_idle"]
+        return entry.id
+    if case == "recovering_hold":
+        await channel.publish_hold(**_ARGS, hold={"provider": "codex", "until": 1800000000, "retry_after": 30}, account=None)
+        hold, = store.agent_notifications(pending_only=False)
+        return hold.id
+    if case == "question":
+        await channel.publish_question(child_instance_id="root:1", question_id="q1", question="continue?", options=None)
+        question, = store.agent_notifications(pending_only=False)
+        return question.id
+    if case == "recovered_mirror":
+        data = {**notification_payloads()["agent_completion"], "child_category": "completed"}
+        shown = channel.publish_client_frame
+        first = await asyncio.to_thread(recover_completion_mirrors, store, store, "root:1", data, show=shown)
+        again = await asyncio.to_thread(recover_completion_mirrors, store, store, "root:1", data, show=shown)
+        assert first is not None and again is not None and again.id == first.id
+        return first.id
+    assert case == "rerouted"
+    mirror = await _complete(channel, "completed")
+    assert mirror.data["display_only"] is True, "the lead got the receipt; root has its mirror"
+    channel._owner.adopt("root:1", store, None)
+    assert await channel.drain_terminal(lead_store) == 1
+    assert await channel.drain_terminal(lead_store) == 0
+    receipt = store.sync_agent_completion_notification("root:1")
+    assert receipt is not None and receipt.id != mirror.id
+    return receipt.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "urgent"), [
+    ("completed", False), ("canceled", False), ("turn_limit", False), ("restart", False),
+    ("idle", False), ("note", False), ("recovering_hold", False),
+    ("recovered_mirror", False), ("rerouted", False),
+    ("failed", True), ("blocker", True), ("question", True),
+])
+async def test_board_only_root_rows_show_one_client_frame_and_never_wake(tmp_path, case, urgent):
+    """Board-only suppresses only the root model wake; the client frame appears once, live and on replay."""
+    from zeta.agent.turn_limit import project_notification_data
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.tui.render import render_event
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store, _store(tmp_path, "lead") as lead:
+        channel, frames, wakes = _root_tree(store, child_store, lead_store=lead if case == "rerouted" else None)
+        row_id = await _produce(case, channel, store, lead)
+        row, = [entry for entry in store.agent_notifications(pending_only=False) if entry.id == row_id]
+        shown = [event for event in frames if event.type is StreamEventType.AGENT_NOTIFICATION]
+        if urgent:
+            assert "child_disposition" not in row.data
+            assert wakes == ["notification"], "an urgent row wakes the root once"
+            # Its frame comes from the turn that stages it, not the channel.
+            assert shown == []
+            staged = await channel._delivery_targets[None].flow.claim_request("after_tools")
+            assert staged.staged.notification_ids == (row_id,)
+            return
+        assert row.data["child_disposition"] == "board_only"
+        assert wakes == [], "a board-only row must not wake the root model"
+        assert [(event.data["notification_id"], event.row_seq) for event in shown] == [(row_id, row.seq)]
+        assert {key: shown[0].data[key] for key in row.data} == row.data
+        staged = await channel._delivery_targets[None].flow.claim_request("after_tools", include_update_digest=True)
+        assert staged.staged.notification_ids == () and staged.staged.notification_message is None
+        channel._delivery_targets[None].flow.release_active()
+
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store:
+        channel, frames, wakes = _root_tree(store, child_store)
+        if case == "restart":
+            # The same completion produced again after a restart is not a second row or frame.
+            assert (await _complete(channel, "completed", "after restart")).id == row_id
+        flow = channel._delivery_targets[None].flow
+        flow.initialize_resident_edges()
+        assert not flow.has_pending_edge and not wakes and not frames
+        stored = store.agent_notifications(pending_only=False)
+        visible = [
+            entry for entry in stored
+            if render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+                "notification_id": entry.id, **project_notification_data(entry.data),
+            })) is not None
+        ]
+        assert [entry.id for entry in visible] == [row_id], "replay shows the row's card exactly once"

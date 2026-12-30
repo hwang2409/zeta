@@ -12,14 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
-from ..core.child_notice import CHILD_CATEGORY, board_only, completion_category
+from ..core.child_notice import CHILD_CATEGORY, completion_category
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
-from ..core.delivery_tool_policy import (
-    DELIVERY_POLICY_BOUNDS,
-    PolicyRevision,
-    public_notification_fields,
-)
+from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -325,8 +321,9 @@ def _settle_recovered_child(
             run_owner.repair_terminal(receipt.data["status"], str(receipt.data["text"]))
             return run_owner.lifecycle()
 
+        show = loop._background_owner.show_recovered_receipt
         notification = conversation_channel.recover_completion_mirrors(
-            notification_store, parent, child_instance_id, finalize=finalize,
+            notification_store, parent, child_instance_id, finalize=finalize, show=show,
         )
         if notification is not None:
             return
@@ -368,7 +365,7 @@ def _settle_recovered_child(
         # Record the typed outcome before repairing the lifecycle. Otherwise
         # interruption here turns a lost child into an ordinary cancellation.
         conversation_channel.recover_completion_mirrors(
-            notification_store, parent, child_instance_id, data, finalize=finalize,
+            notification_store, parent, child_instance_id, data, finalize=finalize, show=show,
         )
         return
     existing_result = parent.tool_result(tool_call.id)
@@ -730,13 +727,6 @@ async def finish_background_child(
                 row_seq=notification.seq,
             )
         )
-        if board_only(notification.data) and notification.data.get("display_only") is not True:
-            # No turn stages a board-only root receipt, so clients get its card here.
-            publish_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION,
-                data={"notification_id": notification.id, **public_notification_fields(notification.data)},
-                row_seq=notification.seq,
-            ))
         if deferred_cancel:
             raise asyncio.CancelledError
     finally:

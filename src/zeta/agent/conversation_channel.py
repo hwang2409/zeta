@@ -65,8 +65,12 @@ def recover_completion_mirrors(
     fallback_data: dict[str, object] | None = None,
     *,
     finalize: Callable[[ConversationEntry], Mapping[str, object] | None] | None = None,
+    show: Callable[[ConversationEntry], None] | None = None,
 ) -> ConversationEntry | None:
-    """Restore durable recipients before finalizing lifecycle and publishing the end."""
+    """Restore durable recipients before finalizing lifecycle and publishing the end.
+
+    ``show`` receives a root receipt this created that only a client frame shows.
+    """
 
     root_notification = root_store.sync_agent_completion_notification(child_instance_id)
     direct = parent_store is root_store
@@ -88,7 +92,7 @@ def recover_completion_mirrors(
         )
     if (
         direct and root_notification.data.get("display_only") is True
-        and CHILD_CATEGORY in root_notification.data and not board_only(root_notification.data)
+        and CHILD_CATEGORY in root_notification.data
     ):
         from .pending_delivery import NotificationInput
 
@@ -112,7 +116,19 @@ def recover_completion_mirrors(
     child_lifecycle = finalize(parent_notification) if finalize is not None else None
     if parent_created:
         publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
+    if root_created and show is not None and owes_client_frame(root_notification):
+        show(root_notification)
     return root_notification
+
+
+def owes_client_frame(entry: ConversationEntry) -> bool:
+    """A new root row that no turn stages, so only the channel shows it to clients.
+
+    A display-only row is shown by its producer (an idle notice) or by its
+    recipient's receipt (a completion mirror), never here.
+    """
+
+    return board_only(entry.data) and entry.data.get("display_only") is not True
 
 
 ChildNoteKind = Literal["note", "decision", "blocker"]
@@ -536,7 +552,21 @@ class ConversationChannel:
             item = replace(item, data=_recipient_data(
                 target.flow.store, item.data, root=target_instance_id is None,
             ))
-        return await self._produce_to_target(target, item)
+        result = await self._produce_to_target(target, item)
+        if result.affected:
+            for entry in result.entries:
+                if owes_client_frame(entry):
+                    self.publish_client_frame(entry)
+        return result
+
+    def publish_client_frame(self, entry: ConversationEntry) -> None:
+        """The one client frame (TUI card, serve receipt) for a row no turn publishes."""
+
+        self._owner.publish_event(StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={"notification_id": entry.id, **public_notification_fields(entry.data)},
+            row_seq=entry.seq,
+        ))
 
     async def _produce_to_target(
         self, target: _DeliveryTarget, item: DeliveryInput, /
@@ -659,12 +689,9 @@ class ConversationChannel:
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
         entry = result.entries[0] if result.entries else None
-        if entry is not None and result.changed and not priority:
-            self._owner.publish_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION,
-                data={"notification_id": entry.id, **public_notification_fields(entry.data)},
-                row_seq=entry.seq,
-            ))
+        if entry is not None and result.affected and not priority:
+            # A display-only notice is never staged; its producer shows it.
+            self.publish_client_frame(entry)
         return entry
 
     async def publish_note(
@@ -855,9 +882,8 @@ class ConversationChannel:
         # Mirror a display-only copy onto the root transcript when the effective
         # parent is not root, so a non-root recipient shows one card and the user
         # still sees the completion. A sealed retry that lands at root upgrades
-        # this mirror to the model-visible row.
+        # this mirror to the recipient's row.
         root_mirror: ConversationEntry | None = None
-        root_mirror_created = False
         if self._root_store is not parent_store:
             root_result = await self.produce_to(
                 None,
@@ -868,18 +894,14 @@ class ConversationChannel:
                 ),
             )
             root_mirror = root_result.entries[0]
-            root_mirror_created = bool(root_result.affected)
         result, final_store = await self.produce_to_live_parent(
             child_instance_id, build
         )
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any
-        # re-resolution past a sealed store), never for a refused attempt and
-        # never for the root display-only mirror.
-        if result.affected or (
-            final_store is self._root_store and root_mirror is not None
-            and root_mirror_created and board_only(root_mirror.data)
-        ):
+        # re-resolution past a sealed store, which upgrades the root mirror),
+        # never for a refused attempt and never for the root display-only mirror.
+        if result.affected:
             publish_child_ended(
                 child_instance_id, result.entries[0].seq, owner.lifecycle()
             )

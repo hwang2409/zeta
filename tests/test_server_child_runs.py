@@ -1349,7 +1349,11 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
             if parent is not None:
                 [receipt] = parent.agent_notifications(pending_only=False)
-                assert {**receipt.data, "display_only": True} == first.data
+                # Only root admission differs: the lead's receipt is delivered, the root mirror is board-only.
+                assert first.data.get("child_disposition") == "board_only" and "child_disposition" not in receipt.data
+                assert {**receipt.data, "display_only": True} == {
+                    key: value for key, value in first.data.items() if key != "child_disposition"
+                }
             return
         notice = await check(kind)
         if scenario == "note":
@@ -1362,7 +1366,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             assert "result" in sent, sent
             await await_or_fail(client.event("turn_end"), what="digest turn end")
             (request,) = backend.request_bytes
-            assert b"Ordinary child updates" in request
+            # A root note is board-only: it never reaches the model, not even as a digest.
+            assert notice.data["child_disposition"] == "board_only"
+            assert b"Ordinary child updates" not in request and notice.data["text"].encode() not in request
             assert notice.id not in root.delivery_fold.active_notifications
             after = await client.request("runs-after", "child_run_list", scope)
             [after_row] = after["result"]["runs"]

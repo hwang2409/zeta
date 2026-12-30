@@ -850,7 +850,10 @@ when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
 `child_stall`, or `not_running`), `task_id` or `handle`, and, except for
 `not_running`, the notification row's `seq`; task events add `exit_code`, child
 events add `status` and `question_id` when present. It carries no notification
-text: the model still gets each notification once, after the `code` call.
+text. In the root session it does not return `board_only` idle updates, notes,
+or recovering holds (see `child_disposition`); it returns a `board_only`
+completion, which does not reach the model again. Every other event reaches the
+model once, after the `code` call.
 
 The `agent_send` tool's `structured_content` is
 `{"child_instance_id":"...","prompt_id":"..."}`. `prompt_id` is the id of the
@@ -3412,6 +3415,20 @@ notices delivered to a live ancestor after the direct lead ends include optional
 `orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
 and `session_history`. A completion mirrored to root for display before a
 terminal reroute may lack the field on that display-only row.
+
+Child notices can carry two closed typed fields, live and in `session_history`.
+`child_category` is set by the producer and is one of: on `child_idle`,
+`idle`, `note`, `decision`, `blocker`, `scheduler_stall`, or
+`repository_stall`; on `agent_completion`, `completed`, `canceled`, `failed`,
+`blocked`, or `lost`; on `child_hold`, `recovering_hold` or
+`unrecovering_hold`. A row without it is a legacy row and keeps its old
+delivery. `child_disposition` has one value, `board_only`, and only on a root
+row whose category is `completed`, `canceled`, `idle`, `note`, or
+`recovering_hold`. A `board_only` row never wakes or enters the root model; it
+updates the child board. Clients still get its frame exactly once, live when it
+is committed and from `session_history` on replay. Every other category
+(failed, blocked, lost, decision, blocker, stalls, unrecovering hold) and every
+question keeps its delivery and wake.
 
 A `child_idle` `data.text` that starts with
 `child <child_instance_id> notes (no reply needed; it keeps working): ` is a

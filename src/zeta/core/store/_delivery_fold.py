@@ -455,9 +455,10 @@ class DeliveryFold:
         ):
             previous = self.completions_by_child.setdefault(child_id, entry)
             if (
-                previous.data.get("display_only") is True and not board_only(previous.data)
+                previous.data.get("display_only") is True
                 and previous.id not in self.active_notifications
-                and entry.data.get("display_only") is not True and not board_only(entry.data)
+                and entry.data.get("display_only") is not True
+                and not (board_only(previous.data) and not board_only(entry.data))
             ):
                 self.completions_by_child[child_id] = entry
         # The last explicit finish report per child, for agent_status: a
