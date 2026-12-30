@@ -2553,12 +2553,16 @@ async def test_resident_inbox_failed_wake_does_not_spin(
     wire = _RelayWire()
     await _enroll_relay(home, wire)
     old, new = _hex_id(101), _hex_id(102)
-    calls = 0
+    dispatched: list[tuple[str, ...]] = []
 
     async def complete(step, messages, schemas, control):
-        nonlocal calls
-        del step, messages, schemas
-        calls += 1
+        del step, schemas
+        notifications = next(
+            (m.metadata["notifications"] for m in reversed(messages) if "notifications" in m.metadata), [],
+        )
+        dispatched.append(tuple(
+            mid for item in notifications if item["kind"] == "project_inbox" for mid in item["message_ids"]
+        ))
         lease = await control.session_tree_turn.admit_attempt()
         usage = {"input_tokens": 5, "output_tokens": 5}
         try:
@@ -2605,13 +2609,16 @@ async def test_resident_inbox_failed_wake_does_not_spin(
             ref.type == "warning" and store.entry(ref).data.get("kind") == "wake_start"
             for ref in store.resident_refs()
         ) == 1, "unchanged resident assignment retried before admission"
-        assert calls == 0
+        assert dispatched == []
         assert old not in store.delivery_fold.completed_inbox_message_ids
 
         block = False
         await publish(new, "2027-07-01T12:00:02Z")
-        assert new in store.delivery_fold.completed_inbox_message_ids
+        # The changed receipt can release the older reservation too. Count
+        # each actual assignment once, before checking the unchanged rescan.
+        assert sorted(dispatched) == [(old,), (new,)]
+        assert store.delivery_fold.completed_inbox_message_ids == {old, new}
         await scan()
-        assert calls == 1, "resident rescan dispatched another provider turn"
+        assert len(dispatched) == 2, "resident rescan dispatched another provider turn"
     finally:
         await resident.close("test_done")
