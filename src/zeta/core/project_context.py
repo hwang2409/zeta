@@ -133,10 +133,12 @@ class ProjectDiscovery:
     registry_busy: bool = False
     git_unavailable: bool = False  # distinct from a successful discovery outside a repository
 
+    is_linked_checkout: bool = False
+
     @property
     def instruction_root(self) -> Path:
         """Walk the active checkout, falling back to cwd if Git discovery failed."""
-        return self.repo_root if self.primary_root is not None else self.cwd
+        return self.repo_root if self.is_linked_checkout or self.primary_root is not None else self.cwd
 
 
 def _run_discovery_git(
@@ -173,7 +175,7 @@ def _run_discovery_git(
             "git project discovery failed for %s (exit %s)", directory, exc.returncode
         )
         return None, "git-error"
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logging.getLogger(__name__).warning(
             "git project discovery failed for %s (%s)", directory, type(exc).__name__
         )
@@ -220,7 +222,8 @@ def discover_project(
         Path(line).expanduser().resolve() for line in lines
     )
     primary = repo_root
-    if git_dir != common_dir:
+    is_linked_checkout = git_dir != common_dir
+    if is_linked_checkout:
         worktrees, _ = _run_discovery_git(
             directory, ["worktree", "list", "--porcelain"], deadline=deadline
         )
@@ -243,7 +246,7 @@ def discover_project(
             )
             return ProjectDiscovery(
                 directory, repo_root, common_dir, None, home, root, False,
-                git_unavailable=True,
+                git_unavailable=True, is_linked_checkout=True,
             )
         primary = Path(first.removeprefix("worktree ")).expanduser().resolve()
         # A separate Git directory can be reported instead of its checkout.
@@ -251,7 +254,8 @@ def discover_project(
             primary = repo_root
     eligible = primary not in {home, root}
     return ProjectDiscovery(
-        directory, repo_root, common_dir, primary, home, root, eligible
+        directory, repo_root, common_dir, primary, home, root, eligible,
+        is_linked_checkout=is_linked_checkout,
     )
 
 
@@ -260,18 +264,32 @@ def _checkout_common_dir(path: Path) -> Path | None:
 
     marker = path / ".git"
     try:
-        if marker.is_dir():
-            git_dir = marker.resolve()
-        else:
+        mode = marker.stat().st_mode
+        if stat.S_ISDIR(mode):
+            git_dir = marker.resolve(strict=True)
+        elif stat.S_ISREG(mode):
             line = marker.read_text(encoding="utf-8").strip()
             if not line.startswith("gitdir: "):
                 return None
-            git_dir = (marker.parent / line.removeprefix("gitdir: ")).resolve()
+            git_dir = (path / line.removeprefix("gitdir: ")).resolve(strict=True)
+            if not git_dir.is_dir():
+                return None
+        else:
+            return None
         commondir = git_dir / "commondir"
-        if commondir.is_file():
-            return (git_dir / commondir.read_text(encoding="utf-8").strip()).resolve()
-        return git_dir
-    except OSError:
+        try:
+            mode = commondir.lstat().st_mode
+        except FileNotFoundError:
+            return git_dir
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) or not commondir.is_file():
+            return None
+        target = commondir.read_text(encoding="utf-8").strip()
+        if not target:
+            return None
+        common_dir = (git_dir / target).resolve(strict=True)
+        return common_dir if common_dir.is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        # Unreadable or malformed metadata is not a repository identity.
         return None
 
 
@@ -279,8 +297,11 @@ def _repository_identity(directory: Path) -> Path | None:
     """Return the Git common dir of the checkout that holds directory, from its `.git` marker."""
 
     for candidate in (directory, *directory.parents):
-        if _present(candidate / ".git"):
-            return _checkout_common_dir(candidate)
+        try:
+            if _present(candidate / ".git"):
+                return _checkout_common_dir(candidate)
+        except OSError:
+            return None
     return None
 
 
@@ -714,27 +735,25 @@ def _default_stop_at(cwd: Path, home: Path) -> Path:
 
 
 def _walk_bound(
-    working_dir: Path, repo_root: str | Path | None, cwd_project: Project | None
+    working_dir: Path,
+    repo_root: str | Path | None,
+    cwd_project: Project | None,
+    project_discovery: ProjectDiscovery | None,
 ) -> Path:
-    """Bound the AGENTS.md walk at the repo root, or the directory project root above it."""
+    """Use the discovered checkout, allowing ordinary directory-project widening."""
 
-    if repo_root is not None:
+    if project_discovery is not None:
+        stop_at = project_discovery.instruction_root
+        # Linked checkout geometry is authoritative even without a registry match.
+        if project_discovery.is_linked_checkout:
+            return stop_at
+    elif repo_root is not None:
         stop_at = Path(repo_root).expanduser().resolve()
     else:
         stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
     if cwd_project is not None and cwd_project.canonical_integration_root is not None:
         project_root = Path(cwd_project.canonical_integration_root)
-        if (
-            working_dir.is_relative_to(stop_at)
-            and stop_at != project_root
-            and stop_at.is_relative_to(project_root)
-        ):
-            # A registry project at another checkout of this repo still owns
-            # settings and private context, but must not widen the file walk.
-            if repo_root is not None:
-                common_dir = _checkout_common_dir(stop_at)
-                if common_dir is not None and common_dir == _checkout_common_dir(project_root):
-                    return stop_at
+        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
             return project_root
     return stop_at
 
@@ -1040,6 +1059,7 @@ def compose_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
+    project_discovery: ProjectDiscovery | None = None,
     zeta_home: str | Path | None = None,
     home_identity_text: str,
     home_instruction_revision: str | None = None,
@@ -1058,7 +1078,7 @@ def compose_project_context(
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
-    stop_at = _walk_bound(working_dir, repo_root, cwd_project)
+    stop_at = _walk_bound(working_dir, repo_root, cwd_project, project_discovery)
 
     if system_override is None:
         system_override = _read_optional(home / SYSTEM_FILENAME)
@@ -1285,6 +1305,7 @@ def load_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
+    project_discovery: ProjectDiscovery | None = None,
     zeta_home: str | Path | None = None,
     system_override: str | None = None,
     system_append: str | None = None,
@@ -1311,6 +1332,7 @@ def load_project_context(
     return compose_project_context(
         cwd=cwd,
         repo_root=repo_root,
+        project_discovery=project_discovery,
         zeta_home=home,
         home_identity_text=home_identity,
         home_instruction_revision=revision_out[0] if revision_out else None,

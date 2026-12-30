@@ -1435,27 +1435,45 @@ def test_injected_context_names_instruction_file_presence(
 @pytest.fixture(params=[
     "repository", "outside-git", "linked-worktree", "nested-registered-worktree",
     "nested-registered-worktree-separate-git-dir",
+    "nested-registered-worktree-unreadable-primary-pointer",
+    "nested-registered-worktree-malformed-primary-pointer",
+    "directory-project", "directory-project-inner-git",
 ])
 def instruction_checkout(
     request: pytest.FixtureRequest, tmp_path: Path,
 ) -> tuple[Path, Path, Path | None]:
+    case = request.param
     primary = tmp_path / "primary"
     primary.mkdir()
     (primary / "AGENTS.md").write_text("primary agents content", encoding="utf-8")
     (primary / "CLAUDE.md").write_text("primary claude shadowed", encoding="utf-8")
 
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-C", str(primary), *args], check=True, capture_output=True)
+    def git(*args: str, directory: Path = primary) -> None:
+        subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True)
 
-    separate_git_dir = request.param == "nested-registered-worktree-separate-git-dir"
+    def nested_cwd(root: Path) -> Path:
+        cwd = root / "package" / "nested"
+        cwd.mkdir(parents=True)
+        (cwd.parent / "AGENTS.md").write_text("package agents content", encoding="utf-8")
+        (cwd / "AGENTS.md").write_text("nested agents content", encoding="utf-8")
+        return cwd
+
+    if case.startswith("directory-project"):
+        cwd = nested_cwd(primary)
+        if case == "directory-project-inner-git":
+            git("init", directory=cwd.parent)
+        return primary, cwd, primary
+
+    separate_git_dir = case.endswith(("separate-git-dir", "primary-pointer"))
     if separate_git_dir:
-        # A primary Git directory under a folder named worktrees is not a linked gitdir.
+        # The linked checkout still has a working pointer into this Git directory
+        # even when the registered primary's own pointer is broken.
         git_dirs = tmp_path / "worktrees"
         git_dirs.mkdir()
         git("init", "--separate-git-dir", str(git_dirs / "main.git"))
-    elif request.param != "outside-git":
+    elif case != "outside-git":
         git("init")
-    if request.param in {"repository", "outside-git"}:
+    if case in {"repository", "outside-git"}:
         return primary, primary, None
 
     git(
@@ -1463,7 +1481,7 @@ def instruction_checkout(
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
         "commit", "--allow-empty", "-m", "init",
     )
-    registered_primary = primary if separate_git_dir or request.param == "nested-registered-worktree" else None
+    registered_primary = primary if case.startswith("nested-registered-worktree") else None
     checkout = tmp_path / "linked"
     if registered_primary is not None:
         worktrees = primary / ".worktrees"
@@ -1471,30 +1489,36 @@ def instruction_checkout(
         (worktrees / "AGENTS.md").write_text("intervening worktrees content", encoding="utf-8")
         checkout = worktrees / "linked"
     git("worktree", "add", "--detach", str(checkout), "HEAD")
-    cwd = checkout / "package" / "nested"
-    cwd.mkdir(parents=True)
+    pointer = primary / ".git"
+    if case.endswith("unreadable-primary-pointer"):
+        pointer.unlink()
+        pointer.symlink_to(tmp_path / "missing-git-pointer")  # unreadable even as root
+    elif case.endswith("malformed-primary-pointer"):
+        pointer.write_bytes(b"gitdir: \xff\n")  # invalid UTF-8 must not abort association
     (checkout / "AGENTS.md").write_text("linked agents content", encoding="utf-8")
-    (cwd.parent / "AGENTS.md").write_text("package agents content", encoding="utf-8")
-    (cwd / "AGENTS.md").write_text("nested agents content", encoding="utf-8")
-    return checkout, cwd, registered_primary
+    return checkout, nested_cwd(checkout), registered_primary
 
 
 def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> None:
+    linked = root.name == "linked"
+    if linked:
+        assert "primary agents content" not in prompt, "linked checkout loaded primary AGENTS.md"
+        assert "intervening worktrees content" not in prompt, "linked checkout loaded ancestor AGENTS.md"
     assert f"Checked root: {root.resolve()}" in prompt.splitlines()
     assert prompt.count("<zeta-root-instructions ") == 1
     assert "primary claude shadowed" not in prompt
-    if cwd == root:
-        assert "- AGENTS.md: present=yes, loaded=yes" in prompt
-        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in prompt
-        assert prompt.count("primary agents content") == 1
-    else:
-        assert "- AGENTS.md: present=yes, loaded=yes" in prompt
+    assert "- AGENTS.md: present=yes, loaded=yes" in prompt
+    if linked:
         assert "- CLAUDE.md: present=no, loaded=no" in prompt
-        assert "primary agents content" not in prompt
-        assert "intervening worktrees content" not in prompt
-        contents = ("linked agents content", "package agents content", "nested agents content")
-        assert all(prompt.count(content) == 1 for content in contents)
-        assert prompt.index(contents[0]) < prompt.index(contents[1]) < prompt.index(contents[2])
+        contents = ["linked agents content"]
+    else:
+        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in prompt
+        contents = ["primary agents content"]
+    if cwd != root:
+        contents.extend(("package agents content", "nested agents content"))
+    assert all(prompt.count(content) == 1 for content in contents)
+    offsets = [prompt.index(content) for content in contents]
+    assert offsets == sorted(offsets), "instruction files must load outermost first"
 
 
 @pytest.mark.platform
@@ -1513,7 +1537,8 @@ async def test_tui_prompt_reports_active_checkout_instructions(
     monkeypatch.setenv("ZETA_HOME", str(tui_home))
     if registered_primary is not None:
         await asyncio.to_thread(
-            ProjectRegistry(tui_home / "projects").create_project, "primary", "git", registered_primary
+            ProjectRegistry(tui_home / "projects").create_project,
+            "primary", "manual" if registered_primary == root else "git", registered_primary
         )
     monkeypatch.chdir(cwd)
     args = build_parser().parse_args(["--provider", "codex"])
@@ -1545,7 +1570,8 @@ async def test_serve_prompt_reports_active_checkout_instructions(
     serve_home.mkdir(mode=0o700)
     if registered_primary is not None:
         await asyncio.to_thread(
-            ProjectRegistry(serve_home / "projects").create_project, "primary", "git", registered_primary
+            ProjectRegistry(serve_home / "projects").create_project,
+            "primary", "manual" if registered_primary == root else "git", registered_primary
         )
     server = ZetaServer(
         provider="codex",

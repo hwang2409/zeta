@@ -12,6 +12,7 @@ from ..core.project_context import (
     CONTEXT_BYTE_CAP,
     REPO_AGENTS_IGNORED_NOTICE,
     ProjectContext,
+    ProjectDiscovery,
     _format_section,
     budget_memory_block,
     load_project_context,
@@ -307,7 +308,8 @@ def _resume_composition(
     current: SessionMetadata,
     *,
     home: Path,
-    instruction_root: Path,
+    repo_root: Path,
+    project_discovery: ProjectDiscovery | None,
     inbox_enabled: bool,
     session_project: Project | None,
     cwd_project: Project | None,
@@ -330,7 +332,8 @@ def _resume_composition(
     if branch is not ResumeBranch.CONSERVATIVE:
         context = context_loader(
             cwd=Path(current.cwd),
-            repo_root=instruction_root,
+            repo_root=repo_root,
+            project_discovery=project_discovery,
             zeta_home=home,
             system_override=system_override,
             system_append=system_append,
@@ -405,7 +408,7 @@ def resume_prompt(
     home: Path,
     repo_root: Path,
     inbox_enabled: bool,
-    instruction_root: Path | None = None,
+    project_discovery: ProjectDiscovery | None = None,
     session_project: Project | None = None,
     cwd_project: Project | None = None,
     system_override: str | None = None,
@@ -423,8 +426,8 @@ def resume_prompt(
     stored recipe uses the conservative flow: unknown prompt bytes remain
     unchanged and only a digest-validated project-memory span can be replaced.
     Explicit prompt flags are a new user-authored custom recipe rather than a
-    default rebuild. ``repo_root`` scopes the catalogs; ``instruction_root``
-    can point to a separate active checkout for rebuilt instruction context.
+    default rebuild. ``repo_root`` scopes the catalogs; ``project_discovery``
+    supplies the active checkout geometry for rebuilt instruction context.
     """
 
     explicit_custom = system_override is not None or system_append is not None
@@ -433,7 +436,8 @@ def resume_prompt(
     compose_with = partial(
         _resume_composition,
         home=home,
-        instruction_root=instruction_root if instruction_root is not None else repo_root,
+        repo_root=repo_root,
+        project_discovery=project_discovery,
         inbox_enabled=inbox_enabled,
         session_project=session_project,
         cwd_project=cwd_project,

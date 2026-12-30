@@ -629,7 +629,7 @@ class ServerRuntime:
             projection,
             lambda current_projection: load_project_context(
                 cwd=session_cwd,
-                repo_root=discovery.instruction_root,
+                project_discovery=discovery,
                 zeta_home=self.home,
                 catalog=skill_catalog,
                 session_project=session_project,
@@ -687,7 +687,7 @@ class ServerRuntime:
             store=opened.store,
             home=self.home,
             repo_root=repo_root,
-            instruction_root=discovery.instruction_root,
+            project_discovery=discovery,
             inbox_enabled=config.inbox_enabled,
             session_project=session_project,
             cwd_project=cwd_project,
@@ -805,7 +805,7 @@ class ServerRuntime:
                         )
                         return compose_project_context(
                             cwd=session_cwd,
-                            repo_root=discovery.instruction_root,
+                            project_discovery=discovery,
                             zeta_home=self.home,
                             home_identity_text=cached_instruction.text,
                             home_instruction_revision=cached_instruction.revision,
