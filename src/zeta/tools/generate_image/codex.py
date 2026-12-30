@@ -30,7 +30,17 @@ CODEX_IMAGE_MAX_BASE64 = 32 * 1024 * 1024
 _MAX_SSE_LINE = CODEX_IMAGE_MAX_BASE64 + 1024 * 1024
 _REFUSAL_MARKERS = ("moderation", "content_policy", "safety", "policy_violation")
 
-ErrorKind = Literal["account_limit", "refused", "unavailable"]
+_MAX_SERVER_MESSAGE = 300
+_GENERATE_INSTRUCTIONS = (
+    "You are an image generator. Call the image_generation tool exactly "
+    "once with the user's request."
+)
+_EDIT_INSTRUCTIONS = (
+    "You are an image editor. Call the image_generation tool exactly once "
+    "to edit the attached image as the user asks."
+)
+
+ErrorKind = Literal["account_limit", "invalid_arguments", "refused", "unavailable"]
 
 
 class ImageGenerationError(RuntimeError):
@@ -46,6 +56,14 @@ class GeneratedImage:
     revised_prompt: str | None
 
 
+@dataclass(frozen=True)
+class InputImage:
+    """An image to edit, already normalized for the Codex wire."""
+
+    media_type: str
+    data: bytes
+
+
 async def generate(
     prompt: str,
     abort_signal: AbortSignal,
@@ -56,27 +74,26 @@ async def generate(
     account_runtime: AccountHome | None = None,
     size: str | None = None,
     quality: str | None = None,
+    image: InputImage | None = None,
 ) -> GeneratedImage:
     tool: dict[str, Any] = {"type": "image_generation", "output_format": "png"}
     if size is not None:
         tool["size"] = size
     if quality is not None:
         tool["quality"] = quality
+    content: list[dict[str, str]] = [{"type": "input_text", "text": prompt}]
+    if image is not None:
+        tool["action"] = "edit"
+        encoded = base64.b64encode(image.data).decode("ascii")
+        content.append(
+            {"type": "input_image", "image_url": f"data:{image.media_type};base64,{encoded}"}
+        )
     payload = {
         "model": CODEX_IMAGE_MODEL,
         "store": False,
         "stream": True,
-        "instructions": (
-            "You are an image generator. Call the image_generation tool exactly "
-            "once with the user's request."
-        ),
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": prompt}],
-            }
-        ],
+        "instructions": _GENERATE_INSTRUCTIONS if image is None else _EDIT_INSTRUCTIONS,
+        "input": [{"type": "message", "role": "user", "content": content}],
         "tools": [tool],
         "tool_choice": "auto",
         "parallel_tool_calls": False,
@@ -102,10 +119,10 @@ async def generate(
             model=CODEX_IMAGE_MODEL,
         )
     except CodexSideCallError as exc:
-        raise _side_call_error(exc) from exc
+        raise _side_call_error(exc, editing=image is not None) from exc
 
 
-def _side_call_error(exc: CodexSideCallError) -> ImageGenerationError:
+def _side_call_error(exc: CodexSideCallError, *, editing: bool) -> ImageGenerationError:
     if exc.reason == "timeout":
         return ImageGenerationError("unavailable", "Codex image generation timed out")
     if exc.reason == "transport":
@@ -117,8 +134,19 @@ def _side_call_error(exc: CodexSideCallError) -> ImageGenerationError:
         return ImageGenerationError(
             "account_limit", f"Codex account {exc.account} reached its usage limit"
         )
-    if _is_refusal(_error_code(exc.body)):
+    error = _error(exc.body)
+    if _is_refusal(_code(error)):
         return ImageGenerationError("refused", "Codex refused the image request (content policy)")
+    if (
+        editing
+        and status == 400
+        and error.get("code") == "invalid_value"
+        and error.get("param") == "input"
+    ):
+        message = str(error.get("message", ""))[:_MAX_SERVER_MESSAGE]
+        return ImageGenerationError(
+            "invalid_arguments", f"Codex could not read the input image: {message}"
+        )
     if status in {401, 403}:
         return ImageGenerationError(
             "unavailable",
@@ -128,13 +156,13 @@ def _side_call_error(exc: CodexSideCallError) -> ImageGenerationError:
     return ImageGenerationError("unavailable", f"Codex image generation failed with HTTP {status}")
 
 
-def _error_code(body: bytes) -> str:
+def _error(body: bytes) -> dict[str, Any]:
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return ""
+        return {}
     error = payload.get("error") if isinstance(payload, dict) else None
-    return _code(error)
+    return error if isinstance(error, dict) else {}
 
 
 def _code(error: object) -> str:
