@@ -33,13 +33,16 @@ from .completion import (
     TRANSPORT_IDLE_SECONDS,
     CompletionControl,
     CompletionRun,
-    IteratorProviderAttempt,
-    TransportActivity,
-    report_transport_activity,
 )
 from .completion import complete as own_completion
 from .openai_errors import OpenAICompatError, response_error, upstream_error
 from .openai_payload import REASONING_FIELDS, chat_payload, reasoning_metadata
+from .stream_attempt import (
+    IteratorProviderAttempt,
+    TransportActivity,
+    report_attempt_usage,
+    report_transport_activity,
+)
 from .transport import (
     HTTPClientLease,
     SSEEventAccumulator,
@@ -132,6 +135,7 @@ class _ChatTurn:
             except (ValueError, RecursionError):
                 raise OpenAICompatError("OpenAI-compatible endpoint returned invalid usage") from None
             self.usage.update(usage)
+            report_attempt_usage(normalize_usage(self.usage))
         choices = item.get("choices", [])
         if type(choices) is not list or len(choices) > 1:
             raise OpenAICompatError("OpenAI-compatible endpoint returned invalid choices")
@@ -204,12 +208,14 @@ class _ChatTurn:
         if self.text:
             content.append(TextContent("".join(self.text)))
         content.extend(ToolUseContent(call) for call, _ in calls)
+        normalized_usage = normalize_usage(self.usage)
+        report_attempt_usage(normalized_usage, terminal=True)
         return [
             *(StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=call) for call, _ in calls),
             StreamEvent(
                 StreamEventType.MESSAGE_END,
                 message=Message(MessageRole.ASSISTANT, content, metadata=metadata),
-                data={"usage": normalize_usage(self.usage), "stop_reason": (
+                data={"usage": normalized_usage, "stop_reason": (
                     "max_tokens" if self.finish_reason == "length" else "tool_use" if calls else "end_turn"
                 )},
             ),
