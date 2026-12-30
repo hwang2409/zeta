@@ -232,6 +232,14 @@ class DeliveryFold:
         new._delivery_policy = self._delivery_policy
         return new
 
+    def undelivered(self, notification_id: str) -> bool:
+        """True when a staged copy on this lineage is not delivered input.
+
+        A fleet send is root-owned: a sibling ACK retires it, but does not make
+        this branch's abandoned stage into history.
+        """
+        return notification_id in self.active_notifications or notification_id in self.off_branch_fleet_acks
+
     def apply_off_branch(self, entry: ConversationEntry) -> None:
         """Only fleet delivery follows physical order instead of branch ancestry."""
         if entry.type == "notification":

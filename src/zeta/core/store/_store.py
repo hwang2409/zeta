@@ -88,6 +88,7 @@ from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     NotificationEvidence,
+    NotificationHistorySnapshot,
     ResidentRows,
     RowRef,
     StartupFactsMixin,
@@ -1297,9 +1298,13 @@ class ConversationStore(
             if (card := cards.get((handle, question_id))) is not None
         )
 
-    def notification_branch_snapshot(self) -> TranscriptRows:
+    def notification_branch_snapshot(self) -> NotificationHistorySnapshot:
         self._assert_owner_thread()
-        return self._resident_rows.notification_branch_snapshot(self.path)
+        fold = self._delivery_fold
+        fleet_ids = frozenset(fold.fleet_notification_ids)
+        return self._resident_rows.notification_branch_snapshot(
+            self.path, fleet_ids, (row_id for row_id in fleet_ids if not fold.undelivered(row_id)),
+        )
 
     def notification_generation(self) -> tuple[str | None, int, int]:
         self._assert_owner_thread()

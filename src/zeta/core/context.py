@@ -1343,11 +1343,7 @@ class ContextAssembler(ContextMarkerMixin):
         ):
             return True
         fold = self.store.delivery_fold
-        # A sibling ACK retires the root-owned send, not this branch's staged input.
-        return any(
-            notification_id in fold.active_notifications or notification_id in fold.off_branch_fleet_acks
-            for notification_id in staged_notification_ids(metadata)
-        )
+        return any(fold.undelivered(notification_id) for notification_id in staged_notification_ids(metadata))
 
     def _visible_items(
         self,

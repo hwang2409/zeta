@@ -51,6 +51,10 @@ def history_for_new_session(
     fleet_notification_ids: set[str],
 ) -> Iterable[ConversationEntry]:
     """Copy a branch prefix at its original source coordinates, not its delivery journal."""
+    from ...context_eviction.notification_lanes import (
+        inherited_notification_history,
+        is_notification_receipt,
+    )
     from ._delivery_fold import staged_notification_ids
     from .eviction_view import eviction_view_items, stored_eviction_view
     from .notification_context import _ROW as CONTEXT_REGISTRATION_ROW
@@ -97,14 +101,18 @@ def history_for_new_session(
         elif entry.type == "compaction" and entry.data.get("kind") == "evict":
             # An eviction view can embed the original provider messages. Apply
             # the same projection there, including items inherited from a delta.
+            # A notification pack keeps its text; its rebuild sources stay behind.
             source_markers.append(entry)
             if (view := eviction_view_items(entry, source_markers)) is not None:
                 projected = []
                 changed = False
                 for item in view:
                     message = item["message"]
-                    ids = staged_notification_ids(message.get("metadata", {}))
-                    copy = discussion_message(message, fleet=not fleet_notification_ids.isdisjoint(ids))
+                    if is_notification_receipt(decoded := Message.from_dict(message)):
+                        copy = inherited_notification_history(decoded).to_dict()
+                    else:
+                        ids = staged_notification_ids(message.get("metadata", {}))
+                        copy = discussion_message(message, fleet=not fleet_notification_ids.isdisjoint(ids))
                     changed |= copy is not message
                     projected.append({**item, "message": copy})
                 if changed:

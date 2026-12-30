@@ -19,6 +19,7 @@ from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
+from zeta.context_eviction.notification_lanes import is_notification_receipt
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
@@ -32,6 +33,7 @@ from zeta.fleet.provenance import FleetAttributionClaim, FleetIngress, FleetSend
 from zeta.fleet.spool import FleetSpoolError, accept_fleet_send, pending_fleet_sends
 from zeta.protocol.harness_data import is_harness_notification
 from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.providers.payload_common import provider_messages
 from zeta.runtime.loop import AgentLoop, fleet_delivery
 from zeta.session_incarnation import current_owner
 from zeta.skills import SkillCatalog
@@ -254,6 +256,81 @@ async def test_fleet_ack_on_sibling_cannot_strand_next_message(tmp_path, monkeyp
                 finally:
                     await asyncio.to_thread(loop.store.close)
         finally:
+            await asyncio.to_thread(manager._storage_lease.close)
+            if manager.project_registry is not None:
+                await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+def _packed_receipts(context):
+    return [m.content[0].text for m in context.messages if is_notification_receipt(m)]
+
+
+@pytest.mark.asyncio
+async def test_fleet_fresh_eviction_uses_receiving_lineage(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    # test-contract: seam scan the real spool only at the chosen transcript cuts.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 3600)
+    session = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False)
+    store = session.store
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = session.metadata
+    try:
+        await loop.activate()
+        flow = loop.step_delivery
+        address = loop.fleet_presence.address.to_wire()
+        owner = await asyncio.to_thread(current_owner, home, store.session_id)
+        receiver = fleet_delivery._FleetReceiver(home, owner, flow)
+
+        async def admit(operation_id):
+            request = FleetSendRequest.from_wire({"target": address, "operation_id": operation_id, "text": operation_id})
+            await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+            await receiver.poll()
+            row, = store.agent_notifications()
+            return row.id
+
+        async def stage(expected):
+            assert (await flow.prepare_request("after_tools", [])).notification_ids == (expected,)
+
+        async def deliver(expected):
+            await stage(expected)
+            await flow.acknowledge_active()
+            await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent(f"consumed {expected}")]))
+
+        async def fresh_eviction():
+            assembler = ContextAssembler(store, token_budget=12_000)
+            return _packed_receipts(await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True))
+
+        await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("old filler " * 9000)]))
+        # B's raw row is shared. Y stages it but stops; sibling Z stages and ACKs it.
+        b = await admit("shared-b")
+        store.append_checkpoint("shared")
+        await stage(b)
+        flow.release_active()
+        await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("after abandoned stage")]))
+        y_head = store.active_branch_head_id()
+        await store.append_fork_async("shared")
+        await deliver(b)
+        await store.switch_to_branch_async(y_head)
+        assert not store.agent_notifications()
+        assert await fresh_eviction() == [], "fresh eviction counted a stage that a sibling ACK abandoned"
+
+        # A is admitted on Y and ACKed on W, whose ancestry lacks A's raw row.
+        store.append_checkpoint("before-a")
+        a = await admit("cross-a")
+        await store.append_fork_async("before-a")
+        await deliver(a)
+        try:
+            packed, = await fresh_eviction()
+        except ConversationIntegrityError as exc:
+            pytest.fail(f"fresh eviction could not join the root-owned fleet raw row: {exc}")
+        assert "[notification nonlane] fleet_message=1 " in packed, packed
+    finally:
+        try:
+            await loop.close()
+        finally:
+            await asyncio.to_thread(store.close)
             await asyncio.to_thread(manager._storage_lease.close)
             if manager.project_registry is not None:
                 await asyncio.to_thread(manager.project_registry._storage_lease.close)
@@ -533,6 +610,96 @@ async def test_discussion_copy_keeps_settled_fleet_and_child_run_history(tmp_pat
     finally:
         await loop.close()
         await asyncio.to_thread(source.store.close)
+        await asyncio.to_thread(manager.project_registry._storage_lease.close)
+        await asyncio.to_thread(manager._storage_lease.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("view", "with_fleet"), [
+    ("full", False), ("delta", False), ("delta", True),
+], ids=["full-child-only", "delta-child-only", "delta-fleet-and-child"])
+async def test_discussion_fresh_eviction_keeps_packed_notification_history(tmp_path, monkeypatch, view, with_fleet):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "Demo")
+    source = await asyncio.to_thread(
+        manager.create, provider="codex", model="offline", cwd=tmp_path, project_id=project.project_id,
+    )
+    store = source.store
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")]) for _ in range(1 + with_fleet)])
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = source.metadata
+    # test-contract: seam drive the real spool scan at an exact transcript cut.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 3600)
+    sid = source.metadata.session_id
+    try:
+        await loop.activate()
+        await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("old filler " * 9000)]))
+        if with_fleet:
+            owner = await asyncio.to_thread(current_owner, home, sid)
+            receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
+            address = loop.fleet_presence.address.to_wire()
+            await asyncio.to_thread(accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER)
+            await receiver.poll()
+            async with asyncio.timeout(hang_guard(30)):
+                async for _ in loop.run_notification_turn():
+                    pass
+        run_id = f"{sid}:1"
+        await store.append_child_run_started_async(run_id, None, "worker", "task", "now")
+        registered = await NotificationContextRegistry(store).register({
+            "session_id": sid, "work": {"kind": "child_run", "id": run_id},
+            "correlation_key": "worker-finished", "context": {"data": "source-only context"},
+        })
+        assert registered["accepted"]
+        await store.append_agent_notification_if_absent_async({
+            **notification_payloads()["agent_completion"],
+            "child_instance_id": run_id, "child_session_path": str(store.session_dir / "agents/1"),
+        })
+        async with asyncio.timeout(hang_guard(30)):
+            async for _ in loop.run_notification_turn():
+                pass
+        assert not store.agent_notifications()
+        # Production fresh evictions pack the settled child-run receipt; a second
+        # pass stores the same pack by reference in a delta view.
+        packs = []
+        for _ in range(1 if view == "full" else 2):
+            await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("later filler " * 900)]))
+            packs.append(_packed_receipts(await ContextAssembler(store, token_budget=12_000).assemble_context(
+                force=True, bypass_eviction_hysteresis=True,
+            )))
+        packed, = packs[-1]
+        assert f"[notification lane {run_id}]" in packed
+        assert ("fleet_message=1" in packed) == with_fleet
+        marker = store.latest_compaction_marker()
+        assert "view_zlib" in marker.data and ("view_base" in marker.data) == (view == "delta")
+        anchor = await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
+        record = await asyncio.to_thread(
+            AttentionStore(store.session_dir, writer_epoch=WRITER_EPOCH).request,
+            session_id=sid, project_id=project.project_id, entry_id=anchor.id, entry_seq=anchor.seq,
+            title="Pick one", why="Decide how to continue",
+        )
+        fork_id = await asyncio.to_thread(create_discussion_fork, home, sid, record.id)
+        fork = await asyncio.to_thread(manager.open, fork_id)
+        try:
+            await fork.store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("fork filler " * 900)]))
+            assembler = ContextAssembler(fork.store, token_budget=12_000)
+            try:
+                context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            except ConversationIntegrityError as exc:
+                pytest.fail(f"discussion fresh eviction lost its inherited packed notification history: {exc}")
+            assert fork.store.latest_compaction_marker().id != marker.id, "the fork did not run a fresh eviction"
+            # The copy keeps the notice the model saw, with no source-root rebuild contract.
+            assert not _packed_receipts(context)
+            notices = [block.text for msg in provider_messages(context.messages) for block in msg.content
+                       if isinstance(block, TextContent) and block.text.startswith("[zeta] context eviction: ")]
+            assert f"[zeta] context eviction: {packed}" in notices
+            assert not fork.store.agent_notifications()
+        finally:
+            await asyncio.to_thread(fork.store.close)
+    finally:
+        await loop.close()
+        await asyncio.to_thread(store.close)
         await asyncio.to_thread(manager.project_registry._storage_lease.close)
         await asyncio.to_thread(manager._storage_lease.close)
 

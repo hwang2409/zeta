@@ -88,6 +88,20 @@ class TranscriptRows:
 
 
 @dataclass(frozen=True, slots=True)
+class NotificationHistorySnapshot:
+    """The rows one fresh eviction may rebuild notification receipts from.
+
+    A staged receipt joins raw rows on its own branch, except a fleet send: that
+    raw row is root-owned and may sit on any branch, and its receipt counts only
+    on the lineage that delivered it (``settled_fleet``).
+    """
+
+    branch: TranscriptRows
+    fleet_ids: frozenset[str]
+    settled_fleet: Mapping[str, RowRef]
+
+
+@dataclass(frozen=True, slots=True)
 class RowRef:
     seq: int
     id: str
@@ -640,11 +654,17 @@ class ResidentRows:
     def branch_length(self) -> int:
         return len(self._branch_refs)
 
-    def notification_branch_snapshot(self, path: Path) -> TranscriptRows:
+    def notification_branch_snapshot(
+        self, path: Path, fleet_ids: frozenset[str], settled_fleet_ids: Iterable[str],
+    ) -> NotificationHistorySnapshot:
         identity = self._source_identity
         if identity is None and self._branch_refs:
             raise ConversationIntegrityError("notification snapshot lacks transcript identity")
-        return TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0))
+        return NotificationHistorySnapshot(
+            TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0)),
+            fleet_ids,
+            {row_id: self._rows_by_id[row_id] for row_id in settled_fleet_ids},
+        )
 
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)

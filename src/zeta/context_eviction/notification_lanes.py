@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from ..core.checkpoints import ConversationEntry, ConversationIntegrityError
 from ..core.store._rows import NotificationEvidence
 from ..protocol.types import Message, MessageRole, TextContent
+from .receipt_constructors import eviction_notice
 
 RECENT_SETTLED_LANES = 16
 LANE_RECEIPT_MAX_CHARS = 640
@@ -82,6 +83,17 @@ class NotificationLaneCandidate:
 
 def is_notification_receipt(message: Message) -> bool:
     return message.metadata.get("eviction_receipt") == "notification"
+
+
+def inherited_notification_history(message: Message) -> Message:
+    """A packed receipt copied into another root: the notice its model saw.
+
+    The copy has no rebuild contract: the source root's delivery rows that
+    could rebuild the pack carry no authority in the new root.
+    """
+    text, = (block.text for block in message.content if isinstance(block, TextContent))
+    notice = eviction_notice(text)
+    return Message(notice.role, notice.content, metadata={**notice.metadata, "context_evicted": True})
 
 
 def _parse_line(line: str) -> UnresolvedToken:
