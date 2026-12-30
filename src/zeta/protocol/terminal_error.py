@@ -1,6 +1,10 @@
 """Privacy-safe provider error facts shared by receipts and their projections."""
 
-from typing import TypedDict
+from typing import Literal, NotRequired, TypedDict
+
+MODEL_NOT_FOUND = "model_not_found"
+CATALOG_REASON = "model_not_in_accessible_catalog"
+type CatalogReason = Literal["model_not_in_accessible_catalog"]
 
 # Even a string shaped like a code can contain a credential or account identifier.
 _PROVIDER_CODES = frozenset({
@@ -17,6 +21,27 @@ class TerminalError(TypedDict):
     code: str
     retryable: bool
     message: str
+    reason: NotRequired[CatalogReason]
+
+
+def catalog_terminal_error(subreason: object) -> TerminalError:
+    label = f"{MODEL_NOT_FOUND} ({CATALOG_REASON})" if subreason == CATALOG_REASON else MODEL_NOT_FOUND
+    error: TerminalError = {
+        "kind": "provider", "code": MODEL_NOT_FOUND, "retryable": False,
+        "message": f"{label}: this account cannot use the requested model; choose another model",
+    }
+    if subreason == CATALOG_REASON:
+        error["reason"] = CATALOG_REASON
+    return error
+
+
+def catalog_error_from_message(message: object) -> TerminalError | None:
+    # The generated message survives the existing ErrorInfo serialization shape.
+    for reason in (None, CATALOG_REASON):
+        error = catalog_terminal_error(reason)
+        if message == error["message"]:
+            return error
+    return None
 
 
 def safe_provider_code(value: object) -> str:
@@ -40,6 +65,9 @@ def provider_terminal_error(code: object, *, retryable: bool) -> TerminalError:
 def read_terminal_error(value: object) -> TerminalError | None:
     if not isinstance(value, dict) or value.get("kind") != "provider":
         return None
+    if value.get("code") == MODEL_NOT_FOUND:
+        catalog_error = catalog_terminal_error(value.get("reason"))
+        return catalog_error if value.get("retryable") is False and value == catalog_error else None
     retryable = value.get("retryable")
     if type(retryable) is not bool:
         return None
