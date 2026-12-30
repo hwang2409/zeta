@@ -99,7 +99,9 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
         )
         reader, writer = await _connect(server)
         try:
-            await _request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
+            await _request(reader, writer, 1, "hello", {
+                "protocol_version": "1.2", "features": ["user_message_event"],
+            })
             await _request(reader, writer, 2, "new_session", {"provider": "codex"})
             frames = await _request(reader, writer, 3, "send", {"text": text})
             await await_or_fail(backend.started.wait(), what="serve callback turn")
@@ -110,7 +112,11 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             store = server.controllers.attached().runtime.opened.store
             _safe(json.dumps(frames), code, "serve events")
             _safe(repr(branch_messages(store)), code, "serve transcript")
-            assert "[OAuth callback redacted]" in json.dumps(frames)
+            echoes = [
+                frame["params"]["text"] for frame in frames
+                if frame.get("params", {}).get("event") == "user_message"
+            ]
+            assert echoes == ["pasted [OAuth callback redacted] after"]
         finally:
             backend.release.set()
             await close_serve(server, writer)
