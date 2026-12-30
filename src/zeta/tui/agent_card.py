@@ -21,6 +21,7 @@ from rich.console import Console, RenderableType
 from rich.text import Text
 
 from ..agent.child_stream import live_child_text, started_child_calls
+from ..agent.receipt import catalog_failure_receipt_message
 from ..core.agent_progress import (
     live_agent_lifecycle,
     overlay_agent_progress,
@@ -1434,7 +1435,10 @@ class AgentNavigation:
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
         terminal_error = read_terminal_error(metadata.get("terminal_error"))
         model = child_model_label(metadata) if metadata else None
-        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
+        failure = terminal_error["message"] if terminal_error else None
+        if failure is None and metadata.get("state") == "failed":
+            failure = catalog_failure_receipt_message(metadata.get("final_result"))
+        return _PreparedNavigation(tuple(entries), failure, model)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int

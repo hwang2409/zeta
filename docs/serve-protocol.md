@@ -3437,6 +3437,13 @@ The same optional object is written alongside `final_result` in the child's
 Completed and canceled children omit it; older lifecycle files and completion
 rows may omit it even when failed.
 
+For Codex HTTP 400 or 404 with a nested `model_not_found` error code, the
+receipt `text` and lifecycle `final_result` carry the locally generated model
+selection diagnostic at all storage epochs. For this code only, the object is
+written at home epoch 27 (`model_catalog_terminal_error`) or newer. Its optional
+`reason` has one allowed value, `"model_not_in_accessible_catalog"`; other
+provider subreasons are discarded. At older epochs this failure is text-only.
+
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system

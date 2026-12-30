@@ -11,17 +11,20 @@ from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
-from tests.support.server_client import frames_until_event, open_serve_tcp, request
+from tests.support.server_client import frames_until_event, request
+from tests.support.sockets import short_socket_path
 from zeta.agent import run_consumer
 from zeta.core.store import ConversationStore
 from zeta.protocol.terminal_error import read_terminal_error
 from zeta.protocol.types import (
+    FAILED_TURN_ERROR,
     ErrorInfo,
     StreamEvent,
     StreamEventType,
     TextContent,
     ToolCall,
 )
+from zeta.providers.codex import _http_error
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
@@ -57,18 +60,45 @@ async def test_terminal_error_wins_over_earlier_segment_reports(tmp_path):
             await loop.close()
 
 
+@pytest.mark.parametrize(("epoch", "http_status", "subreason"), [
+    (26, 400, "model_not_in_accessible_catalog"),
+    (27, 404, "provider-invented-subreason"),
+    (27, 400, "model_not_in_accessible_catalog"),
+    (26, None, None),  # existing terminal refusal control
+])
 @pytest.mark.asyncio
-async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path(tmp_path):
+async def test_child_terminal_error_preserves_codex_catalog_refusal(
+    tmp_path, epoch, http_status, subreason,
+):
+    (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}))
+    if http_status is None:
+        code, reason = "cyber_policy", None
+        diagnostic = "provider refused (cyber_policy); not retryable"
+    else:
+        code = "model_not_found"
+        reason = subreason if subreason == "model_not_in_accessible_catalog" else None
+        label = f"{code} ({reason})" if reason else code
+        diagnostic = f"{label}: this account cannot use the requested model; choose another model"
+    structured = http_status is None or epoch >= 27
     call = ToolCall("spawn", "agent", {
         "prompt": "child job", "description": "worker", "background": True,
     })
-    parent = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("started")])])
+    parent = FakeBackend([
+        ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("started")]),
+        ScriptedTurn([TextContent("received")]),
+    ])
+    release_child = asyncio.Event()
     private = "provider echoed a request: example private text\n" * 400
 
     class Backend(OfflineBackend):
         @owned_completion
         async def complete(self, messages, schemas):
             if any(TextContent("child job") in message.content for message in messages):
+                await await_or_fail(release_child.wait(), what="parent turn to finish")
+                if http_status is not None:
+                    raise _http_error(http_status, json.dumps({"error": {
+                        "code": "model_not_found", "subreason": subreason, "message": private,
+                    }}).encode())
                 yield StreamEvent(
                     StreamEventType.ERROR,
                     error=ErrorInfo("cyber_policy", private),
@@ -78,61 +108,107 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
                 yield event
 
     server = ZetaServer(
-        home=tmp_path, port=0, provider="codex",
+        home=tmp_path, socket_path=short_socket_path(tmp_path), provider="codex",
         backend_factory=lambda _provider, model, _home: (Backend(), model or "offline"),
     )
     navigation = None
-    writer = None
+    writer = observer = None
     try:
         await await_or_fail(server.start(), what="serve startup")
-        reader, writer = await await_or_fail(open_serve_tcp(server), what="serve connection")
+        reader, writer = await await_or_fail(
+            asyncio.open_unix_connection(str(server.socket_path)), what="serve connection",
+        )
         hello = (await request(reader, writer, 1, "hello", {
             "protocol_version": "1.2",
             "features": ["child_runs"],
         }))[-1]["result"]
         assert "child_runs" in hello["capabilities"]["features"]
-        await request(reader, writer, 2, "new_session", {"provider": "codex"})
+        created = (await request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]
+        session_id = created["result"]["session"]["session_id"]
+        observer_reader, observer = await await_or_fail(
+            asyncio.open_unix_connection(str(server.socket_path)), what="observer connection",
+        )
+        await request(observer_reader, observer, 1, "hello", {
+            "protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "session_replay_seq"],
+        })
+        joined = (await request(observer_reader, observer, 2, "session_history_and_subscribe", {
+            "session_id": session_id,
+        }))[-1]
+        assert "result" in joined, joined
         frames = await request(reader, writer, 3, "send", {"text": "start"})
         assert "result" in frames[-1], frames
-        await await_or_fail(frames_until_event(reader, "turn_end"), what="parent turn")
+        await await_or_fail(frames_until_event(reader, "agent_end"), what="parent turn")
+        release_child.set()
 
         controller = server.controllers.attached()
         store = controller.runtime.opened.store
         loop = controller.runtime.loop
         await wait_background_owner(loop)
         notice, = store.agent_notifications()
+        assert notice.data["text"].startswith(f"agent error: {diagnostic}")
+        frames = await await_or_fail(
+            frames_until_event(observer_reader, "sub_agent_receipt"), what="live child receipt",
+        )
+        live = frames[-1]["params"]["data"]
+        await await_or_fail(frames_until_event(reader, "agent_end"), what="parent receipt delivery turn")
+        delivery, = [
+            payload for message in parent.calls[-1][0]
+            for payload in message.metadata.get("notifications", [])
+        ]
+        assert diagnostic in delivery["summary"]
+        assert live["text"] == notice.data["text"]
         reply = (await request(reader, writer, 4, "session_history", {
             "session_id": store.session_id,
         }))[-1]["result"]
         wire_notice = next(row["notification"] for row in reply["messages"] if row.get("notification"))
-        assert notice.data["text"].startswith("agent error: provider refused (cyber_policy); not retryable")
+
         assert wire_notice["text"] == notice.data["text"]
         assert notice.data["status"] == "error"
         assert notice.data["stats"]["error"] is True
         error = {
-            "kind": "provider", "code": "cyber_policy", "retryable": False,
-            "message": "provider refused (cyber_policy); not retryable",
+            "kind": "provider", "code": code, "retryable": False, "message": diagnostic,
         }
+        if reason is not None:
+            error["reason"] = reason
         child_path = Path(notice.data["child_session_path"])
         lifecycle = json.loads((child_path / "agent_lifecycle.json").read_text())
+        if http_status is not None:
+            transcript = (child_path / "conversation.jsonl").read_text()
+            failures = [
+                row["data"]["message"]["metadata"][FAILED_TURN_ERROR]
+                for line in transcript.splitlines()
+                if (row := json.loads(line))["type"] == "message"
+                and FAILED_TURN_ERROR in row["data"]["message"].get("metadata", {})
+            ]
+            assert failures == [{
+                "code": code, "message": diagnostic, "status_code": http_status, "provider_error": True,
+            }]
+            assert "private text" not in transcript
+            assert "provider-invented-subreason" not in transcript
         status = await loop.tool_registry.execute(ToolCall(
             "status", "agent_status", {"handle": notice.data["child_instance_id"]},
         ))
         child, = status["structuredContent"]["children"]
         assert child["state"] == lifecycle["state"] == "failed"
         assert child["final_result"] == lifecycle["final_result"] == notice.data["text"]
-        assert child["terminal_error"] == lifecycle["terminal_error"] == notice.data["terminal_error"] == error
         runs = (await request(reader, writer, 5, "child_run_list", {
             "session_id": store.session_id,
         }))[-1]["result"]["runs"]
         run, = runs
-        assert wire_notice["terminal_error"] == run["terminal_error"] == error
-        assert "private text" not in json.dumps([notice.data, lifecycle, child])
+        assert run["status"] == "failed"
+        for projection in (child, lifecycle, notice.data, wire_notice, live, run):
+            if structured:
+                assert projection["terminal_error"] == error
+            else:
+                assert "terminal_error" not in projection
+            encoded = json.dumps(projection)
+            assert "private text" not in encoded
+            assert "provider-invented-subreason" not in encoded
         rendered = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data))
         assert rendered is not None
         output = StringIO()
-        Console(file=output, width=120, color_system=None).print(rendered)
-        assert "provider refused (cyber_policy); not retryable" in output.getvalue()
+        Console(file=output, width=160, color_system=None).print(rendered)
+        assert diagnostic in " ".join(output.getvalue().split())
 
         navigation = await asyncio.to_thread(AgentNavigation, store)
         task = navigation.transcript_control.activate(child_path)
@@ -140,11 +216,12 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
         await await_or_fail(task, what="opening failed child's transcript")
         assert navigation.child_view_active
         breadcrumb = "".join(text for _, text in navigation._breadcrumb_fragments())
-        assert breadcrumb.endswith(" · failed: provider refused (cyber_policy); not retryable")
+        assert breadcrumb.endswith(f" · failed: {diagnostic}")
     finally:
         if navigation is not None:
             await navigation.close()
-        await close_serve(server, writer)
+        release_child.set()
+        await close_serve(server, *(peer for peer in (writer, observer) if peer is not None))
 
 
 def test_terminal_error_written_with_older_wording_reads_with_current_message():
@@ -155,3 +232,37 @@ def test_terminal_error_written_with_older_wording_reads_with_current_message():
     assert read_terminal_error({**stored, "message": None}) is None
     assert read_terminal_error({**stored, "message": "sk-secret"}) is None
     assert read_terminal_error({**stored, "code": "sk-x"}) is None
+
+
+@pytest.mark.parametrize(("status", "code", "subreason", "label"), [
+    (400, "model_not_found", "model_not_in_accessible_catalog", "model_not_found (model_not_in_accessible_catalog)"),
+    (404, "model_not_found", "unrecognized", "model_not_found"),
+    (404, "resource_not_found", None, None),
+    (403, "model_not_found", None, None),
+])
+def test_codex_catalog_refusal_http_error(status, code, subreason, label):
+    body = json.dumps({"error": {
+        "code": code, "subreason": subreason, "message": "synthetic provider detail",
+    }}).encode()
+    error = _http_error(status, body)
+    assert error.status_code == status
+    if label is None:
+        assert error.code == ("auth_error" if status == 403 else "http_error")
+    else:
+        assert error.code == "model_not_found"
+        assert str(error) == f"{label}: this account cannot use the requested model; choose another model"
+        assert error.response_body is None
+        assert error.retryable is False
+
+
+def test_terminal_error_catalog_reason_and_message_are_closed():
+    error = {
+        "kind": "provider", "code": "model_not_found", "retryable": False,
+        "reason": "model_not_in_accessible_catalog",
+        "message": "model_not_found (model_not_in_accessible_catalog): "
+                   "this account cannot use the requested model; choose another model",
+    }
+    assert read_terminal_error(error) == error
+    assert read_terminal_error({**error, "reason": "unrecognized"}) is None
+    assert read_terminal_error({**error, "message": "model_not_found: stream error"}) is None
+    assert read_terminal_error({**error, "code": "http_error", "message": "http_error: stream error"}) is None
