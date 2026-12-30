@@ -44,6 +44,7 @@ from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
 from ...agent.turn_limit import ChildTurnControl
+from ...cli.upgrade.hooks import runtime_admission
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
 from ...core.context import ContextAssembler
@@ -794,6 +795,7 @@ class AgentLoop(
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()

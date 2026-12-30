@@ -10,6 +10,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
+from ..cli.upgrade.hooks import tui_admission
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.commands.custom_commands import CustomCommand, InlineShellResult
@@ -385,6 +386,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def _send(self, message: _Message) -> None:
         if self._closed:
             return
+        tui_admission(self, message)
         self._ensure_consumer()
         self._messages.put_nowait(message)
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+from ..cli.upgrade.hooks import serve_admission
 from ..runtime.foreground_events import SessionEventSource
 from .approval_settlement.owner import queue_traceback
 from .protocol import ErrorDescriptor, ProtocolError
@@ -738,6 +739,7 @@ class SessionControllers:
         self, connection: Any, session_id: str, candidate: SessionController | None
     ) -> SessionAcquisition:
         """Reserve a session synchronously, before any target setup can await."""
+        serve_admission(self, session_id)
         resident = self.acquisition_target(connection, session_id, reconnect=candidate is None)
         existing = self._by_session.get(session_id)
         assert not isinstance(existing, SessionAcquisition)

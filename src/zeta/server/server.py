@@ -16,6 +16,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..cli.upgrade.hooks import serve_startup
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
@@ -466,6 +467,7 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
+        await serve_startup(self)
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(

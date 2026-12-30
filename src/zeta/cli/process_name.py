@@ -14,6 +14,8 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from .upgrade.hooks import cli_startup
+
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
 _ALIAS_ROOT_NAME = "process-name"
 _LOCK_NAME = ".lock"
@@ -33,6 +35,7 @@ class _QualifiedSource:
 
 
 def main() -> int:
+    cli_startup()
     _name_console_process()
     from .main import main as run
 
