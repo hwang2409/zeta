@@ -342,10 +342,12 @@ class _AcceptExplicitFinishCommand(_StoreMutationCommand):
     notification_ids: frozenset[str]
     prompt_id: str | None
     question_settlement: bool = False
+    return_unread_follow_ups: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._accept_explicit_finish(
-            self.report, self.notification_ids, self.prompt_id, self.question_settlement
+            self.report, self.notification_ids, self.prompt_id,
+            self.question_settlement, self.return_unread_follow_ups,
         )
 
 
@@ -1367,6 +1369,7 @@ class AsyncDurableWritesMixin:
         prompt_id: str | None,
         *,
         question_settlement: bool = False,
+        return_unread_follow_ups: bool = False,
     ) -> Any:
         return await self._commit_storage_command(
             _AcceptExplicitFinishCommand(
@@ -1374,6 +1377,7 @@ class AsyncDurableWritesMixin:
                 notification_ids=notification_ids,
                 prompt_id=prompt_id,
                 question_settlement=question_settlement,
+                return_unread_follow_ups=return_unread_follow_ups,
             )
         )
 

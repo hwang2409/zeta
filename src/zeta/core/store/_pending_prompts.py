@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 MAX_PENDING_PROMPT_TEXT = 16_000
 PENDING_PROMPT_ID_METADATA = "zeta.pending_prompt_id"
+_MAX_UNHANDLED_REFS = 3
+_MAX_FINISH_SUMMARY = 8_000
 
 
 class PendingPromptsClosedError(RuntimeError):
@@ -62,12 +64,14 @@ class PendingPromptStoreMixin:
         persisted_notification_ids: frozenset[str],
         delivering_prompt_id: str | None,
         question_settlement: bool = False,
+        return_unread_follow_ups: bool = False,
     ) -> str | None:
         return self.pending_prompt_queue.accept_explicit_finish(
             report,
             persisted_notification_ids=persisted_notification_ids,
             delivering_prompt_id=delivering_prompt_id,
             question_settlement=question_settlement,
+            return_unread_follow_ups=return_unread_follow_ups,
         )
 
     def _cancel_explicit_child(self) -> bool:
@@ -214,6 +218,7 @@ class PendingPromptQueue:
         persisted_notification_ids: frozenset[str] = frozenset(),
         delivering_prompt_id: str | None = None,
         question_settlement: bool = False,
+        return_unread_follow_ups: bool = False,
     ) -> str | None:
         """Atomically close admission and persist one accepted finish report."""
         with self._lock():
@@ -224,9 +229,15 @@ class PendingPromptQueue:
                     if transition.data["action"] == "finish"
                     else "child is canceled"
                 )
-            pending = self._pending_unlocked()
-            if not question_settlement and any(entry.id != delivering_prompt_id for entry in pending):
-                return "pending follow-up must be read before finish"
+            fold = self._store._delivery_fold
+            pending = fold.active_prompts
+            unhandled = fold.unread_follow_ups() if return_unread_follow_ups else ()
+            legacy_settlement = question_settlement and not return_unread_follow_ups
+            if not legacy_settlement and pending.keys() - {*unhandled, delivering_prompt_id}:
+                return (
+                    "pending notification must be read before finish" if return_unread_follow_ups
+                    else "pending follow-up must be read before finish"
+                )
             pending_notifications = [
                 entry
                 for notification_id, entry in self._store._delivery_fold.active_notifications.items()
@@ -235,9 +246,22 @@ class PendingPromptQueue:
             ]
             if pending_notifications:
                 return "pending notification must be read before finish"
+            if unhandled:
+                refs = ", ".join(unhandled[:_MAX_UNHANDLED_REFS])
+                omitted = len(unhandled) - _MAX_UNHANDLED_REFS
+                if omitted > 0:
+                    refs += f", +{omitted} more"
+                # Lead with opaque ids so the bounded parent receipt keeps them.
+                # The send bodies stay exclusively in their original entries.
+                notice = f"Unhandled follow-ups ({len(unhandled)}): {refs}\n\n"
+                summary = str(report["summary"])
+                remaining = _MAX_FINISH_SUMMARY - len(notice)
+                if len(summary) > remaining:
+                    summary = summary[:remaining - 1].rstrip() + "…"
+                report = {**report, "summary": notice + summary}
             self._store._append_many_unlocked(
                 [
-                    *([("pending_prompt_ack", {"prompt_id": entry.id}) for entry in pending] if question_settlement else []),
+                    *([("pending_prompt_ack", {"prompt_id": prompt_id}) for prompt_id in pending] if legacy_settlement else []),
                     ("pending_queue_closed", {}),
                     ("terminal_transition", {"action": "finish", "report": report}),
                 ]
