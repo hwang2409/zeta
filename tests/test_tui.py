@@ -16206,7 +16206,7 @@ async def test_undo_restores_next_image_token_after_deleted_token(
 @pytest.mark.parametrize(
     ("text", "hint"),
     [
-        ("/quit", None),
+        ("/xyzzy", None),
         ("/modle x", "/model?"),
         ("/statu", "/status?"),
     ],
