@@ -99,16 +99,21 @@ def _seed_detached(store):
 
 @pytest.fixture
 def offline_grant(monkeypatch):
-    provider = Provider(RUN_GRANT)
+    revoked = Event()
     project = reader._project_owner
 
     def admitted(lease, session_id, run_id, *, resident=None, effects=None):
-        effects = WatchEffects(lambda owner, spec: provider.issuer if owner.run == run_id and spec == ATTEMPT else None)
+        # The fixture transport accepts only its last minted token. Concurrent
+        # surface reads need independent transports to avoid invalidating each other.
+        provider = Provider(RUN_GRANT)
+        effects = WatchEffects(lambda owner, spec: (
+            provider.issuer if not revoked.is_set() and owner.run == run_id and spec == ATTEMPT else None
+        ))
         return project(lease, session_id, run_id, resident=resident, effects=effects)
 
     # test-contract: seam supply fixture authority at the protected watch-side entry.
     monkeypatch.setattr(reader, "_project_owner", admitted)
-    return provider
+    return revoked
 
 
 @pytest.mark.platform
@@ -133,8 +138,7 @@ async def test_serve_lists_detached_exact_owner_without_mutation(tmp_path, offli
         await _close(serve)
 
 
-@pytest.mark.parametrize("check_io", [False, True])
-async def test_terminal_lists_detached_exact_owner(tmp_path, monkeypatch, offline_grant, check_io):
+async def test_terminal_lists_detached_exact_owner(tmp_path, monkeypatch, offline_grant):
     home = initialize_storage_home(tmp_path / "home")
     opened = await asyncio.to_thread(SessionManager(home).create, provider="claude", model="offline", cwd=tmp_path)
     try:
@@ -151,21 +155,20 @@ async def test_terminal_lists_detached_exact_owner(tmp_path, monkeypatch, offlin
                 assert loop._background_owner.loop_for_run(run) is None
                 with monkeypatch.context() as patch:
                     reads = []
-                    if check_io:
-                        nav = app._agent_navigation
-                        ui = get_ident()
-                        original = nav._cached_agent_metadata
+                    nav = app._agent_navigation
+                    ui = get_ident()
+                    original = nav._cached_agent_metadata
 
-                        def metadata(*args, **kwargs):
-                            # Record only the lookup used to route a watch command.
-                            if (get_ident() == ui and sys._getframe(1).f_code.co_name == "child_handle"
-                                    and sys._getframe(2).f_code.co_name == "child_instance_id"
-                                    and sys._getframe(3).f_code.co_name == "slash_watch"):
-                                reads.append(args[0])
-                            return original(*args, **kwargs)
+                    def metadata(*args, **kwargs):
+                        # Record only the lookup used to route a watch command.
+                        if (get_ident() == ui and sys._getframe(1).f_code.co_name == "child_handle"
+                                and sys._getframe(2).f_code.co_name == "child_instance_id"
+                                and sys._getframe(3).f_code.co_name == "slash_watch"):
+                            reads.append(args[0])
+                        return original(*args, **kwargs)
 
-                        # test-contract: seam detect lifecycle reads on the slash routing stack.
-                        patch.setattr(nav, "_cached_agent_metadata", metadata)
+                    # test-contract: seam detect lifecycle reads on the slash routing stack.
+                    patch.setattr(nav, "_cached_agent_metadata", metadata)
                     output = await await_or_fail(app.slash_watch("list"), what="detached watch slash read")
                     assert not reads, "/watch list performed a lifecycle stat on the UI loop"
                     assert all(key in output and state in output for key, state in expected.items()), output
@@ -789,8 +792,7 @@ async def test_detached_watch_status_reuses_projection_and_invalidates_on_commit
             assert len(replays) == 3, f"expected invalidation on forged-mtime rewrite, got {len(replays)}"
 
             # A cached acceptance lookup must not bypass the current grant.
-            offline_grant.current = False
-            offline_grant.issuer.invalidate()
+            offline_grant.set()
             await await_or_fail(app._refresh_viewed_watch_projection(), what="TUI refresh after grant revocation")
             serve_revoked = (
                 await serve_watch(None, None, {"action": "list", "child_run_id": run}, controller)
