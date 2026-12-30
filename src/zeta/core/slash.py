@@ -1408,6 +1408,10 @@ def _register_builtins(
             reason=native,
         )
     )
+    registry.register(safe(
+        "usage", delegate("slash_usage"), "retained token usage: /usage [fleet] [--since 7d] [--by session|model|project]",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="usage_read_v1"),
+        reason="awaits its bounded read on the slash lock's off-loop reader"))
     registry.register(
         safe(
             "send",

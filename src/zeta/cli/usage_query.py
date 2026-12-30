@@ -330,12 +330,15 @@ class _Sum:
 def query_usage(
     home: Path, *, session: str | None = None, since: timedelta | None = _DEFAULT_WINDOW,
     as_of: datetime | None = None, group: UsageGroup = "session", limits: UsageLimits = _DEFAULT_LIMITS,
+    roots: frozenset[str] | None = None,
 ) -> UsageResult:
     """Query retained native completions for an owner-authorized local home.
 
     A full root or child handle selects only that subtree. Lifetime (since=None)
     requires a handle and includes undated completions. This is bounded, blocking
     I/O, not a home-wide snapshot: run off the event loop. No account is known.
+    ``roots``, when set, is the caller's authorized root set: only those roots
+    are walked or read for fork lineage, and nothing else in the home is listed.
     """
     if group not in ("session", "conversation", "project", "model", "account"):
         raise ValueError("invalid retained usage group")
@@ -343,6 +346,8 @@ def query_usage(
     if session is not None and (not _ROOT.fullmatch(parts[0]) or len(parts) > _MAX_DEPTH + 1
                                 or any(not _CHILD.fullmatch(name) for name in parts[1:])):
         raise ValueError("invalid retained usage session handle")
+    if roots is not None and (parts and parts[0] not in roots or not all(map(_ROOT.fullmatch, roots))):
+        raise ValueError("retained usage session is outside the authorized roots")
     if as_of is not None and as_of.utcoffset() is None:
         raise ValueError("retained usage as_of must be timezone-aware")
     end = datetime.now(UTC) if as_of is None else as_of.astimezone(UTC)
@@ -360,7 +365,7 @@ def query_usage(
                 components = (parts[0], *(part for child in parts[1:] for part in ("agents", child)))
                 scan.walk(fd, root.joinpath(*components), ":".join(parts), components)
             else:
-                for name in scan.names(fd, _ROOT):
+                for name in sorted(roots) if roots is not None else scan.names(fd, _ROOT):
                     if scan.attempted >= limits.logs:
                         scan.directory_gaps += 1
                         break
@@ -379,7 +384,9 @@ def query_usage(
                         prefix = rows if marker is None else rows[:marker]
                         source_id = _label(log.fork.forked_from_session, _ROOT) if log.fork else None
                         source = None
-                        if source_id is not None and source_id != root_id and prefix:
+                        if source_id is not None and source_id != root_id and prefix and (
+                            roots is None or source_id in roots
+                        ):
                             try:
                                 with child_directory(fd, source_id) as source_fd:
                                     source = scan.read(root / source_id, source_fd, source_id)

@@ -791,7 +791,7 @@ def build_key_bindings(
 
     if on_telemetry_key is not None:
         for telemetry_key_name in (
-            "up", "down", "j", "k", "pageup", "pagedown", "home", "end",
+            "up", "down", "j", "k", "pageup", "pagedown", "home", "end", "f", "g",
         ):
             @bindings.add(telemetry_key_name, filter=telemetry_panel_mode, eager=True)
             def telemetry_key(event: KeyPressEvent, key: str = telemetry_key_name) -> None:
