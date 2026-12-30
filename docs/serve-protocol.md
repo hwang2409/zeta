@@ -4743,7 +4743,7 @@ A client that negotiates `operator_notification_v1` gets one
 | `data.kind` | when |
 |---|---|
 | `completion` | a root turn ended normally |
-| `error` | a root turn ended with an error (never also `completion`) |
+| `error` | a root turn ended with an error or raised a failure (never also `completion`) |
 | `approval` | a new approval request in the root's tree starts waiting |
 
 - `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
@@ -4755,6 +4755,8 @@ A client that negotiates `operator_notification_v1` gets one
   notify through the root.
 - It is a background event: it can arrive before or after the turn's
   `agent_end`, so it is not turn state.
+- A TUI's observer endpoint sends it too, to observers that negotiate the
+  feature. The stock `/remote` view does not negotiate it.
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
