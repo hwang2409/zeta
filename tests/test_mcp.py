@@ -2098,12 +2098,348 @@ async def test_child_mcp_discover_hides_excluded_server_on_every_action(
             assert visible in text
         else:
             assert visible not in text
-            assert "bound" not in text or "excluded" in text
+            assert "bound__" not in text
+            assert not re.search(r"\bbound\b", text) or "excluded" in text
             assert "bound__read" not in child.registered_names
     finally:
         await child.close()
         store.close()
         await mount.close()
+        await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_search_includes_native_and_inactive_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.delivery_tool_policy import (
+        CausalToolPolicyOwner,
+        DeliveryPolicyBinding,
+        PolicyRequest,
+        PolicyRevision,
+    )
+
+    eager_config = MCPServerConfig("eager", "stdio", "unused")
+    catalog_config = MCPServerConfig("catalog", "stdio", "unused")
+    bound_config = MCPServerConfig("bound", "stdio", "unused")
+    clients = {
+        "eager": _ListedClient(
+            eager_config,
+            [MCPTool("read_active", "read active item", {"type": "object"})],
+        ),
+        "catalog": _ListedClient(
+            catalog_config,
+            [
+                MCPTool("read_inactive", "read remote catalog item", {"type": "object"}),
+                MCPTool("secret_read", "read denied item", {"type": "object"}),
+                *(
+                    MCPTool(f"pad_{i}", f"filler tool {i}", {"type": "object"})
+                    for i in range(40)
+                ),
+            ],
+        ),
+        "bound": _ListedClient(
+            bound_config,
+            [MCPTool("read_bound", "read bound item", {"type": "object"})],
+        ),
+    }
+    # test-contract: seam _build_client is the mount's fake-server test seam
+    monkeypatch.setattr(mount_module, "_build_client", lambda config: clients[config.name])
+
+    registry = ToolRegistry(
+        tmp_path,
+        skill_catalog=SkillCatalog.empty(),
+        code_mode_enabled=True,
+        tool_deny=("bash", "inbox(send)", "catalog__secret_read"),
+    )
+    no_mcp_registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    no_code_registry = ToolRegistry(
+        tmp_path,
+        skill_catalog=SkillCatalog.empty(),
+        code_mode_enabled=True,
+        tool_deny=("code",),
+    )
+    store = ConversationStore(tmp_path / "child")
+    mount = None
+    child = None
+    try:
+        # No-MCP registry still searches native tools while MCP-only actions report no mount.
+        no_mcp_search = await no_mcp_registry.execute(
+            ToolCall("nm-s", "mcp_discover", {"query": "read"})
+        )
+        no_mcp_matches = {
+            item["name"]: item for item in no_mcp_search["structuredContent"]["matches"]
+        }
+        assert "read" in no_mcp_matches
+        assert no_mcp_matches["read"]["origin"] == "native"
+        assert no_mcp_matches["read"]["availability"] == "callable"
+        no_mcp_activate = await no_mcp_registry.execute(
+            ToolCall("nm-a", "mcp_discover", {"action": "activate", "names": ["x__y"]})
+        )
+        assert "No MCP servers are mounted." in no_mcp_activate["content"][0]["text"]
+
+        mount = await mount_mcp_servers(
+            registry,
+            MCPConfig(
+                tmp_path / "mcp.json",
+                {"eager": eager_config, "catalog": catalog_config, "bound": bound_config},
+            ),
+        )
+        assert "eager__read_active" in registry.registered_names
+        assert "catalog__read_inactive" not in registry.registered_names
+
+        # Unified search returns native, active MCP (deduped), and inactive MCP without activating.
+        result = await registry.execute(
+            ToolCall("s-read", "mcp_discover", {"query": "read"})
+        )
+        text = result["content"][0]["text"]
+        matches = result["structuredContent"]["matches"]
+        names = [item["name"] for item in matches]
+        assert names.count("eager__read_active") == 1
+        by_name = {item["name"]: item for item in matches}
+        assert by_name["read"]["origin"] == "native"
+        assert by_name["read"]["availability"] == "callable"
+        assert by_name["read"]["code_only"] is False
+        assert by_name["eager__read_active"]["origin"] == "mcp"
+        assert by_name["eager__read_active"]["availability"] == "callable"
+        assert by_name["catalog__read_inactive"]["origin"] == "mcp"
+        assert by_name["catalog__read_inactive"]["availability"] == "activatable"
+        assert "catalog__secret_read" not in by_name
+        assert "catalog__read_inactive" not in registry.registered_names
+        assert "read:" in text and "catalog__read_inactive:" in text
+        assert "activatable" in text and "callable" in text
+
+        # Search cannot activate even if names are passed.
+        await registry.execute(
+            ToolCall(
+                "s-no-act",
+                "mcp_discover",
+                {"action": "search", "query": "read_inactive", "names": ["catalog__read_inactive"]},
+            )
+        )
+        assert "catalog__read_inactive" not in registry.registered_names
+
+        # Policy-denied tools and actions are excluded before ranking; surviving actions are returned.
+        bash_search = await registry.execute(
+            ToolCall("s-bash", "mcp_discover", {"query": "bash"})
+        )
+        assert "bash" not in {
+            item["name"] for item in bash_search["structuredContent"]["matches"]
+        }
+        inbox_search = await registry.execute(
+            ToolCall("s-inbox", "mcp_discover", {"query": "inbox"})
+        )
+        inbox_match = next(
+            item
+            for item in inbox_search["structuredContent"]["matches"]
+            if item["name"] == "inbox"
+        )
+        assert "list" in inbox_match["actions"]
+        assert "send" not in inbox_match["actions"]
+
+        # Code-only tools are labeled code-only when code is available and hidden when code is denied.
+        wait_search = await registry.execute(
+            ToolCall("s-wait", "mcp_discover", {"query": "wait"})
+        )
+        wait_match = next(
+            item
+            for item in wait_search["structuredContent"]["matches"]
+            if item["name"] == "wait"
+        )
+        assert wait_match["origin"] == "native"
+        assert wait_match["availability"] == "callable"
+        assert wait_match["code_only"] is True
+        assert "code-only" in wait_search["content"][0]["text"]
+        assert "wait" not in {schema["name"] for schema in registry.schemas}
+
+        no_code_wait = await no_code_registry.execute(
+            ToolCall("nc-wait", "mcp_discover", {"query": "wait"})
+        )
+        assert "wait" not in {
+            item["name"] for item in no_code_wait["structuredContent"]["matches"]
+        }
+
+        # Server filter narrows search to that MCP server (active + inactive), excluding native tools.
+        server_search = await registry.execute(
+            ToolCall("s-srv", "mcp_discover", {"query": "read", "server": "catalog"})
+        )
+        server_names = [item["name"] for item in server_search["structuredContent"]["matches"]]
+        assert server_names == ["catalog__read_inactive"]
+
+        # Delivery policy narrows both native actions and inactive MCP matches.
+        req = PolicyRequest.from_wire(
+            {"tools": ["mcp_discover", "inbox(list)", "catalog__read_inactive"]}
+        )
+        overlay = req.admit_send()
+        revision = PolicyRevision(
+            causal_policy_id="a" * 32,
+            root_session_id="root",
+            revision=1,
+            previous_revision=0,
+            overlay=overlay,
+            policy_request_digest=req.digest(),
+        )
+        binding = DeliveryPolicyBinding((CausalToolPolicyOwner(revision),))
+        with registry.delivery_turn(binding):
+            narrowed = await registry.execute(
+                ToolCall("s-del", "mcp_discover", {"query": ""})
+            )
+        narrowed_by_name = {
+            item["name"]: item for item in narrowed["structuredContent"]["matches"]
+        }
+        assert set(narrowed_by_name) == {"mcp_discover", "inbox", "catalog__read_inactive"}
+        assert narrowed_by_name["inbox"]["actions"] == ["list"]
+        assert narrowed_by_name["catalog__read_inactive"]["availability"] == "activatable"
+
+        # Child exclusions hide excluded native tools, MCP servers, and MCP tool names.
+        child = registry.clone_for_session(
+            store,
+            exclude_names={"read", "catalog__read_inactive"},
+            exclude_mcp_servers={"bound"},
+        )
+        child_search = await child.execute(
+            ToolCall("c-read", "mcp_discover", {"query": "read"})
+        )
+        child_names = {item["name"] for item in child_search["structuredContent"]["matches"]}
+        assert "read" not in child_names
+        assert "catalog__read_inactive" not in child_names
+        assert "bound__read_bound" not in child_names
+        assert "eager__read_active" in child_names
+
+        # Existing explicit activate behavior remains intact.
+        activated = await registry.execute(
+            ToolCall(
+                "a-read",
+                "mcp_discover",
+                {"action": "activate", "names": ["catalog__read_inactive"]},
+            )
+        )
+        assert "Activated for the next turn: catalog__read_inactive" in activated["content"][0]["text"]
+        assert "catalog__read_inactive" in registry.registered_names
+    finally:
+        if child is not None:
+            await child.close()
+        store.close()
+        if mount is not None:
+            await mount.close()
+        await no_code_registry.close()
+        await no_mcp_registry.close()
+        await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_search_renders_through_tui_and_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from zeta.protocol.types import (
+        Message,
+        MessageRole,
+        StreamEvent,
+        StreamEventType,
+        ToolResult,
+        ToolUseContent,
+    )
+    from zeta.remote.wire import decode_line
+    from zeta.server import event_contract
+    from zeta.server.handlers.history import replay_history
+    from zeta.tui.render import render_event
+    from zeta.tui.slash_handlers.remote import RemoteViewState
+
+    catalog_config = MCPServerConfig("catalog", "stdio", "unused")
+    client = _ListedClient(
+        catalog_config,
+        [
+            MCPTool("read_item", "read remote item", {"type": "object"}),
+            *(MCPTool(f"pad_{i}", f"filler {i}", {"type": "object"}) for i in range(40)),
+        ],
+    )
+    # test-contract: seam _build_client is the mount's fake-server test seam
+    monkeypatch.setattr(mount_module, "_build_client", lambda _config: client)
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    store = ConversationStore(tmp_path / "serve-session")
+    mount = None
+    try:
+        mount = await mount_mcp_servers(
+            registry, MCPConfig(tmp_path / "mcp.json", {"catalog": catalog_config})
+        )
+        call = ToolCall("ts-1", "mcp_discover", {"query": "read"})
+        raw = await registry.execute(call)
+        tool_result = ToolResult(
+            call.id,
+            raw["content"][0]["text"],
+            is_error=raw["isError"],
+            content_blocks=raw["content"],
+            structured_content=raw.get("structuredContent"),
+        )
+        end_event = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=tool_result,
+        )
+
+        # Real TUI render path: folded summary + unfolded panel.
+        rendered = render_event(end_event)
+        assert rendered is not None
+        folded_buf = io.StringIO()
+        Console(file=folded_buf, width=140, no_color=True, force_terminal=False).print(rendered)
+        folded_text = folded_buf.getvalue()
+        assert "mcp_discover" in folded_text
+        assert 'search "read"' in folded_text
+        assert "callable" in folded_text and "activatable" in folded_text
+
+        full_buf = io.StringIO()
+        Console(file=full_buf, width=140, no_color=True, force_terminal=False).print(
+            getattr(rendered, "full", rendered)
+        )
+        full_text = full_buf.getvalue()
+        assert 'search "read"' in full_text
+        assert "read:" in full_text
+        assert "catalog__read_item:" in full_text
+
+        # Real zeta serve live tool_end mapping -> RemoteViewState render.
+        live_payload = event_contract.tool_end(end_event, fidelity=True)
+        live_frame = json.dumps(
+            {"jsonrpc": "2.0", "method": "event", "params": {"event": "tool_end", **live_payload}}
+        ).encode()
+        live_state = RemoteViewState.create(SimpleNamespace(console=Console()), "host", "s1", "")
+        for decoded in decode_line(live_frame):
+            assert isinstance(decoded, StreamEvent)
+            live_state.render(decoded)
+        live_rendered = re.sub(r"\x1b\[[0-9;]*m", "", live_state.transcript.render(140))
+        assert "mcp_discover" in live_rendered
+        assert 'search "read"' in live_rendered
+        assert "activatable" in live_rendered
+
+        # Real zeta serve persisted history replay -> RemoteViewState render.
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(Message(MessageRole.TOOL_RESULT, [], tool_result=tool_result))
+        history_result, _, _ = replay_history(
+            SimpleNamespace(opened=SimpleNamespace(store=store)),
+            include_delivery_id=False,
+            fidelity=True,
+            content_read=False,
+            served_turn_end=False,
+        )
+        history_frame = json.dumps(
+            {"jsonrpc": "2.0", "id": 2, "result": history_result}
+        ).encode()
+        history_state = RemoteViewState.create(SimpleNamespace(console=Console()), "host", "s1", "")
+        for decoded in decode_line(history_frame):
+            assert isinstance(decoded, StreamEvent)
+            history_state.render(decoded)
+        history_rendered = re.sub(r"\x1b\[[0-9;]*m", "", history_state.transcript.render(140))
+        assert "mcp_discover" in history_rendered
+        assert 'search "read"' in history_rendered
+        assert "activatable" in history_rendered
+    finally:
+        store.close()
+        if mount is not None:
+            await mount.close()
         await registry.close()
 
 

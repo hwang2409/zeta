@@ -590,11 +590,18 @@ class MCPDiscovery:
             raise ValueError(f"{server} is excluded from this session")
 
     def search_tools(
-        self, query: str, *, server: str | None = None, limit: int = 20
+        self,
+        query: str,
+        *,
+        server: str | None = None,
+        limit: int | None = 20,
+        include_active: bool = True,
     ) -> tuple[tuple[str, str, bool], ...]:
-        """Search names/descriptions locally and return a bounded catalog slice."""
+        """Search advertised names/descriptions for this session without activating."""
         mount = self._mount
+        registry = self._registry
         terms = tuple(part.casefold() for part in query.split() if part)
+        cap = None if limit is None else max(1, min(limit, 20))
         results: list[tuple[str, str, bool]] = []
         for name in mount.configs:
             if server is not None and name != server:
@@ -602,24 +609,31 @@ class MCPDiscovery:
             if self._excluded(name):
                 continue
             actor = mount._actors.get(name)
-            if actor is None:
+            if actor is None or actor._client is None:
+                continue
+            if actor._primary_registry_only and registry is not actor._registry:
                 continue
             for tool in actor._tools:
-                qualified = f"{tool_prefix(name)}{tool.name}"
-                if self._excluded(name, qualified):
+                if not actor.config.allows_tool(tool.name):
                     continue
-                haystack = f"{tool.name} {tool.description}".casefold()
+                qualified = f"{tool_prefix(name)}{tool.name}"
+                if self._excluded(name, qualified) or not registry.tool_is_allowed(
+                    qualified
+                ):
+                    continue
+                active = (
+                    registry.is_mcp_owned(qualified, actor, actor.generation)
+                    and qualified not in registry._mcp_hidden
+                )
+                if not active and qualified in registry._tools:
+                    continue
+                if active and not include_active:
+                    continue
+                haystack = f"{qualified} {tool.description}".casefold()
                 if terms and not all(term in haystack for term in terms):
                     continue
-                results.append(
-                    (
-                        qualified,
-                        tool.description,
-                        qualified
-                        in (mount.registry.registered_names if mount.registry else ()),
-                    )
-                )
-                if len(results) >= max(1, min(limit, 20)):
+                results.append((qualified, tool.description, active))
+                if cap is not None and len(results) >= cap:
                     return tuple(results)
         return tuple(results)
 

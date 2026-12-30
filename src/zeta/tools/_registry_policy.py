@@ -74,25 +74,54 @@ class _RegistryPolicyMixin:
             return False
         return self.tool_is_allowed_by_policy(name)
 
-    @property
-    def schemas(self) -> list[ToolSchema]:
-        schemas: list[ToolSchema] = []
+    def _project_schema(
+        self, name: str, definition: ToolDefinition
+    ) -> ToolSchema | None:
+        if name in self._mcp_hidden or not self.tool_is_allowed(name):
+            return None
+        schema = definition.schema()
+        if definition.actions is not None:
+            filtered = self.tool_policy.filter_schema(schema)
+            if filtered is None:
+                return None
+            schema = filtered
+        return self._filter_delivery_schema(schema)
+
+    def catalog_schemas(
+        self, *, include_code_only: bool = False
+    ) -> list[tuple[ToolDefinition, ToolSchema]]:
+        """Project policy-allowed definitions and schemas for top-level or catalog use."""
+        projected: list[tuple[ToolDefinition, ToolSchema]] = []
         for name, definition in self._tools.items():
-            if name in self._mcp_hidden or definition.code_only or not self.tool_is_allowed(name):
+            if definition.code_only:
                 continue
-            schema = definition.schema()
-            if definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is None:
-                    continue
-                schema = filtered
-            if (filtered := self._filter_delivery_schema(schema)) is not None:
-                schemas.append(filtered)
+            if (filtered := self._project_schema(name, definition)) is not None:
+                projected.append((definition, filtered))
         if self.is_code_mode_call():
             from ..runtime.loop.nested_tools import describe_code
 
-            schemas = describe_code(cast("ToolRegistry", self), schemas)
-        return schemas
+            described = describe_code(
+                cast("ToolRegistry", self), [schema for _defn, schema in projected]
+            )
+            projected = [
+                (definition, schema)
+                for (definition, _old), schema in zip(projected, described, strict=True)
+            ]
+        if include_code_only and any(
+            self.is_code_mode_call(schema["name"]) for _defn, schema in projected
+        ):
+            for name, definition in self._tools.items():
+                if not definition.code_only:
+                    continue
+                if (filtered := self._project_schema(name, definition)) is not None:
+                    projected.append((definition, filtered))
+        return projected
+
+    @property
+    def schemas(self) -> list[ToolSchema]:
+        return [
+            schema for _defn, schema in self.catalog_schemas(include_code_only=False)
+        ]
 
     @property
     def tool_schemas(self) -> list[ToolSchema]:
