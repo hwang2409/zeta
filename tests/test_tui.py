@@ -16279,17 +16279,14 @@ async def test_exit_and_quit_end_the_tui_like_ctrl_d(tmp_path: Path, command: st
         provider="codex",
         model="offline",
     )
-    with create_pipe_input() as pipe:
-        session = _display_session(app, pipe, True)
-        run_task = asyncio.create_task(app.run(session))
-        try:
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with owned_app(app) as owner:
+            session = app._make_session()
+            run_task = owner.task(asyncio.create_task(app.run(session)))
             await wait_until(lambda: app._input_loop_active)
             pipe.send_text(command + "\r")
             await await_or_fail(run_task, what=f"{command} ends the TUI")
-        finally:
-            if not run_task.done():
-                app.request_exit()
-                await await_or_fail(run_task, what="TUI shutdown after a failed exit")
+            assert session.default_buffer.text == ""
     assert backend.calls == []
 
 
