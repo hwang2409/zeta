@@ -480,6 +480,9 @@ class BackgroundAgentOwner:
     def loop_for_run(self, run_id: str) -> Any | None:
         return self._loops_by_run.get(run_id)
 
+    def store_for_run(self, run_id: str) -> ConversationStore | None:
+        return self._child_stores.get(run_id)
+
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""
         self.conversation_channel.release(instance_id)

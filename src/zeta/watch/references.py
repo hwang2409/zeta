@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -14,11 +17,13 @@ from ..core.agent_state import LoadedAgentLifecycle, read_agent_lifecycle_state
 from ..core.session_files import (
     atomic_publish_file,
     child_directory,
+    open_session_file,
     read_session_file,
     reference_publication,
     session_directory,
 )
 from ..core.store._child_runs import child_run_segments, verify_child_run_directory
+from ..core.store._log import PREFIX_FINGERPRINT_BYTES
 from ..locking import domain_authority
 from ..session_incarnation import SessionOwner, current_owner
 from ..storage_format import WriterLease
@@ -28,6 +33,110 @@ _NAME = "watch-refs.json"
 _MAX_REFS = 2048
 _MAX_BYTES = 1 << 20
 _ID = re.compile(r"[0-9a-f]{32}")
+_MAX_ACCEPTED_CACHE = 128
+_ACCEPTED_CACHE_LOCK = threading.Lock()
+_ACCEPTED_CACHE: OrderedDict[
+    tuple[str, str, str, str | None],
+    tuple[TranscriptRevision, frozenset[str]],
+] = OrderedDict()
+_ACCEPTED_IN_FLIGHT: dict[
+    tuple[tuple[str, str, str, str | None], TranscriptRevision],
+    threading.Event,
+] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptRevision:
+    """Exact durable identity and tail content fingerprint of one transcript file."""
+
+    directory_identity: tuple[int, int]
+    log_identity: tuple[int, int, int]
+    log_offset: int
+    log_mtime_ns: int
+    prefix_fingerprint: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ResidentAcceptedSnapshot:
+    """An immutable resident fold snapshot pinned to its synchronized log revision."""
+
+    revision: TranscriptRevision
+    accepted: frozenset[str]
+
+
+def _read_transcript_revision(directory_fd: int) -> tuple[os.stat_result, TranscriptRevision | None]:
+    """Read bounded stat + tail fingerprint for ``conversation.jsonl`` in ``directory_fd``."""
+    dir_stat = os.fstat(directory_fd)
+    conv_fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
+    try:
+        before = os.fstat(conv_fd)
+        length = min(before.st_size, PREFIX_FINGERPRINT_BYTES)
+        tail = os.pread(conv_fd, length, before.st_size - length) if length else b""
+        after = os.fstat(conv_fd)
+    finally:
+        os.close(conv_fd)
+    if (
+        len(tail) != length
+        or (before.st_dev, before.st_ino, before.st_ctime_ns, before.st_size, before.st_mtime_ns)
+        != (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_size, after.st_mtime_ns)
+    ):
+        return dir_stat, None
+    return dir_stat, TranscriptRevision(
+        directory_identity=(dir_stat.st_dev, dir_stat.st_ino),
+        log_identity=(before.st_dev, before.st_ino, before.st_ctime_ns),
+        log_offset=before.st_size,
+        log_mtime_ns=before.st_mtime_ns,
+        prefix_fingerprint=hashlib.blake2b(tail, digest_size=16).digest(),
+    )
+
+
+def _validated_revision(store: Any) -> TranscriptRevision | None:
+    directory_identity = getattr(store, "directory_identity", None)
+    log_identity = getattr(store, "_log_identity", None)
+    log_offset = getattr(store, "_log_offset", None)
+    log_mtime_ns = getattr(store, "_log_mtime_ns", None)
+    prefix_fingerprint = getattr(store, "_log_prefix_fingerprint", None)
+    if (
+        directory_identity is None
+        or log_identity is None
+        or log_offset is None
+        or log_mtime_ns is None
+        or prefix_fingerprint is None
+    ):
+        return None
+    return TranscriptRevision(
+        directory_identity=directory_identity,
+        log_identity=log_identity,
+        log_offset=log_offset,
+        log_mtime_ns=log_mtime_ns,
+        prefix_fingerprint=prefix_fingerprint,
+    )
+
+
+def _cached_accepted(
+    key: tuple[str, str, str, str | None], revision: TranscriptRevision,
+) -> frozenset[str] | None:
+    with _ACCEPTED_CACHE_LOCK:
+        entry = _ACCEPTED_CACHE.get(key)
+        if entry is None or entry[0] != revision:
+            return None
+        _ACCEPTED_CACHE.move_to_end(key)
+        return entry[1]
+
+
+def _store_cached_accepted(
+    key: tuple[str, str, str, str | None], revision: TranscriptRevision, accepted: frozenset[str],
+) -> None:
+    with _ACCEPTED_CACHE_LOCK:
+        _ACCEPTED_CACHE[key] = (revision, accepted)
+        _ACCEPTED_CACHE.move_to_end(key)
+        while len(_ACCEPTED_CACHE) > _MAX_ACCEPTED_CACHE:
+            _ACCEPTED_CACHE.popitem(last=False)
+
+
+def _evict_cached_accepted(key: tuple[str, str, str, str | None]) -> None:
+    with _ACCEPTED_CACHE_LOCK:
+        _ACCEPTED_CACHE.pop(key, None)
 
 
 def _read(fd: int) -> dict[str, list[str | None]]:
@@ -133,20 +242,72 @@ class WatchOwner:
             with _open_run(root_fd, session_id, self.run) as fd:
                 yield fd, root_fd
 
-    def accepted_watch_ids(self, lease: WriterLease) -> frozenset[str]:
+    def accepted_watch_ids(
+        self,
+        lease: WriterLease,
+        *,
+        resident: ResidentAcceptedSnapshot | None = None,
+    ) -> frozenset[str]:
         """Read accepted results from the exact owner's validated durable transcript."""
         from ..core.store import ConversationStore
 
         session_id = self.root.source_session_id
+        cache_key = (str(lease.home), session_id, self.root.source_incarnation_id, self.run)
         path = lease.home / "sessions" / session_id
         for segment in child_run_segments(session_id, self.run):
             path = path / "agents" / str(segment)
-        with self._directories(lease) as (fd, _), ConversationStore(
-            path.parent, session_id=path.name, _storage_lease=lease,
-            _read_only=True, _observer_snapshot=True, _must_exist=True,
-            _expected_directory=os.fstat(fd),
-        ) as store:
-            return frozenset(store.delivery_fold.watch_results)
+        with self._directories(lease) as (fd, _):
+            try:
+                dir_stat, revision = _read_transcript_revision(fd)
+            except OSError:
+                _evict_cached_accepted(cache_key)
+                raise
+            owner_event: threading.Event | None = None
+            inflight_key: tuple[tuple[str, str, str, str | None], TranscriptRevision] | None = None
+            if revision is not None:
+                if resident is not None and resident.revision == revision:
+                    return resident.accepted
+                inflight_key = (cache_key, revision)
+                with _ACCEPTED_CACHE_LOCK:
+                    entry = _ACCEPTED_CACHE.get(cache_key)
+                    if entry is not None and entry[0] == revision:
+                        _ACCEPTED_CACHE.move_to_end(cache_key)
+                        return entry[1]
+                    waiter = _ACCEPTED_IN_FLIGHT.get(inflight_key)
+                    if waiter is None:
+                        owner_event = threading.Event()
+                        _ACCEPTED_IN_FLIGHT[inflight_key] = owner_event
+                if waiter is not None:
+                    waiter.wait()
+                    cached = _cached_accepted(cache_key, revision)
+                    if cached is not None:
+                        return cached
+                    inflight_key = None
+            try:
+                with ConversationStore(
+                    path.parent, session_id=path.name, _storage_lease=lease,
+                    _read_only=True, _observer_snapshot=True, _must_exist=True,
+                    _expected_directory=dir_stat,
+                ) as store:
+                    accepted = frozenset(store.delivery_fold.watch_results)
+                    validated = _validated_revision(store)
+                if validated is not None:
+                    try:
+                        _, current = _read_transcript_revision(fd)
+                    except OSError:
+                        current = None
+                    if current == validated:
+                        _store_cached_accepted(cache_key, validated, accepted)
+                return accepted
+            except (OSError, ValueError):
+                _evict_cached_accepted(cache_key)
+                raise
+            finally:
+                if owner_event is not None and inflight_key is not None:
+                    with _ACCEPTED_CACHE_LOCK:
+                        if _ACCEPTED_IN_FLIGHT.get(inflight_key) is owner_event:
+                            del _ACCEPTED_IN_FLIGHT[inflight_key]
+                    owner_event.set()
 
     def register(
         self, lease: WriterLease, operation_id: str, specs: tuple[Mapping[str, Any], ...],

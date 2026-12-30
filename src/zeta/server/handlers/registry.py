@@ -757,7 +757,12 @@ async def watch(client, request_id, params, controller):
         if target is not None:
             parse_child_run_id(store.session_id, target)
         if arguments == {"action": "list"}:
-            return {"watches": list(await list_watches(store, store.session_id, target))}
+            return {
+                "watches": list(await list_watches(
+                    store, store.session_id, target,
+                    owner=getattr(loop, "_background_owner", None),
+                )),
+            }
         if target is not None:
             loop = loop._background_owner.loop_for_run(target)
             if loop is None:

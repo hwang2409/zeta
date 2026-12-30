@@ -255,10 +255,24 @@ class AgentNotificationMixin:
         await watches.start()
 
     async def watch_action(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
-        if arguments == {"action": "list"}:
-            run_id = self.agent_instance_id
-            session_id = run_row_identity(run_id)[0] if run_id else self.store.session_id
-            return list(await list_watches(self.store, session_id, run_id))
+        if arguments.get("action") == "list":
+            if not set(arguments) <= {"action", "child_run_id"}:
+                raise ValueError("invalid watch action")
+            own_run_id = self.agent_instance_id
+            session_id = run_row_identity(own_run_id)[0] if own_run_id else self.store.session_id
+            if "child_run_id" in arguments:
+                target = arguments["child_run_id"]
+                if type(target) is not str:
+                    raise ValueError("invalid child run id")
+            else:
+                target = own_run_id
+            return list(await list_watches(
+                self.store, session_id, target,
+                caller_run_id=own_run_id,
+                owner=getattr(self, "_background_owner", None),
+            ))
+        if "child_run_id" in arguments:
+            raise ValueError("invalid watch action")
         await self._ensure_step_delivery()
         watches = self._runtime_watches
         if watches is None:
