@@ -1658,8 +1658,11 @@ def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, 
     calls = len(gate.calls())
     code, output = gate.run("verify", main)
     assert code == 6 and "already red" in output, output
-    # one read to see that no newer attempt exists, and no polling loop
-    assert gate.call_keys()[calls:] == [f"GET commits/{main}/check-runs"]
+    # one read to see that no newer attempt exists (plus the event of its macOS run: a dispatch is not main's), and
+    # no polling loop
+    reads = gate.call_keys()[calls:]
+    assert reads[0] == f"GET commits/{main}/check-runs" and all(key.startswith("GET actions/runs/") for key in reads[1:])
+    assert len(reads) <= 2, reads
 
 
 RED_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
@@ -2203,6 +2206,29 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
         assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
     if not code:
         assert len(gate.merges()) == 1, output
+
+
+@pytest.mark.parametrize("push", ["success", None])
+def test_a_red_dispatch_run_on_a_main_sha_holds_nothing(gate: Harness, push: str | None) -> None:
+    """A manual dispatch of ci-macos-main.yml (a self-hosted proof run) on main's sha reports under main's macOS
+    check names; only the push run is main macOS, so its red never holds a PR (ZETA-639)."""
+    commits = main_macos(gate, ["success", None, None, push, None], USED)
+    reply = ci(push)
+    reply["body"]["check_runs"] += [
+        {"id": 90 + index, "name": name, "status": "completed", "conclusion": "failure",
+         "details_url": "https://github.com/o/r/actions/runs/888/job/988"}
+        for index, name in enumerate([MAC, "pytest (macos-latest, shard 2/2)"])]
+    gate.set(f"GET commits/{commits[3]}/check-runs", reply)
+    gate.set("GET actions/runs/888", {"body": {**FRESH, "event": "workflow_dispatch"}})
+    gate.set("GET actions/runs/888/jobs", {"body": {"jobs": [
+        {"id": 988, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"}]}})
+    gate.set("LOG actions/jobs/988/logs", {"text": FAILED_LOG})
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head))
+    got, output = gate.run("run", "30", "--lane", "a")
+    assert got == 0 and "main macOS red" not in output, output
+    assert len(gate.merges()) == 1, output
 
 
 def red_main(gate: Harness, red: str) -> str:

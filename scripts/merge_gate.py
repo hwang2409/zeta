@@ -413,6 +413,7 @@ class Gate:
         self.times: dict[str, object] = {}  # queued_at, lock_at, and a solo reason of this turn, for the merge receipt
         self.entry: dict = {}  # this run's queue entry when it took the merge lock
         self.priority_ahead: set[int] = set()  # earlier parked fixes passed on this turn
+        self.run_events: dict[str, str | None] = {}  # actions run id -> event (dispatched)
 
     # time
 
@@ -496,12 +497,28 @@ class Gate:
             raise GateExit(REFUSED, "unexpected check-runs shape")
         return runs
 
+    def dispatched(self, check: dict) -> bool:
+        """check belongs to a manual dispatch (a self-hosted proof run of ci-macos-main.yml on a main sha). Its
+        macOS result is not main's: main macOS is the push run only. The event of a run never changes; cached per
+        run. An unreadable run counts as not dispatched, as before."""
+        number = run_id(check)
+        if number is None:
+            return False
+        if number not in self.run_events:
+            status, body = self.api(f"actions/runs/{number}")
+            if status != 200 or not isinstance(body, dict):
+                return False
+            self.run_events[number] = body.get("event")
+        return self.run_events[number] == "workflow_dispatch"
+
     def check_runs(self, sha: str) -> dict[str, dict]:
         latest: dict[str, dict] = {}
         for run in self.check_run_list(sha):
             name = run.get("name")
             # duplicate label events add skipped macOS runs; a skipped run is never a macOS result
             if name == MACOS_CHECK and run.get("conclusion") == "skipped":
+                continue
+            if (name == MACOS_CHECK or str(name).startswith(MACOS_SHARD_PREFIX)) and self.dispatched(run):
                 continue
             if name not in latest or run.get("id", 0) > latest[name].get("id", 0):
                 latest[name] = run
