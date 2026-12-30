@@ -82,6 +82,7 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
+from .web import configure_web
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,8 @@ class ZetaServer:
         ws_port: int | None = None,
         ws_discovery: str | Path | None = None,
         ws_origins: tuple[str, ...] = (),
+        web: bool = False,
+        web_origin: str | None = None,
         provider: str | None = None,
         model: str | None = None,
         tools: str | None = None,
@@ -146,6 +149,7 @@ class ZetaServer:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
+        ws_port, web_app = configure_web(ws_port, web, web_origin)
         if ws_port is None and ws_origins:
             raise ValueError("ws_origins requires ws_port")
         if ws_port is None and ws_discovery is not None:
@@ -220,6 +224,7 @@ class ZetaServer:
             WebSocketServer(
                 port=ws_port,
                 origins=ws_origins,
+                web=web_app,
                 path=discovery_path,
                 lock_path=discovery_lock_path,
                 secure_parent=ws_discovery is None,

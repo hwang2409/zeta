@@ -154,6 +154,27 @@ socket.addEventListener("message", ({data}) => {
 });
 ```
 
+### Packaged web client
+
+`zeta serve --web` hosts the web shell and the JSON-RPC socket on a single
+loopback WebSocket listener. Add `--ws PORT` to fix the port; otherwise the
+OS chooses one. Open the printed URL. Paste the `controller_token` or
+`observer_token` from the printed local discovery file and select the matching
+role. The page does not retain the token across disconnects or reloads.
+
+The shell has exact `GET` and `HEAD` routes for `/` and the packaged assets.
+Its browser upgrade uses `/web/socket` with the bearer subprotocol only, an
+exact browser `Origin`, and the corresponding `Host`. The app's browser
+allowlist does not add entries to `--ws-origin`, and the legacy upgrade at `/`
+is unchanged.
+
+For a **private HTTPS** reverse proxy, pass the canonical external origin
+with `--web-origin` as well as `--web`. Use a `*.ts.net` hostname or private
+IP literal, lowercase and without a trailing slash, path or explicit `:443`.
+Keep the proxy private (for example, Tailscale Serve, not Funnel). Forward it
+to the loopback port without rewriting `Host` or `Origin`; zeta ignores
+forwarded headers. The listener itself never binds to a non-loopback address.
+
 ## handshake
 
 The first request must be `hello`. `protocol_version` is required and must be

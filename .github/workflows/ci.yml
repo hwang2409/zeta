@@ -146,6 +146,25 @@ jobs:
           enable-cache: false
       - name: Run Gamma browser-client protocol tests
         run: uv run --frozen pytest -q tests/test_server_gamma.py
+      - name: Smoke the installed web wheel in Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/zeta-chromium
+        run: |
+          set -eu
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          uv build --wheel --out-dir "$work"
+          uv venv --python 3.12 "$work/venv"
+          uv export --frozen --no-dev --no-emit-project --no-hashes -o "$work/requirements.txt"
+          uv pip install --python "$work/venv/bin/python" -r "$work/requirements.txt" "$work"/*.whl 'playwright==1.57.0'
+          "$work/venv/bin/python" -m playwright install --with-deps --only-shell chromium
+          "$work/venv/bin/python" -I scripts/smoke_web_wheel.py "$RUNNER_TEMP/zeta-web-snapshots"
+      - name: Upload web UI snapshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zeta-web-snapshots
+          path: ${{ runner.temp }}/zeta-web-snapshots
       # Once per push: the browser job also runs the old-home and stored-format
       # checks. It already has the uv environment those checks need and ends far
       # sooner than any pytest shard, so they add no PR wall time. The runner's
