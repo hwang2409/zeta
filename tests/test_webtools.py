@@ -2294,7 +2294,7 @@ async def test_websearch_decode_rejection_preserves_prior_causes(
         raise CodexHTTPError("synthetic-private-codex", status_code=503)
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.host)
+        calls.append(request.headers["host"])
         return httpx.Response(200, text='<body class="body--home">challenge</body>')
 
     decode = websearch.response_text
