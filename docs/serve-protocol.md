@@ -2281,6 +2281,9 @@ The result acknowledges scheduling with `accepted` (`true`) and `session_id`.
 Streaming starts as notifications. Only one turn can run at a time. With the
 `user_message_event` feature, a `user_message` event with `mode: "send"`
 precedes the acknowledgement.
+When the serving account's fresh model list omits the session's model, it returns
+`-32005` (`model_unavailable` data with `model_availability_v1`, else
+`state_unavailable`) and stores nothing (see "model availability").
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"send","params":{"text":"hello"}}
@@ -2298,6 +2301,9 @@ feature, params can also contain `delivery_id` as described below. An optional
 queues this user message at the next safe provider boundary. A turn must be
 running. With the `user_message_event` feature, a `user_message` event with
 `mode: "steer"` precedes the acknowledgement.
+When the serving account's fresh model list omits the session's model, it returns
+`-32005` (`model_unavailable` data with `model_availability_v1`, else
+`state_unavailable`) and stores nothing (see "model availability").
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"steer","params":{"text":"also check the tests"}}
@@ -3805,7 +3811,9 @@ exists. `new_session` checks only a `model` or `provider` the client named; a
 start on the configured default opens, and its first turn is checked instead.
 A turn whose serving account cannot use the model ends before it starts:
 `error` with code `model_not_found` and the account detail in `message`, then
-`agent_end`, with no `turn_start` and no stored user message. A refusal found
+`agent_end`, with no `turn_start` and no stored user message. On protocol 1.1
+and later the code is `model_access_error`, or `model_reverted` when a pending
+model choice is restored to its fallback, as for a provider refusal. A refusal found
 during a turn (the list changed, or memory or compaction) ends that request
 the same way through the turn's normal terminal path.
 
@@ -5698,7 +5706,9 @@ error code and message. Provider status and origin remain internal.
   and `send_images_delivery_id` negotiated, it also accepts `delivery_id` with
   the validation, idempotency, status, echo, and history behavior described
   above. Without `send_images_delivery_id`, supplying the parameter returns
-  `-32602`; this keeps clients from assuming support on older servers. Supported types are
+  `-32602`; this keeps clients from assuming support on older servers. A model the
+  serving account's fresh model list omits returns `-32005` and keeps no image
+  file, as for `send` (see "model availability"). Supported types are
   `image/png`, `image/jpeg`, `image/gif`, and `image/webp`. The combined decoded
   limit is 524,288 bytes. Names are plain filenames of at most 128 characters.
   Invalid base64, signatures, names, counts, types, or sizes return `-32602`.

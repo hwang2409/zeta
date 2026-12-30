@@ -417,17 +417,19 @@ class SessionAccountContext:
         first account whose listing has the model, is used.
         """
         try:
-            def eligible(account: AccountId) -> bool:
-                return model is None or self.model_refusal(provider, model, account) is None
-
+            displays = self.store.list_display()
             default = self.store.default(current.provider)
+            accounts = {item.account for item in displays if item.account.provider == current.provider} | {current}
+            refusals = {} if model is None else {
+                account: self.model_refusal(provider, model, account) for account in accounts
+            }
+            refused = refusals.get(current)
+            listed = [AccountId(*name.split(":", 1)) for name in (refused.available_on if refused else ())]
             chosen = pick_child_account(
-                current, self.store.list_display(), datetime.now(UTC), default=default, eligible=eligible,
+                current, displays, datetime.now(UTC), default=default,
+                eligible=None if model is None else {account for account, refusal in refusals.items() if refusal is None},
+                fallback=sorted(listed, key=lambda account: account != default),
             )
-            refused = None if chosen is not None or model is None else self.model_refusal(provider, model, current)
-            if refused is not None and (listed := refused.available_on):
-                # no usage ranks the others: the default, else the first account that lists the model
-                chosen = AccountId(*(str(default) if str(default) in listed else listed[0]).split(":", 1))
             if chosen is None or chosen == current:
                 return current
             # the same crash recovery the default gets; a busy or broken pick keeps current

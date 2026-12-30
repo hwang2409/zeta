@@ -170,7 +170,7 @@ class SessionRequestAdmission:
         serving account's fresh complete listing omits the backend's model: a
         listing that changed mid-turn, memory, and compaction all pass here.
         """
-        if (refusal := await serving_refusal(backend)) is not None:
+        if (refusal := serving_refusal(backend)) is not None:
             raise ModelUnavailableError(refusal)
         turn = None
         if self.tree_budget is not None:

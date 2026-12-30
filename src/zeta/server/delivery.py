@@ -148,7 +148,7 @@ class DeliveryRequests:
         keeps its result; a refusal found later ends that turn the normal way.
         """
         loop = self._control.runtime.loop
-        if loop is not None and (refusal := await serving_refusal(loop.backend)) is not None:
+        if loop is not None and (refusal := serving_refusal(loop.backend)) is not None:
             raise model_selection.unavailable_error(
                 refusal, typed="model_availability_v1" in features,
                 legacy=ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, refusal.message()),

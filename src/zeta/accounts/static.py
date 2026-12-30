@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..core.session_files import SessionFileTooLarge, read_session_file
 from ..oauth import raise_if_out_of_files
+from .catalog_login import CatalogRouteSnapshot
 from .files import fsync_directory
 from .publication import atomic_publish, publish_mapping
 from .registry import AccountError, AccountId, credential_filename
@@ -73,7 +74,7 @@ def listed_static_key(home_fd: int, account: AccountId) -> bool:
         return False
 
 
-class StaticCredentials:
+class StaticCredentials(CatalogRouteSnapshot):
     def __init__(self, store: AccountStore, account: AccountId) -> None:
         if account.provider != "openai":
             raise ValueError("static credentials require an openai account")
@@ -153,6 +154,7 @@ class StaticCredentials:
                 if registering:
                     self.store._register_account(home_fd, self.account, value)
                 _delete_publication_pending(fd)
+        self._recapture_catalog_route()
 
     def reject(self, key: str) -> None:
         """Mark only the currently stored key, not a replacement made in flight."""

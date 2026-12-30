@@ -1,18 +1,18 @@
 """Fail-fast model admission: which account serves a model, and whether its listing refuses it.
 
-Call off the event loop: selecting an account and capturing its catalog route
-read the home. The decision itself is ``model_refusal``, a pure memory lookup that
-refuses only on a fresh complete listing for that exact route; an unknown route
-admits.
+Selecting an account and capturing its catalog route read the home, so they run
+off the event loop. The decision itself is ``model_refusal``, a pure memory lookup
+that refuses only on a fresh complete listing for that exact route; an unknown
+route admits. Request paths use ``serving_refusal``, which only reads memory.
 """
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from ..config.settings import OpenAIEndpoint, load_settings
 from ..models.catalog import (
+    CatalogRoute,
     EndpointSource,
     ModelUnavailable,
     OpenAIModelName,
@@ -67,20 +67,16 @@ def backend_account(backend: object) -> AccountId | None:
     return account if isinstance(account, AccountId) else None
 
 
-async def serving_refusal(backend: object) -> ModelUnavailable | None:
+def serving_refusal(backend: object) -> ModelUnavailable | None:
     """The refusal for the backend that would serve the next request, or None to admit.
 
-    A resident owner serves through its active backend; one not resolved yet has
-    no known account and admits. With no fresh complete listing for the provider
-    this is one in-memory read; otherwise the route is captured off the event loop.
+    Pure: one in-memory lookup on the route its credential owner captured when the
+    backend was built. A resident owner serves through its active backend; one not
+    resolved yet, or a credential with no captured route, admits.
     """
     serving = getattr(backend, "active_backend", backend)
-    credentials = getattr(serving, "token_store", None)
-    store, account = getattr(credentials, "store", None), getattr(credentials, "account", None)
-    provider, model = getattr(serving, "provider", None), getattr(serving, "model", None)
-    if not (
-        isinstance(store, AccountStore) and isinstance(account, AccountId)
-        and isinstance(provider, str) and isinstance(model, str) and may_refuse(provider)
-    ):
+    route = getattr(getattr(serving, "token_store", None), "catalog_route", None)
+    model = getattr(serving, "model", None)
+    if not isinstance(route, CatalogRoute) or not isinstance(model, str):
         return None
-    return await asyncio.to_thread(account_refusal, store, store.home, provider, model, account)
+    return model_refusal(route, model)

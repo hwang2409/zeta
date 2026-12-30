@@ -801,7 +801,7 @@ class AgentLoop(
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
-        if (refusal := await serving_refusal(self.backend)) is not None:
+        if (refusal := serving_refusal(self.backend)) is not None:
             # the serving account cannot use the model: no hook, user row, ack, reservation, or TURN_START
             yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(MODEL_NOT_FOUND, refusal.message()))
             if self.agent_instance_id is None:

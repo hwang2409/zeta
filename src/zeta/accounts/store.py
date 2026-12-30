@@ -58,7 +58,7 @@ from ..storage_format import (
     open_writer,
 )
 from . import availability, pins, publication
-from .catalog_login import _CatalogLoginIds
+from .catalog_login import CatalogRouteSnapshot, _CatalogLoginIds
 from .files import (
     exists as _exists,
 )
@@ -932,7 +932,7 @@ class CredentialGuardLease:
             await run_must_complete_thread_call(self.transfer())
 
 
-class AccountCredentials:
+class AccountCredentials(CatalogRouteSnapshot):
     """Own one account's credential lifecycle behind a provider-facing seam."""
 
     def __init__(
@@ -963,6 +963,7 @@ class AccountCredentials:
                 return
             self._publish(home_fd, tokens)
             self.store._refreshes.login_published(self.store, self.account)
+        self._recapture_catalog_route()
         from .usage import clear_auth_error
 
         # after the credential locks: a usage refresh takes usage.lock, then them

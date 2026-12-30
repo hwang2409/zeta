@@ -28,6 +28,7 @@ from tests.test_accounts_exhaustion import _account_context, _codex_token, _swit
 from tests.test_agent_spawn_hold import _child_count, _close, _spawn
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.model_admission import serving_refusal
 from zeta.agent import child_context, runner
 from zeta.agent.child_run_owner import ChildControlError
 from zeta.core.child_spawn_operation import (
@@ -36,6 +37,7 @@ from zeta.core.child_spawn_operation import (
     ParentGeneration,
     read_aggregate,
 )
+from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.models import catalog
 from zeta.models.catalog import ModelListing, ModelUnavailableError, publish_listing
 from zeta.oauth import OAuthTokens
@@ -385,6 +387,7 @@ async def test_turn_refused_before_any_hook_row_ack_or_turn_start(tmp_path: Path
     context, opened, first, _second = await asyncio.to_thread(_account_context, tmp_path)
     backend = _AccountBackend([ScriptedTurn([TextContent("answer")])])
     backend.token_store = named_account_credentials(context.store.home, "codex", "first")
+    await asyncio.to_thread(backend.token_store.capture_catalog_route)  # as build_backend does
     loop = AgentLoop(backend, opened.store, max_turns=1, skill_catalog=SkillCatalog.empty())
     try:
         await asyncio.to_thread(_list, context.store.home, first, LISTED)
@@ -477,3 +480,86 @@ async def test_spread_child_skips_an_account_whose_listing_omits_the_model(tmp_p
         assert lifecycle["selected_accounts"]["codex"] == "codex:second", lifecycle
     finally:
         await _close(loop, opened)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_refuses_from_memory_without_file_io(tmp_path: Path) -> None:
+    home, account = await asyncio.to_thread(_one_account, tmp_path)
+    await asyncio.to_thread(_list, home, account, LISTED)
+    refused, _ = await asyncio.to_thread(build_backend, "codex", UNLISTED, home=home)
+    admitted, _ = await asyncio.to_thread(build_backend, "codex", LISTED, home=home)
+    admission = SessionRequestAdmission(
+        estimate=lambda *_: 0, budget=lambda: 1, begin_attempt=lambda *_: None,
+        backend=None, inference_span=lambda *_: None,
+    )
+    try:
+        with _record_io() as seen:
+            with pytest.raises(ModelUnavailableError) as refusal:
+                await await_or_fail(
+                    admission.dispatch(refused, [], [], control=None, purpose="foreground"), what="dispatch",
+                )
+            assert serving_refusal(admitted) is None, "a listed model is admitted"
+        assert seen == [], f"request-time admission must read only memory: {seen}"
+        assert f"codex:first cannot use {UNLISTED}" in str(refusal.value)
+    finally:
+        await refused.aclose()
+        await admitted.aclose()
+
+
+@pytest.mark.asyncio
+async def test_backstop_refusal_reverts_to_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, account = await asyncio.to_thread(_one_account, tmp_path)
+    route = await asyncio.to_thread(AccountStore(home).catalog_route, account)
+    assert route is not None
+    now = time.time()
+    listing = ModelListing(route.provider, frozenset({LISTED}), route, True, now - 10, now + 600)
+    advance_recovery = AgentLoop._advance_project_context_recovery
+
+    def listing_changes_after_turn_start(loop: AgentLoop) -> None:
+        publish_listing(listing)  # the account drops the model after the turn was admitted
+        advance_recovery(loop)
+
+    # test-contract: seam publish the listing between the turn's start check and its first dispatch
+    monkeypatch.setattr(AgentLoop, "_advance_project_context_recovery", listing_changes_after_turn_start)
+    real: list[object] = []
+
+    def build(provider, model, home_):
+        product, _ = build_backend(provider, model, home=home_)  # the real credential owner and its route
+        real.append(product)
+        backend = _AccountBackend([ScriptedTurn([TextContent("never")])])
+        backend.model = model
+        backend.token_store = product.token_store
+        return backend, model
+
+    async def close_real() -> None:
+        for product in real:
+            await product.aclose()
+
+    server = ZetaServer(
+        home=home, cwd=tmp_path, provider="codex", model=LISTED, socket_path=short_socket_path(home),
+        backend_factory=build,
+    )
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(close_real)
+        await server.start()
+        cleanup.push_async_callback(server.close)
+        client = await connect_replay(server, "unix")
+        cleanup.push_async_callback(client.close)
+        assert "result" in await negotiate(client, protocol_version="1.2")
+        created = await client.request(2, "new_session", {})
+        assert "result" in created, created
+        runtime = server.controllers.attached().runtime
+        applied = await client.request(3, "set_settings", {
+            "session_id": runtime.session_id, "model": UNLISTED, "approval_mode": "allow",
+        })
+        assert "result" in applied, applied
+        assert runtime.metadata.model_fallback is not None, "the unverified choice keeps a fallback"
+
+        assert "result" in await client.request(4, "send", {"text": "hello"})
+        failure = (await client.event("error"))["error"]
+        await client.event("agent_end")
+        assert failure["code"] == "model_reverted", failure
+        assert f"Model reverted to {LISTED} (codex)" in failure["message"], failure
+        assert f"codex:first cannot use {UNLISTED}" in failure["message"], failure
+        persisted = await asyncio.to_thread(runtime.manager.read_metadata, runtime.session_id)
+        assert (persisted.provider, persisted.model, persisted.model_fallback) == ("codex", LISTED, None)
