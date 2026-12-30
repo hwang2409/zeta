@@ -571,7 +571,9 @@ def _transcript_recovery_history_row(entry: object) -> dict[str, object]:
 def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[str, object]:
     data = project_notification_data(stored)
     kind = data.get("kind", "agent_completion")
-    if kind == "task_exited":
+    if kind == "fleet_message":
+        text = data["fleet"]["text"]
+    elif kind == "task_exited":
         text = (
             f"background task {data.get('task_id', '?')} exited "
             f"({data.get('exit_code')}); {data.get('headline', '')}"

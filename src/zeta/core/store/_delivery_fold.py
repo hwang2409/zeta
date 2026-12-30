@@ -85,6 +85,12 @@ class StagedNotificationBatches:
         return StagedNotificationBatches(tuple(remaining.values()))
 
 
+@dataclass(frozen=True, slots=True)
+class FleetNotificationReceipt:
+    row_id: str
+    fingerprint: bytes
+
+
 class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
@@ -102,6 +108,7 @@ class DeliveryFold:
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
+        "fleet_notifications",
         "last_digest_at",
         "last_digested_update_by_child",
         "last_message",
@@ -132,6 +139,7 @@ class DeliveryFold:
         self.agent_call_ids: set[str] = set()
         self.agent_receipts: list[tuple[str, str]] = []
         self.notification_ids: set[str] = set()
+        self.fleet_notifications: dict[str, FleetNotificationReceipt] = {}
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
@@ -191,6 +199,7 @@ class DeliveryFold:
         new.agent_call_ids = set(self.agent_call_ids)
         new.agent_receipts = list(self.agent_receipts)
         new.notification_ids = set(self.notification_ids)
+        new.fleet_notifications = dict(self.fleet_notifications)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
@@ -389,6 +398,15 @@ class DeliveryFold:
         handle = entry.data.get("child_instance_id")
         child_path = entry.data.get("child_session_path")
         kind = entry.data.get("kind")
+        if kind == "fleet_message":
+            from ...fleet.provenance import fleet_notification_fingerprint
+
+            event_id = entry.data["event_id"]
+            if event_id in self.fleet_notifications:
+                raise ConversationIntegrityError("duplicate fleet notification event")
+            self.fleet_notifications[event_id] = FleetNotificationReceipt(
+                entry.id, fleet_notification_fingerprint(entry.data),
+            )
         if kind == "child_question":
             self.question_cards[handle, entry.data["question_id"]] = entry
         elif kind == "child_question_withdrawn":

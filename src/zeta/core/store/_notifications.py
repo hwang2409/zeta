@@ -21,6 +21,7 @@ from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
     CHILD_QUESTION_NOTIFICATION_KIND,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
+    FLEET_NOTIFICATION_KIND,
     MAX_AGENT_NOTIFICATION_TEXT,
     PROJECT_INBOX_NOTIFICATION_KIND,
     TASK_EXITED_NOTIFICATION_KIND,
@@ -380,7 +381,9 @@ class NotificationStateMixin:
                 rows.append(
                     ("notification_tui_presented", {"notification_id": notification_id})
                 )
-            if acknowledged and notification_id in fold.active_notifications:
+            if acknowledged and (pending := fold.active_notifications.get(notification_id)) is not None:
+                if pending.data.get("kind") == FLEET_NOTIFICATION_KIND:
+                    raise ValueError("fleet notifications require step delivery acknowledgement")
                 rows.append(("notification_ack", {"notification_id": notification_id}))
             if rows:
                 self._append_many_unlocked(rows)

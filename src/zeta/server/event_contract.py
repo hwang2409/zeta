@@ -244,6 +244,7 @@ NOTIFICATION_WIRE_EVENTS = {
     "child_hold": EventDescriptor.CHILD_HOLD,
     "child_stall": EventDescriptor.CHILD_STALL,
     "task_exited": EventDescriptor.TASK_EXIT_NOTIFICATION,
+    "fleet_message": EventDescriptor.FLEET_MESSAGE,
     "project_inbox": EventDescriptor.PROJECT_INBOX_NOTIFICATION,
     "project_inbox_health": EventDescriptor.PROJECT_INBOX_HEALTH,
     "child_question": EventDescriptor.CHILD_QUESTION,

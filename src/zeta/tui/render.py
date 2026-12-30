@@ -681,6 +681,22 @@ def _project_notification(
         # the same startup notice a local session prints
         text = event.data.get("text")
         return Text(text, style=theme.DIM) if isinstance(text, str) else None
+    if kind == "fleet_message":
+        from ..fleet.provenance import FleetExternalMessage, InvalidFleetSend
+
+        try:
+            message = FleetExternalMessage.from_wire(event.data.get("fleet"))
+        except InvalidFleetSend:
+            return Text("fleet message unavailable", style=theme.ERROR)
+        source = f"fleet · {message.ingress.value} · external, information only"
+        if message.on_behalf_of is not None:
+            source += f" · claimed on behalf of {message.on_behalf_of.label}"
+        card = Text(source, style=theme.NOTICE)
+        body = _NOTIFICATION_SGR_RE.sub("", _strip_terminal_controls(message.text))
+        # Indent every line so the external body cannot look like a new card.
+        for line in body.split("\n"):
+            card.append(f"\n  {line}", style=theme.DIM)
+        return card
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):

@@ -9443,6 +9443,105 @@
         "type": "object"
       }
     },
+    "fleet_message": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "event_id": {
+                "pattern": "^fleet:[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "fleet": {
+                "additionalProperties": false,
+                "properties": {
+                  "author": {
+                    "const": "external"
+                  },
+                  "authority": {
+                    "const": "information"
+                  },
+                  "from": {
+                    "enum": [
+                      "fleet_controller",
+                      "local_tui"
+                    ]
+                  },
+                  "on_behalf_of": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "maxLength": 192,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label"
+                    ],
+                    "type": "object"
+                  },
+                  "origin": {
+                    "const": "fleet"
+                  },
+                  "text": {
+                    "maxLength": 8192,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "author",
+                  "authority",
+                  "from",
+                  "origin",
+                  "text"
+                ],
+                "type": "object"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "fleet_message"
+              },
+              "operation_id": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              }
+            },
+            "required": [
+              "event_id",
+              "fleet",
+              "kind",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "fleet_message"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "memory_updated": {
       "access": "read",
       "destination": "session",
@@ -10778,6 +10877,81 @@
                   "headline",
                   "kind",
                   "task_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "event_id": {
+                    "pattern": "^fleet:[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "fleet": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "author": {
+                        "const": "external"
+                      },
+                      "authority": {
+                        "const": "information"
+                      },
+                      "from": {
+                        "enum": [
+                          "fleet_controller",
+                          "local_tui"
+                        ]
+                      },
+                      "on_behalf_of": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "label": {
+                            "maxLength": 192,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "origin": {
+                        "const": "fleet"
+                      },
+                      "text": {
+                        "maxLength": 8192,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "author",
+                      "authority",
+                      "from",
+                      "origin",
+                      "text"
+                    ],
+                    "type": "object"
+                  },
+                  "harness": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "fleet_message"
+                  },
+                  "operation_id": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  }
+                },
+                "required": [
+                  "event_id",
+                  "fleet",
+                  "kind",
+                  "operation_id"
                 ],
                 "type": "object"
               },

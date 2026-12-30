@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,6 +13,8 @@ from typing import ClassVar, Literal
 from ..core.session import validate_session_id
 from ..core.session_files import SessionError
 from .presence import FleetAddress
+
+FLEET_NOTIFICATION_KIND = "fleet_message"
 
 MAX_TEXT_BYTES = 8192
 MAX_CLAIM_BYTES = 192
@@ -144,3 +148,34 @@ class FleetExternalMessage:
         except (TypeError, ValueError):
             raise InvalidFleetSend("invalid fleet ingress") from None
         return cls(ingress, value["text"], _claim(value.get("on_behalf_of")))
+
+
+def fleet_notification_data(
+    event_id: str, operation_id: str, message: FleetExternalMessage,
+) -> dict[str, object]:
+    return {
+        "kind": FLEET_NOTIFICATION_KIND,
+        "origin": "notification",
+        "event_id": event_id,
+        "operation_id": operation_id,
+        "fleet": message.to_wire(),
+    }
+
+
+def validate_fleet_notification(data: Mapping[str, object]) -> None:
+    if set(data) != {"kind", "origin", "event_id", "operation_id", "fleet"} or (
+        data["kind"] != FLEET_NOTIFICATION_KIND or data["origin"] != "notification"
+    ):
+        raise InvalidFleetSend("invalid fleet notification fields")
+    event = data["event_id"]
+    operation = data["operation_id"]
+    if type(event) is not str or not event.startswith("fleet:") or not _HEX_ID.fullmatch(event[6:]):
+        raise InvalidFleetSend("invalid fleet event ID")
+    if type(operation) is not str or not _OPERATION_ID.fullmatch(operation):
+        raise InvalidFleetSend("invalid fleet operation ID")
+    FleetExternalMessage.from_wire(data["fleet"])
+
+
+def fleet_notification_fingerprint(data: Mapping[str, object]) -> bytes:
+    encoded = json.dumps(dict(data), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).digest()

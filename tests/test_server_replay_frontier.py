@@ -502,6 +502,9 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
         task_id="task-1", command="true", exit_code=0
     ),
+    EventDescriptor.FLEET_MESSAGE: lambda store: store._append_row(
+        "notification", notification_payloads()["fleet_message"],
+    ),
     EventDescriptor.PROJECT_INBOX_NOTIFICATION: lambda store: store.append_inbox_notification_if_absent(
         "project-1", ["message-1"]
     ),

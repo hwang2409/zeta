@@ -138,6 +138,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .fleet_delivery import FleetDeliveryMixin
 from .fleet_presence import FleetPresenceMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
@@ -173,6 +174,7 @@ class AgentLoop(
     ProjectInboxNotificationMixin,
     RelayMixin,
     FleetPresenceMixin,
+    FleetDeliveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -592,6 +594,7 @@ class AgentLoop(
         self._closed = True
         killed: tuple[str, ...] = ()
         await self._deactivate_fleet_presence()
+        await self._close_fleet_receiver()
         await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.

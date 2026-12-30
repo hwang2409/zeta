@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 26
+WRITER_EPOCH: Final = 27
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -57,6 +57,7 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
     NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
+    FLEET_DELIVERY = "fleet_delivery"
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
@@ -91,6 +92,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.FLEET_DELIVERY: 27,  # provisional fleet branch epoch
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,

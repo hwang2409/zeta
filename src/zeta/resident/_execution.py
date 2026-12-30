@@ -24,6 +24,7 @@ from ..core.session_tree_budget import (
     ResidentReplyReason,
 )
 from ..core.thread_call import run_must_complete_thread_call
+from ..fleet.provenance import FLEET_NOTIFICATION_KIND
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
     RELAY_ORIGIN,
@@ -145,6 +146,7 @@ class _TurnBarrierState:
     started_set: set[str] = field(default_factory=set)
     states_by_id: dict[str, _InboxRecordState] = field(default_factory=dict)
     revoked_ids: set[str] = field(default_factory=set)
+    fleet_started: bool = False
     completed_existing: bool = False
     retry_pass: bool = False
     fatal_error: BaseException | None = None
@@ -712,7 +714,20 @@ class ResidentExecutionOwner:
             if await self._drain_reserved_records(ordered):
                 return True
 
-        return await self._scan_and_admit()
+        if await self._scan_and_admit():
+            return True
+        loop = self._session.loop
+        flow = loop.step_delivery
+        # Fleet is an information-only wake, not an assignment reservation,
+        # charge or reply. Use the same account hold gate as other root wakes.
+        if (
+            flow is not None and flow.has_pending_edge
+            and any(entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                    for entry in loop.store.delivery_fold.active_notifications.values())
+            and loop.schedule_notification_turn()
+        ):
+            return await self._execute_notification_turn()
+        return False
 
     async def _drain_terminal_records(
         self, ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]]
@@ -923,9 +938,21 @@ class ResidentExecutionOwner:
             mid for mid in selected_ids if mid not in barrier_state.started_set
         )
         if not pending_ids:
-            # A receipt can contain only non-inbox notifications. Only an
-            # already-started turn may dispatch without a new assignment.
-            return bool(barrier_state.started_set)
+            if barrier_state.started_set:
+                return True
+            # Only explicit fleet input can open this non-assignment path.
+            # A selected inbox record must always pass the assignment barrier.
+            is_fleet_wake = prepared.prompt_id is None and not selected_entries and any(
+                entry.id in prepared.notification_ids and entry.data.get("kind") == FLEET_NOTIFICATION_KIND
+                for entry in flow.active_publications.notifications
+            )
+            if not (barrier_state.fleet_started or is_fleet_wake) or self._stopping():
+                return False
+            snapshot = await self._session.verify_budget_integrity()
+            if snapshot.limits.tokens is not None and snapshot.used.tokens >= snapshot.limits.tokens:
+                return False
+            barrier_state.fleet_started = True
+            return True
 
         candidates = await self._validate_barrier_candidates(pending_ids)
         await self._finish_already_done_barrier_ids(candidates.already_done_ids, barrier_state)

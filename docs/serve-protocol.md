@@ -3390,7 +3390,7 @@ never rewritten or assigned a guessed model. Approval requests carry the same ch
 On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
 `child_suspended`, which has its own event for clients with `child_recovery`.
 On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
-kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+kinds. `fleet_message`, `task_exit_notification`, `project_inbox_notification`, `child_question`,
 `child_question_withdrawn`, `child_idle`, `child_hold`, `child_stall`, `child_suspended`, and
 `child_recovered` have dedicated event names. Suspension and recovery events
 require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
@@ -3398,6 +3398,13 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
+
+`fleet_message` carries the accepted `event_id` and `operation_id`, and a
+`fleet` envelope with `origin: "fleet"`, `author: "external"`,
+`authority: "information"`, `from` (either `fleet_controller` or `local_tui`),
+and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
+principal or delegation. History preserves the same envelope under
+`notification`. A fleet delivery is not a `user_message` or an approval.
 
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
@@ -4931,6 +4938,7 @@ Event routing is:
 | `child_hold` | none | `read` | session | no | none | none |
 | `child_stall` | none | `read` | session | no | none | none |
 | `task_exit_notification` | none | `read` | session | no | none | none |
+| `fleet_message` | none | `read` | session | no | none | none |
 | `project_inbox_notification` | none | `read` | session | no | none | none |
 | `project_inbox_health` | none | `read` | session | no | none | none |
 | `child_question` | none | `read` | session | no | none | none |

@@ -693,6 +693,10 @@ class ConversationStore(
         kind = data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
         if kind not in NOTIFICATION_KINDS:
             raise ValueError(f"unknown notification kind: {kind!r}")
+        if kind == "fleet_message" and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.FLEET_DELIVERY,
+        ):
+            raise StorageFormatError("fleet delivery requires an advanced storage epoch")
         if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
         ):
