@@ -264,7 +264,7 @@ class RoleClaim:
             leases[root] = lease
         resolve_refs(fds, refs, self._project_id)
         if current is not None and current != record:
-            self._settle_old_input(current.current_root, leases[current.current_root])
+            self._require_settled_old_input(current.current_root, leases[current.current_root])
         authorize_roots(anchors, refs, permit)
         for lease in leases.values():
             lease.assert_owned()
@@ -278,7 +278,7 @@ class RoleClaim:
                 os.fsync(fd)
         return leases
 
-    def _settle_old_input(self, root: str, lease: SessionExecutionLease) -> None:
+    def _require_settled_old_input(self, root: str, lease: SessionExecutionLease) -> None:
         # Private acquisition excludes a resident runtime until its joined close
         # releases the old execution lease. Read under that same fence before CAS.
         with ConversationStore(
@@ -291,7 +291,7 @@ class RoleClaim:
             # owner retryable until a successor can consume the original row
             # without either restaging it or widening its visibility.
             if store.delivery_fold.staged_watch_inputs:
-                raise RoleBusy("role has accepted input awaiting provider dispatch")
+                raise RoleBusy("role_busy")
 
     def brief(self, permit: Permit) -> RoleBrief:
         record = self.read()

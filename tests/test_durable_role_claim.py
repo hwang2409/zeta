@@ -21,6 +21,7 @@ from zeta.attention_records import AttentionRecord
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease
 from zeta.core.session_files import reservation_path, session_directory
 from zeta.core.session_metadata import SessionMetadata
+from zeta.core.store import ConversationStore
 from zeta.durable_roles import RoleBusy, RoleConflict, RoleError, RoleRef, claim_role
 from zeta.project_registry import ProjectRegistry
 from zeta.storage_format import advance, open_writer
@@ -61,6 +62,8 @@ def authority(tmp_path):
                 cwd=str(tmp_path), retained_tail=4, compaction_budget=4096, project_id=project,
             )
             _write(home / "sessions" / root / "meta.json", meta.to_dict())
+            with ConversationStore(home / "sessions", session_id=root, cwd=tmp_path, _storage_lease=writer):
+                pass
         yield registry, project, home
 
 

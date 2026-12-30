@@ -145,7 +145,7 @@ async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypat
         assert await asyncio.to_thread(pointer) == old
 
     async with AsyncExitStack() as stack:
-        await resume(stack, successor, refusal="role has accepted input awaiting provider dispatch")
+        await resume(stack, successor, refusal="role_busy")
     assert await asyncio.to_thread(pointer) == old
     denied = RoleResume(project, ROLE, target, lambda root, item: root == target and item is None, switch)
     async with AsyncExitStack() as stack:
@@ -191,3 +191,10 @@ async def test_joined_role_input_stays_retryable_on_original(tmp_path, monkeypat
             assert not store.delivery_fold.active_notifications.keys() & {accepted, unaccepted}
     assert (home / "sessions" / source / "conversation.jsonl").read_bytes().count(b'"watch_input":') == 1
     assert unaccepted.encode() not in (home / "sessions" / target / "conversation.jsonl").read_bytes()
+
+    def pending_result():
+        with WatchOwner(owner, None).open(manager._storage_lease) as ledger:
+            [row] = ledger.records(lambda item: item.watch_id == unaccepted)
+            return row.result
+
+    assert await asyncio.to_thread(pending_result) == result
