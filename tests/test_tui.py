@@ -20416,12 +20416,13 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
         store.close()
 
     reopened = ConversationStore(store.root_dir, session_id=store.session_id)
+    resumed_output = StringIO()
     resumed = TUIApp(AgentLoop(FakeBackend([]), reopened, skill_catalog=SkillCatalog.empty()),
                      provider="codex", model="offline",
-                     console=Console(file=StringIO(), force_terminal=False, width=160))
+                     console=Console(file=resumed_output, force_terminal=False, width=160))
     try:
         await resumed._rebuild_transcript_async()
-        replay = Text.from_ansi(resumed._transcript.render(160)).plain
+        replay = Text.from_ansi(resumed_output.getvalue()).plain
         assert replay.count(needle) == 1
         assert "timed out after 5s" in replay
         assert "timed out" in resumed.slash_tasks("")

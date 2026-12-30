@@ -23,6 +23,7 @@ from zeta.accounts import AccountId
 from zeta.agent.receipt import build_agent_receipt
 from zeta.agent.turn_limit import ChildTurnControl, build_turn_limit_result
 from zeta.core.approval import ApprovalDecision
+from zeta.protocol import MAX_FRAME_BYTES
 from zeta.protocol.types import (
     CompletionBackend,
     Message,
@@ -1404,7 +1405,9 @@ sys.stdin.buffer.read(1)
             reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
             hello = (await request(reader, writer, 10, "hello", {"protocol_version": "1.1"}))[-1]["result"]
             assert hello["protocol_version"] == "1.1"
-        observer_reader, observer_writer = await asyncio.open_unix_connection(str(server.socket_path))
+        observer_reader, observer_writer = await asyncio.open_unix_connection(
+            str(server.socket_path), limit=MAX_FRAME_BYTES,
+        )
         observer_admission = (await request(observer_reader, observer_writer, 1, "hello", {
             "protocol_version": "1.2", "role": "observer",
             "features": ["serve_observers", "session_history_fidelity", "session_replay_seq"],
