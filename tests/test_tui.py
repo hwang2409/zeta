@@ -4518,6 +4518,7 @@ async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
     chunks = 40
     last = f"chunk-{chunks - 1}"
     trailing_painted = asyncio.Event()
+    frame_elapsed = asyncio.Event()
     paints: list[tuple[StreamEventType | None, str]] = []
     updates: list[StreamEvent] = []
 
@@ -4530,10 +4531,9 @@ async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
         for index in range(chunks):
             publisher.publish(f"chunk-{index}\n", "stdout")
             await asyncio.sleep(0)
-        # Hold the call open so only the frame timer can paint the last chunk.
-        await await_or_fail(
-            trailing_painted.wait(), what="trailing tool-output paint"
-        )
+        # Hold the call open for one tool frame after the last chunk, so only
+        # the frame timer can paint it before TOOL_EXECUTION_END does.
+        await await_or_fail(frame_elapsed.wait(), what="tool frame after burst")
         return "done"
 
     app = TUIApp(
@@ -4556,7 +4556,17 @@ async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
         last_event[:] = [event]
         if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
             updates.append(event)
-        return handle_tool_event(event)
+        handled = handle_tool_event(event)
+        if len(updates) == chunks and not frame_elapsed.is_set():
+            # Release the call just after the open tool frame's own timer.
+            frame = app._tool_invalidation_handle
+            if frame is None:
+                frame_elapsed.set()
+            else:
+                asyncio.get_running_loop().call_at(
+                    frame.when() + 0.05, frame_elapsed.set
+                )
+        return handled
 
     def record_paint() -> None:
         kind = last_event[0].type if last_event else None
@@ -4574,6 +4584,12 @@ async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
         ):
             trailing_painted.set()
 
+    async def no_spinner_pulse() -> None:
+        return None
+
+    # The spinner repaints every SPINNER_INTERVAL; without it, only the tool
+    # frame timer can paint between the burst and TOOL_EXECUTION_END.
+    app._pulse_spinner = no_spinner_pulse
     app._handle_tool_event = record_event
     app._invalidate_prompt = record_paint
     async with owned_app(app):
@@ -4583,6 +4599,7 @@ async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
         text for kind, text in paints if kind is StreamEventType.TOOL_EXECUTION_UPDATE
     ]
     assert len(updates) == chunks
+    assert trailing_painted.is_set(), "frame timer never painted the last chunk"
     assert len(update_paints) <= 3, (
         f"{len(update_paints)} paints for {chunks} tool updates in one frame"
     )
