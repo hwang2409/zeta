@@ -145,6 +145,7 @@ class StaticCredentials:
                     atomic_publish(fd, credential_filename(self.account.provider), raw)
                     fsync_directory(fd)
                 else:
+                    self.store._replace_catalog_login_id(home_fd, self.account, value)
                     self._write(fd, {"key": key, "rejected": False})
                 raw = static_bytes(fd, self.account)
                 if raw is None or parse_static_key(raw) != (key, False):

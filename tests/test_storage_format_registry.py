@@ -19,6 +19,7 @@ from unittest import mock
 import pytest
 
 from zeta import storage_format
+from zeta.accounts.registry import _registry_reference_index
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.receipt import encode_json
@@ -937,6 +938,12 @@ def test_strict_production_validators_are_bound_to_registry(
             publication,
             {"provider": "codex", "name": "default", "sha256": "a" * 64},
             frozenset({"provider", "name", "sha256"}),
+        ),
+        ShapeCase(
+            "account_registry_entry",
+            lambda row: _registry_reference_index({"accounts": {"codex:default": row}, "labels": {}}),
+            {"provider": "codex", "name": "default", "catalog_login_id": "a" * 32},
+            frozenset({"provider", "name"}),
         ),
         ShapeCase(
             "memory_history_provenance",
@@ -2159,7 +2166,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 27  # MODEL_CATALOG_TERMINAL_ERROR
+    assert current["writer_epoch"] == 28  # CATALOG_LOGIN_ID
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2207,7 +2214,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 27  # MODEL_CATALOG_TERMINAL_ERROR
+    assert current["writer_epoch"] == 28  # CATALOG_LOGIN_ID
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

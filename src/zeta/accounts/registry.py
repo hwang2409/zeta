@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, cast
 
 from ..core.session_files import child_directory
+from ..models.catalog import CATALOG_LOGIN_ID
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -72,6 +73,10 @@ def _registry_reference_index(
             raise TypeError
         provider, name = key.split(":", 1)
         require_closed_variant("account.provider", provider)
+        reject_unknown_keys(metadata, "account_registry_entry")
+        login_id = metadata.get("catalog_login_id")
+        if login_id is not None and (type(login_id) is not str or not CATALOG_LOGIN_ID.fullmatch(login_id)):
+            raise ValueError
         account = AccountId(provider, name)
         if key != str(account) or any(
             metadata.get(field) != expected

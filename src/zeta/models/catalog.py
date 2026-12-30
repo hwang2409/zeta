@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from dataclasses import dataclass
+
+from ..protocol.terminal_error import CATALOG_REASON, catalog_terminal_error
 
 
 PROVIDERS = frozenset({"claude", "codex", "ollama", "openai"})
@@ -174,20 +178,209 @@ def default_model(provider: str) -> str | None:
     return DEFAULT_MODELS.get(provider)
 
 
-_LIVE_MODELS: dict[str, frozenset[str]] = {}
+@dataclass(frozen=True, slots=True)
+class HomeIdentity:
+    """One zeta home: its directory identity in this process and its resolved path on disk."""
+
+    device: int
+    inode: int
+    path: str
 
 
-def update_live_catalog(provider: str, models: frozenset[str]) -> None:
-    """Publish a successful live catalog for other model consumers."""
+@dataclass(frozen=True, slots=True)
+class EndpointSource:
+    """An OpenAI-compatible endpoint profile and the source its model list comes from."""
 
-    _LIVE_MODELS[provider] = models
+    profile: str
+    catalog: str
+    base_url: str
+
+    def __post_init__(self) -> None:
+        if not ENDPOINT_SLUG.fullmatch(self.profile) or not self.catalog or not self.base_url:
+            raise ValueError("invalid endpoint source")
+
+
+_ACCOUNT_PROVIDERS = {"claude": "anthropic", "codex": "codex", "openai": "openai"}
+_ACCOUNT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+CATALOG_LOGIN_ID = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogRoute:
+    """The exact route a model listing describes: home, account, login instance, endpoint.
+
+    ``login_id`` is the account's opaque ``catalog_login_id``: random, stable across
+    token refreshes, replaced by every new login. A route is a snapshot taken off the
+    event loop; capture it again before each decision instead of keeping it.
+    """
+
+    home: HomeIdentity
+    provider: str
+    account: str
+    login_id: str
+    endpoint: EndpointSource | None = None
+
+    def __post_init__(self) -> None:
+        stored, _, name = self.account.partition(":")
+        if (
+            _ACCOUNT_PROVIDERS.get(self.provider) != stored
+            or not _ACCOUNT_NAME.fullmatch(name)
+            or not CATALOG_LOGIN_ID.fullmatch(self.login_id)
+            or (self.endpoint is None) == (self.provider == "openai")
+        ):
+            raise ValueError("invalid catalog route")
+
+
+_MODEL_ID = re.compile(r"[A-Za-z0-9_.:@+/-]{1,600}")
+
+
+@dataclass(frozen=True, slots=True)
+class ModelListing:
+    """Model IDs one source reports.
+
+    Only a ``complete`` listing for a route can refuse a model: its publisher asserts
+    it holds every request ID the route accepts, aliases included. A listing without
+    a route only adds names for routing and suggestions. A malformed ID is dropped and
+    makes the whole listing advisory.
+    """
+
+    provider: str
+    models: frozenset[str]
+    route: CatalogRoute | None = None
+    complete: bool = False
+    checked_at: float | None = None
+    expires_at: float | None = None
+
+    def __post_init__(self) -> None:
+        validate_provider(self.provider)
+        if self.route is not None and self.route.provider != self.provider:
+            raise ValueError("listing route serves another provider")
+        if self.complete and (
+            self.route is None
+            or self.checked_at is None
+            or self.expires_at is None
+            or not math.isfinite(self.checked_at)
+            or not math.isfinite(self.expires_at)
+            or self.expires_at <= self.checked_at
+        ):
+            raise ValueError("a complete listing needs a route and a finite check window")
+        given = frozenset(self.models)
+        valid = frozenset(model for model in given if isinstance(model, str) and _MODEL_ID.fullmatch(model))
+        object.__setattr__(self, "models", valid)
+        if valid != given:
+            object.__setattr__(self, "complete", False)
+
+    def decisive(self, now: float) -> bool:
+        return (
+            self.complete
+            and self.checked_at is not None
+            and self.expires_at is not None
+            and self.checked_at <= now < self.expires_at
+        )
+
+
+_LISTINGS: dict[tuple[str, CatalogRoute | None], ModelListing] = {}
+_LISTINGS_LOCK = threading.Lock()
+
+
+def publish_listing(listing: ModelListing) -> None:
+    """Replace the listing for its provider and route; readers keep their snapshot."""
+
+    global _LISTINGS
+    with _LISTINGS_LOCK:
+        _LISTINGS = {**_LISTINGS, (listing.provider, listing.route): listing}
+
+
+def forget_account_listings(home: HomeIdentity, account: str) -> None:
+    """Drop every listing of an account in a home, for example after its login is replaced."""
+
+    global _LISTINGS
+    with _LISTINGS_LOCK:
+        _LISTINGS = {
+            key: listing for key, listing in _LISTINGS.items()
+            if listing.route is None
+            or (listing.route.home.device, listing.route.home.inode, listing.route.account)
+            != (home.device, home.inode, account)
+        }
+
+
+def _live_model_names(provider: str) -> frozenset[str]:
+    return frozenset().union(
+        *(listing.models for listing in _LISTINGS.values() if listing.provider == provider)
+    )
+
+
+_SHOWN_MODELS = 12
+_SHOWN_MODEL_CHARS = 80
+
+
+def _shown(model: str) -> str:
+    if not _MODEL_ID.fullmatch(model):
+        return "<invalid model name>"
+    return model if len(model) <= _SHOWN_MODEL_CHARS else model[: _SHOWN_MODEL_CHARS - 3] + "..."
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUnavailable:
+    """A local refusal: a fresh complete listing for the serving route omits the model."""
+
+    model: str
+    account: str
+    available: tuple[str, ...]
+    available_on: tuple[str, ...]
+    checked_at: float
+
+    def message(self) -> str:
+        shown = ", ".join(_shown(model) for model in self.available[:_SHOWN_MODELS]) or "none"
+        if len(self.available) > _SHOWN_MODELS:
+            shown += f" and {len(self.available) - _SHOWN_MODELS} more"
+        checked = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(self.checked_at))
+        detail = (
+            f"{self.account} cannot use {_shown(self.model)} (model list checked {checked}). "
+            f"available on {self.account}: {shown}."
+        )
+        if self.available_on:
+            detail += f" also available on: {', '.join(self.available_on)}."
+        return f"{catalog_terminal_error(CATALOG_REASON)['message']}\n{detail}"
+
+
+def model_refusal(
+    route: CatalogRoute | None, model: str, *, now: float | None = None
+) -> ModelUnavailable | None:
+    """Refuse only when the route's fresh complete listing lacks the exact model ID.
+
+    Pure: reads published listings only. An unknown route, a missing, advisory or
+    expired listing, or a listed model admits.
+    """
+
+    if route is None:
+        return None
+    listings = _LISTINGS
+    listing = listings.get((route.provider, route))
+    now = time.time() if now is None else now
+    if listing is None or not listing.decisive(now) or model in listing.models:
+        return None
+    available_on = sorted(
+        other.route.account
+        for other in listings.values()
+        if other.route is not None
+        and other.route.account != route.account
+        and (other.route.home, other.route.provider, other.route.endpoint)
+        == (route.home, route.provider, route.endpoint)
+        and other.decisive(now)
+        and model in other.models
+    )
+    checked_at = now if listing.checked_at is None else listing.checked_at
+    return ModelUnavailable(
+        model, route.account, tuple(sorted(listing.models)), tuple(available_on), checked_at
+    )
 
 
 def known_model_names(*, include_openai: bool = False) -> list[str]:
     """Return every known static or successfully loaded live model, sorted."""
 
-    models = (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
-    return sorted(set().union(*models, _OPENAI_METADATA if include_openai else ()))
+    live = (listing.models for listing in _LISTINGS.values())
+    return sorted(set().union(*PROVIDER_MODELS.values(), *live, _OPENAI_METADATA if include_openai else ()))
 
 
 def provider_for_model(model: str) -> str:
@@ -202,7 +395,7 @@ def provider_for_model(model: str) -> str:
         OpenAIModelName.parse(model)
         return "openai"
     for provider, models in PROVIDER_MODELS.items():
-        if model in models or model in _LIVE_MODELS.get(provider, ()):
+        if model in models or model in _live_model_names(provider):
             return provider
     if ":" in model:
         return "ollama"
@@ -221,9 +414,16 @@ __all__ = [
     "PROVIDERS",
     "PROVIDER_MODELS",
     "REMOVED_PROVIDER_ERROR",
+    "CatalogRoute",
+    "EndpointSource",
+    "HomeIdentity",
+    "ModelListing",
+    "ModelUnavailable",
     "default_model",
+    "forget_account_listings",
     "known_model_names",
+    "model_refusal",
     "provider_for_model",
-    "update_live_catalog",
+    "publish_listing",
     "validate_provider",
 ]

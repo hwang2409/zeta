@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import stat
 import threading
 import time
@@ -36,6 +37,12 @@ from ..core.session_files import (
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
+from ..models.catalog import (
+    CatalogRoute,
+    EndpointSource,
+    HomeIdentity,
+    forget_account_listings,
+)
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -44,6 +51,7 @@ from ..oauth import (
     OAuthTokens,
     classify_oauth_refresh_failure,
     credential_file_lock,
+    raise_if_out_of_files,
     raise_if_unreadable,
 )
 from ..storage_format import (
@@ -52,6 +60,7 @@ from ..storage_format import (
     ReplacedHome,
     SetValue,
     StorageFeature,
+    StorageFormatError,
     feature_enabled,
     open_writer,
 )
@@ -450,6 +459,7 @@ class AccountStore(_AccountRegistry):
                 value["accounts"].pop(key)
                 value["labels"].pop(key, None)
                 self._write_registry(home_fd, value)
+                forget_account_listings(self._catalog_home(home_fd), key)
                 remove_account_directory(
                     home_fd,
                     "accounts",
@@ -667,8 +677,79 @@ class AccountStore(_AccountRegistry):
             "provider": account.provider,
             "name": account.name,
         }
+        if self._catalog_login_ids_enabled():
+            value["accounts"][key]["catalog_login_id"] = secrets.token_hex(16)
         value["defaults"].setdefault(account.provider, key)
         self._write_registry(home_fd, value)
+
+    # A catalog_login_id names one login instance for model listings. Every new
+    # credential instance gets a new random one; token refreshes keep it. It is
+    # never derived from a credential, and nothing here reads one.
+
+    def _catalog_login_ids_enabled(self) -> bool:
+        with open_writer(self.home, expected_identity=self._expected_identity) as lease:
+            return feature_enabled(lease.observed_epoch, StorageFeature.CATALOG_LOGIN_ID)
+
+    def _catalog_home(self, home_fd: int) -> HomeIdentity:
+        device, inode = home_identity(home_fd)
+        return HomeIdentity(device, inode, os.path.realpath(self.home))
+
+    def _replace_catalog_login_id(
+        self, home_fd: int, account: AccountId, value: dict[str, Any] | None = None
+    ) -> None:
+        """Give a registered account a new login instance before its credential is replaced.
+
+        Hold the registry lock. The new ID is published first, so a crash before the
+        credential write leaves the old credential with an unused ID: listings are lost,
+        never wrongly reused.
+        """
+        value = value or self._read_registry(home_fd)
+        entry = value["accounts"].get(str(account))
+        if entry is not None and self._catalog_login_ids_enabled():
+            entry["catalog_login_id"] = secrets.token_hex(16)
+            self._write_registry(home_fd, value)
+        forget_account_listings(self._catalog_home(home_fd), str(account))
+
+    def catalog_route(
+        self, account: AccountId, *, endpoint: EndpointSource | None = None
+    ) -> CatalogRoute | None:
+        """Read the account's current route for model listings, off the event loop.
+
+        None means the login instance is unknown: the home is below the feature's
+        epoch, the account has no ID yet, or the registry cannot be read. Callers
+        then make no decision from listings. Reads only accounts.json.
+        """
+        try:
+            with self._read_home() as home_fd:
+                home = self._catalog_home(home_fd)
+                entry = self._read_registry(home_fd)["accounts"].get(str(account))
+            if entry is None or not self._catalog_login_ids_enabled():
+                return None
+        except (AccountError, OSError, StorageFormatError) as exc:
+            raise_if_out_of_files(exc, "account registry")
+            return None
+        return _catalog_route(home, account, entry.get("catalog_login_id"), endpoint)
+
+    def publish_catalog_route(
+        self, account: AccountId, *, endpoint: EndpointSource | None = None
+    ) -> CatalogRoute | None:
+        """Return the route, first giving a registered account without an ID a new one.
+
+        For accounts registered before the feature's epoch. It holds the registry and
+        lifecycle locks, rechecks the record, and never reads or refreshes a credential.
+        The ID is new and random, so no listing published before can match it.
+        """
+        with self.credential_guard(account, timeout=credential_wait_timeout_seconds()) as home_fd:
+            if not self._catalog_login_ids_enabled():
+                return None
+            value = self._read_registry(home_fd)
+            entry = value["accounts"].get(str(account))
+            if entry is None:
+                return None
+            if "catalog_login_id" not in entry:
+                entry["catalog_login_id"] = secrets.token_hex(16)
+                self._write_registry(home_fd, value)
+            return _catalog_route(self._catalog_home(home_fd), account, entry["catalog_login_id"], endpoint)
 
     def migrate(self) -> tuple[str, ...]:
         warnings: list[str] = []
@@ -790,10 +871,13 @@ class AccountStore(_AccountRegistry):
                 warnings.append(f"{problem}, then restart zeta")
                 logger.warning("%s", warnings[-1])
                 return
+            registered = str(account) in self._read_registry(home_fd)["accounts"]
+            if registered and tokens is not None:
+                self._replace_catalog_login_id(home_fd, account)
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
-                if str(account) not in self._read_registry(home_fd)["accounts"]:
+                if not registered:
                     self._register_account(home_fd, account)
                 _delete_publication_pending(account_fd)
             _unlink_legacy(home_fd, legacy_name)
@@ -1160,6 +1244,7 @@ class AccountCredentials:
         if registered:
             with _account_directory(home_fd, self.account) as account_fd:
                 publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
+            self.store._replace_catalog_login_id(home_fd, self.account, value)
             self._write(home_fd, tokens)
             return
         self.store._refuse_orphaning_registration(home_fd, self.account)
@@ -1203,6 +1288,15 @@ class AccountCredentials:
             yield lease
         finally:
             await lease.aclose()
+
+
+def _catalog_route(
+    home: HomeIdentity, account: AccountId, login_id: object, endpoint: EndpointSource | None
+) -> CatalogRoute | None:
+    if not isinstance(login_id, str) or (endpoint is None) == (account.provider == "openai"):
+        return None
+    provider = "claude" if account.provider == "anthropic" else account.provider
+    return CatalogRoute(home, provider, str(account), login_id, endpoint)
 
 
 @contextmanager

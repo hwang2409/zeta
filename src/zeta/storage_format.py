@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 27
+WRITER_EPOCH: Final = 28
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -71,6 +71,7 @@ class StorageFeature(StrEnum):
     MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
+    CATALOG_LOGIN_ID = "catalog_login_id"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -106,6 +107,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
     StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
+    # development epoch on feature/model-registry; renumber to main+1 at port
+    StorageFeature.CATALOG_LOGIN_ID: 28,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -331,6 +334,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "entry_sync_schema_resolution_candidate": frozenset({"kind", "local", "remote", "prepared"}),
     "entry_sync_entry_resolution_candidate": frozenset({"kind", "entry_ids", "local", "remote", "prepared"}),
     "account_publication_marker": frozenset({"provider", "name", "sha256"}),
+    # catalog_login_id is written only at CATALOG_LOGIN_ID's epoch
+    "account_registry_entry": frozenset({"provider", "name", "catalog_login_id"}),
     "memory_history_provenance": frozenset({"session_id", "seq_start", "seq_end", "fragment_start", "fragment_end", "model", "usage"}),
     "entry_memory_snapshot_reference": frozenset({"state"}),
     "legacy_memory_snapshot": frozenset({"brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md"}),
