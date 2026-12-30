@@ -1,5 +1,8 @@
 """Privacy-safe provider error facts shared by receipts and their projections."""
 
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Literal, NotRequired, TypedDict
 
 MODEL_NOT_FOUND = "model_not_found"
@@ -75,3 +78,54 @@ def read_terminal_error(value: object) -> TerminalError | None:
     # Serve replays stored rows, so accept only generated text: current or the pre-refusal wording.
     legacy = {**error, "message": f"{error['code']}: stream error"}
     return error if value in (error, legacy) else None
+
+
+# Resident terminal replies carry this closed cause, set only from typed provider failures.
+type ProviderCauseCode = Literal["logged_out", "usage_limit", "provider_error"]
+PROVIDER_CAUSE_CODES: frozenset[str] = frozenset({"logged_out", "usage_limit", "provider_error"})
+_RESETS_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderCause:
+    """The provider failure behind a resident terminal reply: information, never authority."""
+
+    code: ProviderCauseCode
+    # Only with usage_limit, and only when the provider gave a reset: UTC, whole seconds.
+    resets_at: str | None = None
+
+    def to_wire(self) -> dict[str, str]:
+        wire = {"code": self.code}
+        if self.resets_at is not None:
+            wire["resets_at"] = self.resets_at
+        return wire
+
+
+def provider_cause(code: ProviderCauseCode, resets_at: datetime | None = None) -> ProviderCause:
+    """Build one cause; a reset rounds up to the next whole UTC second."""
+    if code not in PROVIDER_CAUSE_CODES or (resets_at is not None and code != "usage_limit"):
+        raise ValueError("invalid provider cause")
+    if resets_at is None:
+        return ProviderCause(code)
+    reset = resets_at.astimezone(UTC)
+    if reset.microsecond:
+        reset = reset.replace(microsecond=0) + timedelta(seconds=1)
+    return ProviderCause(code, reset.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def read_provider_cause(value: object) -> ProviderCause | None:
+    """Return the cause for its exact closed wire shape, or None for anything else."""
+    if not isinstance(value, dict) or value.keys() - {"code", "resets_at"} or "code" not in value:
+        return None
+    code, resets_at = value["code"], value.get("resets_at")
+    if type(code) is not str or code not in PROVIDER_CAUSE_CODES:
+        return None
+    if "resets_at" not in value:
+        return ProviderCause(code)  # type: ignore[arg-type]
+    if code != "usage_limit" or type(resets_at) is not str or not _RESETS_AT.fullmatch(resets_at):
+        return None
+    try:
+        datetime.fromisoformat(resets_at)
+    except ValueError:
+        return None
+    return ProviderCause(code, resets_at)

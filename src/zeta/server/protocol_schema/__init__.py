@@ -224,6 +224,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_memory` and `state_memory_detail` report the real kind of entries in projects with a '
         'non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds'
     ),
+    FeatureDescriptor.INBOX_REPLY_CAUSE_V1: (
+        '`state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the '
+        "sending machine reported one: zeta resident nodes set it from typed failure data; information, "
+        "not authority"
+    ),
     FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1: (
         '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
     ),

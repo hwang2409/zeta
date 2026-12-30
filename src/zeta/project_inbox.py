@@ -36,7 +36,14 @@ from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
 from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
-from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
+from .protocol.terminal_error import read_provider_cause
+from .relay.message import (
+    MESSAGE_FIELDS,
+    REPLY_CAUSE_FIELD,
+    address_project,
+    is_timestamp,
+    resident_reply_id,
+)
 from .session_liveness import session_is_live
 from .state_snapshot import timestamp_ns
 from .storage_format import (
@@ -186,6 +193,10 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
             raise InboxError("invalid relay sender address")
     elif "relay_message_id" in value:
         raise InboxError("relay message id requires relay origin")
+    if REPLY_CAUSE_FIELD in value and (
+        origin != RELAY_ORIGIN or read_provider_cause(value[REPLY_CAUSE_FIELD]) is None
+    ):
+        raise InboxError("invalid relay reply cause")
     _text(value.get("to_project"), "target project")
     kind = value.get("kind")
     if not isinstance(kind, str) or kind not in KINDS:
@@ -581,7 +592,7 @@ class ProjectInbox:
             self.registry._storage_lease,
             referenced_ids=(recipient_session,),
         ), self._directories(recipient_project, create=True) as dirs:
-            if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
+            if not isinstance(record, dict) or record.keys() - {REPLY_CAUSE_FIELD} != MESSAGE_FIELDS:
                 raise InboxError("invalid relay message fields")
             target = address_project(record["to"])
             if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
@@ -598,6 +609,7 @@ class ProjectInbox:
                 "to_project": recipient_project,
                 "to_session": recipient_session,
                 **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
+                **self._relay_reply_cause(record),
             }, f"{message_id}.json")
             try:
                 local["title"].encode("utf-8")
@@ -607,6 +619,21 @@ class ProjectInbox:
             if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
                 raise InboxError("relay title or body exceeds its size limit")
             return self._publish_outgoing(dirs, message_id, local["body"], local)
+
+    def _relay_reply_cause(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Keep a valid cause only on a resident terminal reply in a home that stores it."""
+        cause = read_provider_cause(record.get(REPLY_CAUSE_FIELD))
+        reply_to = record["in_reply_to"]
+        if (
+            cause is None
+            or not feature_enabled(self.observed_epoch, StorageFeature.REPLY_CAUSE)
+            or record["kind"] != "reply"
+            or not isinstance(reply_to, str)
+            or not is_message_id(reply_to)
+            or record["id"] != resident_reply_id(reply_to)
+        ):
+            return {}
+        return {REPLY_CAUSE_FIELD: cause.to_wire()}
 
     def _publish_outgoing(
         self,
@@ -762,6 +789,7 @@ class ProjectInbox:
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
+        reply_cause: bool = False,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
         from .state_snapshot import BODY_BYTES, clip
@@ -798,6 +826,8 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
+                        if reply_cause and REPLY_CAUSE_FIELD in record:
+                            row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:
                             if isinstance(body, dict):
                                 body, truncated = _spilled_body(dirs[3], message_id, cap=BODY_BYTES)
