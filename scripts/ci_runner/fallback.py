@@ -8,8 +8,11 @@ superseded it (such a run is only cancelled: on main its rerun would replace the
 in the workflow's per-ref concurrency group). Because the single self-hosted runner runs both shards
 sequentially, a queued sibling never cancels a run while another self-hosted shard of the same run
 is in_progress, and once a self-hosted sibling completes, remaining wait is measured from
-max(job.created_at, sibling.completed_at). The macOS workflows send attempt 2 and later to
-macos-latest, so the rerun runs hosted. Jobs that already passed keep their result. A manual
+max(job.created_at, sibling.completed_at). A run with any already failed or timed-out job never
+falls back (and is never repaired by stranded_runs): cancelling the workflow could suppress its
+aggregate check or rerun-failed-jobs could re-execute a real red shard. The macOS workflows send
+attempt 2 and later to macos-latest, so the rerun runs hosted. Jobs that already passed keep their
+result. A manual
 dispatch (the self-hosted proof run, which waits for the one runner on purpose) never falls back.
 It also reruns a run it cancelled but could not rerun (a GitHub error or a timeout between the
 two), from the last 24 hours, unless it was superseded the same way.
@@ -29,6 +32,8 @@ import urllib.parse
 
 LABEL = "zeta-mini"
 WORKFLOWS = ("ci-macos-label.yml", "ci-macos-main.yml")
+SHARD_RED = ("failure", "timed_out")
+QUEUED_STATUSES = ("queued", "waiting", "pending")
 WAIT_SECONDS = 15 * 60
 CANCEL_WAIT_SECONDS = 180
 REPAIR_SECONDS = 24 * 60 * 60
@@ -58,33 +63,46 @@ def parse_time(stamp: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(stamp)
 
 
+def has_red_job(jobs: list[dict]) -> bool:
+    """Whether any job of the run already completed with a real failure or timeout."""
+    return any(job.get("conclusion") in SHARD_RED for job in jobs)
+
+
+def wait_since(job: dict, latest_sibling_done: datetime.datetime | None) -> datetime.datetime:
+    """Effective queue start time for a queued self-hosted shard."""
+    created = parse_time(job["created_at"])
+    return max(created, latest_sibling_done) if latest_sibling_done else created
+
+
 def waiting_jobs(run_id: int, now: datetime.datetime) -> list[dict]:
     """Jobs of the run's latest attempt that ask for the self-hosted runner and have waited too long.
 
     On a single sequential self-hosted runner, a queued sibling waits behind its own running shard:
-    never cancel a run while a self-hosted shard of the same run is in_progress, and once a
-    self-hosted sibling has completed, measure remaining wait from max(job.created_at, sibling.completed_at).
+    never cancel a run while a self-hosted shard of the same run is in_progress, or when any job
+    of the run has already failed or timed out (rerunning failed jobs would re-execute a real red).
+    Once a self-hosted sibling has completed, measure remaining wait from
+    max(job.created_at, sibling.completed_at).
     """
     jobs = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+    if has_red_job(jobs):
+        return []
     self_hosted = [job for job in jobs if LABEL in (job.get("labels") or [])]
     if any(job.get("status") == "in_progress" for job in self_hosted):
         return []
-    completed_at = [
-        parse_time(job["completed_at"])
+    latest_sibling_done = max(
+        (
+            parse_time(job["completed_at"])
+            for job in self_hosted
+            if job.get("status") == "completed" and job.get("completed_at")
+        ),
+        default=None,
+    )
+    return [
+        job
         for job in self_hosted
-        if job.get("status") == "completed" and job.get("completed_at")
+        if job.get("status") in QUEUED_STATUSES
+        and (now - wait_since(job, latest_sibling_done)).total_seconds() > WAIT_SECONDS
     ]
-    latest_sibling_done = max(completed_at, default=None)
-    timed_out = []
-    for job in self_hosted:
-        if job.get("status") not in ("queued", "waiting", "pending"):
-            continue
-        wait_since = parse_time(job["created_at"])
-        if latest_sibling_done is not None and latest_sibling_done > wait_since:
-            wait_since = latest_sibling_done
-        if (now - wait_since).total_seconds() > WAIT_SECONDS:
-            timed_out.append(job)
-    return timed_out
 
 
 def fell_back(job: dict) -> bool:
@@ -137,7 +155,7 @@ def stranded_runs(now: datetime.datetime) -> list[dict]:
             jobs = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
             if any(fell_back(job) for job in jobs):
                 seen.add(run.get("head_branch"))
-                if not superseded(run):
+                if not has_red_job(jobs) and not superseded(run):
                     runs.append(run)
     return runs
 
