@@ -233,7 +233,8 @@ class PendingPromptQueue:
             pending = fold.active_prompts
             unhandled = fold.unread_follow_ups() if return_unread_follow_ups else ()
             legacy_settlement = question_settlement and not return_unread_follow_ups
-            if not legacy_settlement and pending.keys() - {*unhandled, delivering_prompt_id}:
+            settling = {*unhandled, delivering_prompt_id}
+            if not legacy_settlement and any(prompt_id not in settling for prompt_id in pending):
                 return (
                     "pending notification must be read before finish" if return_unread_follow_ups
                     else "pending follow-up must be read before finish"
