@@ -365,6 +365,19 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     )
     failure = RuntimeError("unexpected test exception at /private/test-config with test-secret-canary")
     with patch(target, side_effect=failure) as owner:
+        if method == "attention_form":
+            # This handler fixture bypasses hello and the lifecycle commit. Model
+            # their committed result only after checking the closed paths.
+            client.features = frozenset({"attention_form_v1"})
+            for attachment in (None, SessionForms()):
+                client._attention_forms = attachment
+                with pytest.raises(ProtocolError) as refused:
+                    await handler(client, 7, params, controller)
+                assert refused.value.descriptor is ErrorDescriptor.NO_ACTIVE_SESSION
+            # test-contract: seam prove denied requests never reached the owner
+            owner.assert_not_called()
+            client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
+
         with pytest.raises(ProtocolError) as caught:
             await handler(client, 7, params, controller)
         # test-contract: seam prove the injected failure came from the owner, not adapter setup
