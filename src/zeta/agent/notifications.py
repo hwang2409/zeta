@@ -252,7 +252,7 @@ class AgentNotificationMixin:
         watches = RuntimeWatches(
             flow, session_id, instance_id, self._wake_consumer,
             on_change=self._background_owner.watch_changed,
-            effects=role_watches.effects if role_watches is not None else None,
+            effects=role_watches.effects if role_watches is not None else self._background_owner.watch_effects,
             incoming=role_watches.incoming() if role_watches is not None else None,
         )
         self._runtime_watches = watches

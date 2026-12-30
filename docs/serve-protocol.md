@@ -167,7 +167,11 @@ contain an optional `notices` array of startup
 warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
-handshake while the warning remains current.
+handshake while the warning remains current. When home settings configure
+`[watch.github_app]` but this host does not pass the watch deployment gate (an
+owner-only `0700` home, only a Unix listener, an owner-only private key file), one
+notice reads `github watches off: <reason>`; GitHub watches then stay unavailable.
+The TUI shows the same line at startup.
 
 When the home's stored-format epoch is below the epoch this server writes, and
 the older epoch keeps stored features off, the result also has

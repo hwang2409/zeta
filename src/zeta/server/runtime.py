@@ -90,6 +90,7 @@ from ..storage_format import StorageFormatError
 from ..telemetry import Telemetry
 from ..tools._shared.background_task_types import BackgroundTaskNotice
 from ..tools._shared.run_work import background_task_row
+from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from .protocol import EventDescriptor
 from .session_visibility import ReadScope
 
@@ -265,6 +266,7 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
         role_resume: RoleResume | None = None,
+        unix_listener_only: bool = False,
     ) -> None:
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
@@ -281,13 +283,17 @@ class ServerRuntime:
         self.cli_yolo = cli_yolo
         self._max_turns = max_turns
         # Keep the hello guarantee true for sessions created after an on-disk edit.
-        self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
+        settings = load_settings(home=self.home).settings
+        self.enforce_approvals = settings.enforce_approvals
         if self.enforce_approvals and cli_yolo is not None:
             raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self._role_resume = role_resume
         self.manager = SessionManager(self.home, owner_surface="serve")
+        watch_gate = DeploymentGate.serve(self.home, unix_only=unix_listener_only)
+        self.manager.watch_effects = host_watch_effects(settings, watch_gate)
+        self.watch_notice = host_watch_notice(settings, watch_gate)
         self._project_registry_probed = False
         self._state: SessionState | None = None
         self.attachment_generation = 0
@@ -368,6 +374,7 @@ class ServerRuntime:
         runtime.backend_factory = None
         runtime._role_resume = None
         runtime.manager = SessionManager(runtime.home, owner_surface="serve")
+        runtime.watch_notice = None
         runtime._project_registry_probed = True
         runtime._init_sinks()
         runtime._telemetry_source = lambda: loop.telemetry
@@ -390,7 +397,7 @@ class ServerRuntime:
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
-            "backend_factory", "_role_resume", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
+            "backend_factory", "_role_resume", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))

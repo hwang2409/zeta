@@ -200,6 +200,9 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
             role_resume=role_resume,
+            unix_listener_only=port is None and ws_port is None and (
+                prebound_socket is None or prebound_socket.family == socket.AF_UNIX
+            ),
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
@@ -269,6 +272,7 @@ class ZetaServer:
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
+        self._watch_notice = runtime.watch_notice
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -1469,7 +1473,10 @@ class _Client:
             default_approval_mode=snapshot.effective_default,
             persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
-        startup_notices = [*self.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
+        startup_notices = [
+            *self.server._account_warnings,
+            *filter(None, (missing_runtime_notice(), self.server._watch_notice)),
+        ]
         upgrade = storage_upgrade(self.server.manager.observed_storage_epoch)
         if upgrade is not None:
             result["storage_upgrade"] = storage_upgrade_signal(upgrade)

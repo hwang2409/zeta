@@ -122,6 +122,7 @@ _TOP_KEYS = frozenset(
         "otel",
         "voice",
         "subscription_proxy",
+        "watch",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -286,10 +287,63 @@ def _validated_codex_proxy(data: Mapping[str, Any]) -> CodexProxyConfig | None:
 
 
 @dataclass(frozen=True, slots=True)
+class WatchGitHubApp:
+    """Home-only `[watch.github_app]`: the approved app, installation, and repositories.
+
+    `private_key_path` names an owner-only key file the host reads at sign time;
+    settings hold no key material.
+    """
+
+    app_id: int
+    installation_id: int
+    repositories: tuple[tuple[int, str], ...]
+    private_key_path: Path
+
+
+_REPOSITORY_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}", re.IGNORECASE | re.ASCII)
+
+
+def _validated_watch(data: Mapping[str, Any]) -> WatchGitHubApp | None:
+    if "watch" not in data:
+        return None
+    watch = data["watch"]
+    if not isinstance(watch, dict) or watch.keys() != {"github_app"}:
+        raise SettingsError("invalid [watch] settings")
+    app = watch["github_app"]
+    if not isinstance(app, dict) or app.keys() != {"app_id", "installation_id", "repositories", "private_key_path"}:
+        raise SettingsError("invalid [watch.github_app] settings")
+    app_id, installation_id, repositories, key_path = (
+        app[key] for key in ("app_id", "installation_id", "repositories", "private_key_path")
+    )
+    positive = (lambda value: type(value) is int and 0 < value < 2**63)
+    if (
+        not positive(app_id) or not positive(installation_id)
+        or type(repositories) is not list or not 1 <= len(repositories) <= 64
+        or not isinstance(key_path, str) or not key_path.startswith("/") or "\x00" in key_path
+        or any(part in {"", ".", ".."} for part in key_path[1:].split("/"))
+    ):
+        raise SettingsError("invalid [watch.github_app] settings")
+    approved: list[tuple[int, str]] = []
+    for repository in repositories:
+        if (
+            not isinstance(repository, dict) or repository.keys() != {"id", "name"}
+            or not positive(repository["id"]) or not isinstance(repository["name"], str)
+            or _REPOSITORY_NAME.fullmatch(repository["name"]) is None
+            or repository["name"].split("/")[1] in {".", ".."}
+        ):
+            raise SettingsError("invalid [watch.github_app] repository")
+        approved.append((repository["id"], repository["name"]))
+    if len({rid for rid, _ in approved}) != len(approved) or len({name.casefold() for _, name in approved}) != len(approved):
+        raise SettingsError("duplicate [watch.github_app] repository")
+    return WatchGitHubApp(app_id, installation_id, tuple(approved), Path(key_path))
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Validated settings from the merged global+project files."""
 
     codex_proxy: CodexProxyConfig | None = None
+    watch_github_app: WatchGitHubApp | None = None
     provider: str | None = None
     model: str | None = None
     yolo: bool | None = None
@@ -462,6 +516,8 @@ def _load_layers(
         raise SettingsError(f"[otel] is global-only; remove it from {where}")
     if "subscription_proxy" in project_data:
         raise SettingsError("[subscription_proxy] is global-only")
+    if "watch" in project_data:
+        raise SettingsError("[watch] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -936,6 +992,7 @@ def _validate(
     keybindings = _validated_keybindings(data, notices)
     return Settings(
         codex_proxy=_validated_codex_proxy(data),
+        watch_github_app=_validated_watch(data),
         provider=provider,
         model=model,
         yolo=yolo,
