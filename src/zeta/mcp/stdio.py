@@ -247,7 +247,7 @@ class StdioMCPClient(MCPClient):
         self.config = config
         self._capture_stderr = capture_stderr and not form_enabled
         self._form_enabled = form_enabled
-        self._forms = FormConnection(False)
+        self._forms = FormConnection(False, self._retire_form_generation)
         self.protocol_version: str | None = None
         self.capabilities: dict[str, object] | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -331,7 +331,7 @@ class StdioMCPClient(MCPClient):
     ) -> None:
         """Spawn with no executor work: close waits for this under the spawn lock."""
         self._reader_error = None
-        self._forms = FormConnection(False)
+        self._forms = FormConnection(False, self._retire_form_generation)
         try:
             process, exited = await _create_process(
                 self.config.command,
@@ -600,6 +600,9 @@ class StdioMCPClient(MCPClient):
         message = {"jsonrpc": "2.0", "method": method, "params": dict(params)}
         await self._write_request(process, message)
 
+    def _retire_form_generation(self) -> None:
+        self._retire_generation(MCPTransportError("MCP form request lane exceeded its limits or lost delivery"))
+
     def _retire_generation(
         self,
         reason: MCPTransportError,
@@ -864,8 +867,8 @@ class StdioMCPClient(MCPClient):
                 async for frame in frames:
                     if generation == self._generation:
                         if not self._forms.dispatch(
-                            frame.value, partial(self._write_request, process), process,
-                            wire_bytes=frame.total_bytes,
+                            frame.value, partial(self._write_request, process),
+                            parent=self._forms.stdio_owner(), wire_bytes=frame.total_bytes,
                         ):
                             self._publish_frame(frame, self._pending)
                     else:

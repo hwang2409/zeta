@@ -30,7 +30,7 @@ def _strict_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _load_json(data: bytes) -> object:
+def _load_json(data: bytes | bytearray) -> object:
     return json.loads(data, object_pairs_hook=_strict_object)
 
 
@@ -50,13 +50,13 @@ class _FrameSeal:
         handle.write(struct.pack(">I", len(ciphertext)))
         handle.write(ciphertext)
 
-    def read(self, handle: BinaryIO) -> bytes:
+    def read(self, handle: BinaryIO) -> bytearray:
         handle.seek(0)
         plaintext = bytearray()
         for index in range(self._count):
             length, = struct.unpack(">I", handle.read(4))
             plaintext.extend(self._aead.decrypt(index.to_bytes(12, "big"), handle.read(length), None))
-        return bytes(plaintext)
+        return plaintext
 
 
 def _format_wire_limit(size: int) -> str:

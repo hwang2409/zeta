@@ -635,6 +635,7 @@ class DecisionsMixin:
     def _decisions_answer_input(self) -> None:
         if self._decisions_panel.mode not in {"answer", "form"}:
             return
+        self._decisions_panel.bound_form_input()
         self._refresh_decisions_panel(keep_offset=True)
 
     def _refresh_decisions_panel(self, *, keep_offset: bool = False) -> None:

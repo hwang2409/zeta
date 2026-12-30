@@ -118,7 +118,7 @@ class StreamableHTTPMCPClient(MCPClient):
     ) -> None:
         self.config = config
         self._form_enabled = form_enabled
-        self._forms = FormConnection(False)
+        self._forms = FormConnection(False, self._retire_form_generation)
         self._client = client or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
         self._owns_client = client is None
         self._session_id: str | None = None
@@ -603,11 +603,8 @@ class StreamableHTTPMCPClient(MCPClient):
         carried_generation = self._session_generation
         forms = self._forms
         operation = FORM_OPERATION.get() if payload["method"] == "tools/call" else None
-        stream = object()
         complete = False
         retry = False
-        # From here until the response status is known, GET correlation must
-        # account for this POST, even if the peer emits a request before SSE headers.
         forms.sent(request_id, operation)
         try:
             async with self._checked_stream(
@@ -624,14 +621,15 @@ class StreamableHTTPMCPClient(MCPClient):
                 if forms is self._forms and session_id is not None and session_id != carried_session_id:
                     if payload["method"] != "initialize":
                         forms.close()
-                        self._forms = FormConnection(forms.enabled)
+                        self._forms = FormConnection(forms.enabled, self._retire_form_generation)
                         self._session_generation += 1
                     self._session_id = session_id
                     self._notification_event_id = None
                 if "text/event-stream" in response.headers.get("content-type", ""):
-                    send = partial(self._send_form_response, forms, carried_session_id, oauth_token)
+                    send = partial(self._send_form_response, forms, self._session_id, oauth_token)
+
                     def dispatch(event: _SSEEvent) -> bool:
-                        return forms.dispatch(event.value, send, stream, parent=request_id, wire_bytes=event.wire_bytes)
+                        return forms.dispatch(event.value, send, parent=request_id, wire_bytes=event.wire_bytes)
 
                     def mark_complete() -> bool:
                         nonlocal complete
@@ -657,8 +655,6 @@ class StreamableHTTPMCPClient(MCPClient):
                 raise
         finally:
             forms.ended(request_id, delivered_result=complete)
-            if not complete:
-                forms.stream_lost(stream)
             state.response = None
         recovery = self._start_session_recovery(carried_generation, carried_session_id)
         if recovery is not None:
@@ -699,6 +695,10 @@ class StreamableHTTPMCPClient(MCPClient):
         if recovery is not None:
             await asyncio.shield(recovery)
 
+    def _retire_form_generation(self) -> None:
+        if not self._closed and not self._sealed:
+            self._start_session_recovery(self._session_generation, self._session_id)
+
     def _start_session_recovery(
         self, generation: int, session_id: str | None
     ) -> asyncio.Task[None] | None:
@@ -726,7 +726,7 @@ class StreamableHTTPMCPClient(MCPClient):
                 self._notification_task = None
         self._session_id = None
         self._notification_event_id = None
-        self._forms = FormConnection(False)
+        self._forms = FormConnection(False, self._retire_form_generation)
         await self._initialize_session()
         if self._closed:
             return
@@ -786,38 +786,37 @@ class StreamableHTTPMCPClient(MCPClient):
         if last_event_id:
             extra_headers["last-event-id"] = last_event_id
         forms = self._forms
-        stream = object()
         send = partial(self._send_form_response, forms, session_id, oauth_token)
-        try:
-            async with self._checked_stream(
-                "GET",
-                oauth_token,
-                accept="text/event-stream",
-                extra_headers=extra_headers,
-                # A quiet stream is healthy: only connect and write are bounded.
-                timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, read=None),
-            ) as response:
-                started = asyncio.get_running_loop().time()
-                delivered = False
-                events = _iter_sse_event_records(response, self._spill_store, self._limits)
-                async with contextlib.aclosing(events):
-                    async for event in events:
-                        if self._session_id != session_id or self._forms is not forms:
-                            return delivered
-                        if event.event_id and event.event_id == last_event_id:
-                            continue
-                        delivered = True
-                        if event.event_id is not None:
-                            last_event_id = event.event_id
-                            self._notification_event_id = event.event_id
-                        if not forms.dispatch(event.value, send, stream, wire_bytes=event.wire_bytes):
-                            _dispatch_sse_notification(event.value, self._notification_sink)
-                return delivered or (
-                    asyncio.get_running_loop().time() - started
-                    >= NOTIFICATION_STREAM_HEALTHY_SECONDS
-                )
-        finally:
-            forms.stream_lost(stream)
+        async with self._checked_stream(
+            "GET",
+            oauth_token,
+            accept="text/event-stream",
+            extra_headers=extra_headers,
+            # A quiet stream is healthy: only connect and write are bounded.
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, read=None),
+        ) as response:
+            if response.headers.get("mcp-session-id", session_id) != session_id:
+                return False
+            started = asyncio.get_running_loop().time()
+            delivered = False
+            events = _iter_sse_event_records(response, self._spill_store, self._limits)
+            async with contextlib.aclosing(events):
+                async for event in events:
+                    if self._session_id != session_id or self._forms is not forms or forms.closed:
+                        return delivered
+                    if event.event_id and event.event_id == last_event_id:
+                        continue
+                    delivered = True
+                    if event.event_id is not None:
+                        last_event_id = event.event_id
+                        self._notification_event_id = event.event_id
+                    # GET has no tools/call parent under MCP 2025-06-18.
+                    if not forms.dispatch(event.value, send, wire_bytes=event.wire_bytes):
+                        _dispatch_sse_notification(event.value, self._notification_sink)
+            return delivered or (
+                asyncio.get_running_loop().time() - started
+                >= NOTIFICATION_STREAM_HEALTHY_SECONDS
+            )
 
     async def _send_notification(
         self,

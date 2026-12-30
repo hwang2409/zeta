@@ -163,6 +163,19 @@ class DecisionsPanel:
     def fields(self) -> tuple[str, ...]:
         return tuple(self.form["requested_schema"]["properties"]) if self.form else ()
 
+    def bound_form_input(self) -> None:
+        if self.form is None or not self.fields():
+            return
+        from prompt_toolkit.document import Document
+
+        field = self.form["requested_schema"]["properties"][self.fields()[self.field_index]]
+        limit = field.get("maxLength", 4096) if field["type"] == "string" else 64
+        text = self.answer_field.text
+        if len(text) > limit:
+            cursor = self.answer_field.buffer.cursor_position
+            self.answer_field.set_document(Document(text[:limit], min(cursor, limit)), notify=False)
+            self.form_error = "Field length limit reached"
+
     def move_field(self, delta: int) -> None:
         keys = self.fields()
         if keys:

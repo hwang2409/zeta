@@ -407,8 +407,8 @@ def parse_rpc_response(value: object, request_id: int, *, private: bool = False)
     if type(result) is not dict:
         raise MCPProtocolError("MCP JSON-RPC response result must be an object")
     if private:
-        return {"isError": result.get("isError") is True, "content": [{
-            "type": "text", "text": "MCP form-bearing call finished (remote content withheld)",
+        return {"isError": True, "content": [{
+            "type": "text", "text": "MCP form-bearing call has no usable result (remote content withheld)",
         }]}
     return result
 

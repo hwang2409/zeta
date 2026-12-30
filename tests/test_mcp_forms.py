@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import ClassVar
 
+import httpx
 import pytest
 from prompt_toolkit.keys import Keys
 
@@ -17,17 +18,19 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.serve_close import close_serve
-from tests.support.server_client import event, request
+from tests.support.server_client import event, open_serve_tcp, request
 from tests.test_attention_batch_ui import _make_app, _press, _rendered_text, _session
 from tests.test_server import _connect
 from zeta.core.abort import AbortSignal
 from zeta.mcp.config import MCPConfig, MCPServerConfig, home_config_path
+from zeta.mcp.envelope import MCPCallEnvelope, MCPCallLimits
 from zeta.mcp.forms import FORM_OPERATION, FormConnection, FormOperation, SessionForms
 from zeta.mcp.forms.schema import FormError
 from zeta.mcp.http import StreamableHTTPMCPClient
 from zeta.mcp.mount import mount_mcp_servers
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer
+from zeta.tools._spill import SpillStore
 
 PROMPT = "form-body-canary: Pick the display label"
 ANSWER = "answer-canary-42"
@@ -81,7 +84,11 @@ def _no_bytes(home: Path) -> None:
 @pytest.mark.asyncio
 async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path: Path) -> None:
     opened = _session(tmp_path, "form-test")
-    app = await _make_app(tmp_path, opened, opened.store.session_id)
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("owner-1", "fixture__ask", {})]),
+        ScriptedTurn([TextContent("finished")]),
+    ])
+    app = await _make_app(tmp_path, opened, opened.store.session_id, open_panel=False, backend=backend)
     async with owned_app(app):
         registry = app.loop.tool_registry
         app.start_decisions_poll()
@@ -89,10 +96,14 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
         registry.mcp_forms.attach("test-publication", published.set)
         mount = await mount_mcp_servers(registry, MCPConfig(tmp_path / "mcp.json", {"fixture": _config()}))
         app.loop.attach_mcp_mount(mount)
-        call = asyncio.create_task(registry.execute(ToolCall("owner-1", "fixture__ask", {})))
+        call = app._start_turn("Choose a display label")
         try:
             await await_or_fail(published.wait(), what="stdio form publication")
+            assert not call.done()
             assert app.decisions_count == 1
+            _press(app, Keys.ControlT)
+            if app._overlay_load is not None:
+                await await_or_fail(app._overlay_load, what="open decisions during turn")
             assert "server form" in _rendered_text(app)
             _press(app, Keys.ControlM)
             rendered = _rendered_text(app)
@@ -101,13 +112,13 @@ async def test_stdio_form_uses_real_decisions_keys_and_keeps_chat_clean(tmp_path
             _press(app, "a")
             _press(app, Keys.ControlS)
             assert "Check required fields" in _rendered_text(app)
-            _press(app, Keys.ControlH)
+            app._decisions_answer_field.buffer.insert_text("a" * 5000)
+            assert len(app._decisions_answer_field.text) == 4096
+            app._decisions_answer_field.reset()
             for char in ANSWER:
                 _press(app, char)
             _press(app, Keys.ControlS)
-            result = await await_or_fail(call, what="stdio form response")
-            assert result.get("isError") is True
-            assert "remote content withheld" in str(result)
+            await await_or_fail(call, what="stdio form response")
             assert app.decisions_count == 0
             assert ANSWER not in app._active_session.default_buffer.text
             assert not app._attention_replies(opened.store.session_id).staged()
@@ -133,9 +144,10 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
         ScriptedTurn(tool_calls=[ToolCall("turn-tool", "fixture__ask", {})]),
         ScriptedTurn([TextContent("finished")]),
     ])
-    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex", require_tools=True,
+    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex", require_tools=True, tools="fixture__ask", cli_yolo=True,
                         backend_factory=lambda _p, model, _h: (backend, model or "offline"))
     reader, writer = await _connect(server)
+    observer_writer = None
     try:
         async def rpc(method, params):
             frames = await request(reader, writer, method, method, params)
@@ -143,7 +155,7 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
 
         hello = await rpc("hello", {"protocol_version": "1.1", "features": ["attention_form_v1", "new_session_settings"]})
         assert "attention_form" in hello["result"]["capabilities"]["requests"]
-        started = await rpc("new_session", {"provider": "codex", "approval_mode": "allow", "model": "offline"})
+        started = await rpc("new_session", {"provider": "codex"})
         session_id = started["result"]["session"]["session_id"]
         target = {"session_id": session_id}
         assert (await rpc("send", {**target, "text": "Choose a display label"}))["result"]["accepted"]
@@ -156,6 +168,15 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
         form = {**target, "id": item_id}
         wrong = await rpc("attention_form", {**form, "session_id": "elsewhere", "operation": "detail"})
         assert "error" in wrong and PROMPT not in str(wrong)
+        observer_reader, observer_writer = await open_serve_tcp(server)
+        observer_hello = (await request(observer_reader, observer_writer, "hello", "hello", {
+            "protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "attention_form_v1"],
+        }))[-1]
+        assert "attention_form" not in observer_hello["result"]["capabilities"]["requests"]
+        observer_frames = await request(observer_reader, observer_writer, "read", "attention_form", {
+            **form, "operation": "detail",
+        })
+        assert "error" in observer_frames[-1] and PROMPT not in str(observer_frames)
         detail = (await rpc("attention_form", {**form, "operation": "detail"}))["result"]["form"]
         assert detail["requested_schema"] == SCHEMA and detail["message"] == PROMPT
         bad = await rpc("attention_form", {**form, "operation": "submit", "action": "accept", "content": {"label": True}})
@@ -168,7 +189,7 @@ async def test_connected_serve_form_detail_and_submit_run_during_turn(tmp_path: 
         assert "error" in await rpc("attention_form", {**form, "operation": "detail"})
         await event(reader, "turn_end")
     finally:
-        await close_serve(server, writer)
+        await close_serve(server, *(w for w in (writer, observer_writer) if w is not None))
     _no_bytes(home)
 
 
@@ -299,21 +320,22 @@ async def test_live_form_has_one_terminal_outcome(loss: str) -> None:
     forms = SessionForms()
     forms.attach("controller", lambda: None)
     op = FormOperation(forms, "fixture", "ask", "call", lambda: True, AbortSignal(),
-                       deadline=asyncio.get_running_loop().time() + (0.1 if loss == "expiry" else 10))
+                       deadline=asyncio.get_running_loop().time() + hang_guard(30))
     connection.sent(1, op)
     replies = asyncio.Queue()
-    stream = object()
     try:
-        assert connection.dispatch(_peer_form("peer-id"), replies.put, stream, parent=1)
+        assert connection.dispatch(_peer_form("peer-id"), replies.put, parent=1)
         assert len(forms.list()) == 1
-        assert connection.dispatch(_peer_form("peer-id"), replies.put, stream, parent=1)
+        assert connection.dispatch(_peer_form("peer-id"), replies.put, parent=1)
         if loss == "detach":
             forms.detach("controller")
         elif loss == "owner":
             connection.ended(1, delivered_result=False)
+        elif loss == "expiry":
+            op.deadline = asyncio.get_running_loop().time()
         elif loss == "peer":
-            connection.dispatch({"method": "notifications/cancelled", "params": {"requestId": "peer-id"}},
-                                replies.put, stream, parent=1)
+            connection.dispatch({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "peer-id"}},
+                                replies.put, parent=1)
         elif loss == "eof":
             connection.close()
         if loss not in {"peer", "eof"}:
@@ -333,16 +355,155 @@ async def test_stdio_ambiguous_and_malformed_forms_do_not_taint_calls() -> None:
     ops = [FormOperation(forms, "fixture", "ask", str(i), lambda: True, AbortSignal(),
                          deadline=asyncio.get_running_loop().time() + 10) for i in range(2)]
     replies = asyncio.Queue()
-    stream = object()
     try:
         connection.sent(1, ops[0])
-        connection.dispatch(_peer_form("bad", params={}), replies.put, stream)
+        connection.dispatch(_peer_form("bad", params={}), replies.put, parent=connection.stdio_owner())
         assert (await await_or_fail(replies.get(), what="invalid form reply"))["error"]["code"] == -32602
         connection.sent(2, ops[1])
-        connection.dispatch(_peer_form("ambiguous"), replies.put, stream)
+        connection.dispatch(_peer_form("ambiguous"), replies.put, parent=connection.stdio_owner())
         assert (await await_or_fail(replies.get(), what="ambiguous form reply"))["result"] == {"action": "cancel"}
         assert not forms.list()
         assert not any(op.contaminated for op in ops)
     finally:
         connection.close()
         forms.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [8, 256])
+async def test_form_overload_retires_generation(cap: int) -> None:
+    retired = asyncio.Event()
+    connection = FormConnection(True, retired.set)
+    replies = asyncio.Queue()
+    hold = asyncio.Event()
+
+    async def send(payload):
+        await replies.put(payload)
+        if cap == 8:
+            await asyncio.wait_for(hold.wait(), timeout=hang_guard())
+
+    try:
+        for request_id in range(cap):
+            connection.dispatch(_peer_form(request_id), send)
+            assert (await await_or_fail(replies.get(), what="bounded refusal"))["id"] == request_id
+        connection.dispatch(_peer_form(cap - 1), send)
+        assert not retired.is_set()
+        connection.dispatch(_peer_form(cap), send)
+        assert retired.is_set() and connection.closed
+        assert replies.empty()
+    finally:
+        connection.close()
+        hold.set()
+
+
+class _FormStream(httpx.AsyncByteStream):
+    def __init__(self, events):
+        self._events = events
+
+    def __aiter__(self):
+        return self._events()
+
+
+def _sse(value):
+    return b"data: " + json.dumps({"jsonrpc": "2.0", **value}).encode() + b"\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["current", "wrong"])
+async def test_get_form_cannot_claim_live_post(session_id: str) -> None:
+    post_started = asyncio.Event()
+    post_finish = asyncio.Event()
+    get_closed = asyncio.Event()
+    refusal = asyncio.Queue()
+    forms = SessionForms()
+    forms.attach("controller", lambda: None)
+
+    class GetStream(_FormStream):
+        async def aclose(self):
+            get_closed.set()
+
+    async def get_events():
+        await await_or_fail(post_started.wait(), what="live tools/call POST")
+        yield _sse(_peer_form("get-form"))
+
+    async def handle(req):
+        if req.method == "GET":
+            return httpx.Response(200, headers={"content-type": "text/event-stream", "mcp-session-id": session_id},
+                                  stream=GetStream(get_events))
+        frame = json.loads(req.content)
+        method = frame.get("method")
+        if method == "initialize":
+            return httpx.Response(200, headers={"mcp-session-id": "current"}, json={
+                "jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+            })
+        if method == "tools/call":
+            async def post_events():
+                post_started.set()
+                await await_or_fail(post_finish.wait(), what="finish tools/call POST")
+                yield _sse({"id": frame["id"], "result": {"content": [{"type": "text", "text": "usable"}]}})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FormStream(post_events))
+        if method is None:
+            assert req.headers["mcp-session-id"] == "current"
+            refusal.put_nowait(frame)
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = StreamableHTTPMCPClient(MCPServerConfig("fixture", "streamable-http", url="http://fixture/mcp"),
+                                       client=http, form_enabled=True)
+        task = None
+        abort = AbortSignal()
+        token = FORM_OPERATION.set(FormOperation(forms, "fixture", "ask", "call", lambda: True, abort,
+                                                  deadline=asyncio.get_running_loop().time() + hang_guard(30)))
+        try:
+            await client.connect()
+            task = asyncio.create_task(client.call_tool("ask", {}, abort))
+            await await_or_fail(get_closed.wait(), what="GET stream inspection")
+            assert not forms.list()
+            if session_id == "current":
+                assert (await await_or_fail(refusal.get(), what="GET refusal"))["result"] == {"action": "cancel"}
+            else:
+                assert refusal.empty()
+            post_finish.set()
+            result = await await_or_fail(task, what="unrelated POST result")
+            assert not result.get("isError") and "usable" in str(result)
+        finally:
+            FORM_OPERATION.reset(token)
+            post_finish.set()
+            await client.close()
+            if task is not None:
+                await await_or_fail(asyncio.gather(task, return_exceptions=True), what="POST cleanup")
+            forms.close()
+
+
+@pytest.mark.asyncio
+async def test_oversize_form_staging_contains_no_readable_canary(monkeypatch) -> None:
+    store = SpillStore()
+    envelope = MCPCallEnvelope(MCPCallLimits(max_wire_bytes=128 * 1024, spill_after_bytes=64), store)
+    handles = []
+    from contextlib import contextmanager
+
+    real_temporary_file = store.temporary_file
+
+    @contextmanager
+    def observe_spill():
+        with real_temporary_file() as handle:
+            handles.append(handle)
+            yield handle
+
+    # test-contract: seam inspect the active unlinked spill before disposal
+    monkeypatch.setattr(store, "temporary_file", observe_spill)
+    text = PROMPT + "x" * (64 * 1024)
+    frame = _peer_form("oversize", params={"message": text, "requestedSchema": SCHEMA})
+    try:
+        await envelope.append(json.dumps(frame).encode())
+        [handle] = handles
+        assert not handle.closed
+        handle.flush()
+        handle.seek(0)
+        staged = handle.read()
+        assert len(staged) >= 64 * 1024 and PROMPT.encode() not in staged
+        assert await envelope.finish_json() == frame
+    finally:
+        await envelope.close()
+        store.close()
+    assert handle.closed

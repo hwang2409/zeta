@@ -1,5 +1,7 @@
 """Direct controller access to one ephemeral MCP form."""
 
+from contextlib import contextmanager
+
 from .resource_protocol import Access, ResourceMethod
 
 FEATURE = "attention_form_v1"
@@ -43,21 +45,48 @@ def detach_attention_forms(client) -> None:
         forms.detach(client)
 
 
+def _can_answer(client) -> bool:
+    return FEATURE in client.features and client.role == "controller" and not client.peer_closed()
+
+
+@contextmanager
+def stage_attention_forms(client, control):
+    """Authorize the lifecycle caller's incoming loop before MCP discovery.
+
+    The swap holds an exclusive setup lease, but has not published that loop
+    for RPC access yet. Keep the outgoing binding intact until commit.
+    """
+    staged = None
+
+    def bind() -> None:
+        nonlocal staged
+        if _can_answer(client):
+            staged = _attach(client, control)
+
+    with control.runtime.before_activate(bind):
+        try:
+            yield
+        finally:
+            if staged is not None and staged is not client._attention_forms:
+                staged.detach(client)
+
+
 def bind_attention_forms(client, controller) -> None:
+    if (not _can_answer(client) or controller.runtime.loop is None
+            or not controller.is_current_binding(client)):
+        return
+    forms = controller.runtime.loop.tool_registry.mcp_forms
+    if forms is not client._attention_forms:
+        detach_attention_forms(client)
+        client._attention_forms = _attach(client, controller.control)
+
+
+def _attach(client, control):
     from .protocol import EventDescriptor
 
-    runtime = controller.runtime
-    if ("attention_form_v1" not in client.features or client.role != "controller"
-            or runtime.loop is None or not controller.is_current_binding(client)
-            or client.peer_closed()):
-        return
+    runtime = control.runtime
     forms = runtime.loop.tool_registry.mcp_forms
-    if forms is client._attention_forms:
-        return
-    detach_attention_forms(client)
-    client._attention_forms = forms
     session_id = runtime.session_id
-    control = controller.control
 
     def refresh() -> None:
         if (client.peer_closed() or runtime.session_id != session_id
@@ -69,3 +98,4 @@ def bind_attention_forms(client, controller) -> None:
         )
 
     forms.attach(client, refresh)
+    return forms

@@ -53,6 +53,7 @@ from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
 from .. import model_selection, resident_budget_wire
+from ..attention_forms import stage_attention_forms
 from ..host_commands import SessionHostCommands
 from ..parking import keeps_resident
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
@@ -180,7 +181,7 @@ async def _session_swap(
     outgoing = controller.control
     multi = server.controllers.controller_mode == "multi"
     if not multi and (not park or not keeps_resident(outgoing)):
-        with outgoing.reserve_session_swap():
+        with outgoing.reserve_session_swap(), stage_attention_forms(self, outgoing):
             server.connections.replay_session_replaced()
             yield None, _Outgoing()
         return
@@ -190,7 +191,7 @@ async def _session_swap(
         (server.new_pair(controller, connection=self) if multi else server.new_pair()) as reservation,
     ):
         incoming = reservation.record
-        with incoming.control.reserve_session_swap():
+        with incoming.control.reserve_session_swap(), stage_attention_forms(self, incoming.control):
             try:
                 await incoming.control.controller_claimed()
                 yield incoming, leaving

@@ -100,10 +100,10 @@ class _FixedOutput(DummyOutput):
 
 
 async def _make_app(
-    home: Path, opened, source_session_id: str, *, open_panel: bool = True
+    home: Path, opened, source_session_id: str, *, open_panel: bool = True, backend: FakeBackend | None = None
 ) -> TUIApp:
     app = TUIApp(
-        AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()),
+        AgentLoop(backend or FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="fake",
         console=Console(file=StringIO(), force_terminal=True),

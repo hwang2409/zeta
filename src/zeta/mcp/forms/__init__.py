@@ -26,9 +26,14 @@ class LiveForm:
     message: str = field(repr=False)
     schema: dict = field(repr=False)
     expiry: float
-    answer: asyncio.Future[dict] = field(repr=False)
-    task: asyncio.Task | None = field(default=None, repr=False)
-    writing: bool = False
+    answer: asyncio.Future[dict | None] = field(repr=False)
+    local_cancelled: bool = False
+    writing_answer: bool = False
+
+    def settle(self, answer: dict | None) -> None:
+        if not self.answer.done():
+            self.answer.set_result(answer)
+            self.operation.forms._remove(self)
 
     def summary(self) -> dict:
         return {"id": self.id, "kind": "server_form", "server": self.operation.server,
@@ -110,6 +115,8 @@ class SessionForms:
         global _live
         if not self.available or len(self._rows) >= 8 or _live >= _MAX_LIVE:
             return False
+        row.operation.row = row
+        row.operation.contaminated = True
         self._rows[row.id] = row
         _live += 1
         self._changed()
@@ -136,8 +143,7 @@ class SessionForms:
     def submit(self, item_id: str, action: object, content: object = None) -> None:
         row = self._lookup(item_id)
         answer = form_answer(row.schema, action, content)
-        self._remove(row)
-        row.answer.set_result(answer)
+        row.settle(answer)
 
 
 @dataclass(slots=True, eq=False)
@@ -161,64 +167,76 @@ class FormOperation:
                 and asyncio.get_running_loop().time() < self.deadline)
 
     def withdraw(self) -> None:
-        row = self.row
-        if row is not None:
-            self.row = None
-            self.forms._remove(row)
-            if row.task is not None:
-                row.task.cancel()
+        if self.row is not None:
+            self.row.local_cancelled = True
+            self.row.settle({"action": "cancel"})
 
 
 # Set around the actual client call, never around actor setup or its mailbox.
 FORM_OPERATION: ContextVar[FormOperation | None] = ContextVar("mcp_form_operation", default=None)
 
 
+@dataclass(slots=True)
+class _Job:
+    task: asyncio.Task[None]
+    row: LiveForm | None
+
+    def lose_route(self) -> None:
+        # Also handles a task that has not started, so its finally cannot run.
+        if self.row is not None:
+            row = self.row
+            row.settle(None)
+            row.operation.row = None
+            if row.writing_answer:
+                row.operation.delivery_unknown = True
+        self.task.cancel()
+
+
 class FormConnection:
     """One process/session generation's typed peer ID space and outbound owners."""
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, retire: Callable[[], None] = lambda: None) -> None:
         self.enabled = enabled
-        self.active: dict[int, FormOperation | None] = {}
-        self.unsafe = False
+        self._retire = retire
+        self._active: dict[int, FormOperation | None] = {}
+        self._ambiguous = False
         self._seen: set[tuple[type, int | str]] = set()
-        self._jobs: dict[tuple[type, int | str], tuple[asyncio.Task, FormOperation | None, object]] = {}
+        self._jobs: dict[tuple[type, int | str], _Job] = {}
         self.closed = False
 
     def sent(self, rpc_id: int, operation: FormOperation | None) -> None:
-        if self.active:
-            self.unsafe = True
-        self.active[rpc_id] = operation
+        if not self.closed:
+            if self._active:
+                self._ambiguous = True
+            self._active[rpc_id] = operation
 
     def ended(self, rpc_id: int, *, delivered_result: bool) -> None:
-        if rpc_id not in self.active:
-            return
-        operation = self.active.pop(rpc_id)
-        if not delivered_result:
-            self.unsafe = True
-        if operation is None:
-            return
-        if delivered_result and operation.row is not None and operation.row.writing:
-            # The result may arrive before HTTP returns the 202 on the answer POST.
-            return
-        operation.withdraw()
-        for task, owner, _ in tuple(self._jobs.values()):
-            if owner is operation:
-                task.cancel()
+        if rpc_id in self._active:
+            operation = self._active.pop(rpc_id)
+            if not delivered_result:
+                self._ambiguous = True
+            if operation is not None:
+                operation.withdraw()
+
+    def stdio_owner(self) -> int | None:
+        # No wire parent on stdio. Overlap or a lost outbound reply means a
+        # later inbound frame could belong to another call on this process.
+        if not self._ambiguous and len(self._active) == 1:
+            return next(iter(self._active))
+        return None
 
     def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
-        for rpc_id in tuple(self.active):
-            self.ended(rpc_id, delivered_result=False)
-        for task, _, _ in tuple(self._jobs.values()):
-            task.cancel()
+        for job in self._jobs.values():
+            job.lose_route()
+        self._active.clear()
 
-    def stream_lost(self, stream: object) -> None:
-        for task, owner, source in tuple(self._jobs.values()):
-            if source is stream:
-                self.unsafe = True
-                if owner is not None:
-                    owner.withdraw()
-                task.cancel()
+    def _retire_generation(self) -> None:
+        if not self.closed:
+            self.close()
+            self._retire()
 
     @staticmethod
     def _key(value: object) -> tuple[type, int | str] | None:
@@ -229,38 +247,31 @@ class FormConnection:
             return str, value
         return None
 
-    def dispatch(self, value: object, send: Send, stream: object, *,
+    def dispatch(self, value: object, send: Send, *,
                  parent: int | None = None, wire_bytes: int = 0) -> bool:
-        """Consume method frames before either transport tries matching response IDs."""
+        """Consume peer methods before response matching. No parent means refuse."""
         if type(value) is not dict or "method" not in value:
             return False
         method = value["method"]
         if "id" not in value:
-            if method != "notifications/cancelled":
+            if method != "notifications/cancelled" or value.get("jsonrpc") != "2.0":
                 return False
             params = value.get("params")
             key = self._key(params.get("requestId")) if type(params) is dict else None
-            if key in self._jobs:
-                task, owner, _ = self._jobs[key]
-                if owner is not None:
-                    owner.withdraw()
-                task.cancel()
+            if key is not None and (job := self._jobs.get(key)) is not None:
+                job.lose_route()
             return True
-        op = self.active.get(parent) if parent is not None else None
-        if parent is None and not self.unsafe and len(self.active) == 1:
-            op = next(iter(self.active.values()))
-        if method == "elicitation/create":
-            candidates = (op,) if op is not None else self.active.values() if parent is None else ()
-            for candidate in candidates:
-                if candidate is not None:
-                    candidate.contaminated = True
+        if self.closed:
+            return True
         key = self._key(value["id"])
-        if self.closed or key is None or key in self._seen or len(self._seen) >= _MAX_IDS:
+        if key is not None and key in self._seen:
+            return True  # one reply for a peer ID, even across SSE replay
+        if key is None or len(self._seen) >= _MAX_IDS or len(self._jobs) >= 8:
+            self._retire_generation()
             return True
         self._seen.add(key)
-        if len(self._jobs) >= 8:
-            return True
         reply = {"jsonrpc": "2.0", "id": value["id"]}
+        op = self._active.get(parent) if parent is not None else None
         row = None
         if method != "elicitation/create" or not self.enabled:
             reply["error"] = {"code": -32601, "message": "Server request not supported"}
@@ -274,49 +285,43 @@ class FormConnection:
                 reply["error"] = {"code": -32602, "message": str(exc)}
             else:
                 if op is not None and op.eligible and op.row is None and sum(
-                    owner is not None and owner.row is not None for _, owner, _ in self._jobs.values()
+                    job.row is not None for job in self._jobs.values()
                 ) < 4:
                     loop = asyncio.get_running_loop()
                     expiry = time.time() + max(0, op.deadline - loop.time())
                     candidate = LiveForm(uuid4().hex, op, message, schema, expiry, loop.create_future())
                     if op.forms._publish(candidate):
-                        row = op.row = candidate
+                        row = candidate
                 if row is None:
                     reply["result"] = {"action": "cancel"}
-        task = asyncio.create_task(self._reply(op, row, reply, send))
-        if row is not None:
-            row.task = task
-        self._jobs[key] = task, op, stream
+        task = asyncio.create_task(self._reply(row, reply, send))
+        self._jobs[key] = _Job(task, row)
         task.add_done_callback(lambda _: self._jobs.pop(key, None))
         return True
 
-    async def _reply(self, op: FormOperation | None, row: LiveForm | None,
-                     reply: dict, send: Send) -> None:
-        sending_answer = False
+    async def _reply(self, row: LiveForm | None, reply: dict, send: Send) -> None:
         try:
-            if row is not None and op is not None:
-                async with asyncio.timeout_at(op.deadline):
-                    while not row.answer.done():
-                        if not op.eligible:
-                            return
-                        await asyncio.wait((row.answer,), timeout=0.25)
-                    reply["result"] = row.answer.result()
+            if row is not None:
+                op = row.operation
+                while not row.answer.done():
                     if not op.eligible:
-                        return
-                    sending_answer = row.writing = True
-                    await send(reply)
-            else:
-                async with asyncio.timeout(5):
-                    await send(reply)
+                        row.settle({"action": "cancel"})
+                        break
+                    remaining = op.deadline - asyncio.get_running_loop().time()
+                    await asyncio.wait((row.answer,), timeout=min(0.25, remaining))
+                answer = row.answer.result()
+                if answer is None:
+                    return
+                if row.local_cancelled or not op.eligible:
+                    answer = {"action": "cancel"}
+                reply["result"] = answer
+                row.writing_answer = answer["action"] == "accept"
+            async with asyncio.timeout(5):
+                await send(reply)
         except asyncio.CancelledError:
-            if sending_answer and op is not None:
-                op.delivery_unknown = True
             raise
-        except Exception:  # noqa: BLE001 - report only safe delivery state
-            if sending_answer and op is not None:
-                op.delivery_unknown = True
+        except Exception:  # noqa: BLE001 - a broken reply lane cannot settle more requests
+            self._retire_generation()
         finally:
-            if row is not None and op is not None:
-                op.forms._remove(row)
-                if op.row is row:
-                    op.row = None
+            if row is not None and row.operation.row is row:
+                row.operation.row = None
