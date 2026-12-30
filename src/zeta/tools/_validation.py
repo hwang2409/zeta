@@ -131,14 +131,37 @@ def _validate_json_data(value: Any, path: str) -> None:
     raise ValueError(f"schema must contain JSON data at {path}")
 
 
-def _reject_context_placeholder(arguments: object) -> None:
-    # Evicted calls show {"eviction_receipt": ...} as their arguments; models copy it.
-    if type(arguments) is dict and set(arguments) == {"eviction_receipt"}:
-        raise ValueError("you copied a context placeholder; send the real arguments")
+def _eviction_placeholder_error(arguments: object) -> tuple[str, str] | None:
+    """Return (message, hint) if arguments is a canonical eviction receipt placeholder."""
+    # Evicted calls show {"eviction_receipt": {"source_seq": seq}}; models copy it.
+    if type(arguments) is not dict or set(arguments) != {"eviction_receipt"}:
+        return None
+    receipt = arguments["eviction_receipt"]
+    if (
+        type(receipt) is dict
+        and set(receipt) == {"source_seq"}
+        and type(receipt["source_seq"]) is int
+        and receipt["source_seq"] > 0
+    ):
+        seq = receipt["source_seq"]
+        pointer = f'recall_history {{"seq_start": {seq}, "seq_end": {seq}}}'
+        return (
+            (
+                f"eviction receipt placeholder: use {pointer} "
+                "(from receipt, not verified) and resend real arguments"
+            ),
+            f"inspect {pointer} if needed, then retry with the real arguments",
+        )
+    return (
+        (
+            "eviction receipt placeholder: malformed receipt pointer; "
+            "resend real arguments or search history with recall_history"
+        ),
+        "retry with the real arguments or search session history with recall_history",
+    )
 
 
 def _validate_arguments(arguments: object, schema: Mapping[str, Any]) -> dict[str, Any]:
-    _reject_context_placeholder(arguments)
     if type(arguments) is not dict:
         raise ValueError("arguments must be an object")
     _validate_finite_numbers(arguments, "arguments")
@@ -147,7 +170,6 @@ def _validate_arguments(arguments: object, schema: Mapping[str, Any]) -> dict[st
 
 
 def _coerce_arguments(arguments: object) -> dict[str, Any]:
-    _reject_context_placeholder(arguments)
     if type(arguments) is not dict:
         raise ValueError("arguments must be an object")
     _validate_finite_numbers(arguments, "arguments")

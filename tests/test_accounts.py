@@ -26,6 +26,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
+import zeta.accounts.pins as account_pins
 import zeta.accounts.store as account_store
 import zeta.cli.main as cli_main
 import zeta.codex as codex_module
@@ -3204,7 +3205,7 @@ def test_logout_cannot_race_live_child_pin_publication(
     child.activate_runtime_lease()
     scan_finished = threading.Event()
     publish_finished = threading.Event()
-    original_scan = account_store._live_session_pins
+    original_scan = account_pins.live_session_pins
 
     def gated_scan(sessions_root: Path, selected: AccountId) -> bool:
         result = original_scan(sessions_root, selected)
@@ -3212,7 +3213,7 @@ def test_logout_cannot_race_live_child_pin_publication(
         publish_finished.wait(timeout=1)
         return result
 
-    monkeypatch.setattr(account_store, "_live_session_pins", gated_scan)
+    monkeypatch.setattr(account_pins, "live_session_pins", gated_scan)
     publish_error: list[BaseException] = []
 
     def publish_pin() -> None:
