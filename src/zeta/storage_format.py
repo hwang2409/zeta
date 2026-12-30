@@ -70,6 +70,7 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     SESSION_TREE_BUDGET_RESIDENT_CEILINGS = "session_tree_budget_resident_ceilings"
+    MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
 
@@ -87,7 +88,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.CHILD_PARK: 27,
+    StorageFeature.CHILD_PARK: 28,
     StorageFeature.WATCH_INPUT: 28,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
@@ -108,6 +109,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
+    StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,

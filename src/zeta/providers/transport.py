@@ -45,8 +45,8 @@ from ..telemetry.attempt_output import (
     reject_sse_text,
 )
 from ..telemetry.final_body import observe_final_body
-from .completion import report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
+from .stream_attempt import report_transport_activity
 from .stream_diagnostics import StreamDiagnostics
 
 ErrorT = TypeVar("ErrorT", bound=RuntimeError)
@@ -458,10 +458,13 @@ def http_error_detail(body: bytes) -> Mapping[str, Any] | None:
     return detail if isinstance(detail, Mapping) else None
 
 
+HTTP_ERROR_BODY_LIMIT = 8192
+
+
 async def build_response_error[ErrorT: RuntimeError](
     response: httpx.Response,
     build: Callable[[int, bytes, Mapping[str, str]], ErrorT],
-    limit: int = 8192,
+    limit: int = HTTP_ERROR_BODY_LIMIT,
 ) -> ErrorT:
     """Build a provider error from a bounded streaming response body."""
 
@@ -499,7 +502,7 @@ class StreamProgressDiagnostics:
 
 
 async def sse_lines(response: httpx.Response) -> AsyncIterator[str]:
-    """Yield low-level SSE lines while the completion owner tracks activity."""
+    """Report wire activity even when no complete SSE record is ready."""
     async for line in response.aiter_lines():
         report_transport_activity()
         yield line

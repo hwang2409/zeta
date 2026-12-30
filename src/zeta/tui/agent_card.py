@@ -29,7 +29,6 @@ from ..core.agent_progress import (
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
-from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import Message
 from . import theme
 from .agent_view_state import (
@@ -42,6 +41,7 @@ from .agent_view_state import (
     _durable_agent_metadata,
     agent_navigation_style_rules,
     capture_inactive_view,
+    child_breadcrumb_failure,
     child_model_label,
     read_agent_transcript,
 )
@@ -820,6 +820,8 @@ class AgentNavigation:
     """Own the current session path, list selection, and child transcript."""
 
     def __init__(self, store: ConversationStore, history_pager: Any = None) -> None:
+        from .transcript.transcript_window import TranscriptWindow
+
         self.store = store
         self.root_path = store.session_dir
         self.current_path = self.root_path
@@ -846,9 +848,8 @@ class AgentNavigation:
             height=Dimension(min=1, max=MAX_AGENT_LIST_ROWS),
             wrap_lines=False,
         )
-        self.transcript_window = Window(
-            content=self.transcript_control,
-            wrap_lines=False,
+        self.transcript_window = TranscriptWindow(
+            self.transcript_control,
             get_vertical_scroll=self.transcript_control.vertical_scroll,
         )
         self.breadcrumb_window = Window(
@@ -1415,11 +1416,10 @@ class AgentNavigation:
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
-        terminal_error = read_terminal_error(metadata.get("terminal_error"))
         model = child_model_label(metadata) if metadata else None
         handle = metadata.get("handle")
         return _PreparedNavigation(
-            tuple(entries), terminal_error["message"] if terminal_error else None, model,
+            tuple(entries), child_breadcrumb_failure(metadata), model,
             handle if type(handle) is str and handle else None,
         )
 

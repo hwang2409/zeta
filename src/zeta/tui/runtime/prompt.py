@@ -191,6 +191,7 @@ class PromptRuntimeMixin:
                 overlay_field_windows=(app._finder_field.window,),
                 picker_card=PickerCardControl(lambda: app._picker_card()),
                 modal=app._key_prompt.container,
+                resume_rows=app.resume_choices.container(lambda: app.composer_empty),
             )
         ]
         self._agent_navigation.bind_layout(
@@ -241,6 +242,8 @@ class PromptRuntimeMixin:
         unregister_watch = self.loop._background_owner.register_watch_change_listener(
             self._schedule_watch_projection_refresh
         )
+        if not resume_ui:
+            self.resume_choices.start(self._invalidate_prompt)
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),
             zeta_home=self._zeta_home or env_home(),
@@ -362,6 +365,8 @@ class PromptRuntimeMixin:
                 watch_refresh.cancel()
                 await asyncio.gather(watch_refresh, return_exceptions=True)
             await asyncio.gather(proxy_status, return_exceptions=True)
+            if not self._suspending_for_fork:
+                await self.resume_choices.aclose()
             if watchdog is not None:
                 await watchdog.close()
             if not self._suspending_for_fork:
