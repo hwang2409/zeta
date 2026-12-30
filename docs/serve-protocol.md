@@ -3229,7 +3229,11 @@ Workspace tools use these same events. A batch `read` has
 inclusive pair. Its text has file headers and numbered lines by default;
 `structured_content.files` has one receipt per file. A batch `edit` has
 `arguments.files: [{path, edits}]` and returns one receipt per file only
-on success. `search` has `pattern`, optional `paths`, `context`, and `max`;
+on success. On an exact-match miss, `structured_content.error.message`
+contains the diagnostic and `structured_content.current_excerpt` contains
+`{start_line, text}` (up to 800 characters) for a retry. The ordinary result
+also shows the excerpt in a separate text block. `search` has `pattern`,
+optional `paths`, `context`, and `max`;
 its structured result gives `match_count` (matching lines, not context
 lines) and `stopped` (null if no limit stopped it). No new event types are
 required. Single-path read and edit rows keep their existing shapes.

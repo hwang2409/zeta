@@ -78,7 +78,12 @@ _EDIT_LOCK = threading.Lock()
 _BATCH_BYTES = 32 * 1024 * 1024
 
 
-def _near_current(content: str, old: str) -> str:
+class _CurrentExcerpt(TypedDict):
+    start_line: int
+    text: str
+
+
+def _near_current(content: str, old: str) -> _CurrentExcerpt:
     """Prefer a surviving exact line, then a short prefix, then the file start."""
     anchors = [line.strip()[:120] for line in old.split("\n", 24)[:24] if line.strip()]
     position = -1
@@ -91,7 +96,18 @@ def _near_current(content: str, old: str) -> str:
     start = max(0, position - 240)
     end = min(len(content), start + 800)
     line = content.count("\n", 0, start) + 1
-    return f"\ncurrent excerpt (from line {line}):\n{content[start:end]}"
+    return {"start_line": line, "text": content[start:end]}
+
+
+def _missing_match(message: str, content: str, old_string: str) -> StructuredToolResult:
+    line = _near_current(content, old_string)
+    result = _error_result(message)
+    assert result["structuredContent"] is not None
+    result["structuredContent"]["current_excerpt"] = dict(line)
+    result["content"].append(text_block(
+        f"current excerpt (from line {line['start_line']}):\n{line['text']}"
+    ))
+    return result
 
 
 def _match_replacements(
@@ -100,20 +116,20 @@ def _match_replacements(
     raw_path: str,
     *,
     batch: bool,
-) -> list[tuple[int, int, str, int]] | str:
+) -> list[tuple[int, int, str, int]] | StructuredToolResult:
     """Match each old_string with one scan of content.
 
-    Return the matches in file order, or the error text.
+    Return the matches in file order, or a diagnostic with optional retry data.
     """
     matches: list[tuple[int, int, str, int]] = []
     for index, (old_string, new_string) in enumerate(replacements):
         label = f"edits {index + 1}: " if batch else ""
         start = content.find(old_string)
         if start == -1:
-            return f"{label}old_string not found in {raw_path}" + _near_current(content, old_string)
+            return _missing_match(f"{label}old_string not found in {raw_path}", content, old_string)
         if content.find(old_string, start + 1) != -1:
             # only the error message needs the exact overlapping count
-            return (
+            return _error_result(
                 f"{label}old_string found "
                 f"{_count_overlapping(content, old_string, start)} times in "
                 f"{raw_path}; must be unique"
@@ -123,7 +139,7 @@ def _match_replacements(
     matches.sort(key=lambda match: match[0])
     for previous, current in pairwise(matches):
         if current[0] < previous[1]:
-            return f"edits {previous[3] + 1} and {current[3] + 1} overlap in {raw_path}"
+            return _error_result(f"edits {previous[3] + 1} and {current[3] + 1} overlap in {raw_path}")
     return matches
 
 
@@ -177,8 +193,8 @@ def _edit_target(
             raise ValueError(f"file is not valid UTF-8: {path}") from exc
 
         matches = _match_replacements(content, replacements, raw_path, batch=batch)
-        if isinstance(matches, str):
-            return _error_result(matches)
+        if not isinstance(matches, list):
+            return matches
 
         updated_bytes = _apply_matches(content, matches)
         expected_digest = hashlib.sha256(content_bytes).digest()
@@ -250,8 +266,8 @@ def _edit_files(
                 raise ValueError("batch edit exceeds its 32 MiB input/output budget")
             content = before.decode("utf-8")
             matches = _match_replacements(content, replacements, raw_path, batch=True)
-            if isinstance(matches, str):
-                return _error_result(matches)
+            if not isinstance(matches, list):
+                return matches
             if sum(len(new.encode("utf-8")) for _, _, new, _ in matches) > _BATCH_BYTES:
                 raise ValueError("batch replacement text exceeds 32 MiB")
             after = _apply_matches(content, matches)

@@ -10,9 +10,10 @@ import pytest
 from rich.console import Console
 
 from tests.support.owned import await_or_fail
+from zeta.agent.receipt import receipt_tool_result
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
+from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.server.event_contract import tool_end
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
@@ -34,10 +35,7 @@ def completed(call, result):
     return StreamEvent(
         StreamEventType.TOOL_EXECUTION_END,
         tool_call=call,
-        tool_result=ToolResult(
-            call.id, result["content"][0]["text"], result["isError"],
-            content_blocks=result["content"], structured_content=result["structuredContent"],
-        ),
+        tool_result=receipt_tool_result(call.id, result),
     )
 
 
@@ -134,9 +132,19 @@ async def test_edit_all_preconditions_then_rollback_and_publish(tmp_path, monkey
         return replace(source, dest, *args, **kwargs)
 
     async with registry_at(tmp_path) as registry:
-        conflict = await registry.execute(ToolCall("miss", "edit", args))
-        assert conflict["isError"] and "current text" in conflict["content"][0]["text"]
-        assert len(conflict["content"][0]["text"]) < 1000
+        conflict_call = ToolCall("miss", "edit", args)
+        conflict = await registry.execute(conflict_call)
+        assert conflict["isError"]
+        diagnostic = "edits 1: old_string not found in b"
+        assert conflict["content"][0]["text"] == diagnostic
+        assert "current text" in conflict["content"][1]["text"]
+        conflict_event = completed(conflict_call, conflict)
+        assert "current text" in visible(conflict_event)
+        payload = tool_end(conflict_event, fidelity=True)["tool_result"]["structured_content"]
+        assert payload["error"]["message"] == diagnostic
+        assert payload["current_excerpt"]["start_line"] > 1
+        assert "current text" in payload["current_excerpt"]["text"]
+        assert len(payload["current_excerpt"]["text"]) <= 800
         assert a.read_text() == "old\n"
         args["files"][1] = edit("b", "current text", "new b")
         with monkeypatch.context() as patch:
