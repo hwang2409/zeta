@@ -191,9 +191,13 @@ def logical_call_scope(
         yield call
 
 
+# Codex side calls: their tool reads the reply itself, so only the request body is captured.
+_BODY_ONLY_ENDPOINTS = frozenset({"websearch", "image_generation"})
+
+
 def attempt_has_output(endpoint_class: str) -> bool:
     """Whether an attempt of this endpoint class opens an output series (one rule for producer and readers)."""
-    return endpoint_class != "websearch"
+    return endpoint_class not in _BODY_ONLY_ENDPOINTS
 
 
 def observe_final_body(
