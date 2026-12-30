@@ -5,6 +5,7 @@ import fcntl
 import os
 import pwd
 import shutil
+import signal
 import sys
 import time
 from contextlib import contextmanager
@@ -142,15 +143,30 @@ def enter_group():
         os.environ[GATE] = "-1"
 
 
+def run_command(command):
+    from test_pr_owner import Interrupted, Owner
+
+    enter_group()
+    owner = Owner()
+    try:
+        rc = owner.run_slot_command(command)
+    except Interrupted:
+        rc = 1
+    except (FileNotFoundError, PermissionError) as exc:
+        print(f"test-slot: {command[0]}: {exc.strerror}", file=sys.stderr)
+        rc = 127 if isinstance(exc, FileNotFoundError) else 126
+    owner.finish_signal()
+    if rc < 0:
+        sig = -rc
+        if sig != signal.SIGKILL:
+            signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    return rc
+
+
 def main(argv):
     if argv[:1] == ["--slot-command"] and GATE in os.environ:
-        enter_group()
-        os.environ.pop(GATE)
-        try:
-            os.execvp(argv[1], argv[1:])
-        except (FileNotFoundError, PermissionError) as exc:
-            print(f"test-slot: {argv[1]}: {exc.strerror}", file=sys.stderr)
-            return 127 if isinstance(exc, FileNotFoundError) else 126
+        return run_command(argv[1:])
 
     from test_pr_owner import relay
 

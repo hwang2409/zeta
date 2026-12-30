@@ -1,4 +1,4 @@
-"""Single owner for test-pr subprocesses. Never signal a process group."""
+"""Process ownership for test-pr and the host test-slot shim."""
 
 import ctypes
 import errno
@@ -15,7 +15,6 @@ from pathlib import Path
 from test_slot import GATE, Pool
 
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
-MAX_XDIST_WORKERS = 4
 
 
 class Interrupted(Exception):
@@ -303,6 +302,38 @@ class Owner:
             if "proc" in locals():
                 proc.poll()
 
+    def run_slot_command(self, cmd):
+        # Keep this group leader alive until cleanup; the command can exit
+        # while its shell/package-manager workers still hold the lease.
+        proc = None
+        self.active = True
+        try:
+            self.check()
+            proc = subprocess.Popen(cmd)
+            with _child_wakeup() as wait:
+                deadline = None
+                while True:
+                    if self.interrupted is not None and deadline is None:
+                        sig = self.interrupted
+                        if sig in (signal.SIGINT, signal.SIGTERM) and os.getpgrp() == os.getpid():
+                            os.killpg(os.getpid(), sig)
+                        else:
+                            # A nested shim borrows the surrounding group;
+                            # never broadcast into someone else's lease.
+                            proc.send_signal(sig)
+                        deadline = time.monotonic() + 2
+                    if (rc := proc.poll()) is not None:
+                        return rc
+                    timeout = None if deadline is None else deadline - time.monotonic()
+                    if timeout is not None and timeout <= 0:
+                        # A stubborn leader must not keep the lease forever.
+                        return 1
+                    wait(timeout)
+        finally:
+            self.clean()
+            if proc is not None:
+                proc.poll()
+
     def emit(self, chunk, log, output):
         if output is not None:
             output.extend(chunk)
@@ -331,23 +362,7 @@ def _needs_slot(argv):
     return True
 
 
-def _capped_env(env):
-    capped = dict(env)
-    capped["_ZETA_TEST_PR_MAX_XDIST_WORKERS"] = str(MAX_XDIST_WORKERS)
-    default = min(os.cpu_count() or 1, MAX_XDIST_WORKERS)
-    raw = capped.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-        except ValueError:
-            val = default
-        capped["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(val if val <= 0 else min(val, MAX_XDIST_WORKERS))
-    else:
-        capped["PYTEST_XDIST_AUTO_NUM_WORKERS"] = str(default)
-    return capped
-
-
-def relay(entry, argv, *, env=None, pool=None):
+def relay(entry, argv, *, pool=None):
     # Keep the public PID outside the new group. Cleanup owns only the fresh
     # owner's descendants, even when a caller execs us with live children.
     first = None
@@ -358,7 +373,7 @@ def relay(entry, argv, *, env=None, pool=None):
             first = sig
 
     def spawn(*, inherit_group=False, gate=None):
-        child_env = dict(os.environ if env is None else env)
+        child_env = os.environ.copy()
         child_env.pop(GATE, None)
         if gate is not None or inherit_group:
             child_env[GATE] = str(gate if gate is not None else -1)
@@ -417,7 +432,6 @@ def main(argv):
     try:
         return relay(
             Path(__file__).with_name("test_pr.py"), argv,
-            env=_capped_env(os.environ) if local else None,
             pool=Pool() if local and _needs_slot(argv) else None,
         )
     except (OSError, ValueError) as exc:

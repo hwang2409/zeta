@@ -12,7 +12,6 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 from select import select
-from types import SimpleNamespace
 
 import pytest
 
@@ -84,58 +83,49 @@ def test_slot_dir_ignores_isolated_home_and_refuses_bad_count(
     assert res.returncode == 2 and "refusing:" in res.stderr
 
 
-def test_xdist_cap_at_conftest_and_runner_seam(
-    tmp_path: Path, slot_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root_conftest = _load_module("root_conftest_probe", ROOT / "conftest.py")
-
-    def run_hook(tx, num, cap_env):
-        if cap_env is None:
-            monkeypatch.delenv("_ZETA_TEST_PR_MAX_XDIST_WORKERS", raising=False)
-        else:
-            monkeypatch.setenv("_ZETA_TEST_PR_MAX_XDIST_WORKERS", cap_env)
-        cfg = SimpleNamespace(option=SimpleNamespace(tx=list(tx), numprocesses=num))
-        root_conftest.pytest_configure(cfg)
-        return cfg.option.tx, cfg.option.numprocesses
-
-    # Unset (GitHub CI / direct pytest): uncapped.
-    assert run_hook(["popen"] * 8, 8, None) == (["popen"] * 8, 8)
-    # No xdist requested: never introduces xdist.
-    assert run_hook([], None, "4") == ([], None)
-    # -n 8 and --tx 8*popen capped at 4; -n 2 preserved.
-    assert run_hook(["popen"] * 8, 8, "4") == (["popen"] * 4, 4)
-    assert run_hook(["8*popen"], None, "4") == (["popen"] * 4, None)
-    assert run_hook(["popen"] * 2, 2, "4") == (["popen"] * 2, 2)
-
-    # Runner dispatch sets cap env vars without injecting PYTEST_ADDOPTS.
-    log = tmp_path / "env.log"
-    env = fake_venv(
-        tmp_path, slot_repo,
-        f'printf "%s|%s|%s\\n" "${{PYTEST_ADDOPTS-<UNSET>}}" "${{_ZETA_TEST_PR_MAX_XDIST_WORKERS-<UNSET>}}" "${{PYTEST_XDIST_AUTO_NUM_WORKERS-<UNSET>}}" > {shlex.quote(str(log))}\n'
-        "printf '1 passed\\n'\n",
+@pytest.mark.parametrize(
+    ("opts", "hosted", "root_loaded", "workers"),
+    [
+        pytest.param("-n 8 --noconftest --maxprocesses=9", False, False, 4, id="noconftest"),
+        pytest.param("-n8 --confcutdir tests", False, False, 4, id="confcutdir"),
+        pytest.param("-n auto", False, True, 4, id="auto"),
+        pytest.param("-n 2", False, True, 2, id="small"),
+        pytest.param("-n 8 --maxprocesses=2", False, True, 2, id="smaller-max"),
+        pytest.param("--dist=load --tx 8*popen", False, True, 4, id="tx"),
+        pytest.param("", False, True, 0, id="serial"),
+        pytest.param("-n 5 --noconftest", True, False, 5, id="hosted"),
+    ],
+)
+def test_local_pytest_worker_limit(tmp_path, slot_repo, opts, hosted, root_loaded, workers):
+    (slot_repo / "conftest.py").write_text(
+        "from pathlib import Path\nPath('root-loaded').touch()\n"
     )
-    env["ZETA_TEST_SLOT_DIR"] = str(tmp_path / "slots")
-    env.pop("PYTEST_ADDOPTS", None)
-    env.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
-    env.pop("_ZETA_TEST_PR_MAX_XDIST_WORKERS", None)
+    (slot_repo / "tests/test_deleted.py").write_text("def test_probe():\n    assert True\n")
+    (slot_repo / "tests/worker_probe.py").write_text(
+        "from pathlib import Path\n"
+        "def pytest_testnodeready(node):\n"
+        "    with Path('workers').open('a') as log:\n"
+        "        print(node.gateway.id, file=log)\n"
+    )
+    env = fake_venv(tmp_path, slot_repo, "")
+    python = slot_repo / ".venv/bin/python"
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    env.update(
+        PYTHONPATH=str(slot_repo / "src"), PYTEST_ADDOPTS=f"-p worker_probe {opts}",
+        PYTEST_XDIST_AUTO_NUM_WORKERS="8", TEST_SLOTS="0" if hosted else "1",
+        GITHUB_ACTIONS="true" if hosted else "false",
+    )
     res = subprocess.run(
-        ["sh", "scripts/test-pr.sh", "--record", str(tmp_path / "x.txt"), "tests/test_deleted.py"],
-        cwd=slot_repo, env=env, text=True, capture_output=True, timeout=hang_guard(15), check=False,
+        runner(tmp_path, "xdist"), cwd=slot_repo, env=env, text=True,
+        capture_output=True, timeout=hang_guard(30), check=False,
     )
-    assert res.returncode == 0, res.stderr
-    addopts, max_w, auto_w = log.read_text().strip().split("|")
-    assert addopts == "<UNSET>" and max_w == "4" and 1 <= int(auto_w) <= 4
-
-    # Hosted test-pr leaves the host pool and xdist configuration untouched.
-    hosted_root = tmp_path / "hosted"
-    res = subprocess.run(
-        runner(tmp_path, "ci"), cwd=slot_repo, text=True, capture_output=True,
-        env={**env, "GITHUB_ACTIONS": "true", "TEST_SLOTS": "0", "ZETA_TEST_SLOT_DIR": str(hosted_root)},
-        timeout=hang_guard(15), check=False,
-    )
-    assert res.returncode == 0, res.stderr
-    assert log.read_text().strip() == "<UNSET>|<UNSET>|<UNSET>"
-    assert not hosted_root.exists()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (slot_repo / "root-loaded").exists() == root_loaded
+    log = slot_repo / "workers"
+    actual = log.read_text().splitlines() if log.exists() else []
+    assert sorted(actual) == [f"gw{i}" for i in range(workers)], f"workers actually ready: {actual}"
+    if hosted:
+        assert not (tmp_path / "slots").exists()
 
 
 def runner(tmp_path, label):
@@ -252,6 +242,64 @@ def test_group_keeps_lease_after_leader_dies(tmp_path, slot_repo):
         _read_until(queued.stdout, b"ADMITTED\n")
         assert queued.wait(timeout=hang_guard(10)) == 0
         assert not (root / "slot.1").exists()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["int", "term"])
+def test_shim_signals_descendants_and_cleans_stubborn_group(tmp_path, slot_repo, shim, sig):
+    root = tmp_path / "slots"
+    worker = tmp_path / "worker.py"
+    worker.write_text('''
+import os, signal, sys
+
+def received(sig, _frame):
+    print(f"WORKER SIGNAL {sig}", flush=True)
+
+signal.signal(signal.SIGINT, received)
+signal.signal(signal.SIGTERM, received)
+with open(sys.argv[1]) as gate:
+    print(f"READY {os.getpid()}", flush=True)
+    gate.readline()
+'''.lstrip())
+    env = {**os.environ, "ZETA_TEST_SLOT_DIR": str(root), "TEST_SLOTS": "1"}
+    with ExitStack() as stack:
+        gate, release = fifo(stack, tmp_path, "worker-gate")
+        proc = start(stack, slot_repo, env, [
+            *shim, "sh", "-c", 'trap "" INT TERM; "$@" & wait', "shim-command",
+            sys.executable, str(worker), str(gate),
+        ])
+        # On red, let the worker and then its shell exit normally. Do not leave
+        # an orphan behind merely because the shim didn't forward the signal.
+        stack.callback(os.write, release, b"go\n")
+        ready = _read_until(proc.stdout, b"\n")
+        assert ready.startswith(b"READY "), ready
+        worker_pid = int(ready.split()[1])
+        assert os.getpgid(worker_pid) == int((root / "slot.1/pgid").read_text())
+        proc.send_signal(sig)
+        try:
+            _read_until(proc.stdout, f"WORKER SIGNAL {sig.value}\n".encode())
+        except AssertionError as exc:
+            raise AssertionError(f"shim did not relay {sig.name} to the shell's worker") from exc
+        assert proc.wait(timeout=hang_guard(10)) == -sig
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+        assert not list(root.glob("slot.*"))
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("script", "status"),
+    [("exit 23", 23), ("exit 143", 143), ("kill -TERM $$", -signal.SIGTERM), ("kill -KILL $$", -signal.SIGKILL)],
+)
+def test_shim_preserves_command_exit_status(tmp_path, slot_repo, shim, script, status):
+    root = tmp_path / "slots"
+    result = subprocess.run(
+        [*shim, "sh", "-c", script], cwd=slot_repo,
+        env={**os.environ, "ZETA_TEST_SLOT_DIR": str(root), "TEST_SLOTS": "1"},
+        capture_output=True, check=False, timeout=hang_guard(10),
+    )
+    assert result.returncode == status, result.stderr
+    assert not list(root.glob("slot.*"))
 
 
 def _assert_queued(proc, why):

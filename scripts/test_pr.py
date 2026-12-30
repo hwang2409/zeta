@@ -217,7 +217,10 @@ def run_isolated(owner, options, root, scratch, record):
         for index, (label, paths) in enumerate(runs):
             run_dir = scratch / f"r{index}"
             env = isolated_env(run_dir, venv)
-            cmd = [python, "-m", "pytest", "-q", *paths]
+            cmd = [python, "-m", "pytest"]
+            if os.environ.get("GITHUB_ACTIONS") != "true":
+                cmd.extend(["-p", "scripts.test_pr_xdist"])
+            cmd.extend(["-q", *paths])
             header = f"\ncommand: isolated {' '.join(cmd)}\n"
             write(header)
             print(header, end="", flush=True)
