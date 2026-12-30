@@ -403,7 +403,7 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None if assembler is None else assembler.delivery_notification_budget,
                 None if assembler is None else assembler.estimate_messages,
-                partial(_select_notification_delivery, fleet_only=fleet_only),
+                partial(_select_notification_delivery, fleet_only=True) if fleet_only else _select_notification_delivery,
                 ignore_prompts=self.question_settlement or fleet_only,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,
