@@ -881,18 +881,19 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
         assert "untrusted-wire-marker" not in json.dumps(list(client.buffered))
 
 
-async def _tui_completion_history(tui):
+async def _tui_completion_history(tui, output):
     # Serve publishes child_ended when the receipt commits. TUI completion cards
     # appear at a turn boundary or on history load, not on that wire event.
+    start = output.tell()
     await tui._rebuild_transcript_async()
-    return Text.from_ansi(tui._transcript.render(160)).plain
+    return Text.from_ansi(output.getvalue()[start:]).plain
 
 
 @pytest.mark.asyncio
 @pytest.mark.platform
 async def test_external_frame_failure_preserves_partial_work(tmp_path):
     async with _external_session(tmp_path, "partial-frame-failure") as (
-        _server, client, scope, run_id, _output, tui,
+        _server, client, scope, run_id, output, tui,
     ):
         child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
@@ -908,7 +909,7 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
         parent_history = await client.request(6, "session_history", scope)
         receipt = _completion(parent_history, run_id)
         assert "report_status" not in receipt
-        card = await _tui_completion_history(tui)
+        card = await _tui_completion_history(tui, output)
         for projected in (child["final_result"], receipt["text"], card):
             assert "Partial report (unconfirmed): Inspection reached the artifact." in projected
             assert "acp_limit: inbound frame" in projected
@@ -928,13 +929,13 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
 @pytest.mark.platform
 async def test_external_report_survives_normalized_reply_truncation(tmp_path):
     async with _external_session(tmp_path, "long-report") as (
-        _server, client, scope, run_id, _output, tui,
+        _server, client, scope, run_id, output, tui,
     ):
         child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
         assert child["turns_used"] == 1
         assert "Closing report after long output." in child["final_result"]
-        assert "Closing report after long output." in await _tui_completion_history(tui)
+        assert "Closing report after long output." in await _tui_completion_history(tui, output)
         history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
         messages = json.dumps(history["result"]["messages"], ensure_ascii=False)
         assert messages.count("Retained opening.") == 1
