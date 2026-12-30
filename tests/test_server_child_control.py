@@ -885,7 +885,7 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
 @pytest.mark.platform
 async def test_external_frame_failure_preserves_partial_work(tmp_path):
     async with _external_session(tmp_path, "partial-frame-failure") as (
-        _server, client, scope, run_id, output, _tui,
+        _server, client, scope, run_id, output, tui,
     ):
         ended = await client.event("child_ended", {"run_id": run_id})
         child = ended["child"]
@@ -896,6 +896,8 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
         assert (tmp_path / "inspection.txt").read_text() == "fixture artifact"
         assert "Inspection reached the artifact." in child["final_result"]
         assert str(tmp_path) in child["final_result"]
+        if tui._background_drain is not None:
+            await await_or_fail(tui._background_drain, what="render partial ACP handoff")
         assert "Inspection reached the artifact." in output.getvalue()
         assert "acp_limit: inbound frame" in output.getvalue()
         listed = await client.request(5, "child_run_list", scope)
@@ -908,12 +910,14 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
 @pytest.mark.asyncio
 async def test_external_report_survives_normalized_reply_truncation(tmp_path):
     async with _external_session(tmp_path, "long-report") as (
-        _server, client, scope, run_id, output, _tui,
+        _server, client, scope, run_id, output, tui,
     ):
         child = (await client.event("child_ended", {"run_id": run_id}))["child"]
         assert child["status"] == "failed"
         assert child["turns_used"] == 1
         assert "Closing report after long output." in child["final_result"]
+        if tui._background_drain is not None:
+            await await_or_fail(tui._background_drain, what="render closing ACP report")
         assert "Closing report after long output." in output.getvalue()
         history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
         messages = json.dumps(history["result"]["messages"], ensure_ascii=False)

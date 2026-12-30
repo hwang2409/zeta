@@ -200,9 +200,12 @@ class ACPSession:
             ):
                 self._idle = idle
                 assert self.connection is not None
-                response = await self._exchange(self.connection.prompt(
-                    session_id=self.transport.session_id, prompt=[TextContentBlock(type="text", text=text)],
-                ))
+                try:
+                    response = await self._exchange(self.connection.prompt(
+                        session_id=self.transport.session_id, prompt=[TextContentBlock(type="text", text=text)],
+                    ))
+                except ValidationError:
+                    raise ACPError("acp_protocol", "invalid prompt response") from None
                 activity.observe("stop_reason", response.stop_reason)
                 if response.stop_reason in {"cancelled", "refusal"}:
                     activity.outcome = "cancelled" if response.stop_reason == "cancelled" else "refused"
