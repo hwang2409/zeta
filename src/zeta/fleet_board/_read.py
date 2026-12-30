@@ -199,6 +199,14 @@ def _child(
                            truncated_questions, hold, issue, ci, frozenset(incomplete))
 
 
+def _matches_committed_history(path: Path, fd: int, expected: SourceWatermark) -> bool:
+    try:
+        with committed_history(path, fd) as (_, source):
+            return source == expected
+    except (HistoryIndexError, SourceNotCurrent, OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return False
+
+
 def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT) -> BoardPage:
     """Off-loop, read-only. Never loads a conversation or tries to rebuild a cache.
 
@@ -224,7 +232,7 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
                 rows = db.execute('SELECT child_id,lifecycle,hold,issue FROM child WHERE child_id>? '
                                   'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
                 children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
-                if not watermark.current(fd):
+                if not _matches_committed_history(root_path, fd, watermark):
                     return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
                 next_cursor = BoardCursor(watermark, rows[limit - 1][0]) if len(rows) > limit else None
                 return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)

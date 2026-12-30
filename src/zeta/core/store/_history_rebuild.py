@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING
@@ -247,6 +248,22 @@ class HistoryPageStoreMixin:
             self._keep_decoded_for_index = False
             self._resident_rows.drop_decoded()
 
+    def start_board_maintenance(self: ConversationStore) -> None:
+        """Called once at shared writable root create/resume, not by readers."""
+        resident = weakref.ref(self)
+
+        def history_ready() -> bool:
+            store = resident()
+            return store is not None and join_history_index(store)
+
+        self._history_index.start_board_maintenance(history_ready)
+
+    def _defer_history_index_for_board(self: ConversationStore) -> None:
+        self._history_index._mark_unavailable()
+        # A synchronous append on the loop leaves history unavailable. Ask the
+        # same worker to catch up only after the committed state is installed.
+        self._after_append_unlock(partial(self._history_index.request_board_maintenance, catch_up=True))
+
     def _history_index_facts(self: ConversationStore) -> dict[str, object]:
         stat = os.stat(
             "conversation.jsonl", dir_fd=self.directory_fd, follow_symlinks=False
@@ -282,7 +299,7 @@ class HistoryPageStoreMixin:
                 lambda: self._resident_rows.stream_validated_rows(refs),
             )
         else:
-            self._history_index._mark_unavailable()
+            self._defer_history_index_for_board()
 
     def _apply_history_index_entries(
         self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
@@ -295,7 +312,7 @@ class HistoryPageStoreMixin:
         except RuntimeError:
             pass
         else:
-            self._history_index._mark_unavailable()
+            self._defer_history_index_for_board()
             return
         digest = self._entry_prefix_digest
         for entry in entries:

@@ -188,51 +188,68 @@ def _fold(db: sqlite3.Connection, root: str, seq: int, row_id: str, kind: str, d
                     _latest(db, child, 'issue', (*source, raw_category))
 
 
-def _apply(path: Path, fd: int, history: sqlite3.Connection, target: SourceWatermark) -> bool:
+def _batch(
+    history: sqlite3.Connection, target: SourceWatermark,
+    previous: tuple[SourceWatermark, int] | None,
+) -> tuple[bool, int, list[tuple[int, str, str, str]]]:
+    through = 0
+    reset = False
+    if previous is not None:
+        old, through = previous
+        prefix = (old.device, old.inode, old.repair_generation) == (
+            target.device, target.inode, target.repair_generation,
+        )
+        if old != target:
+            prefix = prefix and old.size < target.size and old.sequence < target.sequence and (
+                old.sequence == 0 or history.execute('SELECT id FROM entries WHERE seq=? AND tui_group IS NOT NULL', (old.sequence,)).fetchone() == (old.row_id,)
+            )
+        if not prefix:
+            through = 0
+            reset = True
+    end = min(through + _BATCH, target.sequence)
+    rows = history.execute('SELECT seq,id,type,data FROM entries NOT INDEXED WHERE seq>? AND seq<=? AND tui_group IS NOT NULL '
+                           'AND type IN (?,?,?) ORDER BY seq', (through, end, *_RELEVANT)).fetchall()
+    return reset, end, rows
+
+
+def _apply(path: Path, fd: int) -> bool:
     with database(path, fd, write=True) as db:
         _prepare(db)
         previous = checkpoint(db)
-        through = 0
-        if previous is not None:
-            old, through = previous
-            prefix = projection_version(db) == PROJECTION_VERSION and (old.device, old.inode, old.repair_generation) == (
-                target.device, target.inode, target.repair_generation,
-            )
-            if old != target:
-                prefix = prefix and old.size < target.size and old.sequence < target.sequence and (
-                    old.sequence == 0 or history.execute('SELECT id FROM entries WHERE seq=? AND tui_group IS NOT NULL', (old.sequence,)).fetchone() == (old.row_id,)
-                )
-            if not prefix:
-                through = 0
-                for table in ('child', 'question'):
-                    db.execute(f'DELETE FROM {table}')
-        end = min(through + _BATCH, target.sequence)
-        if end != through:
-            rows = history.execute('SELECT seq,id,type,data FROM entries NOT INDEXED WHERE seq>? AND seq<=? AND tui_group IS NOT NULL '
-                                   'AND type IN (?,?,?) ORDER BY seq', (through, end, *_RELEVANT))
-            for seq, row_id, kind, payload in rows:
-                _fold(db, path.name, seq, row_id, kind, json.loads(payload))
+        version_ok = projection_version(db) == PROJECTION_VERSION
+        # Release the shared history snapshot before folding or committing the
+        # board. A history writer need not wait for the projection's own writes.
+        with committed_history(path, fd) as (history, target):
+            reset, end, rows = _batch(history, target, previous if version_ok else None)
+        if reset or not version_ok:
+            for table in ('child', 'question'):
+                db.execute(f'DELETE FROM {table}')
+        for seq, row_id, kind, payload in rows:
+            _fold(db, path.name, seq, row_id, kind, json.loads(payload))
         if not target.current(fd):
             # Roll the transaction back; don't replace a newer projection with stale work.
             raise SourceNotCurrent
-        watermark = astuple(target)
         db.execute(f'PRAGMA user_version = {PROJECTION_VERSION}')
-        db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?)', (json.dumps(watermark), end))
+        db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?)', (json.dumps(astuple(target)), end))
         return end == target.sequence
+
+
+def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None:
+    """One batch: True at the tip, False after progress, None on an unavailable source."""
+    try:
+        with session_files.session_directory(root_path.parent, root_path.name, lifetime=True) as (_, fd):
+            stat = os.fstat(fd)
+            if identity is not None and identity != (stat.st_dev, stat.st_ino):
+                return None
+            return _apply(root_path, fd)
+    except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
+        return None
 
 
 def refresh_board(root_path: Path) -> bool:
     """Off-loop only. Advance at most one batch from the verified history index.
 
-    False means more batches or newer/unavailable history; a caller may schedule
-    another refresh, but must not block its view or rebuild the transcript there.
+    False means more batches or newer/unavailable history; never rebuild the
+    transcript here. Published writable roots maintain this projection automatically.
     """
-    try:
-        with (
-            session_files.session_directory(root_path.parent, root_path.name) as (_, fd),
-            committed_history(root_path, fd) as (history, target),
-        ):
-            return _apply(root_path, fd, history, target)
-    except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
-        pass
-    return False
+    return advance_board(root_path) is True
