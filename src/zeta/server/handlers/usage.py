@@ -9,6 +9,7 @@ a hidden and a missing session give the same error.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -77,23 +78,25 @@ def scoped_usage(
         scope.resolve(projects)
     except (ProjectRegistryError, OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    stored = home / "sessions"
+    try:
+        entries = {name for name in os.listdir(stored) if not name.startswith(".")}
+        readable = list_session_metadata_read_only(stored)
+    except FileNotFoundError:
+        entries, readable = set(), []
+    except OSError:
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     listed = ListedSessions(projects, scope)
-    visible: set[str] = set()
-    unresolved = False
-    for metadata in list_session_metadata_read_only(home / "sessions"):
-        allowed = listed.in_scope(metadata)
-        if allowed:
-            visible.add(metadata.session_id)
-        elif allowed is None:
-            unresolved = True
+    decided = {metadata.session_id: listed.in_scope(metadata) for metadata in readable}
+    visible = frozenset(ident for ident, allowed in decided.items() if allowed)
+    # A root whose meta.json cannot be read has no known project, so it is unresolved too.
+    unresolved = None in decided.values() or bool(entries - decided.keys())
     root = None if session is None else session.split(":", 1)[0]
     if root is not None and root not in visible:
-        if not resident(root) or not (home / "sessions" / root).is_dir():
+        if not resident(root) or not (stored / root).is_dir():
             raise _Hidden
-        visible.add(root)
-    result = query_usage(
-        home, session=session, since=parse_since(since), group=by, as_of=as_of, roots=frozenset(visible),
-    )
+        visible = visible | {root}
+    result = query_usage(home, session=session, since=parse_since(since), group=by, as_of=as_of, roots=visible)
     # A session request is decided by its own root, not by other unresolved roots.
     return result, unresolved and session is None
 

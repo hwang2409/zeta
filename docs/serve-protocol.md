@@ -2067,9 +2067,12 @@ default 50), and `cursor`.
 
 Rows sort by observed input plus output tokens, then by key, both descending.
 `total` and `coverage` describe the whole filter on every page. When
-`coverage.partial` is true (unreadable or capped logs, gaps, undated rows in a
-window, missing counters, or a root whose visibility could not be resolved)
-every `total_tokens` is `null` and the known counters are lower bounds. A
+`coverage.partial` is true the known counters are lower bounds and
+`total.total_tokens` is `null`. If the read itself was incomplete (unreadable
+or capped logs, gaps, undated rows in a window, or missing counters), every
+row's `total_tokens` is `null` too. If only a root's visibility could not be
+resolved (its project is unknown, or its `meta.json` is unreadable), that root
+is left out and each row keeps its exact `total_tokens` for the visible roots. A
 cursor binds the method, every param, and the scope, and pins the first page's
 `as_of`; when the retained usage changes under it, the next page returns
 `-32602`. Scope is checked again on every page. A request with no visible

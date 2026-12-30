@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,11 +20,15 @@ from tests.support.owned import await_or_fail, hang_guard, navigate_to
 from tests.support.serve_contract import ServeContract
 from tests.support.tui_render import render_full_screen
 from zeta.cli.main import main
+from zeta.cli.usage import usage_payload
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.usage import scoped_usage
+from zeta.server.protocol import ErrorDescriptor, ProtocolError
+from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH, advance
 from zeta.tui.app import TUIApp
@@ -197,6 +202,72 @@ async def test_tui_usage_panel_viewed_session_fleet_child_and_stale(tmp_path, mo
     finally:
         gate.set()
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_older_usage_result_never_overwrites_a_newer_run(tmp_path, monkeypatch):
+    fixture = await asyncio.to_thread(seed, tmp_path)
+    app = _make_app(fixture)
+    gate = threading.Event()
+    entered = threading.Event()
+    real = usage_panel._usage_lines
+
+    def first_blocks(*args):
+        if not entered.is_set():
+            entered.set()
+            assert gate.wait(hang_guard()), "test barrier was not released"
+        return real(*args)
+
+    try:
+        # test-contract: seam a deterministic barrier holds the older read while a newer one paints
+        monkeypatch.setattr(usage_panel, "_usage_lines", first_blocks)
+        older = asyncio.ensure_future(app.slash_usage("--by model"))
+        await await_or_fail(asyncio.to_thread(entered.wait, hang_guard()), what="older read start")
+        assert await await_or_fail(app.slash_usage("--by session"), what="newer /usage") == ""
+        assert "group: session" in _paint(app)
+        gate.set()
+        assert await await_or_fail(older, what="older /usage") == ""
+        screen = _paint(app)
+        assert "group: session" in screen and "group: model" not in screen
+        assert "codex/model-a" not in screen
+    finally:
+        gate.set()
+        await app.close()
+
+
+def test_scoped_usage_marks_unreadable_roots_and_fails_closed_on_listing(tmp_path, monkeypatch):
+    fixture = seed(tmp_path)
+    registry = ProjectRegistry(fixture.home / "projects")
+    scope = ReadScope(None)
+
+    def run():
+        return scoped_usage(fixture.home, registry, scope, session=None, since="7d", by="model",
+                            resident=lambda _root: False)
+
+    try:
+        result, unresolved = run()
+        assert not unresolved and usage_payload(result, scope="project", since="7d")["total"]["total_tokens"] == 374
+        # a root whose meta.json cannot be read has no known project: the total is no longer exact
+        (fixture.home / "sessions" / ("f" * 32)).mkdir()
+        result, unresolved = run()
+        payload = usage_payload(result, scope="project", since="7d", scope_unresolved=unresolved)
+        assert unresolved, "an unreadable root left the scoped total exact"
+        assert payload["coverage"]["partial"] and payload["total"]["total_tokens"] is None
+        assert [row["total_tokens"] for row in payload["rows"]] == [330, 44]  # rows cover only visible roots
+
+        real = os.listdir
+
+        def refuse(path):
+            if isinstance(path, int) or os.fspath(path).endswith("sessions"):
+                raise PermissionError("denied")
+            return real(path)
+
+        monkeypatch.setattr(os, "listdir", refuse)
+        with pytest.raises(ProtocolError) as refused:
+            run()
+        assert refused.value.descriptor is ErrorDescriptor.STATE_READ_UNAVAILABLE
+    finally:
+        registry._storage_lease.close()
 
 
 async def _hello(client, features: list[str], role: str = "controller") -> dict:
