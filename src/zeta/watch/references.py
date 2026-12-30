@@ -114,6 +114,11 @@ class WatchOwner:
         with self._open(lease) as (ledger, _):
             yield ledger
 
+    def pending_count(self, lease: WriterLease) -> int:
+        """Count durable pending watches owned by this exact owner without provider calls."""
+        with self.open(lease) as ledger:
+            return len(ledger.records(lambda row: row.state == "pending"))
+
     @contextmanager
     def _open(self, lease: WriterLease) -> Iterator[tuple[Ledger, int]]:
         with self._directories(lease) as (fd, root_fd):

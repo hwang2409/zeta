@@ -79,8 +79,7 @@ class RuntimeWatches:
             rows = await asyncio.to_thread(service.register, operation, spec)
             # Count synchronously with admission: there may be no other event
             # between registration and this child's last streamed token.
-            current = await asyncio.to_thread(service.project, lambda row, _: row.state)
-            self._set_pending(current.count("pending"))
+            self._set_pending(await asyncio.to_thread(service.owner.pending_count, service.lease))
             self._on_change()
             # Registration only acknowledges; it never presents old results.
             return [watch_status(row) for row in rows]
@@ -94,8 +93,7 @@ class RuntimeWatches:
             if type(watch_id) is str:
                 row = await asyncio.to_thread(service.cancel, watch_id)
                 if row is not None:
-                    current = await asyncio.to_thread(service.project, lambda row, _: row.state)
-                    self._set_pending(current.count("pending"))
+                    self._set_pending(await asyncio.to_thread(service.owner.pending_count, service.lease))
                     self._on_change()
                     return [watch_status(row)]
                 raise WatchAccessRefused("watch is unavailable")

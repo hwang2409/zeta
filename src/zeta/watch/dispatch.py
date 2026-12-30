@@ -232,15 +232,16 @@ class WatchDispatch:
     def _read(self) -> tuple[tuple[Record, ...], int]:
         with self.owner.open(self.lease) as ledger:
             rows = ledger.records(lambda row: row.state == "pending" or row.result is not None)
-        return rows, sum(row.state == "pending" and self.prepare(row) is not None for row in rows)
+        return rows, sum(row.state == "pending" for row in rows)
 
     async def reconcile(self) -> int:
-        """Run at activation and periodically, returning the count of pending authorized watches.
+        """Run at activation and periodically, returning the exact owner's durable pending count.
 
-        Authorization must revalidate the bound principal and grant, including
-        permission to keep the conversation in that audience. Execute it
-        off-loop, with bounded I/O. Advance the cursor past a revoked record
-        so inaccessible results cannot starve the rest of the ledger.
+        Effects and admission still revalidate the bound principal and grant,
+        including permission to keep the conversation in that audience. Execute
+        revalidation off-loop, with bounded I/O. Advance the cursor past a
+        revoked record so inaccessible results cannot starve the rest of the
+        ledger.
         """
         if self._admission.phase == "idle":
             await self._refresh_if_needed()

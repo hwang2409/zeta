@@ -145,3 +145,198 @@ async def test_invalidation_during_provider_read_drops_effects(tmp_path, selecto
             assert dispatch.ready is None and not wakes and not store.delivery_fold.watch_results
         finally:
             await asyncio.to_thread(collector.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["policy_hold", "grant_denied"])
+async def test_denied_pending_watch_keeps_child_parked(tmp_path, failure):
+    import json
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.support.owned import await_or_fail
+    from zeta.agent import run_consumer
+    from zeta.agent.child_run_owner import ChildRunTransitionOwner
+    from zeta.agent.explicit_finish import owned_work_descriptions
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import StreamEventType, TextContent
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.watch.runtime import RuntimeWatches
+
+    home = tmp_path / "home"
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="offline", cwd=tmp_path)
+    sid = opened.metadata.session_id
+    run_id = f"{sid}:1"
+    grandchild_handle = f"{run_id}:1"
+    child_store = await asyncio.to_thread(
+        lambda: ConversationStore(opened.store.session_dir / "agents", session_id="1"),
+    )
+    grandchild_store = await asyncio.to_thread(
+        lambda: ConversationStore(child_store.session_dir / "agents", session_id="1"),
+    )
+    await asyncio.to_thread(
+        child_store.start_agent_lifecycle,
+        handle=run_id, started_at="2026-01-01T00:00:00+00:00",
+        depth=1, agent_type="worker", description="watch owner", model="offline",
+    )
+    await asyncio.to_thread(
+        grandchild_store.start_agent_lifecycle,
+        handle=grandchild_handle, started_at="2026-01-01T00:00:00+00:00",
+        depth=2, agent_type="worker", description="grandchild", model="offline",
+    )
+    root = await asyncio.to_thread(current_owner, home, sid)
+    assert root is not None
+    owner = WatchOwner(root, run_id)
+    provider = Provider(PR_GRANT)
+    effects = WatchEffects(lambda target, exact: provider.issuer if (target, exact) == (owner, PR) else None)
+    backend = FakeBackend([
+        ScriptedTurn(content=[TextContent("waiting on pr checks")]),
+        ScriptedTurn(content=[TextContent("resumed after terminal watch")]),
+    ])
+    child_loop = AgentLoop(
+        backend, child_store, skill_catalog=SkillCatalog.empty(),
+        skip_mcp_mount=True, agent_depth=1, agent_instance_id=run_id,
+    )
+    watches: RuntimeWatches | None = None
+    hints: list[WatchOwner] = []
+    collector = WatchCollector(child_store._storage_lease, hints.append, effects)
+    consumer_task: asyncio.Task[dict[str, object]] | None = None
+    try:
+        child_loop.explicit_finish = True
+        child_loop._child_run_owner = ChildRunTransitionOwner(
+            child_store, "call-1", explicit_finish=True,
+        )
+        child_loop._child_run_owner.run_id = run_id
+        child_loop._background_owner.conversation_channel.register_loop(run_id)
+        flow = await child_loop._ensure_step_delivery()
+        if child_loop._runtime_watches is not None:
+            await child_loop._runtime_watches.close()
+        wakes: list[str] = []
+        real_wake_consumer = child_loop._wake_consumer
+
+        def tracked_wake_consumer() -> None:
+            wakes.append("consumer")
+            real_wake_consumer()
+
+        watches = RuntimeWatches(
+            flow, sid, run_id, tracked_wake_consumer,
+            on_change=child_loop._background_owner.watch_changed, effects=effects,
+        )
+        child_loop._runtime_watches = watches
+        await watches.start()
+        dispatch = flow.watch_dispatch
+        assert dispatch is not None
+
+        [registered] = await watches.action({"action": "register", "spec": PR_SPEC})
+        watch_id = registered["watch_id"]
+        assert registered["state"] == "pending" and watches.pending_count == 1
+
+        parked = asyncio.Event()
+
+        async def idle_wait(wait, timeout):
+            parked.set()
+            await wait()
+            return True
+
+        async def consume_child(loop, prompt, *, origin, notification_turn=False, harness_notice_message=None, **_kw):
+            if notification_turn:
+                events = loop.run_notification_turn()
+            elif harness_notice_message is not None:
+                events = loop.run_harness_notice_turn(harness_notice_message)
+            else:
+                events = loop.run_turn(prompt, origin=origin)
+            text = ""
+            async for event in events:
+                if event.type is StreamEventType.TURN_END and event.message is not None:
+                    text = "".join(b.text for b in event.message.content if isinstance(b, TextContent))
+            if notification_turn:
+                return {"content": [{"type": "text", "text": text}],
+                        "explicitFinishReport": {"status": "completed", "summary": text}}
+            return {"content": [{"type": "text", "text": text}], "structuredContent": {"status": "running"}}
+
+        consumer_task = asyncio.create_task(run_consumer.consume_run(
+            consume_child, child_loop, "watch pr checks",
+            child_store=child_store, tool_call_id="call-1", idle_wait=idle_wait,
+        ))
+        await await_or_fail(parked.wait(), what="child parked on pending watch")
+        assert child_store.agent_lifecycle()["state"] == "parked"
+        assert child_store.agent_lifecycle()["parked_count"] == 1
+        assert owned_work_descriptions(child_loop) == ("watch",)
+        assert len(backend.calls) == 1
+
+        # Hold policy or deny grant: presentation reflects denial, ownership stays parked.
+        removed = None
+        if failure == "policy_hold":
+            provider.force_classic_404 = True
+            [unknown] = await list_watches(child_store, sid, run_id, effects=effects)
+            assert unknown["watch_id"] == watch_id and unknown["state"] == "required_contexts_unknown"
+        else:
+            removed = provider.permissions.pop("checks")
+            assert await list_watches(child_store, sid, run_id, effects=effects) == ()
+
+        requests_before = len(provider.requests)
+        wakes.clear()
+        await watches._reconcile(dispatch)
+        assert watches.pending_count == 1
+        assert len(provider.requests) == requests_before, "pending count fetched provider during reconcile"
+        assert dispatch.ready is None and not wakes
+        assert child_store.agent_lifecycle()["state"] == "parked"
+        assert child_store.agent_lifecycle()["parked_count"] == 1
+        assert len(backend.calls) == 1
+
+        # Registering and canceling another watch must keep the denied pending watch counted without provider calls.
+        parked.clear()
+        [child_row] = await watches.action({"action": "register", "spec": {"selector": "child", "handle": grandchild_handle}})
+        assert watches.pending_count == 2
+        assert len(provider.requests) == requests_before, "register pending count fetched provider"
+        await await_or_fail(parked.wait(), what="parked count updated after register")
+        assert child_store.agent_lifecycle()["state"] == "parked"
+        assert child_store.agent_lifecycle()["parked_count"] == 2
+        parked.clear()
+        await watches.action({"action": "cancel", "watch_id": child_row["watch_id"]})
+        assert watches.pending_count == 1
+        assert len(provider.requests) == requests_before, "cancel pending count fetched provider"
+        await await_or_fail(parked.wait(), what="parked count updated after cancel")
+        assert child_store.agent_lifecycle()["state"] == "parked"
+        assert child_store.agent_lifecycle()["parked_count"] == 1
+        assert len(backend.calls) == 1
+
+        # Collector step during denial/policy hold must not settle, hint, or unpark.
+        await asyncio.to_thread(collector.step, clock=lambda: provider.now)
+        assert not hints and watches.pending_count == 1 and dispatch.ready is None
+        assert child_store.agent_lifecycle()["state"] == "parked"
+        assert len(backend.calls) == 1
+
+        # Recover policy/grant and settle terminal result: same parked child wakes and consumes it.
+        if failure == "policy_hold":
+            provider.force_classic_404 = False
+        else:
+            assert removed is not None
+            provider.permissions["checks"] = removed
+        provider.now += 120
+        provider.ready = True
+        await asyncio.to_thread(collector.step, clock=lambda: provider.now)
+        assert hints == [owner]
+        await watches._reconcile(dispatch)
+        assert watches.pending_count == 0 and dispatch.ready == watch_id
+
+        result = await await_or_fail(consumer_task, what="parked child resumed on terminal watch")
+        assert result["explicitFinishReport"]["status"] == "completed"
+        assert len(backend.calls) == 2
+        assert set(child_store.delivery_fold.watch_results) == {watch_id}
+        second_messages, _ = backend.calls[1]
+        [singleton] = [m for m in second_messages if m.metadata.get("zeta.step_delivery")]
+        start, body, end = singleton.content[0].text.splitlines()
+        assert (start, end) == ("[zeta] watch result: <watch_result>", "</watch_result>")
+        assert json.loads(body)["result_id"] == watch_id
+    finally:
+        if consumer_task is not None and not consumer_task.done():
+            consumer_task.cancel()
+            await asyncio.gather(consumer_task, return_exceptions=True)
+        await asyncio.to_thread(collector.close)
+        if watches is not None:
+            await watches.close()
+        await child_loop.close()
+        grandchild_store.close()
+        child_store.close()
+        opened.store.close()
