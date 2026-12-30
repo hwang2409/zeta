@@ -67,6 +67,9 @@ from .render import (
 from .user import rendered_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
+# Running tool output paints at the child-event rate: a fast writer emits one
+# update per pipe chunk, and a paint per chunk costs most of the TUI thread.
+TOOL_OUTPUT_PAINT_INTERVAL = 0.1
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +90,8 @@ class TurnConsumerMixin:
     _stream_invalidation_handle: asyncio.TimerHandle | None = None
     _stream_invalidation_pending = False
     _background_invalidation_handle: asyncio.TimerHandle | None = None
+    _tool_invalidation_handle: asyncio.TimerHandle | None = None
+    _tool_invalidation_pending = False
     _compaction_markers_seen = 0
 
     def _schedule_stream_invalidation_release(self) -> None:
@@ -123,6 +128,39 @@ class TurnConsumerMixin:
             self._stream_invalidation_handle = None
         self._stream_invalidation_pending = False
         self._invalidate_prompt()
+
+    def _invalidate_tool_output_prompt(self) -> None:
+        """Paint running tool output now, then at most once per tool frame."""
+
+        if self._tool_invalidation_handle is not None:
+            self._tool_invalidation_pending = True
+            return
+        self._invalidate_prompt()
+        self._schedule_tool_invalidation_release()
+
+    def _schedule_tool_invalidation_release(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._tool_invalidation_handle = loop.call_later(
+            TOOL_OUTPUT_PAINT_INTERVAL, self._release_tool_invalidation
+        )
+
+    def _release_tool_invalidation(self) -> None:
+        self._tool_invalidation_handle = None
+        if self._tool_invalidation_pending:
+            self._tool_invalidation_pending = False
+            self._invalidate_prompt()
+            self._schedule_tool_invalidation_release()
+
+    def _cancel_tool_invalidation(self) -> None:
+        """Drop a pending tool-output frame; the caller paints the newer state."""
+
+        if self._tool_invalidation_handle is not None:
+            self._tool_invalidation_handle.cancel()
+            self._tool_invalidation_handle = None
+        self._tool_invalidation_pending = False
 
     def _invalidate_background_prompt(self) -> None:
         """Coalesce visible background changes to ten paints per second."""
@@ -335,6 +373,10 @@ class TurnConsumerMixin:
                                 self._print_event_row(event, rendered, blank_before=None)
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
+                    if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                        self._invalidate_tool_output_prompt()
+                        continue
+                    self._cancel_tool_invalidation()
                     self._invalidate_prompt()
                     if event.type is StreamEventType.TOOL_EXECUTION_END and stop_after_tool:
                         break
@@ -367,6 +409,7 @@ class TurnConsumerMixin:
                 self._standalone_abort_signal = None
             spinner_task.cancel()
             await asyncio.gather(spinner_task, return_exceptions=True)
+            self._cancel_tool_invalidation()
             self._finish_stream_invalidation()
         return notification_failure
 
