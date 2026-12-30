@@ -739,7 +739,15 @@ class BackgroundTaskRegistry:
                 "background tasks killed on session exit: " + ", ".join(killed),
                 tasks=tuple((owner.record.task_id, owner.record.owner) for owner in killed_owners),
             ))
-        deliveries = [asyncio.shield(task) for task in self._exit_delivery_tasks.values()]
+        async def join_delivery(task: asyncio.Task[None]) -> None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled() and not asyncio.current_task().cancelling():
+                    raise RuntimeError("background task exit delivery cancelled") from exc
+                raise
+
+        deliveries = [join_delivery(task) for task in self._exit_delivery_tasks.values()]
         already_delivering = set(self._exit_delivery_tasks)
         recovery = tuple(self._pending_recovery.values())
         recovering = {item.task_id for item in recovery}
@@ -960,7 +968,12 @@ class BackgroundTaskRegistry:
                 lambda done: self._exit_delivery_done(item.task_id, done)
             )
         # test-contract: durability a cancelled caller leaves the persist to its owner
-        await asyncio.shield(delivery)
+        try:
+            await asyncio.shield(delivery)
+        except asyncio.CancelledError as exc:
+            if delivery.cancelled() and not asyncio.current_task().cancelling():
+                raise RuntimeError(f"background task {item.task_id} exit delivery cancelled") from exc
+            raise
 
     def _exit_delivery_done(self, task_id: str, delivery: asyncio.Task[None]) -> None:
         del self._exit_delivery_tasks[task_id]
@@ -984,11 +997,6 @@ class BackgroundTaskRegistry:
                     rows, lambda: setattr(record, "receipt_pending", False), None
                 )
         self._pending_recovery.pop(task_id, None)
-
-    async def _commit_notice(
-        self, notice: BackgroundTaskNoticeSinkValue | None
-    ) -> None:
-        await self._commit_transition(self._persistence_rows(), lambda: None, notice)
 
     def _load_previous(self) -> None:
         if self._directory_fd is None:

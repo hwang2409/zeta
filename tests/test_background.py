@@ -1399,63 +1399,26 @@ def _fail_archive_append(tasks: BackgroundTaskRegistry, monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-async def test_kill_cause_leads_archive_note_published_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_kill_cause_leads_archive_failure_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ConversationStore(tmp_path / "session")
-    tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
-    tasks = tools.background_tasks
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
-    cause = "test kill after archive failure"
-    archive_noted = asyncio.Event()
-    claimed = asyncio.Event()
-    release_terminal = asyncio.Event()
-    original_finish = owner_module._BackgroundTaskOwner._finish_terminal
-    original_claim = owner_module._BackgroundTaskOwner._claim_termination
-
-    async def gated_finish(self, exit_code):
-        archive_noted.set()
-        await await_or_fail(release_terminal.wait(), what="terminal release")
-        return await original_finish(self, exit_code)
-
-    async def signalled_claim(self, *args, **kwargs):
-        result = await original_claim(self, *args, **kwargs)
-        claimed.set()
-        return result
-
-    _fail_archive_append(tasks, monkeypatch)
-    # test-contract: seam hold the owner between archive-note publication and terminal commit
-    monkeypatch.setattr(owner_module._BackgroundTaskOwner, "_finish_terminal", gated_finish)
-    # test-contract: seam signal once the concurrent kill has published its cause
-    monkeypatch.setattr(owner_module._BackgroundTaskOwner, "_claim_termination", signalled_claim)
-    killer: asyncio.Task[dict[str, object]] | None = None
-    try:
-        task_id, _ = await tasks.start("true", tmp_path)
-        await await_or_fail(archive_noted.wait(), what="archive note published")
-        assert tasks._owners[task_id].record.note == _ARCHIVE_NOTE
-        killer = asyncio.create_task(tasks.kill(task_id, cause=cause))
-        await await_or_fail(claimed.wait(), what="kill cause published")
-        release_terminal.set()
-        with pytest.raises(OSError, match="forced archive failure"):
-            await await_or_fail(killer, what="kill completion")
-        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
-        receipts = [
-            entry
-            for entry in store.agent_notifications(pending_only=False)
-            if entry.data.get("kind") == "task_exited"
-        ]
-        assert rows[0]["note"] == f"{cause}; {_ARCHIVE_NOTE}"
-        assert len(receipts) == 1
-        assert receipts[0].data["note"] == f"{cause}; {_ARCHIVE_NOTE}"
-        # the precedence state is runtime-only: the real stored row never carries it
-        assert "note_priority" not in rows[0]
-    finally:
-        release_terminal.set()
-        if killer is not None:
-            await asyncio.wait_for(asyncio.gather(killer, return_exceptions=True), 10)
-        await asyncio.wait_for(tools.close(), 10)
-        store.close()
+    with ConversationStore(tmp_path / "session") as store:
+        tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+        tasks = tools.background_tasks
+        flow = pending_delivery_module.StepDeliveryFlow(store)
+        tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
+        cause = "test kill before archive failure"
+        try:
+            _fail_archive_append(tasks, monkeypatch)
+            task_id, _ = await tasks.start("sleep 30", tmp_path)
+            with pytest.raises(OSError, match="forced archive failure"):
+                await await_or_fail(tasks.kill(task_id, cause=cause), what="kill and archive")
+            row, = json.loads((store.session_dir / "background_tasks.json").read_text())
+            receipt, = store.agent_notifications(pending_only=False)
+            assert row["note"] == receipt.data["note"] == f"{cause}; {_ARCHIVE_NOTE}"
+            assert "note_priority" not in row
+        finally:
+            await await_or_fail(tools.close(), what="close after archived terminal failure")
 
 
 @pytest.mark.asyncio
@@ -3400,32 +3363,33 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
 async def test_close_terminates_many_tasks_in_one_grace_period(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    termination_batches: list[int] = []
-    # test-contract: complexity no public process-termination batch seam exists
-    terminate_processes = process_module._terminate_processes
-
-    async def record_batch(processes, term_grace, *, finish):
-        termination_batches.append(len(processes))
-        return await terminate_processes(processes, term_grace, finish=finish)
-
-    # test-contract: complexity shutdown must expose one bounded termination batch
-    monkeypatch.setattr(process_module, "_terminate_processes", record_batch)
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _direct_python_worker(
-                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
-            ),
-            tmp_path,
-        )
-        for _ in range(20)
-    ]
+    owned: set[int] = set()
+    termed: set[int] = set()
+    first_escalation: list[set[int]] = []
+    real_killpg = os.killpg
 
-    await tasks.close()
+    def signal_group(pgid, signum):
+        if pgid in owned and signum == signal.SIGTERM:
+            # Force escalation without relying on whether Python installed a handler yet.
+            assert pgid not in termed
+            termed.add(pgid)
+            return
+        if pgid in owned and signum == signal.SIGKILL and not first_escalation:
+            first_escalation.append(termed.copy())
+        real_killpg(pgid, signum)
 
-    # test-contract: complexity shutdown cost is one batch, not one grace per task
-    assert termination_batches == [len(task_ids)]
-    assert all(not _group_exists(tasks.records[index].pid) for index in range(len(task_ids)))
+    try:
+        for _ in range(20):
+            _, pgid = await tasks.start("sleep 30", tmp_path)
+            owned.add(pgid)
+        # test-contract: complexity all owner stop jobs must reach TERM before the first grace ends.
+        monkeypatch.setattr(os, "killpg", signal_group)
+        await await_or_fail(tasks.close(), what="close all owners in one grace period")
+        assert first_escalation == [owned]
+        assert all(not _group_exists(group) for group in owned)
+    finally:
+        await await_or_fail(tasks.close(), what="clean up task owners")
 
 
 @pytest.mark.asyncio

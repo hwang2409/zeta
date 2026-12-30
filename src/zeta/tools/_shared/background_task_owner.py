@@ -87,6 +87,7 @@ class _BackgroundTaskOwner:
         self._close_drain_timeout: float | None = None
         self._output_cut_off = False
         self._archive_error: Exception | None = None
+        self._receipt_error: Exception | None = None
         self._finish_output_drain = asyncio.Event()
         self._output_done = asyncio.Event()
         self.terminal_durable = asyncio.Event()
@@ -293,7 +294,11 @@ class _BackgroundTaskOwner:
                 self.state = _OwnerState.DURABLE_TERMINAL
                 self.terminal_durable.set()
         if candidate.notify_on_exit and not self.registry._closing:
-            await self.registry._notify_terminal_exit(candidate)
+            try:
+                await self.registry._notify_terminal_exit(candidate)
+            except Exception as error:
+                self._receipt_error = error
+                raise
         self.state = _OwnerState.TERMINAL
 
     def _publish_terminal(self, candidate: _BackgroundRecord) -> None:
@@ -432,8 +437,11 @@ class _BackgroundTaskOwner:
         except Exception as error:
             # The archive error is already exposed by wait, the terminal note,
             # and its retained log. It does not make a durable receipt fail.
-            if error is not self._archive_error or not self.terminal_durable.is_set():
-                raise
+            if error is self._archive_error and self.terminal_durable.is_set():
+                return
+            if error is self._receipt_error and not self.record.receipt_pending:
+                return  # shutdown retried and committed the pending receipt
+            raise
 
     async def wait_until_durable(self) -> None:
         # test-contract: durability close waits for the terminal commit
