@@ -558,6 +558,35 @@ def _legacy_join_key(store, caller: LegacyJoinCaller | None, row_features):
     )
 
 
+def _extended_join_page(store, cached, key, live_key, supplied_validator, projection_features, row_features):
+    """Refit the cached raw tail after a proven append, or None for the full path."""
+    if (
+        key is None or cached is None or cached.tail is None or cached.key[0] == key[0]
+        or supplied_validator is not _MISSING_VALIDATOR
+        or (cached.key[1], *cached.key[3:]) != (key[1], *key[3:])
+    ):
+        return None
+    tail = cached.tail.extend(store, cached.key, key, projection_features)
+    if tail is None:
+        return None
+    validator = history_validator((tail.end, tail.endpoint, key[1]))
+    oldest = next(iter(tail.groups))
+    _, selected, groups, _ = _fit_history_groups(
+        HistoryProjection((), {}), range(tail.end, oldest - 1, -1),
+        end=tail.end, backward=True, validator=validator, retain_prefix=False,
+        raw_tail=tail.groups, **row_features,
+    )
+    # We need either the root or a real rejected group, not just the last
+    # group we happen to have retained.
+    exhausted = len(selected) == tail.end - oldest + 1
+    if (exhausted and oldest != 0) or key != live_key():
+        return None
+    result = _backward_page_result(selected, groups, validator)
+    page = result, *key[2]
+    store._serve_legacy_join_page = legacy_join_tail.JoinPage(key, page, tail.trim(result["next_before"]))
+    return page
+
+
 def _legacy_replay_history(
     store,
     supplied_validator: object,
@@ -583,30 +612,9 @@ def _legacy_replay_history(
         ):
             return page
 
-    if (
-        key is not None and cached is not None and cached.tail is not None
-        and supplied_validator is _MISSING_VALIDATOR and cached.key[0] != key[0]
-        and (cached.key[1], *cached.key[3:]) == (key[1], *key[3:])
-    ):
-        tail = cached.tail.extend(store, cached.key, key, projection_features)
-        if tail is not None:
-            validator = history_validator((tail.end, tail.endpoint, key[1]))
-            oldest = next(iter(tail.groups))
-            _, selected, groups, _ = _fit_history_groups(
-                HistoryProjection((), {}), range(tail.end, oldest - 1, -1),
-                end=tail.end, backward=True, validator=validator, retain_prefix=False,
-                raw_tail=tail.groups, **row_features,
-            )
-            # We need either the root or a real rejected group, not just the
-            # last group we happen to have retained.
-            exhausted = len(selected) == tail.end - oldest + 1
-            if (not exhausted or oldest == 0) and key == live_key():
-                result = _backward_page_result(selected, groups, validator)
-                page = result, *key[2]
-                store._serve_legacy_join_page = legacy_join_tail.JoinPage(
-                    key, page, tail.trim(result["next_before"]),
-                )
-                return page
+    page = _extended_join_page(store, cached, key, live_key, supplied_validator, projection_features, row_features)
+    if page is not None:
+        return page
 
     large_branch = key is not None and (
         sum(getattr(ref, "length", 0) for ref in store.branch_refs()) > _MAX_CACHED_TRANSCRIPT_BYTES

@@ -66,34 +66,15 @@ class JoinTail:
             entries = store.linear_history_append(old[0], old[2][1], new[0], new[2][1])
         except StaleHistorySnapshot:
             return None
-        if not entries:
+        if not entries or not all(map(_independent_row, entries)):
             return None
         end, endpoint = self.end, self.endpoint
         groups = self.groups.copy()
         wire_features = _wire_features(features)
         codec = FrameCodec()
         for entry in entries:
-            # The full fold has global approval and nested-tool lookups,
-            # notification settling, and accepted-steer lookups. Only admit
-            # rows that neither write nor read those dependencies.
-            kind, data = entry.type, entry.data
-            if kind == "message":
-                msg = data["message"]
-                if (
-                    msg.get("role") not in {"user", "assistant"}
-                    or msg.get("tool_result") or data.get("approval_requests")
-                    or STAGED_CONTEXT in msg.get("metadata", {})
-                    or any(block.get("type") == "tool_use" for block in msg.get("content", ()))
-                ):
-                    return None
-            elif kind == "client_delivery":
-                if data.get("method") == "steer":
-                    return None
-            elif kind not in {"turn_end", "warning"}:
-                return None
-
-            closes_group = starts_next_group(kind, data)
-            if closes_group or kind == "client_delivery" or kind == "turn_end" and features["served_turn_end"]:
+            closes_group = starts_next_group(entry.type, entry.data)
+            if closes_group or _joins_open_group(entry, features):
                 rows = tuple(_history_entry_rows(entry, {}, **wire_features))
                 if rows:
                     old_rows, size = groups[end]
@@ -113,6 +94,31 @@ class JoinTail:
         if len(groups) > _MAX_GROUPS or sum(size for _, size in groups.values()) > _MAX_BYTES:
             return None
         return type(self)(self.end, self.endpoint, groups)
+
+
+def _independent_row(entry) -> bool:
+    """Whether a row neither writes nor reads a cross-row projection dependency.
+
+    The full fold has global approval and nested-tool lookups, notification
+    settling, and accepted-steer lookups. A message's approval requests must
+    anchor its own tool_use blocks, so rejecting tool_use rejects them too.
+    `_approval_origins` reads `tool_result` on any role, so it stays checked.
+    """
+    kind, data = entry.type, entry.data
+    if kind == "message":
+        msg = data["message"]
+        return (
+            msg.get("role") in {"user", "assistant"} and not msg.get("tool_result")
+            and STAGED_CONTEXT not in msg.get("metadata", {})
+            and not any(block.get("type") == "tool_use" for block in msg.get("content", ()))
+        )
+    if kind == "client_delivery":
+        return data.get("method") != "steer"
+    return kind in {"turn_end", "warning"}
+
+
+def _joins_open_group(entry, features: dict) -> bool:
+    return entry.type == "client_delivery" or entry.type == "turn_end" and features["served_turn_end"]
 
 
 def _oldest(before: int | None) -> int:
