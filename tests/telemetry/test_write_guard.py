@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,58 +21,100 @@ from zeta.telemetry.receiver import write_guard as guard
 
 def test_rolling_counter_window_and_inclusive_limit() -> None:
     rate = guard._Rate(100)
-    assert rate.sample(0, 9000) is None  # startup uses a baseline, not the process total
-    assert rate.sample(0.25, 9040) is None
+    assert rate.sample(0, 0, 9000) is None  # startup uses a baseline, not the process total
+    assert rate.sample(0.25, 0.25, 9040) is None
     for tick in range(2, 240):
-        assert rate.sample(tick * guard.INTERVAL, 9040) is None
-    assert rate.sample(60, 9099) is None
-    assert rate.sample(60.25, 9099) is None
-    assert rate.sample(60.5, 9100) is None  # the first 40 bytes expired by the previous read
-    assert rate.sample(60.75, 9140) == ("write_budget_exceeded", 100)
+        at = tick * guard.INTERVAL
+        assert rate.sample(at, at, 9040) is None
+    assert rate.sample(60, 60, 9099) is None
+    assert rate.sample(60.25, 60.25, 9099) is None
+    assert rate.sample(60.5, 60.5, 9100) is None  # the first 40 bytes expired by the previous read
+    assert rate.sample(60.75, 60.75, 9140) == ("write_budget_exceeded", 100)
 
 
-def test_rolling_history_keeps_only_one_baseline_at_or_before_cutoff() -> None:
+@pytest.mark.parametrize(("delay", "retained"), [(0, 242), (0.125, 243)])
+def test_rolling_history_keeps_only_one_baseline_at_or_before_cutoff(delay: float, retained: int) -> None:
     rate = guard._Rate(100)
     for tick in range(1000):
-        assert rate.sample(tick * guard.INTERVAL, 9140) is None
-        if tick > 240:
-            assert rate.samples[0][0] == (tick - 241) * guard.INTERVAL
-            assert len(rate.samples) == 242
+        at = tick * guard.INTERVAL
+        assert rate.sample(at, at + delay, 9140) is None
+        assert len(rate.samples) == min(tick + 1, retained)
+        assert rate.samples[0].start == max(0, tick + 1 - retained) * guard.INTERVAL
 
 
-def test_bursts_less_than_a_window_apart_cannot_hide_between_samples() -> None:
+@pytest.mark.parametrize(("first", "last"), [(0.25, 60.25), (0.20, 60.30)], ids=["aligned", "nonaligned"])
+def test_bursts_less_than_a_window_apart_cannot_hide_between_samples(first: float, last: float) -> None:
     rate = guard._Rate(100)
-    assert rate.sample(0, 0) is None
-    # The first burst arrived at 0.24s, the second at 60.05s.
-    for tick in range(1, 241):
-        assert rate.sample(tick * guard.INTERVAL, 99) is None
-    assert rate.sample(60.25, 198) == ("write_budget_exceeded", 198)
+    assert rate.sample(0, 0, 0) is None
+    # The first burst arrived at 0.19s, the second at 60.05s.
+    for tick in range(240):
+        at = first + tick * guard.INTERVAL
+        assert rate.sample(at, at, 99) is None
+    assert rate.sample(last, last, 198) == ("write_budget_exceeded", 198)
+
+
+@pytest.mark.parametrize(("final", "last_end", "expected"), [
+    (False, 60.450, ("write_budget_exceeded", 198)),
+    (True, 60.450, ("write_budget_exceeded", 198)),
+    (True, 62.500, ("write_counter_unavailable", 0)),
+], ids=["periodic", "final", "deadline"])
+def test_delayed_native_return_preserves_unchecked_window(
+    monkeypatch: pytest.MonkeyPatch, final: bool, last_end: float, expected: tuple[str, int],
+) -> None:
+    now = end = 0.0
+    writes = [(0.100, 99), (60.050, 99)]
+
+    def read() -> int:
+        nonlocal now
+        count = sum(size for at, size in writes if at <= now)
+        now = end  # the counter has already captured its value before returning
+        return count
+
+    monkeypatch.setattr(guard, "time", SimpleNamespace(monotonic=lambda: now))
+    watch = guard.WriteGuard(-1, limit=100, counter=read)
+
+    def sample(start: float, returned: float, *, baseline: bool = False, final: bool = False) -> bool:
+        nonlocal now, end
+        now, end = start, returned
+        return watch._sample(baseline=baseline, final=final)
+
+    assert sample(0, 0, baseline=True)
+    for tick in range(240):
+        at = 0.125 + tick * guard.INTERVAL
+        assert sample(at, at)
+    assert sample(60.000, 60.200)
+    # Both writes fit in (0.075, 60.075], but the read at 60.000 saw only one.
+    assert sum(size for at, size in writes if 0.075 < at <= 60.075) == 198
+    sample(60.450, last_end, final=final)
+    assert (watch._trip[:2] if watch._trip else None, watch._sampled_final.is_set()) == (expected, False)
 
 
 def test_jitter_and_transient_counter_errors_preserve_unchecked_windows() -> None:
     rate = guard._Rate(100)
-    assert rate.sample(0, 0) is None
+    assert rate.sample(0, 0, 0) is None
     for tick in range(1, 240):
-        assert rate.sample(tick * guard.INTERVAL, 99) is None
-    assert rate.sample(60.125, 99) is None
-    assert rate.sample(60.375, None) is None
-    assert rate.sample(60.625, None) is None
+        at = tick * guard.INTERVAL
+        assert rate.sample(at, at, 99) is None
+    assert rate.sample(60.125, 60.125, 99) is None
+    assert rate.sample(60.375, 60.375, None) is None
+    assert rate.sample(60.625, 60.625, None) is None
 
     # Bursts at 0.20s and 60.15s fit in a window ending at 60.16s, between
     # the last success and the first error. A late second burst at 60.86s
     # would not fit, but gives the same readings, so stop conservatively.
-    assert rate.sample(60.875, 198) == ("write_budget_exceeded", 198)
+    assert rate.sample(60.875, 60.875, 198) == ("write_budget_exceeded", 198)
 
 
 def test_counter_failure_preserves_history_and_fails_closed() -> None:
     rate = guard._Rate(100)
-    assert rate.sample(0, None) == ("write_counter_unavailable", 0)
-    assert rate.sample(1, 500) is None
-    assert rate.sample(1.25, None) is None
-    assert rate.sample(1.50, 600) == ("write_budget_exceeded", 100)
-    assert rate.sample(2, 599) == ("write_counter_unavailable", 0)
-    assert rate.sample(3.49, None) is None
-    assert rate.sample(3.50, None) == ("write_counter_unavailable", 0)
+    assert rate.sample(0, 0, None) == ("write_counter_unavailable", 0)
+    assert rate.sample(1, 1, 500) is None
+    assert rate.sample(1.25, 1.25, None) is None
+    assert rate.sample(1.375, 1.50, 600) == ("write_budget_exceeded", 100)
+    assert rate.sample(2, 2, 599) == ("write_counter_unavailable", 0)
+    assert rate.sample(2.25, 2.25, 1 << 64) == ("write_counter_unavailable", 0)
+    assert rate.sample(3.25, 3.49, None) is None
+    assert rate.sample(3.49, 3.50, None) == ("write_counter_unavailable", 0)
 
 
 def _home(home: Path) -> Path:
@@ -158,6 +201,7 @@ _RUN = """
 import os, socket, sys, threading
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from zeta.telemetry.receiver import process, write_guard
 from zeta.telemetry.receiver.store import Writer
 home, mode = Path(sys.argv[1]), sys.argv[2]
@@ -243,6 +287,7 @@ def test_hard_stop_during_writer_start_and_refusal_before_bind(tmp_path: Path, m
 _STALL = """
 import os, socket, sys, threading
 from pathlib import Path
+from types import SimpleNamespace
 from zeta.telemetry.receiver import process, write_guard
 
 home, phase, marker_stalls = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == 'True'
@@ -348,6 +393,7 @@ def test_waiting_for_a_scheduled_sample_is_not_a_counter_stall(tmp_path: Path) -
 _TEARDOWN = """
 import errno, os, signal, socket, sys
 from pathlib import Path
+from types import SimpleNamespace
 from zeta.telemetry.receiver import process
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.store import Writer

@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 LIMIT = 4 * 2**30
 WINDOW = 60
@@ -66,29 +67,34 @@ def _native_counter() -> Callable[[], int]:
     raise OSError("no native receiver write counter on this platform")
 
 
+class _Bracket(NamedTuple):
+    start: float
+    end: float
+    count: int
+
+
 class _Rate:
-    """Bound every 60s write window ending between consecutive successful reads."""
+    """Bound windows of kernel-accounted bytes, not physical writes or accounting lag."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
-        self.samples: deque[tuple[float, int]] = deque()
+        self.samples: deque[_Bracket] = deque()
 
-    def sample(self, now: float, value: int | None) -> tuple[str, int] | None:
+    def sample(self, start: float, end: float, value: int | None) -> tuple[str, int] | None:
         last = self.samples[-1] if self.samples else None
         if value is None:
-            return (_COUNTER, 0) if last is None or now - last[0] >= COUNTER_TIMEOUT else None
-        if not 0 <= value <= _MAX_BYTES or (last is not None and value < last[1]):
+            return (_COUNTER, 0) if last is None or end - last.end >= COUNTER_TIMEOUT else None
+        if type(value) is not int or not 0 <= value <= _MAX_BYTES or (last is not None and value < last.count):
             return _COUNTER, 0
         if last is not None:
-            # A window ending since last can start as early as last - WINDOW.
-            # Keep one baseline at/before that cutoff (or the first startup
-            # sample), and use now as the upper bound. The measured gaps at
-            # both ends conservatively cover writes we cannot time precisely.
-            cutoff = last[0] - WINDOW
-            while len(self.samples) > 1 and self.samples[1][0] <= cutoff:
+            # A window ending between the last and current captures can start
+            # as early as last.start - WINDOW. Keep the newest baseline whose
+            # end guarantees capture by that cutoff, or keep the startup floor.
+            cutoff = last.start - WINDOW
+            while len(self.samples) > 1 and self.samples[1].end <= cutoff:
                 self.samples.popleft()
-        self.samples.append((now, value))
-        delta = value - self.samples[0][1]
+        self.samples.append(_Bracket(start, end, value))
+        delta = value - self.samples[0].count
         return (_BUDGET, delta) if delta >= self.limit else None
 
 
@@ -224,21 +230,24 @@ class WriteGuard:
             if baseline and self._counter is None:
                 self._counter = _native_counter()
             assert self._counter is not None
+            start = time.monotonic()
             value = self._counter()
         except (OSError, AttributeError):
+            start = end = time.monotonic()  # only completion matters on failure
             value = None
-        now = time.monotonic()
+        else:
+            end = time.monotonic()
         with self._state:
             if self._trip is not None:
                 return False
-            if self._sample_by is not None and now >= self._sample_by:
+            if self._sample_by is not None and end >= self._sample_by:
                 self._latch(_COUNTER, 0)
                 return False
             # Without a valid final sample, shutdown writes were never checked.
             if final and value is None:
                 self._latch(_COUNTER, 0)
                 return False
-            if (trip := self._rate.sample(now, value)) is not None:
+            if (trip := self._rate.sample(start, end, value)) is not None:
                 self._latch(*trip)
                 return False
             if baseline:
@@ -248,7 +257,7 @@ class WriteGuard:
                 self._sampled_final.set()
             else:
                 # The next scheduled interval is not part of the native-read timeout.
-                self._sample_by = now + (0 if self._finish.is_set() else INTERVAL) + COUNTER_TIMEOUT
+                self._sample_by = end + (0 if self._finish.is_set() else INTERVAL) + COUNTER_TIMEOUT
             self._state.notify_all()
             return True
 
