@@ -4,6 +4,7 @@ import asyncio
 import errno
 import io
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
@@ -38,7 +40,7 @@ def _store(tmp_path: Path, name: str = "session") -> ConversationStore:
 async def _next_loop_turn() -> None:
     resumed = asyncio.Event()
     asyncio.get_running_loop().call_soon(resumed.set)
-    await asyncio.wait_for(resumed.wait(), 10)
+    await await_or_fail(resumed.wait(), what="event loop turn")
 
 
 @pytest.mark.asyncio
@@ -93,7 +95,7 @@ async def test_bash_large_output_creates_temp_file_off_event_loop(
         temp_threads.append(caller)
         if caller != loop_thread:
             temp_started.set()
-            assert release_temp.wait(timeout=10)
+            assert release_temp.wait(timeout=hang_guard(10))
         return real_temporary_file(*args, **kwargs)
 
     monkeypatch.setattr(bash_module.tempfile, "TemporaryFile", gated_temporary_file)
@@ -122,14 +124,14 @@ async def test_bash_large_output_creates_temp_file_off_event_loop(
         try:
             # While TemporaryFile() is blocked in the worker thread, the event
             # loop must stay free to advance turns and release the gate.
-            assert await asyncio.to_thread(temp_started.wait, 10)
+            assert await asyncio.to_thread(temp_started.wait, hang_guard(10))
             await _next_loop_turn()
             release_temp.set()
-            result = await asyncio.wait_for(task, timeout=20)
+            result = await await_or_fail(task, timeout=20, what="bash overflow task")
         finally:
             release_temp.set()
             with suppress(BaseException):
-                await asyncio.wait_for(task, timeout=10)
+                await await_or_fail(task, what="bash overflow task cleanup")
             await registry.close()
 
         block = result["content"][0]
@@ -198,7 +200,7 @@ async def test_bash_overflow_cancel_during_temp_creation_closes_abandoned_file(
         )
         descriptors.append(fd)
         started.set()
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=hang_guard(10))
         return TrackedFile(fd)
 
     monkeypatch.setattr(bash_module.tempfile, "TemporaryFile", gated_temporary_file)
@@ -225,19 +227,19 @@ async def test_bash_overflow_cancel_during_temp_creation_closes_abandoned_file(
             )
         )
         try:
-            assert await asyncio.to_thread(started.wait, 10)
+            assert await asyncio.to_thread(started.wait, hang_guard(10))
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=10)
+                await await_or_fail(task, what="cancelled bash overflow task")
             release.set()
-            assert await asyncio.to_thread(closed.wait, 10)
+            assert await asyncio.to_thread(closed.wait, hang_guard(10))
             with pytest.raises(OSError) as err:
                 os.fstat(descriptors[0])
             assert err.value.errno == errno.EBADF
         finally:
             release.set()
             with suppress(BaseException):
-                await asyncio.wait_for(task, timeout=10)
+                await await_or_fail(task, what="cancelled bash overflow cleanup")
             for handle in handles:
                 if not handle.closed:
                     handle.close()
@@ -248,17 +250,24 @@ async def test_bash_overflow_cancel_during_temp_creation_closes_abandoned_file(
 
 
 @pytest.mark.asyncio
-async def test_bash_overflow_temp_failure_preserves_prefix_and_unsaved_note(
+async def test_bash_overflow_temp_failure_preserves_prefix_and_drains_pipe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    temp_calls = 0
+
     def failing_temporary_file() -> object:
+        nonlocal temp_calls
+        temp_calls += 1
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(bash_module.tempfile, "TemporaryFile", failing_temporary_file)
 
-    # 80 KiB fits in the OS pipe buffer after the first 64 KiB read so the child
-    # exits cleanly while the second chunk triggers the failing temp spill.
-    source = "import sys; sys.stdout.write('a' * 65536 + 'b' * 16384)"
+    # 512 KiB + 64-byte tail exceeds OS pipe buffers; the reader must keep
+    # draining after rollover failure so the child exits instead of deadlocking.
+    payload_len = 512 * 1024
+    tail_marker = "Z" * 64
+    total_len = payload_len + len(tail_marker)
+    source = f"import sys; sys.stdout.write('a' * {payload_len} + {tail_marker!r})"
     with _store(tmp_path) as store:
         registry = ToolRegistry(
             store.cwd,
@@ -271,7 +280,7 @@ async def test_bash_overflow_temp_failure_preserves_prefix_and_unsaved_note(
                 ToolCall(
                     "bash-enospc",
                     "bash",
-                    {"command": _python_command(source), "max_output": 256},
+                    {"command": _python_command(source), "max_output": 1_000},
                 )
             )
         finally:
@@ -281,9 +290,98 @@ async def test_bash_overflow_temp_failure_preserves_prefix_and_unsaved_note(
         spilled = Path(block["spill_path"]).read_text(encoding="utf-8")
 
     assert result["isError"] is False
-    assert result["structuredContent"]["stdout"] == "a" * 256
-    assert "later bytes not saved]" in spilled
-    assert spilled.startswith("stdout:\n" + "a" * 65536)
+    assert result["structuredContent"]["exit_code"] == 0
+    assert result["structuredContent"]["stdout"] == "a" * 1_000
+    assert temp_calls == 1
+    assert tail_marker in block["text"]
+    match = re.fullmatch(
+        r"stdout:\n(a+)\n\[(\d+) later bytes not saved\]\nstderr:\n",
+        spilled,
+    )
+    assert match is not None, spilled[:200]
+    prefix, dropped_text = match.groups()
+    assert 0 < len(prefix) <= 65_536
+    assert len(prefix) + int(dropped_text) == total_len
+
+
+@pytest.mark.asyncio
+async def test_bash_overflow_write_failure_preserves_saved_prefix_and_drains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_temporary_file = tempfile.TemporaryFile
+
+    class FailingWriteFile:
+        def __init__(self) -> None:
+            self._inner = real_temporary_file()
+            self._writes = 0
+
+        @property
+        def closed(self) -> bool:
+            return self._inner.closed
+
+        def tell(self) -> int:
+            return self._inner.tell()
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            return self._inner.seek(offset, whence)
+
+        def truncate(self, size: int | None = None) -> int:
+            return self._inner.truncate(size)
+
+        def read(self, size: int = -1) -> bytes:
+            return self._inner.read(size)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def write(self, data: bytes) -> int:
+            self._writes += 1
+            # Succeed on initial rollover seeding, fail on the first batched write.
+            if self._writes >= 3:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return self._inner.write(data)
+
+    monkeypatch.setattr(bash_module.tempfile, "TemporaryFile", FailingWriteFile)
+
+    payload_len = 1_536 * 1024
+    tail_marker = "W" * 64
+    total_len = payload_len + len(tail_marker)
+    source = f"import sys; sys.stdout.write('b' * {payload_len} + {tail_marker!r})"
+    with _store(tmp_path) as store:
+        registry = ToolRegistry(
+            store.cwd,
+            session_store=store,
+            max_output_chars=1_000,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        try:
+            result = await registry.execute(
+                ToolCall(
+                    "bash-write-enospc",
+                    "bash",
+                    {"command": _python_command(source), "max_output": 1_000},
+                )
+            )
+        finally:
+            await registry.close()
+
+        block = result["content"][0]
+        spilled = Path(block["spill_path"]).read_text(encoding="utf-8")
+
+    assert result["isError"] is False
+    assert result["structuredContent"]["exit_code"] == 0
+    assert tail_marker in block["text"]
+    match = re.fullmatch(
+        r"stdout:\n(b+)\n\[(\d+) later bytes not saved\]\nstderr:\n",
+        spilled,
+    )
+    assert match is not None, spilled[:200]
+    prefix, dropped_text = match.groups()
+    assert len(prefix) > 65_536
+    assert len(prefix) + int(dropped_text) == total_len
 
 
 @pytest.mark.asyncio
@@ -347,7 +445,7 @@ async def test_bash_overflow_timeout_spills_partial_output_and_cleans_up(
 ) -> None:
     source = (
         "import sys, time; "
-        "sys.stdout.write('t' * 90000); sys.stdout.flush(); "
+        "sys.stdout.write('t' * 200000); sys.stdout.flush(); "
         "time.sleep(30)"
     )
     with _store(tmp_path) as store:
@@ -379,4 +477,4 @@ async def test_bash_overflow_timeout_spills_partial_output_and_cleans_up(
     assert result["structuredContent"]["timed_out"] is True
     assert block["truncated"] is True
     assert "[timed out after 0.3s; process group killed]" in spilled
-    assert "t" * 90000 in spilled
+    assert "t" * 200000 in spilled

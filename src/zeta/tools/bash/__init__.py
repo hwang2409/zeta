@@ -12,6 +12,7 @@ import shlex
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, TypedDict
 
@@ -56,6 +57,7 @@ _DEFAULT_TIMEOUT_SECONDS = 30.0
 _INNER_TIMEOUT_MARGIN_SECONDS = 5.0
 MAX_OUTPUT_BYTES = 1_048_576
 _IN_MEMORY_SPILL_BYTES = 64 * 1024
+_SPILL_WRITE_BATCH_BYTES = 512 * 1024
 
 
 class BashArguments(TypedDict, total=False):
@@ -67,21 +69,17 @@ class BashArguments(TypedDict, total=False):
 
 
 class _OutputCapture:
-    def __init__(
-        self,
-        limit: int,
-        save_limit: int,
-        *,
-        memory_limit: int = _IN_MEMORY_SPILL_BYTES,
-    ) -> None:
+    def __init__(self, limit: int, save_limit: int) -> None:
         self.limit = limit
         # Bytes saved for the spill artifact; later bytes are counted but dropped.
         self.save_limit = save_limit
-        self._memory_limit = max(0, memory_limit)
         self._data = bytearray()
         self._tail = bytearray()
         self._memory = io.BytesIO()
+        self._pending = bytearray()
         self._file: BinaryIO | None = None
+        self._needs_flush = False
+        self._spill_disabled = False
         self.full_size = 0
         self.saved_size = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -106,11 +104,15 @@ class _OutputCapture:
 
     def _record_chunk(self, chunk: bytes) -> bytes:
         self.full_size += len(chunk)
-        kept = (
-            chunk[: self.save_limit - self.saved_size]
-            if self.saved_size < self.save_limit
-            else b""
-        )
+        if self._spill_disabled:
+            kept = b""
+        else:
+            accounted = self.saved_size + len(self._pending)
+            kept = (
+                chunk[: self.save_limit - accounted]
+                if accounted < self.save_limit
+                else b""
+            )
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
@@ -130,69 +132,87 @@ class _OutputCapture:
             raise
         return handle
 
-    def append(self, chunk: bytes) -> None:
-        kept = self._record_chunk(chunk)
-        if not kept:
+    async def _flush_pending(self, *, flush_handle: bool = False) -> None:
+        handle = self._file
+        if handle is None:
+            if flush_handle:
+                self._memory.flush()
             return
-        if self._file is not None:
-            self._file.write(kept)
-            self.saved_size += len(kept)
+        payload = bytes(self._pending)
+        self._pending.clear()
+        if not payload and (not flush_handle or not self._needs_flush):
             return
-        if self.saved_size + len(kept) <= self._memory_limit:
-            self._memory.write(kept)
-            self.saved_size += len(kept)
-            return
-        buffered = self._memory.getvalue()
-        self._file = self._open_spill_file(buffered, kept)
-        self._memory.close()
-        self.saved_size += len(kept)
+
+        def _write_and_flush() -> None:
+            pos = handle.tell()
+            try:
+                if payload:
+                    handle.write(payload)
+                if flush_handle:
+                    handle.flush()
+            except OSError:
+                if payload:
+                    with suppress(OSError):
+                        handle.seek(pos)
+                        handle.truncate(pos)
+                raise
+            if payload:
+                self.saved_size += len(payload)
+            self._needs_flush = not flush_handle
+
+        try:
+            await run_must_complete_thread_call(_write_and_flush)
+        except OSError:
+            self._spill_disabled = True
+            self._needs_flush = False
 
     async def append_async(self, chunk: bytes) -> None:
         kept = self._record_chunk(chunk)
         if not kept:
             return
-        if self._file is None and self.saved_size + len(kept) <= self._memory_limit:
+        if self._file is None and self.saved_size + len(kept) <= _IN_MEMORY_SPILL_BYTES:
             self._memory.write(kept)
             self.saved_size += len(kept)
             return
         if self._file is None:
             buffered = self._memory.getvalue()
-            handle = await run_owned_thread_call(
-                lambda: self._open_spill_file(buffered, kept),
-                lambda file: file.close(),
-                close_is_thread_safe=True,
-            )
+            try:
+                handle = await run_owned_thread_call(
+                    lambda: self._open_spill_file(buffered, kept),
+                    lambda file: file.close(),
+                    close_is_thread_safe=True,
+                )
+            except OSError:
+                self._spill_disabled = True
+                return
             self._file = handle
             self._memory.close()
             self.saved_size += len(kept)
+            self._needs_flush = True
             return
-        handle = self._file
+        self._pending.extend(kept)
+        if (
+            len(self._pending) >= _SPILL_WRITE_BATCH_BYTES
+            or self.saved_size + len(self._pending) >= self.save_limit
+        ):
+            await self._flush_pending()
 
-        def _write_more() -> None:
-            handle.write(kept)
-            self.saved_size += len(kept)
-
-        await run_must_complete_thread_call(_write_more)
-
-    def finish(self) -> None:
-        self._append_text(self._decoder.decode(b"", final=True))
-        self.full_output.flush()
+    async def flush_async(self) -> None:
+        await self._flush_pending(flush_handle=True)
 
     async def finish_async(self) -> None:
         self._append_text(self._decoder.decode(b"", final=True))
-        if self._file is not None:
-            handle = self._file
-            await run_must_complete_thread_call(handle.flush)
-        else:
-            self._memory.flush()
+        await self.flush_async()
 
     def close(self) -> None:
+        self._pending.clear()
         if self._file is not None and not self._file.closed:
             self._file.close()
         if not self._memory.closed:
             self._memory.close()
 
     async def aclose(self) -> None:
+        self._pending.clear()
         if self._file is not None and not self._file.closed:
             handle = self._file
             await run_must_complete_thread_call(handle.close)
@@ -602,6 +622,8 @@ async def _bash(
         ) or (_TIMEOUT_HINT if timed_out else None)
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
+            await stdout_capture.flush_async()
+            await stderr_capture.flush_async()
             call_id = (
                 execution_context.tool_call.id
                 if execution_context is not None
