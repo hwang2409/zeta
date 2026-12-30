@@ -8,7 +8,7 @@ import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -1618,7 +1618,9 @@ def _normalize_external_rows(rows, home):
 
 
 @pytest.mark.asyncio
-async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path):
+@pytest.mark.platform
+@pytest.mark.parametrize("held", [False, True])
+async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path, monkeypatch, held):
     from zeta.agent.pending_delivery import NotificationInput
 
     await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
@@ -1636,9 +1638,21 @@ async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path):
         ))
         assert not flow.has_pending_edge
         assert not backend.calls
-        decision = await channel.produce_to(None, NotificationInput(
-            "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
-        ))
+        with monkeypatch.context() as mp:
+            if held:
+                until = datetime.now(UTC) + timedelta(hours=1)
+                # test-contract: seam hold the root account without provider credentials.
+                mp.setattr(type(loop._notification_hold), "_held_until", staticmethod(lambda _: until))
+            decision = await channel.produce_to(None, NotificationInput(
+                "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+            ))
+            if held:
+                # test-contract: seam the real hold gate must defer the persisted edge.
+                assert loop.notification_gated
+                assert [row.id for row in loop.store.agent_notifications()] == [decision.entries[0].id]
+                assert not backend.calls
+        if held:
+            loop._wake_consumer()  # account release retries the existing pending wake, not publication
         shown = await controller.event("child_idle", {"data.notification_id": decision.entries[0].id})
         assert shown["data"]["text"] == "urgent decision marker"
         await controller.event("agent_end", {"session_id": session_id})

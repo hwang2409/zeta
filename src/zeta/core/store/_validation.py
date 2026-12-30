@@ -20,7 +20,7 @@ from ...protocol.types import (
     bounded_child_harness,
 )
 from ...storage_format import reject_unknown_keys
-from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION, validate_child_notice
+from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
@@ -390,8 +390,6 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
     if "origin" not in data:
         data = {**data, "origin": "notification"}
     validate_child_notice(data)
-    if CHILD_CATEGORY in data or CHILD_DISPOSITION in data:
-        data = {key: value for key, value in data.items() if key not in {CHILD_CATEGORY, CHILD_DISPOSITION}}
     validator(data)
 
 

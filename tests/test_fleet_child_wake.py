@@ -127,3 +127,32 @@ async def test_completion_mirror_and_receipt_survive_recovery_without_duplicate_
         assert live_retry.affected == 0
         assert not wakes
         assert not flow.has_pending_edge
+
+
+@pytest.mark.asyncio
+async def test_prepared_legacy_batch_survives_storage_advance(tmp_path):
+    from zeta.storage_format import FEATURE_EPOCHS, StorageFeature
+
+    prior = FEATURE_EPOCHS[StorageFeature.FLEET_DELIVERY]
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=prior)
+    async with _store(tmp_path) as store:
+        channel, flow = _channel(store, [])
+        # Even a typed producer must write the legacy format on the prior home epoch.
+        result = await channel.produce_to(None, NotificationInput("child_idle", {
+            **notification_payloads()["child_idle"], "child_category": "note",
+        }))
+        row, = result.entries
+        assert "child_category" not in row.data
+        batch = await flow.claim_request("after_tools")
+        assert batch.staged.notification_ids == (row.id,)
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=prior)
+    async with _store(tmp_path) as store:
+        _, flow = _channel(store, [])
+        flow.initialize_resident_edges()
+        assert flow.has_pending_edge
+        staged = await flow.claim_request("after_tools")
+        assert staged.staged.notification_ids == (row.id,)
+        assert staged.staged.notification_source == batch.staged.notification_source
+        await flow.acknowledge_active()
+        assert not store.agent_notifications()

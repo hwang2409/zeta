@@ -350,9 +350,11 @@ def _settle_recovered_child(
                 if terminal.status == "error" else None
             ),
         )
+        canceled = child_store is not None and child_store.pending_prompt_queue.terminal_transition() == "cancel"
+        known_terminal = (lifecycle or {}).get("state") in {"completed", "failed", "canceled"}
         data[CHILD_CATEGORY] = (
-            "lost" if accepted_report is None and (lifecycle or {}).get("state")
-            not in {"completed", "failed", "canceled"} else completion_category(data)
+            "lost" if accepted_report is None and not known_terminal and not canceled
+            else completion_category(data)
         )
         if run_owner is not None:
             run_owner.run_id = child_instance_id

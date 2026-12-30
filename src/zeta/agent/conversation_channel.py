@@ -852,6 +852,7 @@ class ConversationChannel:
         # still sees the completion. A sealed retry that lands at root upgrades
         # this mirror to the model-visible row.
         root_mirror: ConversationEntry | None = None
+        root_mirror_created = False
         if self._root_store is not parent_store:
             root_result = await self.produce_to(
                 None,
@@ -862,6 +863,7 @@ class ConversationChannel:
                 ),
             )
             root_mirror = root_result.entries[0]
+            root_mirror_created = bool(root_result.affected)
         result, final_store = await self.produce_to_live_parent(
             child_instance_id, build
         )
@@ -869,7 +871,10 @@ class ConversationChannel:
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store), never for a refused attempt and
         # never for the root display-only mirror.
-        if result.affected:
+        if result.affected or (
+            final_store is self._root_store and root_mirror is not None
+            and root_mirror_created and board_only(root_mirror.data)
+        ):
             publish_child_ended(
                 child_instance_id, result.entries[0].seq, owner.lifecycle()
             )
