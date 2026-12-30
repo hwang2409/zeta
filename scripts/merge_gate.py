@@ -73,11 +73,15 @@ covers them (`checks_covered_by`); a red or missing later result never covers.
 pauses while it holds the lock; past it the run exits 3 before taking the lock, with the reason in an `abandoned`
 receipt and its queue place kept for a re-run. --deadline-min (the lock-hold bound) restarts at each lock
 acquisition and covers the update, checks, train, and merge (past it: exit 3, "lock-hold bound reached").
-`run` releases the merge lock first, then verifies main until that lock-hold deadline.
+`run` releases the merge lock, hands its verifier lock to a detached worker, and waits for
+its result until the verification deadline. The worker survives the caller exiting.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
 `verify` skips and names a receipt that another live process owns.
-`status` and `verify` drop green, red, and abandoned receipts older than 14 days.
+`status` starts one bounded background recovery batch for unowned `verifying` receipts.
+It does not wait for GitHub. A later status can retry after a five-minute cooldown;
+its log is `verify-recovery.log` in the gate state directory. `verify` still handles
+uncertain `merging` receipts. Both commands prune terminal receipts older than 14 days.
 
 exit codes: 0 merged and main green (verify: every adopted receipt green);
 1 refused (check failed, head moved, base moved, ownership lost, github 4xx);
@@ -184,6 +188,7 @@ MERGE_RESOLUTION_CHECK = "merge resolution"  # not required on main; a gate trai
 EPOCH_FILE = "src/zeta/storage_format.py"  # two PRs that each bump WRITER_EPOCH never share a train
 EPOCH_LINE = re.compile(r"^WRITER_EPOCH: Final = (\d+)$", re.MULTILINE)
 RECEIPT_KEEP_SECONDS = 14 * 86400
+RECOVERY_COOLDOWN_SECONDS = 300
 TERMINAL = ("green", "red", "abandoned")
 
 
@@ -339,6 +344,7 @@ class State:
                 if fd is not None:
                     self.drop_receipt(key)
                     self.verifier_lock(key).unlink(missing_ok=True)
+                    self.path(f"receipts/{key}.log").unlink(missing_ok=True)
                     os.close(fd)
 
     def lock_owner(self) -> dict | None:
@@ -1654,7 +1660,7 @@ def finish_train(gate: Gate, train: dict) -> int:
     unclosed = close_sources(gate, train, sha)
     if unclosed:
         gate.state.write_receipt(sha, {**(gate.state.receipt(sha) or {}), "unclosed": unclosed})
-    return verify_held(gate, sha, fd)
+    return handoff_verification(gate, sha, fd)
 
 
 def train_result(gate: Gate, settled: dict) -> int:
@@ -1672,7 +1678,7 @@ def train_result(gate: Gate, settled: dict) -> int:
         fd = adopt(gate, sha) if sha else None
         if fd is not None:
             say(f"#{gate.pr} merged in gate train #{number} as {sha}")
-            return verify_held(gate, sha, fd)
+            return handoff_verification(gate, sha, fd)
         gate.sleep(gate.args.poll_seconds)
 
 
@@ -1770,17 +1776,28 @@ def claim(gate: Gate) -> int:
 # receipts and main verification
 
 
+def record_verifier_pid(fd: int) -> None:
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, str(os.getpid()).encode(), 0)
+
+
 def adopt(gate: Gate, sha: str) -> int | None:
     """Hold the verifier lock of a merge sha, or None when another live process verifies it."""
     fd = try_flock(gate.state.verifier_lock(sha))
     if fd is not None:
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode())
+        try:
+            record_verifier_pid(fd)
+        except BaseException:
+            os.close(fd)
+            raise
     return fd
 
 
 def verifier_pid(gate: Gate, sha: str) -> str:
-    return gate.state.verifier_lock(sha).read_text().strip() or "?"
+    try:
+        return gate.state.verifier_lock(sha).read_text().strip() or "?"
+    except FileNotFoundError:
+        return "?"  # the last owner settled and its lock was pruned
 
 
 class Owned(GateExit):
@@ -1932,16 +1949,20 @@ def settle_merging(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
             held[sha] = fd
 
 
-def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str], *, quiet: bool = False) -> None:
     for key, receipt in gate.state.receipts().items():
-        if receipt["state"] != "verifying" or key in held or key in skipped:
+        if receipt["state"] != "verifying" or key in held or key in skipped or not re.fullmatch(r"[0-9a-f]{40}", key):
             continue
         fd = adopt(gate, key)
         if fd is None:
-            say(str(Owned(gate, key)))
+            if not quiet:
+                say(str(Owned(gate, key)))
             skipped.add(key)
-        else:
+        elif (gate.state.receipt(key) or {}).get("state") == "verifying":
             held[key] = fd
+        else:
+            # The old owner finished after our scan. Do not reopen its terminal result.
+            os.close(fd)
 
 
 def verify_command(gate: Gate) -> int:
@@ -2000,7 +2021,7 @@ def run(gate: Gate) -> int:
         if adopted:
             gate.merged = True
             gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)  # verify like a merge
-            return verify_held(gate, *adopted)
+            return handoff_verification(gate, *adopted, pr_fd=pr_fd)
         with gate.state.locked():
             join_queue(gate, mac_head, fix)
         expected = gate.args.head
@@ -2030,9 +2051,89 @@ def run(gate: Gate) -> int:
         pr = gate.read_pr()
         if merged_sha(pr) is None:
             raise GateExit(PENDING, "merge commit not visible yet")
-        return verify_held(gate, *reconcile(gate, gate.pr, pr))
+        return handoff_verification(gate, *reconcile(gate, gate.pr, pr), pr_fd=pr_fd)
     finally:
         os.close(pr_fd)
+
+
+def start_verifier(gate: Gate, held: dict[str, int], log, *extra_fds: int) -> subprocess.Popen:
+    """Transfer the same locked open files, not the lock paths, across process creation."""
+    command = [
+        sys.executable, os.path.abspath(__file__), "--state-dir", str(gate.state.root.absolute()),
+        "verify-worker", f"--budget={gate.remaining()}",
+        f"--github-poll-seconds={getattr(gate.args, 'github_poll_seconds', 60.0)}",
+        f"--rate-limit-seconds={getattr(gate.args, 'rate_limit_seconds', 300.0)}",
+        *(f"{sha}:{fd}" for sha, fd in held.items()),
+    ]
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                            pass_fds=(*held.values(), *extra_fds), start_new_session=True)
+
+
+def verify_worker(gate: Gate) -> int:
+    shas = []
+    for item in gate.args.held:
+        sha, _, raw_fd = item.partition(":")
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise GateExit(USAGE, "bad inherited verifier lock key")
+        fd = int(raw_fd)
+        if not os.path.samestat(os.fstat(fd), gate.state.verifier_lock(sha).stat()):
+            raise GateExit(USAGE, f"wrong inherited verifier lock for {sha}")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record_verifier_pid(fd)
+        shas.append(sha)
+    gate.deadline = time.monotonic() + gate.args.budget
+    say(f"verifying main in pid {os.getpid()}: {', '.join(shas)}")
+    gate.sleep(0)  # do not start an external call on an exhausted budget
+    return verify(gate, shas)
+
+
+def handoff_verification(gate: Gate, sha: str, fd: int, pr_fd: int | None = None) -> int:
+    path = gate.state.path(f"receipts/{sha}.log")
+    # Keep waiting for the normal exit code and output, but the child never writes to our pipe or terminal.
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    with contextlib.ExitStack() as stack:
+        try:
+            with tmp.open("wb") as writer:
+                # Replace rather than truncate: the previous caller may still be reading its worker's log.
+                os.replace(tmp, path)
+                reader = stack.enter_context(path.open("r", errors="replace"))
+                proc = start_verifier(gate, {sha: fd}, writer, *((pr_fd,) if pr_fd is not None else ()))
+        finally:
+            os.close(fd)
+            tmp.unlink(missing_ok=True)
+        while True:
+            try:
+                code = proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                code = None
+            print(reader.read(), end="", flush=True)
+            if code in (0, MAIN_RED):
+                return code
+            if code is not None:
+                raise GateExit(PENDING, f"verifier exited {code} (log: {path})")
+
+
+def recover_verification(gate: Gate) -> None:
+    """Start at most one recovery batch, without holding state.lock or waiting for CI."""
+    batch_fd = try_flock(gate.state.path("verify-recovery.lock"))
+    if batch_fd is None:
+        return
+    held: dict[str, int] = {}
+    path = gate.state.path("verify-recovery.log")
+    try:
+        if path.exists() and time.time() - path.stat().st_mtime < RECOVERY_COOLDOWN_SECONDS:
+            return
+        adopt_pending(gate, held, set(), quiet=True)
+        if held:
+            with path.open("wb") as log:
+                proc = start_verifier(gate, held, log, batch_fd)
+            print(f"verification recovery started (pid {proc.pid}, log: {path})")
+    except OSError as error:
+        say(f"could not start verification recovery: {error}; run verify")
+    finally:
+        for fd in held.values():
+            os.close(fd)
+        os.close(batch_fd)
 
 
 def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
@@ -2042,7 +2143,7 @@ def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
     if fd is None:
         return f"verifier pid {verifier_pid(gate, key)}"
     os.close(fd)
-    return "no verifier: run verify"
+    return "no verifier: see verify-recovery.log or run verify"
 
 
 def status(gate: Gate) -> int:
@@ -2062,11 +2163,12 @@ def status(gate: Gate) -> int:
                   f"seen {now - entry['seen_at']:.0f}s ago{waiting}")
         if owner is not None:
             print(f"owner: {owner.get('kind', 'run')} pid {owner.get('pid', '?')}")
-        print("receipts:")
-        for key, receipt in gate.state.receipts().items():
-            if receipt["state"] not in TERMINAL:
-                print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
-                      f"{receipt_owner(gate, key, receipt)}")
+    recover_verification(gate)
+    print("receipts:")
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] not in TERMINAL:
+            print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
+                  f"{receipt_owner(gate, key, receipt)}")
     return 0
 
 
@@ -2242,6 +2344,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                             help="bound on the time without the merge lock (queued or parked for macOS)")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
     verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
+    worker_parser = commands.add_parser("verify-worker", help=argparse.SUPPRESS)
+    worker_parser.add_argument("--budget", type=float, required=True)
+    worker_parser.add_argument("--github-poll-seconds", type=float, required=True)
+    worker_parser.add_argument("--rate-limit-seconds", type=float, required=True)
+    worker_parser.add_argument("held", nargs="+")
     # test-only intervals; the defaults are the shared GitHub polling rules
     for sub, flags in (
         (run_parser, (("--poll-seconds", 5.0), ("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0),
@@ -2279,6 +2386,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("verify takes a full 40-character merge sha")
     if args.command in ("run", "verify") and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
         parser.error(f"--deadline-min must be above 0 and below {MAX_DEADLINE_SECONDS // 60}")
+    if args.command == "verify-worker" and not -MAX_DEADLINE_SECONDS < args.budget < MAX_DEADLINE_SECONDS:
+        parser.error("invalid inherited verifier budget")
     if args.command == "run" and not args.queue_max_min > 0:
         parser.error("--queue-max-min must be above 0")
     return args
@@ -2295,16 +2404,17 @@ def main(argv: list[str]) -> int:
         if args.state_dir is None:
             args.state_dir = default_state_dir()
         gate = Gate(args)
-        if args.command in ("run", "verify", "hold"):
+        if args.command in ("run", "verify", "verify-worker", "hold"):
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
-        commands = {"run": run, "verify": verify_command, "hold": keep_hold, "take": take, "renew": renew,
+        commands = {"run": run, "verify": verify_command, "verify-worker": verify_worker,
+                    "hold": keep_hold, "take": take, "renew": renew,
                     "release": release, "leave": leave, "status": status, "macos-cover": cover_command}
         return commands[args.command](gate)
     except GateExit as error:
         if gate is not None and gate.merged:
             error = GateExit(PENDING, f"{error}; merged, main not verified yet: run verify")
-        elif args.command == "verify" and error.code != USAGE:  # refused, requeue, or a signal
+        elif args.command in ("verify", "verify-worker") and error.code != USAGE:  # refused, requeue, or a signal
             error = GateExit(error.code if error.code > 128 else PENDING, f"{error}; main not verified yet: re-run verify")
         elif gate is not None and gate.merge_started:
             error = GateExit(error.code, f"{error}; merge may have landed: the next run or verify settles its receipt")

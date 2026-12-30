@@ -55,6 +55,17 @@ class Clock:
 
 
 gate.time = Clock()
+# Keep the same virtual clock for an exec'd verifier; it starts with the caller's remaining budget.
+popen = gate.subprocess.Popen
+
+
+def start(args, *pos, **kw):
+    if args[:2] == [sys.executable, sys.argv[1]] and args[4] == "verify-worker":
+        args = [args[0], "-c", sys.orig_argv[2], *args[1:]]
+    return popen(args, *pos, **kw)
+
+
+gate.subprocess.Popen = start
 sys.exit(gate.main(sys.argv[2:]))
 """
 
@@ -122,6 +133,12 @@ with open(scenario_path + ".lock", "a") as lock:
     os.replace(counts_path + ".tmp", counts_path)
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
+if "wait_for_file" in reply:
+    until = time.monotonic() + 20
+    while not os.path.exists(reply["wait_for_file"]):
+        if time.monotonic() >= until:
+            refuse("FAKE ERROR", "timed out waiting for test to release GH")
+        time.sleep(0.02)
 status = reply.get("status", 200)
 sys.stderr.write(reply.get("stderr", ""))
 if "text" in reply:
@@ -825,7 +842,7 @@ def test_a_rerun_on_a_successful_train_outcome_stops_verifying_at_50_minutes(gat
     gate.set(f"GET commits/{main}/check-runs", PENDING, PENDING, PENDING, GREEN)
     code, output = gate.run("run", "12", "--head", head, fake_clock=True, github_poll_seconds=1000)
     assert code == 5, output
-    assert "deadline reached; merged, main not verified yet: run verify" in output
+    assert "deadline reached" in output and "merged, main not verified yet: run verify" in output
     assert gate.receipt(main)["state"] == "verifying"
 
 
@@ -1539,7 +1556,7 @@ def merged_reply(pr: int, head: str) -> dict:
     return reply
 
 
-def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness) -> None:
+def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     main = merge_sha(12)
     gate.set("GET pulls/12", pr_reply(h12))
@@ -1558,16 +1575,11 @@ def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness)
     a.proc.send_signal(signal.SIGKILL)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")
-    assert code == 0 and f"{main} verifying #12 (a) no verifier: run verify" in output, output
-    code, output = gate.run("verify", "--deadline-min", WAITS)
-    assert code == 5 and "re-run verify" in output and "queue place" not in output, output
-    assert gate.receipt(main)["state"] == "verifying"
+    assert code == 0 and f"{main} verifying #12 (a) verifier pid " in output, output
+    assert "recovery started" not in output
     go.touch()
-    code, output = gate.run("verify")
-    assert code == 0 and f"main {main[:12]} (#12) green" in output, output
+    gate.until("status", done=lambda out: main not in out)
     assert gate.receipt(main)["state"] == "green" and gate.receipt(main)["failing"] == []
-    code, output = gate.run("status")
-    assert main not in output
     assert [argv[2] for argv in gate.merges()] == ["12"]
 
 
@@ -1582,9 +1594,12 @@ def test_second_verifier_of_a_receipt_exits_2(gate: Harness) -> None:
     for args in (("verify", main), ("verify",)):
         code, output = gate.run(*args)
         assert code == 2 and "duplicate" in output, output
-    assert f"owned by pid {a.proc.pid}" in output
+    worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+    assert worker != a.proc.pid
+    assert f"owned by pid {worker}" in output
     code, output = gate.run("status")
-    assert f"{main} verifying #12 (a) verifier pid {a.proc.pid}" in output, output
+    assert f"{main} verifying #12 (a) verifier pid {worker}" in output, output
+    assert "recovery started" not in output
     go.touch()
     assert a.finish() == 0, a.output
 
@@ -1721,6 +1736,50 @@ def put_receipt(gate: Harness, key: str, state: str, pr: int, age: float = 0) ->
     (gate.state / "receipts").mkdir(parents=True, exist_ok=True)
     receipt = {"state": state, "pr": pr, "head": "e" * 40, "lane": "a", "updated_at": time.time() - age}
     (gate.state / "receipts" / f"{key}.json").write_text(json.dumps(receipt))
+
+
+def test_status_recovers_an_orphan_and_records_red_main(gate: Harness) -> None:
+    main = merge_sha(12)
+    key = f"GET commits/{main}/check-runs"
+    put_receipt(gate, main, "verifying", 12)
+    go = gate.tmp / "go-main"
+    gate.set(key, {**runs_reply(
+        (REQUIRED[0], "completed", "success"), ("ruff", "completed", "failure"),
+        (MAC, "completed", "success"), (PY312, "completed", "success")), "wait_for_file": str(go)})
+    try:
+        first, second = (gate.start("status") for _ in range(2))
+        for status in (first, second):
+            assert status.finish() == 0, status.output
+        assert (first.output + second.output).count("recovery started") == 1, first.output + second.output
+        assert gate.lock_free("merge.lock") and gate.lock_free("state.lock")
+        code, output = gate.run("verify", main)
+        assert code == 2 and "owned by pid" in output, output
+    finally:
+        go.touch()
+    gate.until("status", done=lambda out: main not in out)
+    receipt = gate.receipt(main)
+    assert receipt["state"] == "red" and receipt["failing"] == ["ruff"]
+    assert gate.call_keys().count(key) == 1
+
+
+def test_status_recovery_logs_github_failure_and_does_not_retry_immediately(gate: Harness) -> None:
+    main = merge_sha(12)
+    key = f"GET commits/{main}/check-runs"
+    put_receipt(gate, main, "verifying", 12)
+    gate.set(key, {"status": 502, "body": {"message": "Bad Gateway"}}, GREEN)
+    code, output = gate.run("status")
+    assert code == 0 and "recovery started" in output, output
+    gate.until("status", done=lambda out: "no verifier" in out)
+    log = gate.state / "verify-recovery.log"
+    assert "HTTP 502" in log.read_text()
+    assert gate.receipt(main)["state"] == "verifying"
+    assert gate.call_keys().count(key) == 1
+    os.utime(log, (0, 0))
+    code, output = gate.run("status")
+    assert code == 0 and "recovery started" in output, output
+    gate.until("status", done=lambda out: main not in out)
+    assert gate.receipt(main)["state"] == "green"
+    assert gate.call_keys().count(key) == 2
 
 
 def test_plain_verify_skips_a_merge_another_verifier_owns_and_verifies_the_rest(gate: Harness) -> None:
