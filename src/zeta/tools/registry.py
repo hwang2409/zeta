@@ -103,6 +103,7 @@ from ._spill import SpillByteBudget, SpillStore
 from ._validation import (
     MAX_STRUCTURED_CONTENT_DEPTH,  # noqa: F401 - preserve the registry import
     _coerce_arguments,
+    _eviction_placeholder_error,
     _normalize_schema,
     _validate_arguments,
     validate_tool_result,
@@ -954,7 +955,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             await self.abort_approval(tool_call)
             return None
         definition = self._tools.get(tool_call.name)
-        if definition is None:
+        if definition is None or definition.code_only or _eviction_placeholder_error(tool_call.arguments) is not None:
             await self.abort_approval(tool_call)
             return None
         try:
@@ -987,11 +988,15 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         )
 
     def _current_execution(
-        self, tool_call: ToolCall
+        self, tool_call: ToolCall, *, code_frame: bool = False
     ) -> tuple[ToolDefinition, ResolvedCapability, dict[str, Any]] | StructuredToolResult:
         definition = self._tools.get(tool_call.name)
         if definition is None:
             return _error_result(f"unknown tool: {tool_call.name}", kind="unknown_tool")
+        if definition.code_only and not code_frame:
+            return _error_result(f"{tool_call.name} runs only inside code", kind="code_only_tool")
+        if (placeholder := _eviction_placeholder_error(tool_call.arguments)) is not None:
+            return _error_result(placeholder[0], kind="invalid_arguments", hint=placeholder[1])
         try:
             capability = self.resolve_call(tool_call.name, tool_call.arguments)
         except UnknownToolAction as exc:
@@ -1020,7 +1025,9 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
 
-    def _delivery_execution(self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability):
+    def _delivery_execution(
+        self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability, *, code_frame: bool = False
+    ):
         binding = self.delivery_policy
         if binding is None:
             return "allow", None
@@ -1031,7 +1038,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 capability.requires_approval and binding.current is not revision
             ) or not self.tool_is_allowed(call.name):
                 return False
-            current = self._current_execution(call)
+            current = self._current_execution(call, code_frame=code_frame)
             return not isinstance(current, dict) and current[0] is definition
 
         return revision.overlay.approval_mode if capability.requires_approval else "allow", check
@@ -1201,11 +1208,11 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 )
             )
         try:
-            tool_call = await self.prepare_tool_call(tool_call)
+            tool_call = await self.prepare_tool_call(tool_call, code_frame=_code_frame)
         except (KeyError, TypeError, ValueError) as exc:
             await self.abort_approval(tool_call)
             return await finalize(_error_result(str(exc), kind="invalid_arguments"))
-        current = self._current_execution(tool_call)
+        current = self._current_execution(tool_call, code_frame=_code_frame)
         if isinstance(current, dict):
             await self.abort_approval(tool_call)
             return await finalize(current)
@@ -1220,7 +1227,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
-        floor, check = self._delivery_execution(tool_call, definition, capability)
+        floor, check = self._delivery_execution(tool_call, definition, capability, code_frame=_code_frame)
         store = self._session_store
         identity = self.approval_definition_identity(tool_call.name)
         remember_definition = (
@@ -1283,7 +1290,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 if (result := self._session_store.tool_result(tool_call.id)) is not None:
                     return await finalize(_legacy_result(result))
             return await finalize(_error_result(claim_error[0], kind=claim_error[1]))
-        current = self._current_execution(tool_call)
+        current = self._current_execution(tool_call, code_frame=_code_frame)
         if isinstance(current, dict):
             return await finalize(current)
         definition, capability, arguments = current

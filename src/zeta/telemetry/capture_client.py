@@ -39,7 +39,9 @@ _CHUNK_PREFIX = struct.Struct("!QQ")
 _MAX_FRAME_PAYLOAD = MAX_CHUNK_BYTES + 4096
 
 _ALLOWED_METHODS = frozenset({"POST", "GET", "PUT", "PATCH", "DELETE"})
-_ALLOWED_ENDPOINTS = frozenset({"messages", "responses", "chat", "websearch", "probe", "raw_proxy", "tool"})
+_ALLOWED_ENDPOINTS = frozenset(
+    {"messages", "responses", "chat", "websearch", "image_generation", "probe", "raw_proxy", "tool"}
+)
 _ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_normalized", "proxy_raw", "probe", "model_tool"})
 
 
