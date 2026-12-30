@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -548,7 +548,35 @@ class AnthropicBackend(CompletionBackend):
         tool_schemas: Sequence[ToolSchema],
         token: str | None = None,
     ) -> ProviderAttempt:
+        store = self.token_store
+        sent_access: str | None = None
+        before_bearer_error: BaseException | None = None
+
+        def remember_access(access: str) -> None:
+            nonlocal sent_access
+            sent_access = access
+
+        async def refresh() -> str:
+            if not isinstance(store, AccountCredentials):
+                return await self._lease.refresh(store.refresh_token)
+            if before_bearer_error is not None:
+                raise before_bearer_error
+            rejected_access = sent_access
+            assert rejected_access is not None
+            return await self._lease.refresh(lambda client: store.refresh_after_401(
+                client, rejected_access, existing=self._registered_account_only,
+            ))
+
         def map_error(error: BaseException) -> BaseException:
+            nonlocal before_bearer_error
+            if (
+                isinstance(store, AccountCredentials)
+                and sent_access is None
+                and getattr(error, "status_code", None) == 401
+            ):
+                # A failure obtaining access is not a rejection by Messages.
+                before_bearer_error = error
+                return error
             if (
                 token is not None
                 and isinstance(error, AnthropicAuthError)
@@ -561,8 +589,10 @@ class AnthropicBackend(CompletionBackend):
             return error
 
         return AuthIteratorProviderAttempt(
-            self._complete_once(messages, tool_schemas, token=token),
-            self._refresh_token,
+            self._complete_once(
+                messages, tool_schemas, token=token, remember_access=remember_access,
+            ),
+            refresh,
             map_error,
         )
 
@@ -579,15 +609,6 @@ class AnthropicBackend(CompletionBackend):
             self._lease.aclose(report_failure), report_failure=report_failure
         )
 
-    async def _refresh_token(self) -> str:
-        store = self.token_store
-        refresh = (
-            store.refresh_existing_token
-            if self._registered_account_only and isinstance(store, AccountCredentials)
-            else store.refresh_token
-        )
-        return await self._lease.refresh(refresh)
-
     async def _complete_once(
         self,
         messages: Sequence[Message],
@@ -595,10 +616,12 @@ class AnthropicBackend(CompletionBackend):
         *,
         token: str | None = None,
         probe: bool = False,
+        remember_access: Callable[[str], None] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         async with self._lease.borrow("anthropic completion") as client:
             events = self._complete_once_with_client(
-                client, messages, tool_schemas, token=token, probe=probe
+                client, messages, tool_schemas, token=token, probe=probe,
+                remember_access=remember_access,
             )
             try:
                 async for event in events:
@@ -614,6 +637,7 @@ class AnthropicBackend(CompletionBackend):
         *,
         token: str | None = None,
         probe: bool = False,
+        remember_access: Callable[[str], None] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         stream_context = None
         entered = False
@@ -678,6 +702,9 @@ class AnthropicBackend(CompletionBackend):
                 headers=headers,
                 content=body,
             )
+            authorization = headers.get("authorization", "")
+            if remember_access is not None and authorization.startswith("Bearer "):
+                remember_access(authorization.removeprefix("Bearer "))
             response = await stream_context.__aenter__()
             entered = True
             status = response.status_code

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.approval import ApprovalAbortPolicy, ApprovalRule
 from ..protocol.types import Message, ToolCall, ToolUseContent
+from ._validation import _eviction_placeholder_error
 
 if TYPE_CHECKING:
     from .registry import ToolDefinition
@@ -50,10 +51,14 @@ class _CallPreparationMixin:
             )
         return assistant_message, prepared_calls, preparation_errors
 
-    async def prepare_tool_call(self, tool_call: ToolCall) -> ToolCall:
+    async def prepare_tool_call(self, tool_call: ToolCall, *, code_frame: bool = False) -> ToolCall:
         """Prepare one call before approval, persistence, and execution."""
         definition = self._tools.get(tool_call.name)
-        if definition is None:
+        if (
+            definition is None
+            or (definition.code_only and not code_frame)
+            or _eviction_placeholder_error(tool_call.arguments) is not None
+        ):
             return tool_call
         if definition.call_preparer is None:
             return tool_call
