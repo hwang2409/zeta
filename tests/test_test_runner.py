@@ -478,6 +478,7 @@ def test_runner_rejects_missing_explicit_path(tmp_path: Path, runner_repo: Path)
 
 def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: Path) -> None:
     commit_file(runner_repo, "tests/test_changed.py")
+    (runner_repo / "tests" / "test_extra.py").touch()
     record = tmp_path / "record.txt"
     log = tmp_path / "pytest.log"
     env = fake_venv(
@@ -485,11 +486,24 @@ def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: P
         runner_repo,
         f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n",
     )
-    result = run_runner(runner_repo, env, record, "tests/test_deleted.py::test_a")
+    result = run_runner(
+        runner_repo,
+        env,
+        record,
+        "tests/test_deleted.py::test_a",
+        "tests/test_extra.py",
+    )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == ["-m pytest -q tests/test_deleted.py::test_a"]
+    assert log.read_text().splitlines() == [
+        "-m pytest -q tests/test_deleted.py::test_a tests/test_extra.py"
+    ]
+    contents = record.read_text()
+    assert [line for line in contents.splitlines() if line.startswith("run: ")] == [
+        "run: explicit tests"
+    ]
     assert json.loads((tmp_path / "record.plan.json").read_text())["targets"] == [
-        {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"}
+        {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"},
+        {"path": "tests/test_extra.py", "reason": "explicit path"},
     ]
 
 
