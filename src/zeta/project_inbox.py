@@ -98,6 +98,19 @@ class InboxDeliveryPendingError(InboxError):
     """The message is saved as a durable intent and is re-published later; do not resend."""
 
 
+class InboxReplyCloseError(InboxError):
+    """The reply was delivered; only auto-close failed. Do not resend."""
+
+    def __init__(self, message_id: str, *, pending: bool) -> None:
+        self.message_id = message_id
+        self.pending = pending
+        super().__init__(
+            "inbox close pending; it will be retried automatically. Do not resend."
+            if pending else
+            "inbox close failed; check the original before closing it manually. Do not resend."
+        )
+
+
 class _InboxNotFound(FileNotFoundError):
     """The optional top-level inbox directory does not exist."""
 
@@ -329,7 +342,7 @@ class ProjectInbox:
                 del parts[1:3]
             if body is None or from_session is None or len(parts) != 4:
                 raise InboxError(
-                    "usage: /inbox send [--in-reply-to <attention-id>] <recipient-project> <kind> <title> -- <body>"
+                    "usage: /inbox send [--in-reply-to <reply-target-id>] <recipient-project> <kind> <title> -- <body>"
                 )
             to_session = None
             if in_reply_to is not None:
@@ -339,16 +352,19 @@ class ProjectInbox:
                 to_session = live_item_owner(
                     self.sessions_root.parent, self._resolve_project(parts[1]).project_id, in_reply_to
                 )
-            message_id = self.send_user(
-                from_project=project,
-                from_session=from_session,
-                to_project=parts[1],
-                kind=parts[2],
-                title=parts[3],
-                body=body,
-                in_reply_to=in_reply_to,
-                to_session=to_session,
-            )
+            try:
+                message_id = self.send_user(
+                    from_project=project,
+                    from_session=from_session,
+                    to_project=parts[1],
+                    kind=parts[2],
+                    title=parts[3],
+                    body=body,
+                    in_reply_to=in_reply_to,
+                    to_session=to_session,
+                )
+            except InboxReplyCloseError as exc:
+                return f"inbox message sent: {exc.message_id}\n{exc}"
             return f"inbox message sent: {message_id}"
         if parts[0] not in {"delegate", "revoke", "delegations"}:
             raise InboxError("usage: /inbox [send|delegate|revoke|delegations]")

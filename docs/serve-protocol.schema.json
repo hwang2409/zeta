@@ -16054,6 +16054,12 @@
         "properties": {
           "data": {
             "properties": {
+              "close_status": {
+                "enum": [
+                  "pending",
+                  "failed"
+                ]
+              },
               "message_id": {
                 "type": "string"
               },

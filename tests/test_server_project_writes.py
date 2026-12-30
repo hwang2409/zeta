@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from threading import Event
 from unittest import mock
@@ -732,7 +733,9 @@ async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_id
         beta_inbox = (await _request(reader, writer, "beta-inbox", "project_inbox", {
             "project_id": beta, "status": "new",
         }))[-1]["result"]["messages"]
-        assert [(row["id"], row["in_reply_to"]) for row in beta_inbox] == [(reply_id, first_q)]
+        assert [(row["id"], row["in_reply_to"], row["to_session"]) for row in beta_inbox] == [
+            (reply_id, first_q, "b" * 32),
+        ]
 
         # Serve slash_run /inbox send --in-reply-to also auto-closes second_q.
         slash = await _request(reader, writer, "slash-reply", "slash_run", {
@@ -755,5 +758,61 @@ async def test_inbox_send_in_reply_to_auto_closes_inbox_message_and_preserves_id
         assert done_by_id[second_q]["reply_id"] == slash_reply_id
         assert done_by_id[second_q]["reply"] == "checked"
         assert done_by_id[second_q]["claimer_session"] == session_id
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_inbox_send_reports_close_pending_after_delivering_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alpha, beta = await _off_loop(_projects, tmp_path)
+    server = _server(tmp_path)
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd", "inbox_reply_to_v1"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        # test-contract: seam keep the session idle while the client inspects the pending close.
+        server.controllers.attached().runtime.set_background_wake_sink(lambda _sid: None)
+        source_session, question_id = "b" * 32, "c" * 32
+
+        def question() -> None:
+            registry = ProjectRegistry(tmp_path / "home" / "projects")
+            try:
+                ProjectInbox(registry, sessions_root=tmp_path / "home" / "sessions").send_user(
+                    from_project=beta, from_session=source_session, to_project=alpha,
+                    kind="question", title="question", body="open", message_id=question_id,
+                )
+            finally:
+                registry._storage_lease.close()
+
+        await _off_loop(question)
+        params = {"project_id": beta, "mutation": {
+            "kind": "reply", "title": "answer", "body": "delivered",
+            "delivery_id": "reply-with-pending-close", "in_reply_to": question_id,
+        }}
+        rename = os.rename
+
+        def fail_close(src, dst, **kwargs):
+            if src == dst == f"{question_id}.json":
+                raise OSError("close rename unavailable")
+            return rename(src, dst, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "rename", fail_close)
+            sent = (await _request(reader, writer, "reply", "project_inbox_send", params))[-1]
+            delivered = (await _request(reader, writer, "beta", "project_inbox", {
+                "project_id": beta, "status": "new",
+            }))[-1]["result"]["messages"]
+            still_open = (await _request(reader, writer, "alpha", "project_inbox", {
+                "project_id": alpha, "status": "new",
+            }))[-1]["result"]["messages"]
+        assert len(delivered) == 1
+        reply_id = delivered[0]["id"]
+        assert [row["id"] for row in still_open] == [question_id]
+        assert sent["result"]["data"] == {"message_id": reply_id, "pending": False, "close_status": "pending"}
     finally:
         await close_serve(server, writer)
