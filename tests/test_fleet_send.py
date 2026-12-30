@@ -480,7 +480,7 @@ async def test_fleet_send_rejects_scoped_interaction_participant_observer_bearer
     finally:
         await await_or_fail(ws.close(), what="close ws contract", timeout=hang_guard())
 
-    # C. Storage-gated below FLEET_DELIVERY (epoch 26): hello drops fleet_send_v1 and
+    # C. Storage-gated below FLEET_DELIVERY (epoch 27): hello drops fleet_send_v1 and
     #    local TUI /fleet send refuses with the storage upgrade notice.
     old_root = tmp_path / "old"
     old_root.mkdir(parents=True, exist_ok=True)
