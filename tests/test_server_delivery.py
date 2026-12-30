@@ -194,7 +194,7 @@ async def test_delivery_id_cancel_after_append_finishes_effects(
         effects.append("steer")
         store.queue_client_steering(message)
 
-    loop = type("Loop", (), {"steer": lambda self, message: steer(message)})()
+    loop = type("Loop", (), {"steer": lambda self, message: steer(message), "backend": None})()
     control = type("Control", (), {})()
     control.runtime = type("Runtime", (), {
         "loop": loop, "opened": type("Opened", (), {"store": store})(),
@@ -255,7 +255,7 @@ async def test_delivery_id_cancel_before_append_commits_does_nothing(
         return await original_append(*args, **kwargs)
 
     store.append_client_delivery_async = append
-    loop = type("Loop", (), {"steer": lambda self, message: None})()
+    loop = type("Loop", (), {"steer": lambda self, message: None, "backend": None})()
     control = type("Control", (), {})()
     control.runtime = type("Runtime", (), {
         "loop": loop, "opened": type("Opened", (), {"store": store})(),
@@ -1730,7 +1730,8 @@ class _Control:
         self.echo_error = False
         self.echo_stalls = False
         self.release_echo = asyncio.Event()
-        self.loop = SimpleNamespace(steer=self._steer)
+        # a backend without an account credential owner: the model availability check admits it
+        self.loop = SimpleNamespace(steer=self._steer, backend=object())
         self.runtime = SimpleNamespace(
             loop=self.loop,
             opened=SimpleNamespace(store=self.store),
