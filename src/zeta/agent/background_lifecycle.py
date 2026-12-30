@@ -315,14 +315,16 @@ def _settle_recovered_child(
         parent.close_child_questions(child_instance_id, reason=reason)
         if notification_store is not parent:
             notification_store.close_child_questions(child_instance_id, reason=reason)
-        notification = _recover_completion_notification(
-            parent, notification_store, child_instance_id, child_lifecycle=terminal,
+        def finalize(receipt: ConversationEntry) -> dict[str, object] | None:
+            if run_owner is None:
+                return None
+            run_owner.repair_terminal(receipt.data["status"], str(receipt.data["text"]))
+            return run_owner.lifecycle()
+
+        notification = conversation_channel.recover_completion_mirrors(
+            notification_store, parent, child_instance_id, finalize=finalize,
         )
         if notification is not None:
-            if run_owner is not None:
-                run_owner.repair_terminal(
-                    notification.data["status"], str(notification.data["text"]),
-                )
             return
         lifecycle = child_store.agent_lifecycle() if child_store is not None else None
         terminal = _background_terminal(
@@ -332,8 +334,6 @@ def _settle_recovered_child(
             child_instance_id=child_instance_id,
             fallback_text="background child canceled when the parent session exited",
         )
-        if run_owner is not None:
-            run_owner.repair_terminal(terminal.status, terminal.text)
         data = ConversationStore._agent_notification_data(
             child_instance_id,
             child_session_path=marker["child_session_path"],
@@ -361,12 +361,10 @@ def _settle_recovered_child(
             data = run_owner.lifecycle_notice(data)
         if (bounds := child_policy_bounds(marker.get("resume", {}))) and parent.deferred_delivery_policy_enabled:
             data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in bounds]
-        _recover_completion_notification(
-            parent,
-            notification_store,
-            child_instance_id,
-            data,
-            child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
+        # Record the typed outcome before repairing the lifecycle. Otherwise
+        # interruption here turns a lost child into an ordinary cancellation.
+        conversation_channel.recover_completion_mirrors(
+            notification_store, parent, child_instance_id, data, finalize=finalize,
         )
         return
     existing_result = parent.tool_result(tool_call.id)
@@ -390,22 +388,6 @@ def _settle_recovered_child(
         )
     )
     _publish_recovered_end(child_store, receipt)
-
-def _recover_completion_notification(
-    owner_store: ConversationStore,
-    notification_store: ConversationStore,
-    child_instance_id: str,
-    fallback: dict[str, Any] | None = None,
-    *,
-    child_lifecycle: dict[str, object] | None = None,
-) -> ConversationEntry | None:
-    return conversation_channel.recover_completion_mirrors(
-        notification_store,
-        owner_store,
-        child_instance_id,
-        fallback,
-        child_lifecycle,
-    )
 
 def _publish_recovered_end(
     child_store: ConversationStore | None, receipt: ConversationEntry

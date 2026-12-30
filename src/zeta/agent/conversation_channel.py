@@ -63,50 +63,55 @@ def recover_completion_mirrors(
     parent_store: ConversationStore,
     child_instance_id: str,
     fallback_data: dict[str, object] | None = None,
-    child_lifecycle: Mapping[str, object] | None = None,
+    *,
+    finalize: Callable[[ConversationEntry], Mapping[str, object] | None] | None = None,
 ) -> ConversationEntry | None:
-    """Durably restore each intended completion recipient before cleanup.
+    """Restore durable recipients before finalizing lifecycle and publishing the end."""
 
-    A newly created immediate-parent receipt publishes ``child_ended`` once; an
-    existing receipt or the root display mirror never does.
-    """
-
-    root_notification = root_store.sync_agent_completion_notification(
-        child_instance_id
-    )
+    root_notification = root_store.sync_agent_completion_notification(child_instance_id)
+    direct = parent_store is root_store
     parent_notification = (
-        root_notification
-        if parent_store is root_store
+        root_notification if direct
         else parent_store.sync_agent_completion_notification(child_instance_id)
     )
     source = parent_notification or root_notification
     if source is None and fallback_data is None:
         return None
-    data = dict(source.data) if source is not None else fallback_data
+    data = source.data if source is not None else fallback_data
     assert data is not None
     receipt = {key: value for key, value in data.items() if key != "display_only"}
-    if root_notification is None or (
-        parent_store is root_store and root_notification.data.get("display_only") is True
+    root_created = False
+    if root_notification is None:
+        mirror = receipt if direct else {**receipt, "display_only": True}
+        root_notification, root_created = root_store.append_agent_notification_if_absent(
+            _recipient_data(root_store, mirror, root=True),
+        )
+    if (
+        direct and root_notification.data.get("display_only") is True
         and CHILD_CATEGORY in root_notification.data and not board_only(root_notification.data)
     ):
         from .pending_delivery import NotificationInput
 
-        mirror = {**receipt, "display_only": True} if parent_store is not root_store else receipt
+        # This may be a mirror that won the race with recovery's first append.
+        # Use its durable body, not the recovery fallback that lost the race.
+        stored = {key: value for key, value in root_notification.data.items() if key != "display_only"}
         result = root_store._commit_delivery_input(NotificationInput(
-            "child_completion", _recipient_data(root_store, mirror, root=True),
+            "child_completion", _recipient_data(root_store, stored, root=True),
             dedupe_key=child_instance_id,
         ))
         root_notification = result.entries[0]
-        if result.affected and parent_store is root_store:
-            publish_child_ended(child_instance_id, root_notification.seq, child_lifecycle)
-        if parent_store is root_store:
-            return root_notification
-    if parent_notification is None:
-        parent_notification, created = parent_store.append_agent_notification_if_absent(
+        root_created = bool(result.affected)
+    if direct:
+        parent_notification, parent_created = root_notification, root_created
+    elif parent_notification is None:
+        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
             _recipient_data(parent_store, receipt, root=False),
         )
-        if created:
-            publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
+    else:
+        parent_created = False
+    child_lifecycle = finalize(parent_notification) if finalize is not None else None
+    if parent_created:
+        publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
     return root_notification
 
 

@@ -12,16 +12,24 @@ from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.conversation_channel import recover_completion_mirrors
 from zeta.agent.pending_delivery import NotificationInput, StepDeliveryFlow
 from zeta.core.store import ConversationStore
-from zeta.storage_format import advance
+from zeta.storage_format import advance, open_writer
 
 
 @asynccontextmanager
 async def _store(home, session_id="root"):
-    store = await asyncio.to_thread(ConversationStore, home / "sessions", session_id=session_id)
+    # Own the fixture lease explicitly so the epoch test can drain and advance
+    # without the repository fixture holding a separate lease until teardown.
+    lease = await asyncio.to_thread(open_writer, home)
     try:
-        yield store
+        store = await asyncio.to_thread(
+            ConversationStore, home / "sessions", session_id=session_id, _storage_lease=lease,
+        )
+        try:
+            yield store
+        finally:
+            await asyncio.to_thread(store.close)
     finally:
-        await asyncio.to_thread(store.close)
+        await asyncio.to_thread(lease.close)
 
 
 def _channel(store, wakes):
@@ -82,7 +90,8 @@ async def test_admission_persists_when_busy_and_retries_only_urgent_after_abort(
         replay = await flow.claim_request("after_tools")
         assert replay.staged.notification_ids == staged.staged.notification_ids
         if urgent:
-            assert replay.staged.notification_source == staged.staged.notification_source
+            assert replay.staged.notification_message == staged.staged.notification_message
+            assert store.delivery_fold.staged_notification_batches.newest_first[0].source == staged.staged.notification_source
         await flow.acknowledge_active()
         assert not store.agent_notifications()
 
@@ -153,6 +162,63 @@ async def test_prepared_legacy_batch_survives_storage_advance(tmp_path):
         assert flow.has_pending_edge
         staged = await flow.claim_request("after_tools")
         assert staged.staged.notification_ids == (row.id,)
-        assert staged.staged.notification_source == batch.staged.notification_source
+        assert staged.staged.notification_message == batch.staged.notification_message
+        assert store.delivery_fold.staged_notification_batches.newest_first[0].source == batch.staged.notification_source
         await flow.acknowledge_active()
         assert not store.agent_notifications()
+
+
+
+@pytest.mark.asyncio
+async def test_recovery_retries_lost_child_when_receipt_write_is_interrupted(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zeta.agent.background_lifecycle import recover_agent_children
+    from zeta.protocol.types import ToolCall
+    from zeta.storage_format import WRITER_EPOCH
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    child_id = "root:1"
+    async with _store(tmp_path) as root:
+        call = ToolCall("call", "agent", {"prompt": "work", "description": "worker", "background": True})
+        child_path = root.session_dir / "agents" / "1"
+        with ConversationStore(child_path.parent, session_id=child_path.name, _storage_lease=root._storage_lease) as child:
+            child.mark_agent_parent(call.id, agent_type="worker")
+            child.start_agent_lifecycle(
+                model="offline", handle=child_id, started_at="2026-01-01T00:00:00+00:00",
+                depth=1, agent_type="worker", description="worker",
+            )
+        root.register_agent_child(
+            call, child_session_path=str(child_path), description="worker", background=True,
+            child_instance_id=child_id,
+        )
+        loop = SimpleNamespace(store=root, _background_owner=BackgroundAgentOwner(root))
+        append = ConversationStore._append_row_unlocked
+
+        def interrupt_receipt(store, row_type, data, *args, **kwargs):
+            if store is root and row_type == "notification":
+                raise OSError("interrupted completion write")
+            return append(store, row_type, data, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            # test-contract: seam interrupt the root receipt before its durable append.
+            patch.setattr(ConversationStore, "_append_row_unlocked", interrupt_receipt)
+            with pytest.raises(OSError, match="interrupted completion write"):
+                await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
+        assert root.sync_agent_completion_notification(child_id) is None
+        assert root.agent_children()
+
+    async with _store(tmp_path) as root:
+        loop = SimpleNamespace(store=root, _background_owner=BackgroundAgentOwner(root))
+        await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
+        receipt = root.sync_agent_completion_notification(child_id)
+        assert receipt is not None
+        assert receipt.data["child_category"] == "lost"
+        _, flow = _channel(root, [])
+        flow.initialize_resident_edges()
+        assert flow.has_pending_edge
+        claim = await flow.claim_request("after_tools")
+        assert claim.staged.notification_ids == (receipt.id,)
+        await flow.acknowledge_active()
+        await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
+        assert not root.agent_notifications()
