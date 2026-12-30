@@ -13,12 +13,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from ..protocol.terminal_error import (
-    CATALOG_REASON,
-    MODEL_NOT_FOUND,
-    TerminalError,
-    catalog_terminal_error,
-)
+from ..protocol.terminal_error import CATALOG_REASON, MODEL_NOT_FOUND, catalog_terminal_error
 
 
 PROVIDERS = frozenset({"claude", "codex", "ollama", "openai"})
@@ -347,10 +342,6 @@ class ModelUnavailable:
         if self.available_on:
             detail += f" also available on: {', '.join(self.available_on)}."
         return f"{catalog_terminal_error(CATALOG_REASON)['message']}\n{detail}"
-
-    def terminal_error(self) -> TerminalError:
-        """The item 3 catalog fact, so receipts and surfaces read one shape."""
-        return catalog_terminal_error(CATALOG_REASON)
 
     def wire_data(self) -> dict[str, object]:
         """Bounded public projection: no credential, no provider text, at most 12 names."""

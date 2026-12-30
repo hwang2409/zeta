@@ -523,8 +523,8 @@ class ServerRuntime:
             cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
             enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
         ))
-        if isinstance(ready, NeedsSetup) or not self.requires_account:
-            return ready
+        if isinstance(ready, NeedsSetup) or self.backend_factory is not None:
+            return ready  # an injected backend selects no account
         provider = ready.config.provider
         account = SessionAccountContext.preflight_new(
             self.home, self.account_homes.open(account_home(self.home)).store, provider,

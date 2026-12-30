@@ -1720,6 +1720,16 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
     ),
     (
+        ErrorDescriptor.MODEL_UNAVAILABLE,
+        "codex:work1 cannot use gpt-x",
+        {
+            "reason": "model_not_in_accessible_catalog", "model": "gpt-x", "account": "codex:work1",
+            "available_models": ["gpt-a"], "available_count": 1, "available_on": [],
+            "checked_at": "2026-12-30T09:14:00Z",
+        },
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"codex:work1 cannot use gpt-x","data":{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a"],"available_count":1,"available_on":[],"checked_at":"2026-12-30T09:14:00Z"}}}\n',
+    ),
+    (
         ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child spawn operation request differs",
         None,
