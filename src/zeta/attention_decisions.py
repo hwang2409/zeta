@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,7 +16,6 @@ from .attention_records import (
     AttentionStore,
     Broken,
     Loaded,
-    state_attention_generation,
     state_attention_slots,
 )
 from .core.session import SessionMetadata, read_session_metadata
@@ -371,31 +371,54 @@ class _QueueFacts:
     open: tuple[tuple[str | None, str, bool], ...]
 
 
-_QUEUE_FACTS: dict[Path, tuple[object, _QueueFacts]] = {}
+_QUEUE_FACTS: dict[Path, tuple[dict[str, tuple[int, ...]], _QueueFacts]] = {}
 _QUEUE_FACTS_LOCK = threading.Lock()
 
 
-def _queue_facts(session_dir: Path, epoch: int) -> _QueueFacts:
-    """Read one queue's facts, reusing the last read while no record file changed.
+def _queue_stamps(session_dir: Path) -> dict[str, tuple[int, ...]]:
+    """Map each record file name to its stamp, in directory order with no sort.
 
-    Records are replaced by rename, so the per-file stamps (inode, size, times)
-    change with every write; an unchanged queue costs stats, not record parses.
+    Records are replaced by rename and repaired by rewrite, so an add, removal,
+    replacement, or in-place repair changes the map.
     """
-    generation = state_attention_generation(session_dir)
+    directory = session_dir / "attention"
+    if session_dir.is_symlink() or directory.is_symlink():
+        raise ValueError("unsafe attention directory")
+    stamps: dict[str, tuple[int, ...]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                info = entry.stat(follow_symlinks=False)
+                stamps[entry.name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return stamps
+
+
+def _queue_facts(session_dir: Path, epoch: int) -> _QueueFacts:
+    """Read one queue's facts, reusing the last complete read while no record file changed.
+
+    A read that met an unreadable record answers this call but is not kept:
+    the failure can be transient, and the file stamps need not change after it.
+    """
+    stamps = _queue_stamps(session_dir)
     with _QUEUE_FACTS_LOCK:
         cached = _QUEUE_FACTS.get(session_dir)
-    if cached is not None and cached[0] == generation:
+    if cached is not None and cached[0] == stamps:
         return cached[1]
     broken = 0
+    complete = True
     open_records = []
     for record in AttentionStore(session_dir, writer_epoch=epoch).records():
         if isinstance(record, Broken):
             broken += 1
+            complete = complete and record.reason != "unreadable"
         elif record.status == "open":
             open_records.append((record.project_id, record.session_id, record.requires_action))
     facts = _QueueFacts(broken, tuple(open_records))
     with _QUEUE_FACTS_LOCK:
-        _QUEUE_FACTS[session_dir] = (generation, facts)
+        if complete:
+            _QUEUE_FACTS[session_dir] = (stamps, facts)
+        else:
+            _QUEUE_FACTS.pop(session_dir, None)
     return facts
 
 

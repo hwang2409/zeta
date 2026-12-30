@@ -426,41 +426,78 @@ def test_overlapping_owner_probes_do_not_impersonate_an_owner(tmp_path: Path) ->
 def test_attention_counts_reuse_unchanged_queues_with_closed_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
     from dataclasses import replace
 
+    from zeta import attention_records
     from zeta.attention_decisions import open_attention_counts
     from zeta.attention_records import AttentionStore as Store
-
-    opened = SessionManager(tmp_path / "home").create(
+    home = tmp_path / "home"
+    opened = SessionManager(home).create(
         provider="codex", model="fake", cwd=tmp_path, project_id="p1", auto_project=False,
     )
     try:
+        sid = opened.store.session_id
         store = Store(opened.store.session_dir, writer_epoch=WRITER_EPOCH)
-        for index in range(60):
-            record = store.request(
-                session_id=opened.store.session_id, project_id="p1", entry_id=None, entry_seq=None,
-                title=f"closed {index}", why="history",
+
+        def request(title: str):
+            return store.request(
+                session_id=sid, project_id="p1", entry_id=None, entry_seq=None, title=title, why=title,
             )
+
+        for index in range(60):
+            record = request(f"closed {index}")
             store.replace(replace(record, status="resolved", resolved_at=record.created_at))
         _seed_attention(opened.store, "p1")
         parsed: list[str] = []
+        failing: set[str] = set()
         real = Store.record_state
 
         def counted(self, attention_id):
             parsed.append(attention_id)
+            if attention_id in failing:
+                failing.discard(attention_id)
+                return self._broken(self.directory / f"{attention_id}.json", "unreadable")
             return real(self, attention_id)
 
-        # test-contract: seam count record parses across polls
+        def no_sorted_reader(_session_dir):
+            raise AssertionError("a count must not list the queue through the sorted reader")
+
+        # test-contract: seam count record parses and inject one transient read failure
         monkeypatch.setattr(Store, "record_state", counted)
-        sid = opened.store.session_id
-        assert open_attention_counts(tmp_path / "home", sid) == (1, 2, 0, 0)
-        assert len(parsed) == 63
-        parsed.clear()
-        assert open_attention_counts(tmp_path / "home", sid) == (1, 2, 0, 0)
-        assert parsed == []
-        store.request(
-            session_id=sid, project_id="p1", entry_id=None, entry_seq=None, title="new", why="new",
-        )
-        assert open_attention_counts(tmp_path / "home", sid) == (2, 2, 0, 0)
+        # test-contract: seam the count path must not build the sorted file list
+        monkeypatch.setattr(attention_records, "_state_attention_files", no_sorted_reader)
+
+        def counts() -> tuple[int, int, int, int]:
+            parsed.clear()
+            return open_attention_counts(home, sid)
+
+        assert counts() == (1, 2, 0, 0) and len(parsed) == 63
+        assert counts() == (1, 2, 0, 0) and parsed == []
+
+        # A transient read failure answers once as broken, is not kept, and recovers with no file change.
+        decision = request("transient")
+        path = store.directory / f"{decision.id}.json"
+        open_bytes = path.read_bytes()
+        failing.add(decision.id)
+        assert counts() == (1, 2, 1, 0)
+        assert counts() == (2, 2, 0, 0) and len(parsed) == 64
+        assert counts() == (2, 2, 0, 0) and parsed == []
+
+        # Every mutation invalidates: replace, remove, corrupt in place, repair in place.
+        store.replace(replace(decision, status="resolved", resolved_at=decision.created_at))
+        assert counts() == (1, 2, 0, 0)
+        resolved_bytes = path.read_bytes()
+        path.unlink()
+        assert counts() == (1, 2, 0, 0) and len(parsed) == 63
+        path.write_bytes(resolved_bytes)
+        assert counts() == (1, 2, 0, 0)
+        for content in (b"{", open_bytes):  # corrupt, then repair, in place
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+            try:
+                os.write(fd, content)
+            finally:
+                os.close(fd)
+            assert counts() == ((1, 2, 1, 0) if content == b"{" else (2, 2, 0, 0))
     finally:
         opened.store.close()
