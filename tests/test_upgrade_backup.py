@@ -156,7 +156,7 @@ def test_backup_budget_for_large_logical_home(home, platform, expected):
 from dataclasses import replace
 from types import SimpleNamespace
 from zeta import _upgrade_backup as backup
-backup.sys = SimpleNamespace(platform={platform!r})
+backup.sys = SimpleNamespace(platform={platform!r}, stderr=backup.sys.stderr)
 backup.os.fstatvfs = lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=(27 << 30) // 4096)
 walk = backup._tree
 backup._tree = lambda *a, **kw: [
