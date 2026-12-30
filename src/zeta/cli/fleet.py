@@ -103,7 +103,9 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
         help="watch one PR head and publish typed CI snapshots to a child's ledger",
         description=(
             "Poll one GitHub pull request head through the existing gh CLI and "
-            "publish typed check-run and legacy commit status snapshots via zeta.fleet_board."
+            "publish typed check-run and legacy commit status snapshots via zeta.fleet_board. "
+            "Exit 0 requires the main merge gate's required checks and, for a macos-labeled PR, "
+            "same-head macOS coverage. Unavailable readiness metadata is not a pass."
         ),
         allow_abbrev=False,
     )
