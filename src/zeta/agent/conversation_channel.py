@@ -20,6 +20,14 @@ from ..core.agent_progress import (
     publish_child_ended,
 )
 from ..core.checkpoints import ConversationEntry
+from ..core.child_notice import (
+    CHILD_CATEGORY,
+    CHILD_DISPOSITION,
+    ChildIdleCategory,
+    board_only,
+    completion_category,
+    recipient_disposition,
+)
 from ..core.child_questions import reply_prefix
 from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
@@ -38,45 +46,72 @@ if TYPE_CHECKING:
     from .provider_failover import ChildFailover, SwitchOutcome
 
 
+def _recipient_data(
+    store: ConversationStore, data: Mapping[str, Any], *, root: bool,
+) -> dict[str, Any]:
+    result = dict(data)
+    result.pop(CHILD_DISPOSITION, None)
+    if not store.child_notice_disposition_enabled:
+        result.pop(CHILD_CATEGORY, None)
+    elif recipient_disposition(result, root=root) == "board_only":
+        result[CHILD_DISPOSITION] = "board_only"
+    return result
+
+
 def recover_completion_mirrors(
     root_store: ConversationStore,
     parent_store: ConversationStore,
     child_instance_id: str,
     fallback_data: dict[str, object] | None = None,
-    child_lifecycle: Mapping[str, object] | None = None,
+    *,
+    finalize: Callable[[ConversationEntry], Mapping[str, object] | None] | None = None,
 ) -> ConversationEntry | None:
-    """Durably restore each intended completion recipient before cleanup.
+    """Restore durable recipients before finalizing lifecycle and publishing the end."""
 
-    A newly created immediate-parent receipt publishes ``child_ended`` once; an
-    existing receipt or the root display mirror never does.
-    """
-
-    root_notification = root_store.sync_agent_completion_notification(
-        child_instance_id
-    )
+    root_notification = root_store.sync_agent_completion_notification(child_instance_id)
+    direct = parent_store is root_store
     parent_notification = (
-        root_notification
-        if parent_store is root_store
+        root_notification if direct
         else parent_store.sync_agent_completion_notification(child_instance_id)
     )
     source = parent_notification or root_notification
     if source is None and fallback_data is None:
         return None
-    data = dict(source.data) if source is not None else fallback_data
+    data = source.data if source is not None else fallback_data
     assert data is not None
     receipt = {key: value for key, value in data.items() if key != "display_only"}
+    root_created = False
     if root_notification is None:
-        root_notification, created = root_store.append_agent_notification_if_absent(
-            {**receipt, "display_only": True} if parent_store is not root_store else receipt,
+        mirror = receipt if direct else {**receipt, "display_only": True}
+        root_notification, root_created = root_store.append_agent_notification_if_absent(
+            _recipient_data(root_store, mirror, root=True),
         )
-        if created and parent_store is root_store:
-            publish_child_ended(child_instance_id, root_notification.seq, child_lifecycle)
-    if parent_notification is None:
-        parent_notification, created = parent_store.append_agent_notification_if_absent(receipt)
-        if created:
-            publish_child_ended(
-                child_instance_id, parent_notification.seq, child_lifecycle
-            )
+    if (
+        direct and root_notification.data.get("display_only") is True
+        and CHILD_CATEGORY in root_notification.data and not board_only(root_notification.data)
+    ):
+        from .pending_delivery import NotificationInput
+
+        # This may be a mirror that won the race with recovery's first append.
+        # Use its durable body, not the recovery fallback that lost the race.
+        stored = {key: value for key, value in root_notification.data.items() if key != "display_only"}
+        result = root_store._commit_delivery_input(NotificationInput(
+            "child_completion", _recipient_data(root_store, stored, root=True),
+            dedupe_key=child_instance_id,
+        ))
+        root_notification = result.entries[0]
+        root_created = bool(result.affected)
+    if direct:
+        parent_notification, parent_created = root_notification, root_created
+    elif parent_notification is None:
+        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
+            _recipient_data(parent_store, receipt, root=False),
+        )
+    else:
+        parent_created = False
+    child_lifecycle = finalize(parent_notification) if finalize is not None else None
+    if parent_created:
+        publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
     return root_notification
 
 
@@ -495,6 +530,12 @@ class ConversationChannel:
         target = self._delivery_targets.get(target_instance_id)
         if target is None:
             raise LookupError(f"no live delivery flow: {target_instance_id!r}")
+        from .pending_delivery import NotificationInput
+
+        if isinstance(item, NotificationInput) and CHILD_CATEGORY in item.data:
+            item = replace(item, data=_recipient_data(
+                target.flow.store, item.data, root=target_instance_id is None,
+            ))
         return await self._produce_to_target(target, item)
 
     async def _produce_to_target(
@@ -593,6 +634,7 @@ class ConversationChannel:
         description: str,
         text: str,
         prefix: str = "",
+        category: ChildIdleCategory | None = None,
         priority: bool = True,
     ) -> ConversationEntry | None:
         """Persist one nonterminal idle notice through recipient flows.
@@ -609,6 +651,7 @@ class ConversationChannel:
             "child_session_path": child_session_path,
             "description": description,
             "status": "child_idle",
+            **({CHILD_CATEGORY: category} if category is not None else {}),
             "text": prefix + text[len(prefix) - MAX_AGENT_NOTIFICATION_TEXT:],
             **({} if priority else {"display_only": True}),
         })
@@ -616,7 +659,7 @@ class ConversationChannel:
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
         entry = result.entries[0] if result.entries else None
-        if entry is not None and result.changed and not priority:
+        if entry is not None and result.changed and not priority and not board_only(entry.data):
             self._owner.publish_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION,
                 data={"notification_id": entry.id, **public_notification_fields(entry.data)},
@@ -640,6 +683,7 @@ class ConversationChannel:
             description=self._owner.description(child_instance_id),
             text=note,
             prefix=child_note_prefix(child_instance_id, note_kind),
+            category=note_kind,
             priority=note_kind != "note",
         )
 
@@ -654,7 +698,7 @@ class ConversationChannel:
         status: AccountStatus | None = None,
         provider_switch: SwitchOutcome | None = None,
     ) -> None:
-        """Wake the parent once: a long provider hold is a stall with a known end."""
+        """Record the provider hold and whether it can resume without input."""
 
         from .pending_delivery import NotificationInput
 
@@ -673,6 +717,12 @@ class ConversationChannel:
             "child_session_path": child_session_path,
             "description": description,
             "status": "held",
+            CHILD_CATEGORY: (
+                "recovering_hold"
+                if (provider_switch is not None and provider_switch.continues)
+                or not subscription or hold.get("reset_known") is True
+                else "unrecovering_hold"
+            ),
             "reason": "subscription_limit" if subscription else "rate_limit",
             "until": until,
             "provider": str(hold["provider"]),
@@ -788,6 +838,8 @@ class ConversationChannel:
             ),
         ))
 
+        data[CHILD_CATEGORY] = completion_category(data)
+
         def build(store: ConversationStore) -> NotificationInput:
             def finish_parent_marker() -> bool:
                 store._finish_agent_child_unlocked(marker_key)
@@ -805,6 +857,7 @@ class ConversationChannel:
         # still sees the completion. A sealed retry that lands at root upgrades
         # this mirror to the model-visible row.
         root_mirror: ConversationEntry | None = None
+        root_mirror_created = False
         if self._root_store is not parent_store:
             root_result = await self.produce_to(
                 None,
@@ -815,6 +868,7 @@ class ConversationChannel:
                 ),
             )
             root_mirror = root_result.entries[0]
+            root_mirror_created = bool(root_result.affected)
         result, final_store = await self.produce_to_live_parent(
             child_instance_id, build
         )
@@ -822,7 +876,10 @@ class ConversationChannel:
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store), never for a refused attempt and
         # never for the root display-only mirror.
-        if result.changed:
+        if result.affected or (
+            final_store is self._root_store and root_mirror is not None
+            and root_mirror_created and board_only(root_mirror.data)
+        ):
             publish_child_ended(
                 child_instance_id, result.entries[0].seq, owner.lifecycle()
             )

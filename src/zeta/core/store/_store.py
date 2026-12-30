@@ -45,6 +45,7 @@ from ..checkpoints.mutation import (
     ConversationRow,
     register_conversation_target,
 )
+from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ..session_files import (
     child_directory,
@@ -656,6 +657,10 @@ class ConversationStore(
         ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
+    @property
+    def child_notice_disposition_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_NOTICE_DISPOSITION)
+
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
@@ -676,6 +681,8 @@ class ConversationStore(
             self._storage_lease.observed_epoch, StorageFeature.FLEET_DELIVERY,
         ):
             raise StorageFormatError("fleet delivery requires an advanced storage epoch")
+        if (CHILD_CATEGORY in data or CHILD_DISPOSITION in data) and not self.child_notice_disposition_enabled:
+            raise StorageFormatError("typed child notices require an advanced storage epoch")
         if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
         ):
