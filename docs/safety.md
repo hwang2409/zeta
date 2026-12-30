@@ -152,8 +152,13 @@ and the TUI and serve clients show it as a zeta notice:
 - a `stop` block asks the model to continue once. Each prompt turn gets at most
   one stop retry. The stop hook runs again when the retry ends, with
   `"retried": true` in its input; a second block only shows a notice. A stop
-  hook does not run for background notification turns, after an error, or
-  when new input or a cancel arrives first.
+  hook does not run for background notification turns or after an error.
+  Input that arrives while a stop hook runs joins the same turn and keeps the
+  retry unused; a cancel ends the turn.
+
+Feedback zeta does not use (a wrong shape, output over the limit, or a second
+stop block) shows a live notice in the TUI and in serve clients. The notice is
+not stored and the model does not see it.
 
 For example, a post-edit lint check:
 

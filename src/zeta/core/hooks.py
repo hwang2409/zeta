@@ -296,6 +296,8 @@ class HookManager:
         self.hooks = hooks
         self.session_id = session_id
         self.notice_sink = notice_sink
+        # Session-scoped live notices about feedback; never model context. The loop binds it.
+        self.diagnostic_sink: Callable[[str], None] | None = None
         self._project_status = project_status
         self._tasks: set[asyncio.Task[Any]] = set()
         self._session_context: asyncio.Task[tuple[tuple[str, str], ...]] | None = None
@@ -419,7 +421,7 @@ class HookManager:
             else '{"decision": "block", "reason": "..."}'
         )
         if result.stdout_truncated:
-            self.notice(f"hook {hook.event} output ignored: over {HOOK_STDOUT_LIMIT} bytes")
+            self.diagnostic(f"hook {hook.event} output ignored: over {HOOK_STDOUT_LIMIT} bytes")
             return None
         try:
             value = json.loads(output)
@@ -441,7 +443,7 @@ class HookManager:
             ):
                 return _sanitize_text(text.strip())
         if set(value) & {"additional_context", "decision", "reason"}:
-            self.notice(f"hook {hook.event} output ignored: expected exactly {expected}")
+            self.diagnostic(f"hook {hook.event} output ignored: expected exactly {expected}")
         return None
 
     async def close(self) -> None:
@@ -551,6 +553,14 @@ class HookManager:
                 cleanup.result()
                 if cancelled is not None:
                     raise cancelled
+
+    def diagnostic(self, message: str) -> None:
+        """Tell the user about hook feedback zeta did not use; the model never sees it."""
+        text = _sanitize_text(message).replace("\n", " ")
+        if self.diagnostic_sink is not None:
+            self.diagnostic_sink(text)
+        else:
+            self.notice(text)
 
     def notice(self, message: str) -> None:
         if self.notice_sink is not None:

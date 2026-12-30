@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from ...agent.durable import durable_message
 from ...agent.receipt import finalize_agent_results
@@ -78,6 +79,13 @@ class TurnPersistenceMixin:
             StreamEventType.AGENT_NOTIFICATION,
             data={"kind": "harness_notice", "notification_id": entry.id, "text": message.content[0].text},
             row_seq=entry.seq,
+        ))
+
+    def _publish_hook_diagnostic(self: AgentLoop, text: str) -> None:
+        """Show a hook diagnostic live on every surface; it is not stored and not model context."""
+        self._publish_background_event(StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={"kind": "hook_notice", "notification_id": f"hook-notice:{uuid4().hex}", "text": text},
         ))
 
     async def _begin_hook_turn(self: AgentLoop) -> None:

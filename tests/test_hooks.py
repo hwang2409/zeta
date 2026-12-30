@@ -11,12 +11,14 @@ import sys
 from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_pid_exited
 from zeta.core.hooks import (
@@ -38,6 +40,7 @@ from zeta.protocol.types import (
     MessageOrigin,
     MessageRole,
     StreamEvent,
+    StreamEventType,
     TextContent,
     ToolCall,
 )
@@ -771,31 +774,6 @@ async def test_post_tool_feedback_accepts_only_exact_bounded_json(
 
 
 @pytest.mark.asyncio
-async def test_unreadably_nested_feedback_is_ignored_without_failing_the_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # CPython's parser depth limit depends on the stack; force the error it raises past it.
-    import zeta.core.hooks as hooks_module
-
-    def too_deep(_text: object) -> object:
-        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
-
-    _write_config(tmp_path, _printing_hook("post_tool", '{"a": [[[[]]]]}'))
-    monkeypatch.setattr(hooks_module.json, "loads", too_deep)
-    notices: list[str] = []
-    manager = load_hooks(tmp_path)
-    manager.notice_sink = notices.append
-    try:
-        manager.post_tool("edit", "ok")
-        feedback = await await_or_fail(manager.take_post_tool_feedback(), what="post_tool feedback")
-    finally:
-        await manager.close()
-
-    assert feedback == (), "deeply nested stdout must be ignored, not raised into the turn"
-    assert notices == []
-
-
-@pytest.mark.asyncio
 async def test_feedback_text_is_bounded_and_sanitized(tmp_path: Path) -> None:
     reason = "\x1b[31m" + "r" * 3000 + "\x00"
     context = "c" * 9000
@@ -914,6 +892,36 @@ def _hook_notices(loop: AgentLoop) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_deep_hook_feedback_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 16 KiB of nesting parses on CPython 3.12-3.14 main threads, but the parser's depth
+    # limit depends on the stack; inject the RecursionError it raises past that limit.
+    import zeta.core.hooks as hooks_module
+
+    def too_deep(_text: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    # replace only this module's json name: session storage keeps the real parser
+    monkeypatch.setattr(hooks_module, "json", SimpleNamespace(loads=too_deep, dumps=json.dumps))
+    loop = _stop_hook_loop(
+        tmp_path,
+        [ScriptedTurn([TextContent("reply")])],
+        _printing_hook("stop", '{"decision": [[[["block"]]]]}'),
+    )
+    try:
+        events = await await_or_fail(
+            _collect(loop.run_turn("go", origin=MessageOrigin.USER)), what="turn"
+        )
+    finally:
+        await loop.close()
+        loop.store.close()
+
+    assert events[-1].type is StreamEventType.AGENT_END
+    assert not [event for event in events if event.type is StreamEventType.ERROR]
+    assert _hook_notices(loop) == []
+    assert isinstance(loop.backend, FakeBackend) and len(loop.backend.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_stop_block_continues_once_per_logical_turn(tmp_path: Path) -> None:
     log = tmp_path / "stop.log"
     stop = _python_command(
@@ -926,9 +934,8 @@ async def test_stop_block_continues_once_per_logical_turn(tmp_path: Path) -> Non
         [ScriptedTurn([TextContent(f"reply {n}")]) for n in range(4)],
         f'[[hook]]\nevent = "stop"\ncommand = {json.dumps(stop)}\n',
     )
-    notices: list[str] = []
-    assert loop.hooks is not None
-    loop.hooks.notice_sink = notices.append
+    live: list[StreamEvent] = []
+    loop.set_background_event_sink(live.append)
     try:
         for prompt in ("one", "two"):
             await await_or_fail(
@@ -947,7 +954,65 @@ async def test_stop_block_continues_once_per_logical_turn(tmp_path: Path) -> Non
     assert retry_request[-1].content[0].text == notice
     assert _hook_notices(loop) == [notice, notice]
     assert log.read_text(encoding="utf-8").split() == ["false", "true", "false", "true"]
-    assert notices == ["stop hook blocked again; this turn already used its one stop-hook retry"] * 2
+    repeat = "stop hook blocked again; this turn already used its one stop-hook retry"
+    assert [event.data["text"] for event in live if event.data.get("kind") == "hook_notice"] == [repeat] * 2
+    assert all(
+        "blocked again" not in json.dumps([message.to_dict() for message in request])
+        for request, _tools in backend.calls
+    ), "a hook diagnostic must never reach the provider"
+
+
+@pytest.mark.asyncio
+async def test_input_that_arrives_while_a_stop_hook_runs_joins_the_turn(tmp_path: Path) -> None:
+    count, ready, release = tmp_path / "count", tmp_path / "ready", tmp_path / "release"
+    stop = _python_command(
+        "import pathlib, sys, time; "
+        f"count = pathlib.Path({str(count)!r}); "
+        "n = int(count.read_text()) + 1 if count.exists() else 1; count.write_text(str(n)); "
+        "deadline = time.monotonic() + 30\n"
+        "if n == 1:\n"
+        f"    open({str(ready)!r}, 'w').write('r')\n"
+        f"    while not pathlib.Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.01)\n"
+        f"print({_block('tests fail')!r})"
+    )
+    loop = _stop_hook_loop(
+        tmp_path,
+        [ScriptedTurn([TextContent(f"reply {n}")]) for n in range(3)],
+        f'[[hook]]\nevent = "stop"\ncommand = {json.dumps(stop)}\ntimeout_seconds = 60\n',
+    )
+    os.mkfifo(ready)
+
+    def read_ready() -> str:
+        with open(ready, encoding="utf-8") as fifo:
+            return fifo.read()
+
+    turn = asyncio.create_task(_drain(loop.run_turn("go", origin=MessageOrigin.USER)))
+    try:
+        # the hook opens the fifo only once it runs, so this read is the readiness signal
+        assert await await_or_fail(asyncio.to_thread(read_ready), what="stop hook ready") == "r"
+        # a durable child completion arms the delivery edge while the hook still runs
+        seed_completion_once(
+            loop.store, "child-1", child_session_path=str(tmp_path / "child"),
+            description="worker", status="completed", text="child finished",
+        )
+        loop.notify_background_persisted()
+        release.write_text("release", encoding="utf-8")
+        await await_or_fail(turn, what="turn with in-flight input")
+    finally:
+        release.write_text("release", encoding="utf-8")
+        turn.cancel()
+        await await_or_fail(asyncio.gather(turn, return_exceptions=True), what="turn cleanup")
+        await loop.close()
+        loop.store.close()
+
+    backend = loop.backend
+    assert isinstance(backend, FakeBackend)
+    assert len(backend.calls) == 3, "the input joins this turn and the one stop retry stays available"
+    assert "child finished" in json.dumps([message.to_dict() for message in backend.calls[1][0]])
+    assert "[zeta] stop hook" not in json.dumps([message.to_dict() for message in backend.calls[1][0]])
+    assert backend.calls[2][0][-1].content[0].text.startswith("[zeta] stop hook: ")
+    assert count.read_text(encoding="utf-8") == "3"
 
 
 @pytest.mark.asyncio
@@ -1016,7 +1081,7 @@ async def test_session_start_context_enters_the_first_turn_once_as_zeta_text(tmp
 
 
 @pytest.mark.asyncio
-async def test_tui_shows_the_stop_hook_block_as_a_zeta_notice(tmp_path: Path) -> None:
+async def test_tui_shows_the_stop_hook_block_and_the_repeat_warning(tmp_path: Path) -> None:
     loop = _stop_hook_loop(
         tmp_path,
         [ScriptedTurn([TextContent("first reply")]), ScriptedTurn([TextContent("second reply")])],
@@ -1033,8 +1098,11 @@ async def test_tui_shows_the_stop_hook_block_as_a_zeta_notice(tmp_path: Path) ->
             await await_or_fail(app._active_task, what="turn")
         shown = output.getvalue()
         notice = "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail"
-        assert shown.count(notice) == 1, shown
+        repeat = "[zeta] stop hook blocked again; this turn already used its one stop-hook retry"
+        assert shown.count(notice) == 1 and shown.count(repeat) == 1, shown
         assert shown.index("first reply") < shown.index(notice) < shown.index("second reply"), shown
+        assert shown.index("second reply") < shown.index(repeat), shown
+        assert isinstance(loop.backend, FakeBackend) and len(loop.backend.calls) == 2
     finally:
         await app.close()
         loop.store.close()
@@ -1042,7 +1110,7 @@ async def test_tui_shows_the_stop_hook_block_as_a_zeta_notice(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_serve_client_sees_the_stop_hook_block_notice(tmp_path: Path) -> None:
+async def test_serve_client_sees_the_stop_hook_block_and_the_repeat_warning(tmp_path: Path) -> None:
     from tests.support.serve_close import close_serve
     from tests.support.server_backend import ServerFakeBackend
     from tests.support.server_client import read_until, send
@@ -1053,9 +1121,10 @@ async def test_serve_client_sees_the_stop_hook_block_notice(tmp_path: Path) -> N
     _write_config(home, _printing_hook("stop", _block("tests fail")))
     project = tmp_path / "project"
     project.mkdir()
+    backend = ServerFakeBackend(delay=0)
     server = ZetaServer(
         home=home, cwd=project, port=0, provider="codex", allow_hooks=True,
-        backend_factory=lambda *_args: (ServerFakeBackend(delay=0), "offline"),
+        backend_factory=lambda *_args: (backend, "offline"),
     )
     reader, writer = await _connect(server)
     try:
@@ -1071,12 +1140,19 @@ async def test_serve_client_sees_the_stop_hook_block_notice(tmp_path: Path) -> N
             frame["params"]["data"] for frame in frames
             if frame.get("params", {}).get("event") == "sub_agent_receipt"
         ]
-        assert [(notice["kind"], notice["text"]) for notice in notices] == [(
-            "harness_notice",
-            "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail",
-        )], frames
+        assert [notice["kind"] for notice in notices] == ["harness_notice", "hook_notice"], frames
+        assert notices[0]["text"] == (
+            "[zeta] stop hook: a stop hook asks you to continue before you end this turn: tests fail"
+        )
+        assert notices[1]["text"] == "stop hook blocked again; this turn already used its one stop-hook retry"
+        turns = [frame for frame in frames if frame.get("params", {}).get("event") == "turn_start"]
+        assert len(turns) == 2, "the repeat block must not start a third model request"
     finally:
         await close_serve(server, writer)
+
+
+async def _collect(events: AsyncIterator[StreamEvent]) -> list[StreamEvent]:
+    return [event async for event in events]
 
 
 async def _drain(events: AsyncIterator[StreamEvent]) -> None:

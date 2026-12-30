@@ -117,6 +117,8 @@ async def toolless_transition(
     stop_reason = None
     if not (should_nudge or consume_pending or notification_turn or error) and loop.hooks is not None:
         stop_reason = await stop_hook_retry(loop, step_delivery, recovery_state)
+        # Input that arrived while the hook ran belongs to this turn, as before the await.
+        consume_pending = step_delivery.has_pending_edge
     if should_nudge:
         await step_delivery.admit_terminal("nudge")
         await loop._append_turn_message(build_nudge_message())
@@ -154,7 +156,7 @@ async def stop_hook_retry(
     if reason is None or loop._abort_admitted or step_delivery.has_pending_edge:
         return None
     if recovery_state.stop_retried:
-        loop.hooks.notice("stop hook blocked again; this turn already used its one stop-hook retry")
+        loop.hooks.diagnostic("stop hook blocked again; this turn already used its one stop-hook retry")
         return None
     recovery_state.stop_retried = True
     return reason

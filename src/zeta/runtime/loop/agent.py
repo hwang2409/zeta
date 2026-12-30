@@ -373,6 +373,7 @@ class AgentLoop(
         self.hooks = hooks
         if self.hooks is not None:
             self.hooks.bind_session(store.session_id)
+            self.hooks.diagnostic_sink = self._publish_hook_diagnostic
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
         self._resource_notice = ResourceNotice()
