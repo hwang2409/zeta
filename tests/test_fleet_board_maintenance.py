@@ -437,7 +437,7 @@ async def test_closed_lead_recovers_when_append_lock_releases_last(
         return outcome
 
     monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
-    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)  # test-contract: seam signal worker exit while the append lock is still held
     monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
     manager = SessionManager(tmp_path)
     opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
@@ -529,7 +529,7 @@ async def test_permanent_unavailable_closed_lead_does_not_retry(
         return timer_cls(interval, function, *args, **kwargs)
 
     monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
-    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)  # test-contract: seam wait for worker exit before checking that permanent loss schedules no retry
     monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
     monkeypatch.setattr(_maintenance.threading, 'Timer', observe_timer)
     manager = SessionManager(tmp_path)
@@ -587,9 +587,8 @@ async def test_closed_lead_retry_uses_bounded_coalesced_backoff(
     advance = _maintenance.advance_board
     timer_cls = _maintenance.threading.Timer
 
-    # test-contract: latency shrink retry backoff to verify bounded cadence quickly.
-    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 0.01)
-    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 0.025)
+    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 0.01)  # test-contract: seam start at 10 ms to exercise backoff without a long wait
+    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 0.025)  # test-contract: seam cap at 25 ms to observe a cap below the next doubling
 
     def gated_advance(path, identity):
         entered.set()
@@ -666,9 +665,8 @@ async def test_board_close_cancels_pending_closed_lead_retry(
     advance_calls = 0
     advance, run = _maintenance.advance_board, _maintenance.BoardMaintenance._run
 
-    # test-contract: latency keep the scheduled retry pending until board close cancels it.
-    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 60.0)
-    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 60.0)
+    monkeypatch.setattr(_maintenance, '_RETRY_INITIAL_DELAY', 60.0)  # test-contract: seam keep the first retry pending until board close
+    monkeypatch.setattr(_maintenance, '_RETRY_MAX_DELAY', 60.0)  # test-contract: seam prevent the production cap from shortening the pending retry
 
     def gated_advance(path, identity):
         nonlocal advance_calls
@@ -684,7 +682,7 @@ async def test_board_close_cancels_pending_closed_lead_retry(
             worker_idle.set()
 
     monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
-    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)
+    monkeypatch.setattr(_maintenance.BoardMaintenance, '_run', observe_run)  # test-contract: seam wait for the worker to schedule its retry before closing the board
     manager = SessionManager(tmp_path)
     opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
     store, root = opened.store, opened.store.session_dir
