@@ -674,6 +674,8 @@ class SlashSession(Protocol):
 
     def slash_runs(self, args: str) -> str | Awaitable[str]: ...
 
+    def slash_watch(self, args: str) -> str | Awaitable[str]: ...
+
     def slash_tasks(self, args: str) -> str: ...
 
     def slash_decisions(self, args: str) -> str | Awaitable[str]: ...
@@ -1375,6 +1377,7 @@ def _register_builtins(
         ("theme", "slash_theme", "list themes or switch the active theme", pending),
         ("runs", "slash_runs", "list live agent runs", pending),
         ("tasks", "slash_tasks", "inspect background processes", loop_owned),
+        ("watch", "slash_watch", "register, list or cancel watches for this view", loop_owned),
     ):
         registry.register(safe(name, delegate(method), description, reason=reason))
     for name, method, description in (

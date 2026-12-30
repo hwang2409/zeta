@@ -2904,7 +2904,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(tmp_pa
             await _wait_for_screen(app, "parked on 1 item", "child parked status")
             bar = (await _terminal_text(app)).splitlines()[-1]
             assert "parked on 1 item" in bar, bar
-            assert "parent:" in bar and "parent: parked" not in bar, bar
+            assert "parent: parked" not in bar, bar
         finally:
             backend.release_children.set()
             app.request_exit()

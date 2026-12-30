@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -1251,6 +1252,37 @@ class AgentRunCommandMixin:
             f"{row['run_id']}  {row['description']}  "
             f"[{row['agent_type']}]  ({_count(row['turns_used'], 'turn')})"
             for row in runs
+        )
+
+    async def slash_watch(self, args: str) -> str:
+        """Use the current view's runtime owner, not the root by default."""
+        action, _, value = args.strip().partition(" ")
+        if not action or action == "list" and not value:
+            request: dict[str, Any] = {"action": "list"}
+        elif action == "cancel" and value:
+            request = {"action": "cancel", "watch_id": value.strip()}
+        elif action == "register" and value:
+            try:
+                request = {"action": "register", "spec": json.loads(value)}
+            except json.JSONDecodeError:
+                return "watch registration requires a JSON selector object"
+        else:
+            return "use /watch list, /watch register <selector JSON> or /watch cancel <watch-id>"
+        run = self._agent_navigation.child_instance_id()
+        loop = self.loop if run is None else self.loop._background_owner.loop_for_run(run)
+        if loop is None:
+            return "watch owner is not active"
+        try:
+            rows = await loop.watch_action(request)
+        except OSError:
+            return "watch state is unavailable"
+        except ValueError as exc:
+            return str(exc)
+        if not rows:
+            return "no watches"
+        return "\n".join(
+            f"{row['watch_id']}  {row['state']}  " + json.dumps(row["spec"], ensure_ascii=True)
+            for row in rows
         )
 
     async def slash_send(self, args: str) -> str:
