@@ -1022,6 +1022,7 @@ def agent_result(
     notice_items: Sequence[str] | None = None,
     terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
+    sandbox: dict[str, str | None] | None = None,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
         "turns_used": turns_used,
@@ -1038,6 +1039,8 @@ def agent_result(
     # Keep depth-one result payloads byte-compatible with the pre-nesting shape.
     if depth is not None and depth != 1:
         structured_content["depth"] = depth
+    if sandbox is not None:  # the child's live write-sandbox state, inside the byte bound
+        structured_content["sandbox"] = sandbox
     if status == "running":
         return build_agent_progress(
             text,
