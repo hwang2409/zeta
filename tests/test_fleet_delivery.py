@@ -55,6 +55,17 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
         await loop.activate()
         return loop
 
+    def reopen_active():
+        session = manager.open(sid)
+        try:
+            # The frontend normally promotes this lease after prompt composition.
+            with session.store.prompt_resume_lease() as should_compose:
+                assert should_compose
+        except BaseException:
+            session.store.close()
+            raise
+        return session
+
     async def close_latest():
         loop = live.pop()
         try:
@@ -87,7 +98,7 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
         await close_latest()
 
         # Load the same pending ID at startup (new activation, same incarnation).
-        second_opened = await asyncio.to_thread(manager.open, sid)
+        second_opened = await asyncio.to_thread(reopen_active)
         backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")])])
         spool_ack_attempted = asyncio.Event()
         owner_loop = asyncio.get_running_loop()
@@ -119,7 +130,7 @@ async def test_receiver_recovers_pending_then_committed_without_second_admission
             assert (await asyncio.to_thread(pending_fleet_sends, home, owner)).items
             await close_latest()
 
-        third = await activate(await asyncio.to_thread(manager.open, sid), FakeBackend([]))
+        third = await activate(await asyncio.to_thread(reopen_active), FakeBackend([]))
         assert not (await asyncio.to_thread(pending_fleet_sends, home, owner)).items
         assert [entry.id for entry in third.store.agent_notifications(pending_only=False)] == [row.id]
         assert not third.schedule_notification_turn()
