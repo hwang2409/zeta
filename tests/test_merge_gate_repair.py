@@ -257,6 +257,7 @@ def test_unconfirmed_red_reverts_nothing_and_keeps_the_push_red(
     # the confirmation check on red never masks its push result: the existing file hold still refuses
     head = gate.repo.pull(41, {"tests/test_x.py": "other\n"})
     gate.set("GET pulls/41", pr_reply(head))
+    gate.set(f"GET commits/{head}/check-runs", checks(head, extra=("merge resolution",)))  # unlabeled: no PR macOS
     code, output = gate.run("run", "41", "--lane", "a")
     assert code == 1 and f"main macOS red on {main.red[:12]}" in output and gate.merges() == [], output
 
