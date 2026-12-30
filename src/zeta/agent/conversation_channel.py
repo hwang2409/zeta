@@ -659,7 +659,7 @@ class ConversationChannel:
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
         entry = result.entries[0] if result.entries else None
-        if entry is not None and result.changed and not priority and not board_only(entry.data):
+        if entry is not None and result.changed and not priority:
             self._owner.publish_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION,
                 data={"notification_id": entry.id, **public_notification_fields(entry.data)},

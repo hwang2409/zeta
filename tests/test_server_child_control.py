@@ -1518,13 +1518,13 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
                         StreamEventType.AGENT_NOTIFICATION, data=completion,
                     )))
                     assert rendered.getvalue().count(args['model']) == 1
-                    # the canceled child's completion is a durable notification: it wakes the parent once
-                    await await_or_fail(fake.answered.wait(), what="completion wake reaches the model")
-                    if (turn := app._active_task) is not None:
-                        await await_or_fail(turn, what="parent wake turn ends")
-                    _, (messages, _) = fake.calls
-                    assert any(completion['text'] in block.text for message in messages
-                               for block in message.content if isinstance(block, TextContent))
+                    # the canceled child's completion is a durable board-only root fact: it owes no parent wake
+                    assert completion['child_category'] == 'canceled'
+                    assert completion['child_disposition'] == 'board_only'
+                    assert not loop.store.agent_notifications(), "a board-only completion must not stay pending"
+                    (messages, _), = fake.calls
+                    assert not any(completion['text'] in block.text for message in messages
+                                   for block in message.content if isinstance(block, TextContent))
                 if attempt < 2:
                     assert log.read_bytes() == source
                 assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1

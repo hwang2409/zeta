@@ -154,7 +154,6 @@ tests/test_agent.py::test_background_agent_returns_handle_and_parent_continues::
 tests/test_agent.py::test_background_and_foreground_tools_mix_in_one_turn::ConversationStore=2
 tests/test_agent.py::test_background_completion_during_setup_is_drained_at_turn_start::ConversationStore=2
 tests/test_agent.py::test_background_completion_leaves_no_pending_abort_waiter::ConversationStore=2
-tests/test_agent.py::test_background_completion_wakes_idle_parent::ConversationStore=2
 tests/test_agent.py::test_background_grandchild_keeps_its_own_notification::ConversationStore=4
 tests/test_agent.py::test_background_large_configured_receipt_fits_notification_store::ConversationStore=2
 tests/test_agent.py::test_background_multibyte_receipt_fits_persisted_limit::ConversationStore=2

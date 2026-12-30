@@ -12,10 +12,14 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
-from ..core.child_notice import CHILD_CATEGORY, completion_category
+from ..core.child_notice import CHILD_CATEGORY, board_only, completion_category
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
-from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
+from ..core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    public_notification_fields,
+)
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -726,6 +730,13 @@ async def finish_background_child(
                 row_seq=notification.seq,
             )
         )
+        if board_only(notification.data) and notification.data.get("display_only") is not True:
+            # No turn stages a board-only root receipt, so clients get its card here.
+            publish_event(StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={"notification_id": notification.id, **public_notification_fields(notification.data)},
+                row_seq=notification.seq,
+            ))
         if deferred_cancel:
             raise asyncio.CancelledError
     finally:
