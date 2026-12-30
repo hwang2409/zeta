@@ -30,13 +30,13 @@ from zeta.protocol.types import (
 )
 from zeta.protocol.usage import normalize_usage
 from zeta.providers.completion import (
-    AttemptSignal,
     CompletionControl,
     CompletionRetryBudget,
     ResetPolicy,
-    TransportActivity,
     complete,
+    is_completion_sentinel,
 )
+from zeta.providers.stream_attempt import IteratorProviderAttempt, report_attempt_usage
 from zeta.storage_format import advance
 from zeta.telemetry import Telemetry
 
@@ -63,23 +63,23 @@ def _end(usage=_USAGE):
     )
 
 
-class _Attempt:
+class _Attempt(IteratorProviderAttempt):
     def __init__(self, events, *, waiting=None):
-        self.events = deque(events)
-        self.waiting = waiting
+        super().__init__(self._decode(events, waiting))
         self.closed = False
 
-    async def __anext__(self):
-        if self.events:
-            return AttemptSignal(TransportActivity.MODEL_PROGRESS, self.events.popleft())
-        if self.waiting is not None:
-            self.waiting.set()
+    async def _decode(self, events, waiting):
+        for event in events:
+            report_attempt_usage(event.data.get("usage") or {}, terminal=is_completion_sentinel(event))
+            yield event
+        if waiting is not None:
+            waiting.set()
             await await_or_fail(asyncio.Event().wait(), what="cancel or close blocked attempt")
-        raise StopAsyncIteration
 
     async def aclose(self):
         assert not self.closed
         self.closed = True
+        await super().aclose()
 
 
 class _Backend:
