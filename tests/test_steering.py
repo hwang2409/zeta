@@ -2262,8 +2262,9 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history_retry", [False, True], ids=["new-work", "history-retry"])
 async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history_retry: bool,
 ) -> None:
     import zeta.project_inbox as project_inbox_module
     from zeta.project_inbox import ProjectInbox
@@ -2275,7 +2276,10 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
     registry = ProjectRegistry(tmp_path / "projects")
     store = ConversationStore(tmp_path / "sessions")
     old, new = "1" * 32, "2" * 32
-    backend = _NotificationBackend(errors={0: ErrorInfo("http_error", "unauthorized", status_code=401)})
+    backend = _NotificationBackend(errors={} if history_retry else {
+        0: ErrorInfo("http_error", "unauthorized", status_code=401),
+    })
+    timers, captured = _capture_notification_timers(monkeypatch)
     try:
         project = await asyncio.to_thread(registry.create_project, "demo", "tui", tmp_path)
         inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
@@ -2296,13 +2300,40 @@ async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
 
         try:
             await loop.activate()
+            prepare = loop.prepare_session_tree_budget
+            preparations = 0
+
+            async def prepare_turn() -> None:
+                nonlocal preparations
+                preparations += 1
+                if history_retry and preparations == 1:
+                    raise OSError(errno.EMFILE, "synthetic pre-provider failure")
+                await prepare()
+
+            # test-contract: seam fail during real turn preparation, before provider dispatch.
+            monkeypatch.setattr(loop, "prepare_session_tree_budget", prepare_turn)
             await publish(old)
-            await _rendered(app, "automatic retry stopped")
+            if history_retry:
+                timer = await await_or_fail(captured.get(), what="TUI history retry timer")
+                assert not backend.calls
+            else:
+                await _rendered(app, "automatic retry stopped")
+                assert len(backend.calls) == 1
+                assert timers == []
             # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
             loop._inbox_scanner.rescan_pending = True
             await loop._poll_project_inbox_once()
             await settle()
-            assert len(backend.calls) == 1, "unchanged inbox retried after a failed TUI wake"
+            assert preparations == 1, "unchanged inbox retried after a failed TUI wake"
+            assert loop.notification_system_message() is None
+
+            if history_retry:
+                timer.fire()
+                # test-contract: seam no public completion event for a notification retry.
+                await _until(lambda: not app._submissions._notification_retry.pending, "history retry settled")
+                assert len(backend.calls) == 1, "TUI history retry did not dispatch unchanged inbox work"
+                assert store.delivery_fold.completed_inbox_message_ids == {old}
+                assert len(timers) == 1
 
             await publish(new)
             await _rendered(app, "done")

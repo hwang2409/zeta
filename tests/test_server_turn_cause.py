@@ -338,6 +338,7 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
         await publish(old)
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="failed wake ends")
         assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        assert old not in loop.store.delivery_fold.completed_inbox_message_ids
         # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
         loop._inbox_scanner.rescan_pending = True
         await loop._poll_project_inbox_once()
@@ -347,6 +348,7 @@ async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
             entry.type == "warning" and entry.data.get("kind") == "wake_start"
             for entry in resident_entries(loop.store)
         ) == 1, "unchanged inbox retried after a failed served wake"
+        assert loop.notification_system_message() is None
 
         await publish(new)
         frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")

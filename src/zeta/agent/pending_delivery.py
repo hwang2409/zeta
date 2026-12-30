@@ -849,10 +849,11 @@ class StepDeliveryFlow:
             ids.update(entry.data.get("message_ids", ()))
         return frozenset(ids)
 
-    @property
-    def has_wake_input(self) -> bool:
+    def admits_wake(self, *, history_retry: bool) -> bool:
         if not self.has_pending_edge:
             return False
+        if history_retry:
+            return True
         inbox = self.inbox_only_wake()
         return not inbox or not inbox <= self._stalled_inbox_wake
 

@@ -493,28 +493,33 @@ class AgentNotificationMixin:
             return None
         return Message(MessageRole.SYSTEM, [TextContent("background updates pending")])
 
-    def schedule_notification_turn(self) -> bool:
+    def schedule_notification_turn(self, *, history_retry: bool = False) -> bool:
         if self._turn_active or self._notification_turn_scheduled:
             return False
-        if not self._notification_wake_admitted():
+        if not self._notification_wake_admitted(history_retry=history_retry):
             return False
         self._notification_turn_scheduled = True
         self._delivery_fact(Decision.SCHEDULE)
         return True
 
-    def _notification_wake_admitted(self) -> bool:
+    def _notification_wake_admitted(self, *, history_retry: bool = False) -> bool:
         flow = self.step_delivery
         if flow is None:
             return False
         flow.initialize_resident_edges()
-        return flow.has_wake_input and self._notification_hold.admits(self)
+        return flow.admits_wake(history_retry=history_retry) and self._notification_hold.admits(self)
 
     def cancel_scheduled_notification_turn(self) -> None:
         if self._notification_turn_scheduled:
             self._delivery_fact(Decision.CANCEL)
         self._notification_turn_scheduled = False
 
-    def schedule_notification_history_retry(self) -> None:
+    def admit_notification_history_retry(self) -> bool:
+        """Schedule one classified retry without unlocking automatic wakes."""
+        self.rearm_notification_history_retry()
+        return self.schedule_notification_turn(history_retry=True)
+
+    def rearm_notification_history_retry(self) -> None:
         flow = self.step_delivery
         if flow is not None:
             flow.wake("notification")

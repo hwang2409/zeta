@@ -147,6 +147,7 @@ class _TurnBarrierState:
     revoked_ids: set[str] = field(default_factory=set)
     completed_existing: bool = False
     retry_pass: bool = False
+    blocking_notifications: frozenset[str] = frozenset()
     fatal_error: BaseException | None = None
     transient_error: BaseException | None = None
 
@@ -413,7 +414,7 @@ class ResidentExecutionOwner:
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._started_reconciliation_done = False
-        self._stalled_assignments: set[str] = set()
+        self._stalled_assignments: dict[str, frozenset[str]] = {}
         self._wake_account: tuple[str, str | None, int] | None = None
         # Trusted assignments the last admission batch deferred for ledger capacity (health only).
         self.deferred_assignments = 0
@@ -705,9 +706,11 @@ class ResidentExecutionOwner:
             return False
 
         records = await self._session.budget.resident_reconciliation()
-        self._stalled_assignments.intersection_update(
-            rec.assignment_id for rec in records if rec.state == "reserved"
-        )
+        self._stalled_assignments = {
+            rec.assignment_id: self._stalled_assignments[rec.assignment_id]
+            for rec in records
+            if rec.state == "reserved" and rec.assignment_id in self._stalled_assignments
+        }
         if records:
             ordered = await self._order_reconciliation_records(records)
             if await self._drain_terminal_records(ordered):
@@ -813,9 +816,10 @@ class ResidentExecutionOwner:
         if decision != "run" or state is None or self._stopping():
             return False
 
-        # Keep reservation/authority checks live, but don't republish an assignment
-        # that could not cross the dispatch barrier on this account.
-        if aid in self._stalled_assignments:
+        # Recheck only when the receipt that blocked this assignment has changed.
+        loop = self._session.loop
+        blockers = self._stalled_assignments.get(aid)
+        if blockers is not None and blockers <= loop.store.delivery_fold.active_notifications.keys():
             return False
 
         # Publish ordinary durable inbox notification (deduped if already present from prior boot).
@@ -823,13 +827,14 @@ class ResidentExecutionOwner:
         if self._stopping():
             return False
 
-        loop = self._session.loop
         if not loop.schedule_notification_turn():
             return False
+        self._stalled_assignments.pop(aid, None)
         self._session._set_inbox_turn_state("scheduled")
-        progressed = await self._execute_notification_turn()
+        barrier_state = _TurnBarrierState()
+        progressed = await self._execute_notification_turn(barrier_state)
         if not progressed and not loop.notification_gated and not self._stopping():
-            self._stalled_assignments.add(aid)
+            self._stalled_assignments[aid] = barrier_state.blocking_notifications
         return progressed
 
     async def _preflight_reserved(
@@ -947,6 +952,8 @@ class ResidentExecutionOwner:
         if not pending_ids:
             # A receipt can contain only non-inbox notifications. Only an
             # already-started turn may dispatch without a new assignment.
+            if not barrier_state.started_set and not selected_entries:
+                barrier_state.blocking_notifications = frozenset(prepared.notification_ids)
             return bool(barrier_state.started_set)
 
         candidates = await self._validate_barrier_candidates(pending_ids)
@@ -1102,10 +1109,9 @@ class ResidentExecutionOwner:
                 return await _run_commit()
         return await _run_commit()
 
-    async def _execute_notification_turn(self) -> bool:
+    async def _execute_notification_turn(self, barrier_state: _TurnBarrierState) -> bool:
         loop = self._session.loop
         dispatch_before = self._session.backend_owner.dispatch_count
-        barrier_state = _TurnBarrierState()
         observation = _TurnObservation()
 
         async def before_dispatch(

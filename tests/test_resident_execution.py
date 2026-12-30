@@ -2137,7 +2137,9 @@ async def test_non_inbox_receipt_cannot_start_resident_dispatch(
             )
             resident.wake_inbox()
             await await_or_fail(resident.wait_until_idle(), what="older receipt selected")
-            assert staged[0] == (older.id,)
+            resident.wake_inbox()
+            await await_or_fail(resident.wait_until_idle(), what="unchanged older receipt stays idle")
+            assert staged == [(older.id,)]
             assert resident.backend_owner.dispatch_count == 0  # No assignment was in the receipt.
             # test-contract: seam count actual backend and tool calls in the staged-only turn.
             assert sum(backend.call_count for backend in backends) == tool_calls == 0
@@ -2594,10 +2596,12 @@ async def test_resident_inbox_failed_wake_does_not_spin(
             for ref in store.resident_refs()
         ) == 1, "unchanged resident assignment retried before admission"
         assert calls == 0
+        assert old not in store.delivery_fold.completed_inbox_message_ids
 
         block = False
         await publish(new, "2027-07-01T12:00:02Z")
         assert new in store.delivery_fold.completed_inbox_message_ids
-        assert calls == 1
+        await scan()
+        assert calls == 1, "resident rescan dispatched another provider turn"
     finally:
         await resident.close("test_done")
