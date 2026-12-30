@@ -2098,8 +2098,11 @@ async def test_child_mcp_discover_hides_excluded_server_on_every_action(
             assert visible in text
         else:
             assert visible not in text
-            assert "bound__" not in text
-            assert not re.search(r"\bbound\b", text) or "excluded" in text
+            if action == "activate":
+                assert "excluded from this session" in text
+            else:
+                assert "bound__" not in text
+                assert not re.search(r"\bbound\b", text)
             assert "bound__read" not in child.registered_names
     finally:
         await child.close()
@@ -2150,6 +2153,7 @@ async def test_tool_search_includes_native_and_inactive_mcp(
         tmp_path,
         skill_catalog=SkillCatalog.empty(),
         code_mode_enabled=True,
+        project_id="catalog-test-project",
         tool_deny=("bash", "inbox(send)", "catalog__secret_read"),
     )
     no_mcp_registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
@@ -2356,6 +2360,7 @@ async def test_tool_search_renders_through_tui_and_serve(
     from zeta.server import ZetaServer
     from zeta.tui.cards.base import Fold
     from zeta.tui.render import render_event
+    from zeta.tui.slash_handlers.remote import RemoteViewState
 
     catalog_config = MCPServerConfig("catalog", "stdio", "unused")
     client = _ListedClient(
@@ -2431,7 +2436,13 @@ async def test_tool_search_renders_through_tui_and_serve(
             "session_id": session_id,
         }))[-1]
         assert isinstance(history, RawFrame)
-        render_search(history.raw)
+        state = RemoteViewState.create(SimpleNamespace(console=Console()), "offline", session_id, "")
+        for event in decode_line(history.raw):
+            assert isinstance(event, StreamEvent)
+            state.render(event)
+        transcript = state.transcript.render(140)
+        assert 'search "read"' in transcript
+        assert "callable" in transcript and "activatable" in transcript
 
         assert len(backend.calls) == 2
         for _, schemas in backend.calls:
