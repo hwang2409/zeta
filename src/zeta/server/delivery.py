@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from ..accounts.model_admission import serving_refusal
 from ..core.delivery_tool_policy import (
     CausalToolPolicyOwner,
     PolicyError,
@@ -36,7 +37,7 @@ from ..protocol.types import (
     user_message_for_turn,
     with_message_origin,
 )
-from . import event_contract
+from . import event_contract, model_selection
 from .handlers import validation
 from .protocol import ErrorDescriptor, EventDescriptor, ProtocolError
 from .session_replay import image_echo_handles
@@ -140,6 +141,19 @@ class DeliveryRequests:
                     await loop.idle_compaction.preempt()
                 yield
 
+    async def _refuse_unavailable_model(self, features: frozenset[str]) -> None:
+        """Before any user message, delivery row, ack, or turn: refuse a model the serving account cannot use.
+
+        A replayed duplicate is answered before this check, so an accepted delivery
+        keeps its result; a refusal found later ends that turn the normal way.
+        """
+        loop = self._control.runtime.loop
+        if loop is not None and (refusal := await serving_refusal(loop.backend)) is not None:
+            raise model_selection.unavailable_error(
+                refusal, typed="model_availability_v1" in features,
+                legacy=ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, refusal.message()),
+            )
+
     async def _send(
         self, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
@@ -164,6 +178,7 @@ class DeliveryRequests:
             raise ProtocolError(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
+        await self._refuse_unavailable_model(features)
         value = control._model_inputs.resolve(
             runtime.session_id,
             params,
@@ -269,6 +284,8 @@ class DeliveryRequests:
             duplicate = await self._duplicate(
                 delivery_id, payload_digest=prepared.payload_digest
             )
+            if duplicate is None:  # an already committed send replays; a new one is checked first
+                await self._refuse_unavailable_model(features)
         except (Exception, asyncio.CancelledError):
             await asyncio.to_thread(
                 send_images.cleanup_image_delivery, runtime, prepared
@@ -377,6 +394,7 @@ class DeliveryRequests:
                 raise ProtocolError(
                     ErrorDescriptor.STATE_UNAVAILABLE, "no turn is running"
                 )
+            await self._refuse_unavailable_model(features)
             binding = self._active_binding()
             async with (binding.publication_lock if binding is not None else nullcontext()):
                 if self._active_binding() is not binding:

@@ -512,8 +512,10 @@ class ServerRuntime:
     def prepare_session(self, cwd: Path | None, provider: str | None, model: str | None) -> Ready | NeedsSetup:
         """Off the event loop: resolve the launch, then select and admit the new session's account.
 
-        Raises ModelUnavailableError before any session exists when that account's
-        fresh model list omits the model; construction pins the admitted account.
+        Only a model or provider the client named is admitted here: it raises
+        ModelUnavailableError before any session exists when that account's fresh
+        model list omits it, and construction pins the admitted account. A start
+        on the configured default opens; its first turn is checked before it starts.
         """
         ready = check(LaunchInput(
             home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
@@ -525,6 +527,8 @@ class ServerRuntime:
         ))
         if isinstance(ready, NeedsSetup) or self.backend_factory is not None:
             return ready  # an injected backend selects no account
+        if provider is None and model is None:
+            return ready
         provider = ready.config.provider
         account = SessionAccountContext.preflight_new(
             self.home, self.account_homes.open(account_home(self.home)).store, provider,

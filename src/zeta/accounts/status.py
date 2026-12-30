@@ -58,13 +58,15 @@ def pick_child_account(
     now: datetime,
     *,
     default: AccountId | None = None,
+    eligible: Callable[[AccountId], bool] | None = None,
 ) -> AccountId | None:
     """The ``current.provider`` account with the most fresh cached headroom.
 
     Headroom is 100 minus the highest live window use. Accounts within
     ``CHILD_PICK_TIE_POINTS`` of the best tie; a tie keeps ``current``, then
     ``default``, then the lowest ``provider:name``. None when no account has
-    fresh usage, credentials, and room.
+    fresh usage, credentials, and room. ``eligible`` drops accounts that cannot
+    serve the request, for example one whose model list omits the model.
     """
     headroom: dict[AccountId, float] = {}
     for item in displays:
@@ -76,6 +78,7 @@ def pick_child_account(
             or usage.freshness != "now"
             or usage.auth_failed
             or failover_target_blocked(displays, item.account, now)
+            or (eligible is not None and not eligible(item.account))
         ):
             continue
         headroom[item.account] = 100.0 - max(_live_windows(usage, now), default=0.0)

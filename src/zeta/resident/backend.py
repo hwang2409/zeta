@@ -284,6 +284,11 @@ class ResidentBackendOwner:
         return self._provider_reason
 
     @property
+    def active_backend(self) -> CompletionBackend | None:
+        """The backend the next request goes to; None until a turn resolves one."""
+        return self._active.backend if self._active is not None else None
+
+    @property
     def active_account_context(self) -> SessionAccountContext | None:
         return self._active.account_context if self._active is not None else None
 

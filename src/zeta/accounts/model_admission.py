@@ -8,6 +8,7 @@ admits.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from ..config.settings import OpenAIEndpoint, load_settings
@@ -15,6 +16,7 @@ from ..models.catalog import (
     EndpointSource,
     ModelUnavailable,
     OpenAIModelName,
+    may_refuse,
     model_refusal,
 )
 from .registry import AccountError, AccountId
@@ -46,8 +48,8 @@ def account_refusal(
     store: AccountStore, home: Path, provider: str, model: str, account: AccountId | None
 ) -> ModelUnavailable | None:
     """Refuse ``model`` only when ``account``'s fresh complete listing omits it."""
-    if account is None:
-        return None
+    if account is None or not may_refuse(provider):
+        return None  # no fresh complete listing can decide: read nothing
     try:
         endpoint = None
         if provider == "openai":
@@ -63,3 +65,22 @@ def backend_account(backend: object) -> AccountId | None:
     """The account a built backend sends with, read from its credential owner; None when it has none."""
     account = getattr(getattr(backend, "token_store", None), "account", None)
     return account if isinstance(account, AccountId) else None
+
+
+async def serving_refusal(backend: object) -> ModelUnavailable | None:
+    """The refusal for the backend that would serve the next request, or None to admit.
+
+    A resident owner serves through its active backend; one not resolved yet has
+    no known account and admits. With no fresh complete listing for the provider
+    this is one in-memory read; otherwise the route is captured off the event loop.
+    """
+    serving = getattr(backend, "active_backend", backend)
+    credentials = getattr(serving, "token_store", None)
+    store, account = getattr(credentials, "store", None), getattr(credentials, "account", None)
+    provider, model = getattr(serving, "provider", None), getattr(serving, "model", None)
+    if not (
+        isinstance(store, AccountStore) and isinstance(account, AccountId)
+        and isinstance(provider, str) and isinstance(model, str) and may_refuse(provider)
+    ):
+        return None
+    return await asyncio.to_thread(account_refusal, store, store.home, provider, model, account)

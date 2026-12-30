@@ -3798,7 +3798,16 @@ while validating, then check availability off the event loop: `new_session`
 before the session is created (on the account it then pins), `set_settings`
 on the account of the prepared backend, before settings change.
 `child_run_spawn` checks the child's account before any child, operation
-reservation, or worktree exists.
+reservation, or worktree exists. `send`, `send_images`, and `steer` check the
+account of the backend that would serve the request after a duplicate
+`delivery_id` replays and before any user message, delivery row, or turn
+exists. `new_session` checks only a `model` or `provider` the client named; a
+start on the configured default opens, and its first turn is checked instead.
+A turn whose serving account cannot use the model ends before it starts:
+`error` with code `model_not_found` and the account detail in `message`, then
+`agent_end`, with no `turn_start` and no stored user message. A refusal found
+during a turn (the list changed, or memory or compaction) ends that request
+the same way through the turn's normal terminal path.
 
 With `model_availability_v1` negotiated, a refusal returns `-32005` with
 `message` naming the account and its available models, and closed
@@ -3812,7 +3821,8 @@ With `model_availability_v1` negotiated, a refusal returns `-32005` with
 `available_count` is the full count. Without the feature, `set_settings` and
 `new_session` return `-32602` (`invalid model or approval mode`, or `invalid
 initial session settings` for an `operation_id` request) and `child_run_spawn`
-returns `-32005 state_unavailable`. A refused `child_run_spawn` whose
+returns `-32005 state_unavailable`; `send`, `send_images`, and `steer` return
+`-32005 state_unavailable` with the same `message`. A refused `child_run_spawn` whose
 `operation_id` was already reserved records the operation as durable `failed`;
 that refusing call returns the refusal and later retries of the operation
 return `state_unavailable`. A refusal before reservation leaves the operation
@@ -5989,7 +5999,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
-| `model_availability_v1` | none | none | `set_settings`, `new_session`, and `child_run_spawn` refuse a model the serving account cannot use with `-32005` `model_unavailable` and bounded typed data; see [model availability](#model-availability-model_availability_v1-feature) |
+| `model_availability_v1` | none | none | `set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model the serving account cannot use with `-32005` `model_unavailable` and bounded typed data; see [model availability](#model-availability-model_availability_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

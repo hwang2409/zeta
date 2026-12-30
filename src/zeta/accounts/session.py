@@ -395,7 +395,7 @@ class SessionAccountContext:
             child_pins[key] = self.resolve(provider or "", model)
         # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
         if spread and key in {"anthropic", "codex"} and key in child_pins:
-            child_pins[key] = self._most_headroom(child_pins[key])
+            child_pins[key] = self._most_headroom(child_pins[key], provider or "", model)
         return SessionAccountContext(
             self.home,
             self.store,
@@ -409,13 +409,25 @@ class SessionAccountContext:
             _unavailable_accounts=self._unavailable_accounts,
         )
 
-    def _most_headroom(self, current: AccountId) -> AccountId:
-        """Cached usage only, never the network; unknown usage keeps ``current``."""
+    def _most_headroom(self, current: AccountId, provider: str, model: str | None) -> AccountId:
+        """Cached usage only, never the network; unknown usage keeps ``current``.
+
+        An account whose fresh complete listing omits ``model`` is never picked. When
+        ``current`` is refused and no usage ranks the others, the default, else the
+        first account whose listing has the model, is used.
+        """
         try:
+            def eligible(account: AccountId) -> bool:
+                return model is None or self.model_refusal(provider, model, account) is None
+
+            default = self.store.default(current.provider)
             chosen = pick_child_account(
-                current, self.store.list_display(), datetime.now(UTC),
-                default=self.store.default(current.provider),
+                current, self.store.list_display(), datetime.now(UTC), default=default, eligible=eligible,
             )
+            refused = None if chosen is not None or model is None else self.model_refusal(provider, model, current)
+            if refused is not None and (listed := refused.available_on):
+                # no usage ranks the others: the default, else the first account that lists the model
+                chosen = AccountId(*(str(default) if str(default) in listed else listed[0]).split(":", 1))
             if chosen is None or chosen == current:
                 return current
             # the same crash recovery the default gets; a busy or broken pick keeps current

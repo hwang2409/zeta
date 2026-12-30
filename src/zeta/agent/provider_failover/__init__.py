@@ -156,7 +156,7 @@ class ChildFailover:
         self, target: str, from_model: str, from_account: str | None, *, move: bool,
     ) -> SwitchOutcome | _Refusal:
         """S1-S5; a refusal before S4 leaves the child exactly as it was."""
-        found = await self._account_for(provider_for_model(target))  # S1
+        found = await self._account_for(provider_for_model(target), target)  # S1
         if isinstance(found, _Refusal):
             return found
         context, account = found
@@ -191,11 +191,11 @@ class ChildFailover:
         retired = self._swap(backend, context, target, move=move)  # S5: no await
         return SwitchOutcome(record, "", accounts=context, retired=retired)
 
-    async def _account_for(self, provider: str) -> tuple[SessionAccountContext, Any] | _Refusal:
-        """S1: the target provider's account with the most cached headroom, checked off-loop."""
+    async def _account_for(self, provider: str, target: str) -> tuple[SessionAccountContext, Any] | _Refusal:
+        """S1: the target provider's account with the most cached headroom that lists ``target``, off-loop."""
         label = _PROVIDER_LABELS[account_provider(provider) or ""]
         try:
-            context, account, problem = await await_joined_offload(self._target_account, provider)
+            context, account, problem = await await_joined_offload(self._target_account, provider, target)
         except Exception as exc:  # noqa: BLE001 - an account read failure keeps the hold
             return _failed(exc)
         if problem == "no_target_account":
@@ -253,12 +253,12 @@ class ChildFailover:
         if retired is not None:
             await self._child.close_backend(retired, stage="provider_switch")
 
-    def _target_account(self, provider: str) -> tuple[SessionAccountContext | None, Any, str | None]:
+    def _target_account(self, provider: str, target: str) -> tuple[SessionAccountContext | None, Any, str | None]:
         parent_accounts = self._parent.account_context
         canonical = account_provider(provider)
         try:
             # a nested parent's frozen context raises when it never pinned this provider
-            context = parent_accounts.child_snapshot(provider, spread=True)
+            context = parent_accounts.child_snapshot(provider, target, spread=True)
             account = context.snapshot().get(canonical or "")
             if api_key_mode(provider) or account is None:
                 return None, None, "no_target_account"
