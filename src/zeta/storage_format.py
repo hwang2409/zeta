@@ -27,6 +27,18 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
+# Storage epoch policy for main:
+# Bump only if an old reader or writer would damage persisted data (for example,
+# by dropping or overwriting it). Additive fields need no bump if old readers can
+# safely ignore them and old writers preserve them on rewrite.
+# Land at most one WRITER_EPOCH advance on main in any rolling seven-day window.
+# Check main's first-parent history and combine necessary incompatible changes in
+# one advance instead of bumping for each feature.
+# In the PR, identify the old revision and show what its reader/writer does with
+# candidate data. Reuse the stored-format predecessor probe in
+# scripts/storage_format_compatibility.py. For a bump, show that the old build
+# refuses the advanced home without writes and cover restoring the whole
+# pre-advance backup (docs/resident-sessions.md, "Whole-home refusal and rollback").
 WRITER_EPOCH: Final = 26
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
