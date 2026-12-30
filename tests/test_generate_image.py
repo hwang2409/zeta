@@ -188,9 +188,9 @@ def _register(home: Path) -> None:
 
 
 async def _two_accounts(
-    monkeypatch: pytest.MonkeyPatch, limited: set[AccountId]
+    monkeypatch: pytest.MonkeyPatch, limited: set[AccountId], limit_body: bytes = _LIMIT_BODY
 ) -> tuple[Path, list[AccountId]]:
-    """Two registered Codex accounts; ``limited`` ones answer a usage-limit 429."""
+    """Two registered Codex accounts; ``limited`` ones answer a 429 with ``limit_body``."""
     home = account_home(None)
     await asyncio.to_thread(_register, home)
     served: list[AccountId] = []
@@ -202,7 +202,7 @@ async def _two_accounts(
         account = AccountId(*request.headers["x-test-account"].split(":", 1))
         served.append(account)
         if account in limited:
-            return httpx.Response(429, content=_LIMIT_BODY)
+            return httpx.Response(429, content=limit_body)
         return httpx.Response(200, content=_IMAGE_BODY)
 
     def client_factory(*args, **kwargs):
@@ -232,6 +232,30 @@ async def test_generate_image_limit_falls_back_to_next_codex_account(monkeypatch
     raw, _ = await _run(tmp_path, {"prompt": "teal square"})
     assert raw["isError"] is False, raw
     assert served == [_FIRST, _SECOND, _SECOND]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    json.dumps({"error": {"type": "rate_limit_exceeded"}}).encode(), b"",
+], ids=["rate-limit", "empty"])
+async def test_generate_image_unverified_429_is_unavailable(monkeypatch, tmp_path, body):
+    home, served = await _two_accounts(monkeypatch, limited={_FIRST}, limit_body=body)
+
+    raw, _ = await _run(tmp_path, {"prompt": "teal square"})
+
+    assert raw["structuredContent"]["error"]["kind"] == "unavailable", raw
+    assert "usage limit" not in raw["content"][0]["text"]
+    # an unverified 429 is no usage limit: nothing is recorded and no other account is tried
+    assert served == [_FIRST]
+    first = await asyncio.to_thread(read_usage, AccountStore(home), _FIRST)
+    assert not first.known_exhausted()
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=ToolCall("img-1", "generate_image", {"prompt": "teal square"}),
+        tool_result=_validated_tool_result(raw, "img-1"),
+    )
+    wire = event_contract.tool_end(event, fidelity=True)["tool_result"]
+    assert wire["structured_content"]["error"]["kind"] == "unavailable"
 
 
 @pytest.mark.asyncio

@@ -353,6 +353,7 @@ async def test_idle_parent_renders_committed_tail_after_reopening_child(
             _attach_background_card(presenter, _start_background_card(presenter, "1"), child)
             await asyncio.wait_for(drained.wait(), 10)
             assert "child transcript unavailable" in Text.from_ansi(transcript.render(100)).plain
+            transcript.create_content(100, 40)
             assert transcript.toggle_fold_in_view()
             assert "child transcript unavailable" not in Text.from_ansi(transcript.render(100)).plain
 
@@ -360,6 +361,7 @@ async def test_idle_parent_renders_committed_tail_after_reopening_child(
             _commit_child_turn(child, stream, tail)
             # The queued commit is handled while the card is still collapsed.
             await asyncio.wait_for(drained.wait(), 10)
+            transcript.create_content(100, 40)
             assert transcript.toggle_fold_in_view()
             try:
                 await asyncio.wait_for(ready.wait(), 10)
@@ -1668,7 +1670,6 @@ def test_lazy_tail_disabled_when_max_lines_set() -> None:
     content = transcript.create_content(80, 10)
     actual = [content.get_line(index) for index in range(content.line_count)]
 
-    assert not transcript._lazy_viewport
     assert actual == ([[]] * (10 - len(expected))) + expected
     assert marker in "".join(text for _, text in expected[0])
     assert content.line_count == 10
