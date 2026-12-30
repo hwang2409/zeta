@@ -1,5 +1,5 @@
 // One same-origin socket. Requests are bounded; credentials never enter RPC frames.
-export function openSocket(token, onClose) {
+export function openSocket(token, onClose, onEvent) {
   const url = new URL("/web/socket", location.origin);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url, ["zeta.v1", `zeta.bearer.${token}`]);
@@ -32,11 +32,16 @@ export function openSocket(token, onClose) {
       socket.close();
       return;
     }
-    const entry = pending.get(response?.id);
-    if (response?.jsonrpc !== "2.0" || !entry) return;
+    if (response?.jsonrpc !== "2.0") return;
+    if (response.id === undefined && response.method === "event") {
+      onEvent?.(response.params);
+      return;
+    }
+    const entry = pending.get(response.id);
+    if (!entry) return;
     pending.delete(response.id);
     clearTimeout(entry.timer);
-    if (response.error) entry.reject({code: response.error.code});
+    if (response.error) entry.reject({code: response.error.code, reason: response.error.data?.code});
     else entry.resolve(response.result);
   });
   socket.addEventListener("close", () => {

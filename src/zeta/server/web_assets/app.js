@@ -1,10 +1,17 @@
 import {openSocket} from "./rpc.js";
+import {workspace, workFeatures} from "./workspace.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects"];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", ...workFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 let current;
+const work = workspace((reload) => {
+  for (const button of $("rows").querySelectorAll(".session-select")) {
+    button.setAttribute("aria-current", String(button.dataset.session === work.id));
+  }
+  if (reload && current) void loadSessions(current, [0]);
+});
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -16,7 +23,12 @@ function node(tag, content, className) {
 function sessionRow(row) {
   const item = node("li", "", "session");
   const head = node("div", "", "row-head");
-  head.append(node("strong", row.name || "Untitled session"));
+  const select = node("button", row.name || "Untitled session", "session-select");
+  select.type = "button";
+  select.dataset.session = row.session_id;
+  select.setAttribute("aria-current", String(row.session_id === work.id));
+  select.onclick = () => work.select(row);
+  head.append(select);
   const holding = row.resident === true ? "Resident here" :
     row.in_use === true ? "Other process" : row.in_use === false ? "Stored" : "Ownership unknown";
   const tags = node("div", "", "tags");
@@ -49,6 +61,7 @@ function offline(message = "", focus = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
+  work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
   $("connection-error").textContent = message;
@@ -142,7 +155,19 @@ async function loadProjects(state) {
   }
 }
 
-// Reduce the paste to the bearer protocol only; no token in reconnect state.
+function hello(role, sessionId) {
+  // On multi-controller serve, an exact session_id in hello is resident-only.
+  return {protocol_version: "1.0", client_version: "1.2", role, features,
+    ...(sessionId && {session_id: sessionId})};
+}
+
+function capabilities(target, result) {
+  target.features = result?.capabilities?.features ?? [];
+  target.requests = result?.capabilities?.requests ?? [];
+  target.instance = result?.instance_id;
+}
+
+// The pasted bearer is kept only by this page's socket factory, never in RPC or storage.
 function startConnection() {
   const token = $("token").value.trim();
   $("token").value = "";
@@ -150,7 +175,18 @@ function startConnection() {
     offline("Paste just the serve token, without quotes or other text.", true);
     return;
   }
-  const state = {offsets: [0], next: null, projectOffset: 0};
+  const role = $("requested-role").value;
+  const state = {offsets: [0], next: null, projectOffset: 0, role};
+  state.open = (onClose, onEvent, sessionId) => {
+    const target = {};
+    target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
+    target.ready = target.rpc.ready.then(async () => {
+      const result = await target.rpc.call("hello", hello(role, sessionId));
+      capabilities(target, result);
+      if (role === "controller" && !target.features.includes("multi_controller")) throw new Error("Controller unavailable");
+    });
+    return target;
+  };
   try {
     state.rpc = openSocket(token, () => {
       if (current === state && state.connected) {
@@ -162,7 +198,7 @@ function startConnection() {
     return;
   }
   current = state;
-  negotiate(state, $("requested-role").value);
+  negotiate(state, role);
 }
 
 async function negotiate(state, role) {
@@ -177,18 +213,19 @@ async function negotiate(state, role) {
     if (current !== state) return;
     stage = "hello";
     setConnection("Negotiating…", "pending");
-    const hello = await state.rpc.call("hello", {protocol_version: "1.0", client_version: "1.2", role, features});
+    const result = await state.rpc.call("hello", hello(role));
     if (current !== state) return;
-    const accepted = hello?.capabilities?.features ?? [];
-    const requests = hello?.capabilities?.requests ?? [];
+    capabilities(state, result);
+    const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
         (role === "controller" && !accepted.includes("multi_controller"))) {
       offline("This server did not negotiate the required capabilities. Update zeta and reload.", true);
       return;
     }
     state.connected = true;
+    work.attach(state);
     setConnection("Connected", "online");
-    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller · no session attached";
+    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
     if (state === current && role === "controller" && requests.includes("list_projects")) {

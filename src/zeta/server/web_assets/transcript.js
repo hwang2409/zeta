@@ -1,0 +1,102 @@
+export const $ = (id) => document.getElementById(id);
+
+function element(tag, className, text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+function entry(row) {
+  const li = element("li", "entry");
+  li.dataset.kind = row.kind;
+  if (row.kind === "tool") {
+    const details = element("details", "tool");
+    const summary = element("summary");
+    summary.append(element("strong"), element("span"));
+    const body = element("div", "tool-body");
+    body.append(element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
+      element("p", "entry-label", "Output"), element("pre", "tool-output"));
+    details.append(summary, body);
+    li.append(details);
+  } else {
+    li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
+      element("p", "entry-text"));
+  }
+  return li;
+}
+
+function render(li, row) {
+  if (row.kind === "tool") {
+    const [summary, body] = li.firstChild.children;
+    summary.firstChild.textContent = row.name;
+    summary.lastChild.textContent = row.state;
+    body.children[1].textContent = row.args || "Not available";
+    body.children[3].textContent = row.text || "No output";
+  } else li.lastChild.textContent = row.text;
+}
+
+export function transcriptView() {
+  const layout = document.querySelector(".layout");
+  const scroll = $("transcript-scroll");
+  const list = $("entries");
+  const nodes = new Map();
+  let visible;
+  let scheduled = false;
+  let model;
+  let follow = true;
+  const bottom = () => { scroll.scrollTop = scroll.scrollHeight; };
+  scroll.addEventListener("scroll", () => {
+    if (scroll.offsetHeight) follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+  });
+  function flush() {
+    scheduled = false;
+    if (visible !== model) {
+      if (list.contains(document.activeElement)) scroll.focus();
+      list.replaceChildren();
+      nodes.clear();
+      visible = model;
+    }
+    for (const [key, previous] of nodes) {
+      if (!model?.entries.has(key)) {
+        if (previous.li.contains(document.activeElement)) scroll.focus();
+        previous.li.remove();
+        nodes.delete(key);
+      }
+    }
+    for (const [key, row] of model?.entries ?? []) {
+      const previous = nodes.get(key);
+      if (previous?.row === row) continue;
+      const li = previous?.li ?? entry(row);
+      render(li, row);
+      if (!previous) list.append(li);
+      nodes.set(key, {row, li});
+    }
+    $("transcript-empty").hidden = nodes.size !== 0;
+    if (follow) bottom();
+  }
+  return {
+    show(session) {
+      layout.classList.toggle("in-session", Boolean(session));
+      if (!session) return;
+      layout.dataset.pane = "transcript";
+      $("session-head").hidden = false;
+      $("session-title").textContent = session.name || "Untitled session";
+      $("session-meta").textContent = [session.session_id, [session.provider, session.model].filter(Boolean).join(" / ")].filter(Boolean).join(" · ");
+    },
+    catalog() {
+      layout.dataset.pane = "catalog";
+      (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
+    },
+    update(next, empty, reset = false) {
+      if (reset) follow = true;
+      model = next;
+      $("transcript-empty").textContent = empty;
+      if (!scheduled) {
+        scheduled = true;
+        requestAnimationFrame(flush);
+      }
+    },
+    latest() { follow = true; bottom(); },
+  };
+}

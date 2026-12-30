@@ -7,8 +7,11 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -24,6 +27,121 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("serve did not publish discovery")
 
 
+@contextmanager
+def offline_model():
+    release = Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/api/show":
+                body = b'{"model_info": {}, "capabilities": ["completion", "tools"]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path != "/api/chat":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
+                self.wfile.flush()
+                release.wait(15)
+                self.wfile.write(b'{"message":{"content":"complete"},"done":true,"done_reason":"stop"}\n')
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", release
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def check_replay(browser, base, tokens, release, artifacts):
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
+        page = context.new_page()
+        sends = []
+        hellos = []
+        held = False
+
+        def route(client):
+            nonlocal held
+            upstream = client.connect_to_server()
+            send_id = None
+            root = None
+
+            def request(raw):
+                nonlocal send_id, root
+                frame = json.loads(raw)
+                if frame["method"] == "hello":
+                    hellos.append(frame["params"].get("session_id"))
+                if frame["method"] == "send":
+                    sends.append(frame["params"]["delivery_id"])
+                    root = frame["params"]["session_id"]
+                    send_id = frame["id"]
+                upstream.send(raw)
+
+            def response(raw):
+                nonlocal held
+                frame = json.loads(raw)
+                if root and not held and frame.get("method") == "event" and (
+                    frame["params"]["event"] == "user_message"
+                ):
+                    return  # the tab must use a receipt, not the echo
+                if root and not held and frame.get("id") == send_id:
+                    assert frame.get("result", {}).get("session_id") == root
+                    held = True
+                    upstream.close()
+                    client.close()
+                    return
+                client.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(response)
+
+        page.route_web_socket("**/web/socket", route)
+        page.goto(base)
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = page.locator("#session-meta").inner_text().split(" · ")[0]
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Synthetic replay")
+        draft.press("Enter")
+        draft.press("End")
+        draft.press_sequentially("exactly once")
+        draft.press("Control+Enter")
+        expect(page.locator("#delivery-status")).to_have_text("Message accepted.", timeout=15000)
+        expect(draft).to_have_value("")
+        expect(page.get_by_text("Synthetic replay\nexactly once", exact=True)).to_have_count(1)
+        assert held and len(sends) == 1 and hellos[-1] == root
+        expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible()
+        release.set()
+        expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1)
+        expect(page.locator("#session-status")).to_have_text("Ready")
+        assert page.locator("#entries .entry-text").all_text_contents() == ["Synthetic replay\nexactly once", "Fixture reply: complete"]
+        draft.fill("Local draft")
+        page.screenshot(path=artifacts / "04-live-light.png")
+        page.set_viewport_size({"width": 390, "height": 820})
+        page.emulate_media(color_scheme="dark")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        page.screenshot(path=artifacts / "05-live-narrow-dark.png")
+
+
 def seed(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
 
@@ -36,7 +154,7 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         opened.store.close()
 
 
-def check_browser(base: str, tokens: dict, home: Path, artifacts: Path) -> None:
+def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1100, "height": 760}, color_scheme="light")
         page_errors = []
@@ -72,7 +190,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path) -> None:
         token.fill(tokens["controller_token"])
         token.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected")
-        expect(page.locator("#role")).to_have_text("Controller · no session attached")
+        expect(page.locator("#role")).to_have_text("Controller")
         expect(page.get_by_role("listitem")).to_have_count(20)
         expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
         page.screenshot(path=artifacts / "02-after-connect.png")
@@ -93,6 +211,8 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path) -> None:
         page.reload()
         expect(page.locator("#connection")).to_have_text("Offline")
         expect(token).to_have_value("")
+        page.close()
+        check_replay(browser, base, tokens, release, artifacts)
 
 
 def main(artifacts: Path) -> None:
@@ -100,7 +220,7 @@ def main(artifacts: Path) -> None:
 
     assert Path(sys.prefix) in Path(zeta.__file__).resolve().parents, "zeta must come from the installed wheel"
     artifacts.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="zeta-web-") as raw_home:
+    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
         home = Path(raw_home)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
@@ -108,14 +228,15 @@ def main(artifacts: Path) -> None:
             "PATH": f"{server_path.parent}:/usr/bin:/bin",
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
         }
+        env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
-            [str(server_path), "serve", "--web", "--provider", "codex", "--cwd", str(home)],
+            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home)],
             cwd=home, env=env, stdout=log, stderr=log,
         ) as server:
             try:
                 tokens = discovery(home / "zeta/run/serve.ws.json", server)
-                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts)
+                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release)
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("serve printed a credential")

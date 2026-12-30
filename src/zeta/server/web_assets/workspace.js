@@ -1,0 +1,378 @@
+import {projection, replay} from "./replay.js";
+import {$, transcriptView} from "./transcript.js";
+import {deliveries} from "./delivery.js";
+
+export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
+  "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
+  "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
+
+const joinMethod = "session_history_and_subscribe";
+const sharedMethod = "session_interaction_join";
+const resident = (s) => s.row.resident === true;
+const stored = (s) => s.row.in_scope === true && !resident(s);
+const has = (link, method, ...features) => link?.requests.includes(method) &&
+  features.every((name) => link.features.includes(name));
+const canReplay = (link) => has(link, joinMethod, "session_replay_seq", "in_flight_replay");
+const reclaimable = (link) => link?.features.includes("approval_reconnect") && link.features.includes("turn_reconnect");
+const failed = (error) => ({
+  [-32014]: "Another controller owns this session. Refresh the list and select it again.",
+  [-32004]: "This session is busy or already owned. Wait, then try the action again.",
+  [-32005]: "Serve could not open the session. Check its provider setup and storage on the host.",
+  [-32009]: "The transcript changed during the read. Reload the transcript to start again.",
+}[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
+
+export function workspace(catalogChanged) {
+  const view = transcriptView();
+  const delivery = deliveries(paint);
+  let catalog;
+  let selected;
+  let link;
+  let receiver;
+  let busy = false;
+  let generation = 0;
+  const active = (s) => selected === s;
+  const controller = () => catalog?.role === "controller";
+  const close = () => {
+    const prior = link;
+    link = receiver = undefined;
+    prior?.rpc.close();
+  };
+  function action(s) {
+    if (!controller() || !s || !canReplay(catalog) || !reclaimable(catalog) || s.authority) return null;
+    if (resident(s) && !s.interrupted && has(catalog, sharedMethod, "shared_session_interaction")) return ["Join live work", "participant"];
+    if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
+    return null;
+  }
+  function paint(reset = false) {
+    $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
+    $("new-session").disabled = busy;
+    const s = selected;
+    if (!s) return;
+    const next = action(s);
+    const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
+    const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));
+    const canDeliver = write && has(link, "send", "delivery_id", "delivery_session_guard");
+    const running = ["running", "tool"].includes(s.turn);
+    const canSubmit = Boolean(canDeliver && value?.text.trim() && !value.pending);
+    $("access").textContent = s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
+      s.interrupted ? "Interrupted" : s.mode === "stored" ? "Stored · read-only" : "No live access";
+    $("acquire").hidden = !next;
+    $("acquire").disabled = busy;
+    if (next) $("acquire").textContent = next[0];
+    $("reload-history").hidden = !catalog || !s.session_id || busy || s.interrupted;
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting` : ""}` : "");
+    $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
+      s.model?.trimmed ? "Recent window · reload to recover omitted entries" : "Newest page";
+    $("transcript-nav").hidden = !s.model;
+    $("older").disabled = busy || s.next == null || (s.mode === "live" && !s.live) || s.cursors.length >= 128;
+    $("newer").disabled = busy || !s.older;
+    $("latest").disabled = !s.model;
+    $("composer").hidden = !value || !(s.authority || s.interrupted || value.text || value.pending);
+    if (value && $("draft").value !== value.text) $("draft").value = value.text;
+    $("send").disabled = !canSubmit || running;
+    $("steer").disabled = !canSubmit || !running || !has(link, "steer");
+    $("stop").disabled = !write || !running || !has(link, "abort") || s.stopping;
+    $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
+      !["uncertain", "queued"].includes(value?.pending?.state);
+    $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
+    view.update(s.older ?? s.model, s.model ? "No messages on this page." : s.note || "No transcript loaded.", reset);
+  }
+  function initialize(row, note) {
+    close();
+    generation++;
+    receiver = undefined;
+    selected = {row, ...row, note, cursors: []};
+    view.show(selected);
+    catalogChanged();
+    paint(true);
+    $("session-title").focus();
+    return selected;
+  }
+  async function lock(s, work) {
+    if (busy || !active(s)) return;
+    busy = true;
+    paint();
+    const epoch = generation;
+    try { await work(); }
+    catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
+    finally {
+      if (epoch === generation) {
+        busy = false;
+        paint();
+      }
+    }
+  }
+  function setPage(s, response, mode) {
+    if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
+    const model = projection();
+    for (const row of response.messages) model.message(row);
+    const next = mode === "live" ? response.next_before : response.next_cursor;
+    return {model, next, validator: response.history_validator};
+  }
+  async function readStored(s, cursor) {
+    const connection = catalog;
+    const response = await connection.rpc.call("session_history_read", {session_id: s.session_id,
+      limit: 48, max_bytes: 524288, ...(cursor != null && {cursor})});
+    if (catalog !== connection) throw new Error("Catalog changed");
+    return response;
+  }
+  async function read(s) {
+    if (resident(s) && canReplay(catalog)) return connect(s, "reader");
+    if (!stored(s) || !has(catalog, "session_history_read", "session_history_read_v1")) {
+      s.note = s.row.in_scope === false ? "This session is outside this server’s project scope." :
+        "History is unavailable with this connection. Check the session’s scope or refresh the list.";
+      return;
+    }
+    const response = await readStored(s);
+    if (!active(s)) return;
+    Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
+      note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." : "Stored history. Resume to work here."});
+    paint(true);
+  }
+  async function join(s, target, kind, retry = true) {
+    const id = s.session_id;
+    let invalid;
+    let installed = false;
+    const feed = replay(s, (reason) => {
+      invalid = reason ?? "gap";
+      if (installed) invalidate(s, target, kind, invalid);
+    }, (frame, approvals) => {
+      s.approvals = approvals;
+      if (!frame.agent_instance_id && !frame.delegated) {
+        if (["agent_start", "turn_start"].includes(frame.event)) s.turn = "running";
+        if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) s.turn = "idle";
+        if (frame.event === "tool_start") s.turn = "tool";
+        if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
+        if (frame.event === "user_message" && frame.mode === "send") s.turn = "running";
+        delivery.event(id, frame);
+      }
+      paint();
+    });
+    receiver = feed.receive;
+    let page;
+    try { page = await target.rpc.call(kind === "participant" ? sharedMethod : joinMethod, {session_id: id}); }
+    catch (error) {
+      if (retry && error.code === -32009 && active(s) && link === target) return join(s, target, kind, false);
+      throw error;
+    }
+    if (!active(s) || link !== target) return;
+    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) throw new Error("Invalid interaction");
+    Object.assign(s, setPage(s, page, "live"), {turn: page.status.state, mode: "live", newest: page.next_before,
+      older: null, cursors: [], note: "", interrupted: false});
+    feed.install(page);
+    if (invalid) {
+      if (retry) return join(s, target, kind, false);
+      throw new Error("Lost replay baseline");
+    }
+    installed = true;
+    s.live = true;
+    s.approvals = feed.approvalCount;
+    s.authority = kind === "reader" ? null : kind;
+    paint(true);
+  }
+  function invalidate(s, target, kind, reason) {
+    if (!active(s) || link !== target) return;
+    s.live = false;
+    receiver = undefined;
+    s.note = "Live stream ended. Rejoining…";
+    paint();
+    if (busy) return; // The current operation will settle before an explicit reload is available.
+    void lock(s, async () => {
+      try { await join(s, target, kind); }
+      catch (error) {
+        s.note = reason === "session_replaced" ? "The live session changed. Refresh the list to see its current owner." : failed(error);
+        if (kind !== "owner") s.authority = null;
+      }
+    });
+  }
+  async function connect(s, kind, method, reclaim) {
+    const connection = catalog;
+    close();
+    s.live = false;
+    const target = connection.open((closed) => lost(s, closed, kind), (frame, source) => {
+      if (link === source && active(s)) receiver?.(frame);
+    }, reclaim?.id);
+    link = target;
+    await target.ready;
+    if (!active(s) || link !== target) return;
+    if (!canReplay(target) || (kind !== "reader" && !reclaimable(target)) ||
+        (reclaim && target.instance !== reclaim.instance)) throw new Error("Server or capabilities changed");
+    if (method) {
+      if (!has(target, method)) throw new Error("Acquisition unavailable");
+      const result = await target.rpc.call(method, method === "resume" ? {session_id: s.session_id} : {});
+      if (!active(s) || link !== target) return;
+      if (typeof result?.session?.session_id !== "string" || (s.session_id && s.session_id !== result.session.session_id)) throw new Error("Unexpected acquired root");
+      Object.assign(s, result.session);
+      s.row = {...s.row, ...result.session, resident: true};
+      s.authority = "owner";
+      view.show(s);
+      catalogChanged(true);
+    }
+    await join(s, target, kind);
+    if (active(s) && link === target && kind === "owner" && has(target, "delivery_status", "delivery_id")) {
+      await delivery.check({rpc: target.rpc, id: s.session_id}, s.draft);
+    }
+  }
+  function lost(s, target, kind) {
+    if (!active(s) || target !== link) return;
+    close();
+    s.live = false;
+    s.note = "Connection lost. Writes are disabled.";
+    if (s.authority !== "owner" || kind !== "owner") {
+      s.authority = null;
+      paint();
+      return;
+    }
+    s.interrupted = true;
+    s.authority = null;
+    if (!reclaimable(target) || !catalog) { paint(); return; }
+    // A close rejects in-flight requests first; let their handlers mark uncertainty.
+    setTimeout(() => {
+      if (!active(s) || link || !catalog || !s.interrupted || busy) return;
+      void lock(s, async () => {
+        s.note = "Reconnecting to the resident session…";
+        paint();
+        try { await connect(s, "owner", null, {id: s.session_id, instance: target.instance}); }
+        catch {
+          close();
+          s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
+        }
+      });
+    }, 300);
+    paint();
+  }
+  function acquire(s, kind, method) {
+    void lock(s, async () => {
+      s.note = method === "new_session" ? "Opening a new session…" : "Acquiring the selected session…";
+      paint();
+      try { await connect(s, kind, method); }
+      catch (error) { close(); throw error; }
+    });
+  }
+  async function older(s) {
+    if (s.next == null) return;
+    const target = link;
+    const cursor = s.next;
+    const response = s.mode === "stored" ? await readStored(s, cursor) : await target.rpc.call("session_history", {
+      session_id: s.session_id, before: cursor, history_validator: s.validator,
+    });
+    if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
+    const page = setPage(s, response, s.mode);
+    s.cursors.push(cursor); // Keep cursors, not previous pages.
+    s.older = page.model;
+    s.next = page.next;
+    paint(true);
+  }
+  $("older").onclick = () => { const s = selected; void lock(s, () => older(s)); };
+  $("newer").onclick = () => {
+    const s = selected;
+    if (!s || !s.older || busy) return;
+    s.cursors.pop();
+    if (!s.cursors.length) { latest(s); return; }
+    s.next = s.cursors.pop();
+    void lock(s, () => older(s));
+  };
+  function latest(s) {
+    s.cursors = [];
+    s.older = null;
+    s.next = s.newest;
+    paint(true);
+    view.latest();
+  }
+  $("latest").onclick = () => { if (selected && !busy) latest(selected); };
+  $("reload-history").onclick = () => {
+    const s = selected;
+    void lock(s, () => s.authority && link ? join(s, link, s.authority) : read(s));
+  };
+  $("back-sessions").onclick = () => view.catalog();
+  $("new-session").onclick = () => {
+    if (busy || !catalog) return;
+    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session");
+  };
+  $("acquire").onclick = () => {
+    const s = selected;
+    const next = action(s);
+    if (next) acquire(s, next[1], next[1] === "owner" ? "resume" : null);
+  };
+  const targetDelivery = () => ({id: selected.session_id, rpc: link.rpc});
+  $("draft").oninput = () => {
+    const value = selected?.draft;
+    if (!value) return;
+    value.text = $("draft").value;
+    value.revision++;
+    paint();
+  };
+  function submit(method) {
+    if ($(method).disabled || $("composer").hidden) return;
+    const s = selected;
+    if (method === "send") s.turn = "running";
+    const source = link;
+    void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
+      if (!active(s) || link !== source || !s.live || !has(source, "status")) return;
+      try {
+        const status = await source.rpc.call("status", {session_id: s.session_id});
+        if (active(s) && link === source && s.live && ["idle", "tool", "running"].includes(status?.state)) {
+          s.turn = status.state;
+          paint();
+        }
+      } catch { /* The live stream or a fresh join remains authoritative. */ }
+    });
+  }
+  $("composer").onsubmit = (event) => { event.preventDefault(); submit("send"); };
+  $("draft").onkeydown = (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      if (!event.repeat) submit("send");
+    }
+  };
+  $("steer").onclick = () => submit("steer");
+  $("check-delivery").onclick = () => {
+    if (!$("check-delivery").hidden) void delivery.check(targetDelivery(), selected.draft);
+  };
+  $("stop").onclick = async () => {
+    if ($("stop").disabled) return;
+    const s = selected;
+    const source = link;
+    s.stopping = true;
+    paint();
+    try {
+      const result = await source.rpc.call("abort", {});
+      if (active(s) && link === source) s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
+    } catch {
+      if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
+    } finally {
+      s.stopping = false;
+      if (active(s)) paint();
+    }
+  };
+  return {
+    get id() { return selected?.session_id; },
+    get busy() { return busy; },
+    attach(state) { catalog = state; paint(); },
+    offline() {
+      catalog = undefined;
+      generation++;
+      busy = false;
+      close();
+      if (selected) {
+        selected.interrupted ||= selected.authority === "owner";
+        selected.live = false;
+        selected.authority = null;
+        selected.note = "Offline. Connect to read or resume this session.";
+      }
+      paint();
+    },
+    select(row) {
+      if (!catalog || busy) return;
+      if (row.session_id === selected?.session_id) {
+        selected.row = row;
+        view.show(selected);
+        $("session-title").focus();
+        if (!selected.live && !selected.interrupted) void lock(selected, () => read(selected));
+        return;
+      }
+      const s = initialize(row, "Loading transcript…");
+      void lock(s, () => read(s));
+    },
+  };
+}
