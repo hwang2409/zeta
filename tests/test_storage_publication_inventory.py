@@ -99,6 +99,8 @@ _RAW_PUBLICATION = {
     ("mcp/oauth_store.py", "_publish_locked", "os.replace"),
     ("mcp/stderr_log.py", "_rotate", "os.replace"),
     ("tools/_atomic_replace.py", "atomic_replace", "os.replace"),
+    # Batch user-file edit publish and rollback rename via dir_fd; not zeta home state.
+    ("tools/_atomic_replace.py", "replace", "os.replace"),
     ("remote_sync/memory.py", "_atomic_write_file", "os.replace"),
     ("remote_sync/memory.py", "_atomic_copy_file", "os.replace"),
     ("remote_sync/memory.py", "_machine_id", "os.replace"),
@@ -212,6 +214,8 @@ _RAW_DELETION = {
     ("session_retention/transaction.py", "_unlink_tree_entry", "unlink"),
     ("tools/_atomic_replace.py", "atomic_create", "unlink"),
     ("tools/_atomic_replace.py", "atomic_replace", "unlink"),
+    # Removes only private .zeta-edit.* staged/backup temps in stage_replacement; retains backups on rollback failure.
+    ("tools/_atomic_replace.py", "unlink", "unlink"),
     ("tools/_shared/background_output_archive.py", "_remove_generated_log", "unlink"),
     ("tools/_shared/tool_process_record.py", "remove", "unlink"),
     ("tools/_shared/tool_process_record.py", "clear_external_record", "unlink"),

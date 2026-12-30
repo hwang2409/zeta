@@ -58,6 +58,7 @@ _MODULES = {
     "zeta.core.process": PROCESSES,
     "zeta.cli.process_name": PROCESSES,
     "zeta.tools.bash": PROCESSES,
+    "zeta.tools.search": PROCESSES,
     "zeta.tools.zeta_background": PROCESSES,
     "zeta.tools._shared.process": PROCESSES,
     "zeta.tools._shared.background_spawn": PROCESSES,
@@ -108,6 +109,7 @@ _MODULES = {
     "zeta.core.login_flow": SOCKETS,
     "zeta.remote.descriptor": SOCKETS,
     "zeta.server.diagnostics": SOCKETS,
+    "zeta.tools._atomic_replace": FILESYSTEM,
     "zeta.tools._shared.sandbox": FILESYSTEM,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }

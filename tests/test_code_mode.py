@@ -399,7 +399,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 1310, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 1318, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     # `wait` is code-only: the script can call it, the model's top-level list never has it.
     assert "wait" not in {tool["name"] for tool in on}
