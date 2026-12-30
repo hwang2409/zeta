@@ -1394,7 +1394,7 @@ sys.stdin.buffer.read(1)
         "command": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(command)}",
         "max_output": 10000,
     })
-    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")])])
     server, reader, writer, session_id = await _open(tmp_path, backend)
     observer_writer = None
     try:
@@ -1445,7 +1445,7 @@ sys.stdin.buffer.read(1)
             backend.turns.extend([
                 ScriptedTurn(tool_calls=[ToolCall(f"page-{index}", "task_output", {
                     "task_id": task_id, "since": cursor,
-                })]), ScriptedTurn(),
+                })]), ScriptedTurn([TextContent("done")]),
             ])
             sent = (await request(reader, writer, 102 + index, "send", {"text": "page"}))[-1]
             assert "result" in sent, sent

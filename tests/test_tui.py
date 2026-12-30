@@ -20354,19 +20354,16 @@ def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
 @pytest.mark.asyncio
 @pytest.mark.platform
 async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path) -> None:
-    from zeta.core.approval import ApprovalDecision
-
     launch = ToolCall("tui-launch", "run_background", {
         "command": "trap 'exit 0' TERM; printf abcdef; read -r line",
         "timeout": 5, "max_output": 4,
     })
-    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn()])
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")])])
     output = StringIO()
     store = ConversationStore(tmp_path / "session", cwd=tmp_path)
     app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
                  provider="codex", model="offline",
                  console=Console(file=output, force_terminal=False, width=160))
-    app.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
 
     def tool_result(call_id):
         return next((msg.tool_result for msg in branch_messages(store)
@@ -20388,7 +20385,7 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
                     call_id = f"tui-page-{index}"
                     backend.turns.extend([ScriptedTurn(tool_calls=[ToolCall(call_id, "task_output", {
                         "task_id": task_id, "since": cursor,
-                    })]), ScriptedTurn()])
+                    })]), ScriptedTurn([TextContent("done")])])
                     pipe.send_text(f"page {index}\r")
                     await wait_until(lambda call_id=call_id, index=index: (
                         tool_result(call_id) is not None and len(backend.calls) >= 4 + index * 2
@@ -20397,7 +20394,7 @@ async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path
                     assert page.structured_content["output"] == expected
                     assert any(msg.tool_result == page for msg in backend.calls[-1][0])
                     cursor = page.structured_content["cursor"]
-                backend.turns.append(ScriptedTurn())
+                backend.turns.append(ScriptedTurn([TextContent("done")]))
                 await asyncio.wait_for(tasks.wait(task_id), hang_guard())
                 needle = f"task {task_id} timed out (0)"
                 def live_text():

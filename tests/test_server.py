@@ -14219,7 +14219,7 @@ async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path
         "command": "trap 'exit 0' TERM; read -r line",
         "timeout": 2, "max_output": 4,
     })
-    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn(), ScriptedTurn()])
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")]), ScriptedTurn([TextContent("done")])])
     server = ZetaServer(home=tmp_path, port=0, provider="codex",
                         backend_factory=lambda provider, model, home: (backend, model or "offline"))
     reader, writer, session_id = await _ready_extensions(server)
@@ -14231,11 +14231,14 @@ async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path
             "protocol_version": version, "features": ["state_read_v1"] if version == "1.2" else [],
         }))[-1]["result"]
         assert hello["protocol_version"] == version
-        server.controllers.attached().runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
+        registry = server.controllers.attached().runtime.loop.tool_registry
+        registry.approval_policy.default = ApprovalDecision.ALLOW
         sent = (await _request(reader, writer, 11, "send", {"text": "start a deadline"}))[-1]
         assert "result" in sent, sent
         started = (await _event(reader, "tool_end"))["tool_result"]
         assert started.get("is_error") is not True, "the live tool must accept limits"
+        task_id = started["structured_content"]["task_id"]
+        await await_or_fail(registry.background_tasks.wait(task_id), what="durable deadline exit")
         event_name = "task_exit_notification" if version == "1.2" else "sub_agent_receipt"
         terminal = (await _event(reader, event_name))["data"]
         assert terminal["background_phase"] == "task_timeout"
@@ -14245,7 +14248,7 @@ async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path
         exits = [row for row in rows if (row.get("notification") or {}).get("kind") == "task_exited"]
         assert len(exits) == 1
         assert "timed out" in exits[0]["content"][0]["text"]
-        assert terminal["task_id"] == started["structured_content"]["task_id"]
+        assert terminal["task_id"] == task_id
         await _event(reader, "agent_end")
         writer.close()
         await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
