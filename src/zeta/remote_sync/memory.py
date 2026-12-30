@@ -5,7 +5,6 @@ from __future__ import annotations
 SUPPORTED_MEMORY_FORMATS = frozenset({1, 2})
 
 import copy
-import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .._unix_permissions import private_temp_parent
+from ..machine_identity import MachineIdError, ensure_machine_id, valid_machine_id
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,
@@ -52,7 +52,6 @@ from .project_publish import (
 
 MEMORY_FILES = ("brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md")
 _MISSING = "missing"
-_MACHINE_ID = ".machine-id"
 _MAX_STATE_BYTES = MAX_SYNC_STATE_SIZE
 MemorySyncExport = MemoryExport | EntryMemoryExport
 
@@ -1147,44 +1146,15 @@ def _atomic_copy_file(source: Path, destination: Path) -> None:
 
 
 def _machine_id(home: Path) -> str:
-    path = home / _MACHINE_ID
-    lock_path = home / f"{_MACHINE_ID}.lock"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path.touch(mode=0o600, exist_ok=True)
-        lock_path.chmod(0o600)
-        with lock_path.open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            value = path.read_text(encoding="ascii").strip() if path.exists() else ""
-            if _valid_machine_id(value):
-                if stat.S_IMODE(path.stat().st_mode) != 0o600:
-                    path.chmod(0o600)
-                return value
-            value = uuid.uuid4().hex
-            temporary_path: Path | None = None
-            try:
-                fd, temporary_name = tempfile.mkstemp(
-                    prefix=f".{path.name}.", dir=path.parent
-                )
-                temporary_path = Path(temporary_name)
-                with os.fdopen(fd, "w", encoding="ascii") as temporary:
-                    temporary.write(value + "\n")
-                temporary_path.chmod(0o600)
-                current = path.read_text(encoding="ascii").strip() if path.exists() else ""
-                if _valid_machine_id(current):
-                    return current
-                os.replace(temporary_path, path)
-                return path.read_text(encoding="ascii").strip()
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
-    except (OSError, UnicodeError) as exc:
+        return ensure_machine_id(home)
+    except MachineIdError as exc:
         raise RemoteSyncError("cannot read machine identity") from exc
 
 
 def _peer_machine_id(transport: ProjectSnapshotTransport) -> str:
     value = transport.machine_id
-    if not isinstance(value, str) or not _valid_machine_id(value):
+    if not isinstance(value, str) or not valid_machine_id(value):
         raise RemoteSyncError("remote machine identity is invalid")
     return value
 
@@ -1199,10 +1169,6 @@ def _reject_same_machine(local: str, peer: str) -> None:
 
 def _state_key(first: str, second: str) -> str:
     return f"{min(first, second)}--{max(first, second)}"
-
-
-def _valid_machine_id(value: str) -> bool:
-    return len(value) == 32 and all(character in "0123456789abcdef" for character in value)
 
 
 def _safe_component(value: str, label: str) -> str:

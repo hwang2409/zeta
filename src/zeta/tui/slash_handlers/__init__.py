@@ -1209,8 +1209,14 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             if self._viewed_session_path() == self.loop.store.session_dir
             else None
         )
+        home_epoch = self.loop.store._storage_lease.observed_epoch
         return await asyncio.to_thread(
-            run_fleet_slash, home, args, current_session_id=current_session_id
+            run_fleet_slash,
+            home,
+            args,
+            current_session_id=current_session_id,
+            allow_send=True,
+            home_epoch=home_epoch,
         )
 
     def slash_theme(self, args: str) -> str:

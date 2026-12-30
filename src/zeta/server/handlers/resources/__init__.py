@@ -24,6 +24,7 @@ from . import (
     session_tree_budget,
     telemetry_evidence,
 )
+from .fleet import send as fleet_send
 
 FAMILIES = (
     home_settings,
@@ -48,4 +49,5 @@ FAMILIES = (
     resident_health,
     session_compact,
     fleet,
+    fleet_send,
 )

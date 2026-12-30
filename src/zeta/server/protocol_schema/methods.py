@@ -1044,6 +1044,42 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "next_cursor": _CURSOR,
         }),
     },
+    "fleet.send": {
+        "params": _params(
+            {
+                "target": _params({
+                    "machine_id": _HEX_ID,
+                    "session_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "activation_id": _HEX_ID,
+                    "execution_epoch": _HEX_ID,
+                }),
+                "operation_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                },
+                "text": {"type": "string", "minLength": 1, "maxLength": 8192},
+            },
+            {
+                "on_behalf_of": _nullable(_params({
+                    "label": {"type": "string", "minLength": 1, "maxLength": 192},
+                })),
+            },
+        ),
+        "result": _object(
+            {
+                "state": {"const": "accepted"},
+                "target": _object({
+                    "machine_id": _HEX_ID,
+                    "session_id": _TEXT,
+                    "activation_id": _HEX_ID,
+                    "execution_epoch": _HEX_ID,
+                }),
+                "operation_id": STRING,
+                "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
+            },
+            closed=True,
+        ),
+    },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,
     }.items()},

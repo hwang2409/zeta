@@ -25,6 +25,7 @@ class Access(StrEnum):
     SESSION_MUTATION = "session_mutation"
     DELIVERY = "delivery"
     CONTROLLER_WRITE = "controller_write"
+    FLEET_WRITE = "fleet_write"
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,10 @@ def collect_families() -> tuple[ResourceDescriptor, ...]:
             raise RuntimeError("duplicate or empty serve resource family")
         flags.add(family.FEATURE)
         for method in family.METHODS:
-            if method.access not in {Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE, Access.SESSION_MUTATION}:
+            if method.access not in {
+                Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE,
+                Access.SESSION_MUTATION, Access.FLEET_WRITE,
+            }:
                 raise RuntimeError("serve resource methods must declare resource access")
             descriptors.append(ResourceDescriptor(
                 method.wire, method.since, family.FEATURE, method.access, _close_handler_errors(method.handler),
@@ -140,6 +144,13 @@ def require_access(
         if resource:
             data["reason"] = "observer_read_only"
         raise ProtocolError(ErrorDescriptor.OBSERVER_READ_ONLY, "method is unavailable to read-only observers", data)
+    if access is Access.FLEET_WRITE:
+        from .protocol import ErrorDescriptor, ProtocolError
+
+        raise ProtocolError(
+            ErrorDescriptor.METHOD_NOT_FOUND,
+            f"method requires role 'fleet_controller': {method}",
+        )
 
 
 async def run_owner(

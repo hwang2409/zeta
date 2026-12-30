@@ -213,6 +213,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
     ("fleet_read_v1", "fleet.list"): _N,
+    ("fleet_send_v1", "fleet.send"): _N,
     ("session_compact_v1", "session_compact"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
@@ -245,6 +246,8 @@ def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, pol
     if isinstance(descriptor, ResourceDescriptor) and descriptor.access is Access.SESSION_MUTATION:
         return policy is Resolve.OWNED
     access = descriptor.access
+    if access is Access.FLEET_WRITE:
+        return isinstance(descriptor, ResourceDescriptor) and policy is Resolve.NONE
     return (
         policy is not Resolve.INTERACTION_JOIN
         and (policy is Resolve.OWNED_FIRST) == (access is Access.SESSION_MUTATION)
