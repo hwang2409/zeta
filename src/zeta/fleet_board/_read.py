@@ -1,0 +1,221 @@
+"""Bounded reads of the board index and exact children's current snapshots."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+from ..core import session_files
+from ..core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
+from ..core.session_execution import execution_owner_state
+from ..core.store._history_index import HistoryIndexError
+from ._ci import CiSnapshot, child_components, snapshots
+from ._projection import (
+    SourceNotCurrent,
+    SourceWatermark,
+    checkpoint,
+    committed_history,
+    database,
+)
+
+BOARD_PAGE_LIMIT = 32
+_QUESTION_LIMIT = 8
+_SNAPSHOT_LIMIT = 512 * 1024
+
+
+class BoardStatus(StrEnum):
+    CURRENT = 'current'
+    PARTIAL = 'partial'
+    UNAVAILABLE = 'unavailable'
+
+
+@dataclass(frozen=True, slots=True)
+class RowSource:
+    sequence: int
+    row_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Lifecycle:
+    state: str
+    source: RowSource | None
+    report_status: Literal['done', 'blocked', 'failed'] | None
+    owned: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class Hold:
+    kind: Literal['rate_limit', 'subscription_limit', 'provider_retry', 'provider_hold']
+    active: bool | None
+    until: str | None
+    source: RowSource | None
+    automatic_recovery: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Question:
+    question_id: str
+    source: RowSource
+    # Legacy acknowledgements do not tell us whether the child got an answer.
+    pending: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class Issue:
+    kind: Literal['blocked', 'stall']
+    source: RowSource
+
+
+@dataclass(frozen=True, slots=True)
+class ChildBoardEntry:
+    child_instance_id: str
+    lifecycle: Lifecycle | None
+    questions: tuple[Question, ...]
+    questions_truncated: bool
+    hold: Hold | None
+    issue: Issue | None
+    ci: tuple[CiSnapshot, ...]
+    incomplete: frozenset[Literal['lifecycle', 'questions', 'hold', 'ci']]
+
+
+@dataclass(frozen=True, slots=True)
+class BoardCursor:
+    watermark: SourceWatermark
+    after_child: str
+
+
+@dataclass(frozen=True, slots=True)
+class BoardPage:
+    root_session_id: str
+    status: BoardStatus
+    watermark: SourceWatermark | None
+    projected_through: int | None
+    children: tuple[ChildBoardEntry, ...] = ()
+    next_cursor: BoardCursor | None = None
+
+
+def _decode(value: str | None) -> tuple[RowSource, str, str | None] | None:
+    if value is None:
+        return None
+    seq, row, kind, detail = json.loads(value)
+    return RowSource(seq, row), kind, detail
+
+
+def _latest_question_states(path: Path, fd: int) -> dict[str, str]:
+    """Latest bounded window of typed child question transitions, never messages."""
+    try:
+        with committed_history(path, fd) as (history, watermark):
+            result: dict[str, str] = {}
+            for (payload,) in history.execute(
+                "SELECT data FROM (SELECT data,tui_group FROM entries WHERE type='child_question_state' "
+                'ORDER BY seq DESC LIMIT 64) WHERE tui_group IS NOT NULL'
+            ):
+                data = json.loads(payload)
+                result.setdefault(data['question_id'], data['state'])
+            return result if watermark.current(fd) else {}
+    except (HistoryIndexError, SourceNotCurrent, OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return {}
+
+
+def _questions(db: sqlite3.Connection, child: str) -> list[Question]:
+    return [Question(q, RowSource(seq, row), None if ack else True)
+            for q, seq, row, ack in db.execute(
+                'SELECT question_id,seq,row_id,acknowledged FROM question WHERE child_id=? '
+                'ORDER BY seq DESC LIMIT ?', (child, _QUESTION_LIMIT + 1),
+            )]
+
+
+def _child(
+    db: sqlite3.Connection, path: Path, root_fd: int,
+    child: str, lifecycle_data: str | None, hold_data: str | None, issue_data: str | None,
+) -> ChildBoardEntry:
+    lifecycle_fact = _decode(lifecycle_data)
+    life = Lifecycle(lifecycle_fact[1], lifecycle_fact[0], lifecycle_fact[2], None) if lifecycle_fact else None
+    hold_fact = _decode(hold_data)
+    hold = Hold(hold_fact[1], None, hold_fact[2], hold_fact[0]) if hold_fact else None
+    issue = None
+    if issue_data is not None:
+        seq, row, kind = json.loads(issue_data)
+        issue = Issue(kind, RowSource(seq, row))
+    questions = _questions(db, child)
+    truncated_questions = len(questions) > _QUESTION_LIMIT
+    ci = ()
+    incomplete = set()
+    components = child_components(path.name, child)
+    try:
+        with session_files.descend_directory(root_fd, components) as fd:
+            live = json.loads(session_files.read_session_file(fd, 'agent_lifecycle.json', limit=_SNAPSHOT_LIMIT))
+            if live.get('handle') != child or live.get('state') not in NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES:
+                raise ValueError('child lifecycle identity or state changed')
+            state = live['state']
+            owned = execution_owner_state(fd) if state in NONTERMINAL_AGENT_STATES else None
+            if life is None or life.state not in TERMINAL_AGENT_STATES:
+                life = Lifecycle(state, None, life.report_status if life else None, owned in ('owned', 'external'))
+            account = live.get('account_status')
+            held = account.get('held') if isinstance(account, dict) and type(account.get('held')) is bool else None
+            if state == 'suspended' and live.get('suspension_reason') == 'provider_unavailable':
+                retrying = {'retrying': True, 'stopped': False}.get(live.get('retry_state'))
+                next_retry = live.get('next_retry_at') if retrying else None
+                if not isinstance(next_retry, str) or not next_retry.isprintable() or len(next_retry) > 64:
+                    next_retry = None
+                hold = Hold('provider_retry', True, next_retry, None, retrying)
+            elif life.state in TERMINAL_AGENT_STATES or held is False:
+                hold = None
+            elif held is True:
+                hold = Hold(hold.kind, True, hold.until, hold.source) if hold else Hold('provider_hold', True, None, None)
+            if questions and life.state not in TERMINAL_AGENT_STATES:
+                states = _latest_question_states(path.joinpath(*components), fd)
+                questions = [Question(q.question_id, q.source, True if states.get(q.question_id) == 'pending' else q.pending)
+                             for q in questions if states.get(q.question_id) not in ('answered', 'withdrawn')]
+            if life.state in TERMINAL_AGENT_STATES:
+                questions = []
+                truncated_questions = False
+            try:
+                _, ci = snapshots(fd, path.name, child)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                incomplete.add('ci')
+    except (OSError, ValueError, AttributeError, TypeError):
+        incomplete.update(('lifecycle', 'hold', 'questions', 'ci'))
+    if hold is not None and hold.active is None:
+        incomplete.add('hold')
+    if any(q.pending is None for q in questions):
+        incomplete.add('questions')
+    return ChildBoardEntry(child, life, tuple(questions[:_QUESTION_LIMIT]),
+                           truncated_questions, hold, issue, ci, frozenset(incomplete))
+
+
+def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT) -> BoardPage:
+    """Off-loop, read-only. Never loads a conversation or tries to rebuild a cache.
+
+    Cursor scope is the exact root and transcript snapshot; discard it if the
+    page is not current. Child lifecycle and CI are independent live snapshots.
+    An empty CI tuple means no evidence yet, not a passing PR.
+    """
+    if type(limit) is not int or not 1 <= limit <= BOARD_PAGE_LIMIT:
+        raise ValueError('invalid board page limit')
+    root = root_path.name
+    try:
+        with (
+            session_files.session_directory(root_path.parent, root) as (_, fd),
+            database(root_path, fd) as db,
+        ):
+            mark = checkpoint(db)
+            if mark is not None:
+                watermark, through = mark
+                if (through != watermark.sequence or not watermark.current(fd)
+                        or cursor is not None and cursor.watermark != watermark):
+                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+                rows = db.execute('SELECT child_id,lifecycle,hold,issue FROM child WHERE child_id>? '
+                                  'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
+                children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
+                if not watermark.current(fd):
+                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+                next_cursor = BoardCursor(watermark, rows[limit - 1][0]) if len(rows) > limit else None
+                return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        pass
+    return BoardPage(root, BoardStatus.UNAVAILABLE, None, None)
