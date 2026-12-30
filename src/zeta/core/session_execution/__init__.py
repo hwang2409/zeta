@@ -76,6 +76,7 @@ class _OwnedLease:
     active_runtimes: int = 0
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
+    resume_announced: bool = False
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -396,6 +397,15 @@ class SessionExecutionLease:
         with self._owned.relay_lock:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
+
+    def claim_resume_notice(self) -> bool:
+        """True for the first caller in this lease incarnation; a retained runtime gets False."""
+
+        with self._owned.mutation_lock:
+            if self._owned.resume_announced:
+                return False
+            self._owned.resume_announced = True
+            return True
 
     @property
     def surface(self) -> OwnerSurface:
