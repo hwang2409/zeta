@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_notice import board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
@@ -250,6 +251,9 @@ def _commit_delivery_input(
             if (
                 existing.data.get("display_only") is True
                 and data.get("display_only") is not True
+                and not board_only(existing.data)
+                and not board_only(data)
+                and existing.id in store._delivery_fold.active_notifications
             ):
                 # Upgrade the root's display-only mirror to the model-visible
                 # report (the drain or a sealed retry moved the completion to

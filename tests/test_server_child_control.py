@@ -1615,3 +1615,35 @@ def _normalize_external_rows(rows, home):
         if row.get("parent_id") in ids:
             row["parent_id"] = ids[row["parent_id"]]
     return rows
+
+
+@pytest.mark.asyncio
+async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path):
+    from zeta.agent.pending_delivery import NotificationInput
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    backend = FakeBackend([ScriptedTurn([TextContent("decision read")])])
+    async with _session(tmp_path, backend) as (server, controller, session_id):
+        loop = server.controllers.attached().runtime.loop
+        flow = await loop._ensure_step_delivery()
+        channel = loop._background_owner.conversation_channel
+        common = {
+            "child_instance_id": f"{session_id}:1", "child_session_path": str(tmp_path / "child"),
+            "description": "worker", "status": "child_idle",
+        }
+        note = await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "note", "text": "board marker only"},
+        ))
+        assert not flow.has_pending_edge
+        assert not backend.calls
+        decision = await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+        ))
+        shown = await controller.event("child_idle", {"data.notification_id": decision.entries[0].id})
+        assert shown["data"]["text"] == "urgent decision marker"
+        await controller.event("agent_end", {"session_id": session_id})
+        (messages, _), = backend.calls
+        assert "urgent decision marker" in repr(messages)
+        assert "board marker only" not in repr(messages)
+        assert note.entries[0].id in {row.id for row in loop.store.agent_notifications(pending_only=False)}
+        assert not loop.store.agent_notifications()

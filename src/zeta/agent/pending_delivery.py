@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.checkpoints import ConversationEntry
+from ..core.child_notice import board_only
 from ..core.child_questions import answer_question_id
 from ..core.child_runs import read_agent_status
 from ..core.delivery_tool_policy import (
@@ -230,11 +231,24 @@ class StepDeliveryFlow:
                 result = await self.store.commit_delivery_input(
                     retry, return_committed_on_cancel=return_committed_on_cancel
                 )
-            if result.changed and not (
+            if (
+                isinstance(item, NotificationInput) and item.kind == "child_completion"
+                and result.affected and any(board_only(entry.data) for entry in result.entries)
+            ):
+                # Explicit waits observe receipts independently of frontend wake debt.
+                self._wake_waiters("notification")
+            changed = (
+                bool(result.affected) if isinstance(item, NotificationInput) and item.kind == "child_completion"
+                else result.changed
+            )
+            if changed and not (
                 isinstance(item, NotificationInput)
                 and (
                     item.kind in _MUTATION_ONLY_KINDS
-                    or item.data.get("display_only") is True
+                    or not any(
+                        entry.data.get("display_only") is not True and not board_only(entry.data)
+                        for entry in result.entries
+                    )
                 )
             ):
                 # a claim that staged this input in between holds it: no edge,
@@ -292,20 +306,21 @@ class StepDeliveryFlow:
     def undelivered_notifications(
         self, match: NotificationMatch
     ) -> tuple[ConversationEntry, ...]:
-        """Return committed model-visible notifications ``match`` selects, oldest first.
+        """Return matching pending notifications and board-only completion receipts.
 
-        A read only: nothing is acknowledged, so the model still gets each body
-        exactly once through normal delivery.
+        A read only: nothing is acknowledged. Only admitted events go to the model.
         """
 
-        return tuple(sorted(
-            (
-                entry
-                for entry in self.store.delivery_fold.active_notifications.values()
-                if entry.data.get("display_only") is not True and match(entry)
-            ),
-            key=lambda entry: entry.seq,
-        ))
+        fold = self.store.delivery_fold
+        visible = (
+            entry for entry in fold.active_notifications.values()
+            if entry.data.get("display_only") is not True and match(entry)
+        )
+        receipts = (
+            entry for entry in fold.completions_by_child.values()
+            if board_only(entry.data) and match(entry)
+        )
+        return tuple(sorted((*visible, *receipts), key=lambda entry: entry.seq))
 
     async def wait_for_notification(
         self, match: NotificationMatch, timeout: float

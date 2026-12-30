@@ -196,7 +196,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS.
-    assert storage_format.writer_epoch() == port + 9
+    # the fleet development branch reserves 27 for delivery and 28 for child notice admission.
+    assert storage_format.writer_epoch() == port + 11
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -226,6 +227,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.EVICTION_VIEW_ZLIB: port + 7,
         feature.OPENAI_ACCOUNTS: port + 8,
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
+        feature.FLEET_DELIVERY: port + 10,
+        feature.CHILD_NOTICE_DISPOSITION: port + 11,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}

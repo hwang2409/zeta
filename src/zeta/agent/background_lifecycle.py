@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from ..core.child_notice import CHILD_CATEGORY, completion_category
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
@@ -348,6 +349,10 @@ def _settle_recovered_child(
                 read_terminal_error((lifecycle or {}).get("terminal_error"))
                 if terminal.status == "error" else None
             ),
+        )
+        data[CHILD_CATEGORY] = (
+            "lost" if accepted_report is None and (lifecycle or {}).get("state")
+            not in {"completed", "failed", "canceled"} else completion_category(data)
         )
         if run_owner is not None:
             run_owner.run_id = child_instance_id

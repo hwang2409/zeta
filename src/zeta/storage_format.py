@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 27
+WRITER_EPOCH: Final = 28
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -57,6 +57,7 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
     NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
+    CHILD_NOTICE_DISPOSITION = "child_notice_disposition"
     FLEET_DELIVERY = "fleet_delivery"
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
@@ -92,6 +93,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.CHILD_NOTICE_DISPOSITION: 28,  # provisional fleet branch epoch
     StorageFeature.FLEET_DELIVERY: 27,  # provisional fleet branch epoch
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
@@ -341,6 +343,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'response_action': frozenset({'action'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
+    "child_notice_fields": frozenset({"child_category", "child_disposition"}),
     'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
     'project_registry_record': frozenset({'canonical_integration_root', 'created_at', 'lanes', 'name', 'project_id', 'repo_agents', 'schema_version', 'scope', 'updated_at'}),
     'memory_state_root': frozenset({'compacted_through_version', 'entries', 'format', 'generation', 'project_id', 'schema'}),

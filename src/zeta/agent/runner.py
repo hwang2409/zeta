@@ -1001,6 +1001,7 @@ async def _run_installed_child(
                     child_session_path=child_path,
                     description=description,
                     text=error,
+                    category="scheduler_stall",
                 )
             except LookupError:
                 # The progress update is still visible if the parent closed.

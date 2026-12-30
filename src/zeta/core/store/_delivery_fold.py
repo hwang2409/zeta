@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..child_notice import board_only
 from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
 
@@ -422,13 +423,20 @@ class DeliveryFold:
         elif type(handle) is str and handle and type(child_path) is str and child_path:
             self.agent_receipts.append((handle, child_path))
         self.notification_ids.add(entry.id)
-        self.active_notifications[entry.id] = entry
+        if not board_only(entry.data):
+            self.active_notifications[entry.id] = entry
         if (
             entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
             == AGENT_COMPLETION_NOTIFICATION_KIND
             and type(child_id := entry.data.get("child_instance_id")) is str
         ):
-            self.completions_by_child.setdefault(child_id, entry)
+            previous = self.completions_by_child.setdefault(child_id, entry)
+            if (
+                previous.data.get("display_only") is True and not board_only(previous.data)
+                and previous.id not in self.active_notifications
+                and entry.data.get("display_only") is not True and not board_only(entry.data)
+            ):
+                self.completions_by_child[child_id] = entry
         # The last explicit finish report per child, for agent_status: a
         # resumed child that completed twice shows its latest report.
         if (
@@ -438,7 +446,7 @@ class DeliveryFold:
             self.report_status_by_child[handle] = report_status
         if kind == "child_idle" and type(handle) is str:
             self.latest_update_by_child[handle] = entry.data["text"]
-            if entry.data.get("display_only") is True:
+            if entry.data.get("display_only") is True and not board_only(entry.data):
                 self.active_ordinary_updates[entry.id] = entry
 
     @staticmethod
