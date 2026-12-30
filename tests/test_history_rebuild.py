@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from zeta.core import history_status
 from zeta.core.store import ConversationStore, _row_history
 from zeta.core.store._history_index import HistoryIndex
@@ -524,3 +525,38 @@ def test_commit_after_another_writer_catches_up_the_suffix(
         assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == 3
         stored = history_status.stored_facts(connection)
         assert stored is not None and stored["prefix_digest"] == digest
+
+
+
+def test_resume_ack_without_registrations_extends_history_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ConversationStore(tmp_path, session_id="s") as store:
+        store.append_message(_user("before resume"))
+        card = seed_completion(
+            store, "root:1", child_session_path=str(tmp_path / "child"),
+            description="worker", status="completed", text="child done",
+        )
+        index_path = store.session_dir / _SIDECAR
+    index_path.unlink()
+
+    rebuilds = 0
+    original = HistoryIndex._rebuild
+
+    def count_rebuild(index: HistoryIndex, *args: object) -> None:
+        nonlocal rebuilds
+        rebuilds += 1
+        original(index, *args)
+
+    # test-contract: seam observe whole index passes, not elapsed time
+    monkeypatch.setattr(HistoryIndex, "_rebuild", count_rebuild)
+    with ConversationStore(tmp_path, session_id="s", _must_exist=True) as resumed:
+        assert rebuilds == 1
+        resumed.append_many([("notification_ack", {"notification_id": card.id})])
+        last = resumed.append_message(_user("after resume"))
+        assert rebuilds == 1, "ack and user append must extend the rebuilt index"
+        assert resumed._history_index.available
+        with sqlite3.connect(resumed.session_dir / _SIDECAR) as connection:
+            stored = history_status.stored_facts(connection)
+            assert stored is not None and stored["last_seq"] == last.seq
+            assert stored["prefix_digest"] == resumed._entry_prefix_digest.hex()
