@@ -1645,8 +1645,8 @@ def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> No
     # A push cannot replace a pending main proof. Other runs still coalesce per ref.
     assert main["concurrency"] == {
         "group": (
-            "${{ github.event_name == 'workflow_dispatch' && inputs.self_hosted && "
-            "github.ref == 'refs/heads/main' && 'ci-macos-proof' || 'ci-macos-main' }}-${{ github.ref }}"
+            "${{ github.event_name == 'workflow_dispatch' && inputs.self_hosted && github.ref == 'refs/heads/main' "
+            "&& format('ci-macos-proof-{0}', github.run_id) || format('ci-macos-main-{0}', github.ref) }}"
         ),
         "cancel-in-progress": False,
     }

@@ -39,8 +39,9 @@ off: gh variable set MACOS_RUNNER_ENABLED --body 0      (supervise.sh publishes 
 
 The proof run never falls back to hosted: `fallback.py` skips manual dispatches, so shard 2 waits
 for shard 1 on the one runner. The proof run has a separate concurrency group so a push to main
-cannot replace a pending proof. Keep scheduling disabled until both proof shards are green. Outside
-the proof run, shard 2 and every rerun (attempt 2 or later) always run hosted.
+cannot replace a pending proof. Keep scheduling disabled until both shards pass on the mini in
+attempt 1. To repeat a proof, dispatch a new run: every rerun (attempt 2 or later) uses hosted
+runners. Outside a proof, shard 2 always runs hosted.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
 | --- | --- | --- |
