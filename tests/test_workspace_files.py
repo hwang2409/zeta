@@ -9,6 +9,7 @@ from io import StringIO
 import pytest
 from rich.console import Console
 
+from tests.support.owned import await_or_fail
 from zeta.core.approval import ApprovalPolicy
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.server.event_contract import tool_end
@@ -59,10 +60,10 @@ async def test_read_numbered_ranges_and_live_projections(tmp_path):
     arguments = {"files": [{"path": "one", "ranges": [[4, 5], [2, 3], [3, 4]]}, {"path": "two"}]}
     call = ToolCall("ranges", "read", arguments)
     async with registry_at(tmp_path) as registry:
-        result, legacy = await asyncio.gather(
+        result, legacy = await await_or_fail(asyncio.gather(
             registry.execute(call),
             registry.execute(ToolCall("legacy", "read", {"path": "two", "offset": 1, "limit": 1})),
-        )
+        ), what="parallel reads")
     assert not result["isError"], result
     assert "2\tb\n3\t\n4\tc\n5\td" in result["content"][0]["text"]
     assert "1\tfirst\n2\tsecond" in result["content"][0]["text"]
