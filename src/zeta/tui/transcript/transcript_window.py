@@ -1,9 +1,18 @@
 """Keep blank screen rows from looking like content cell (0, 0)."""
 
+from collections.abc import Callable
+from contextvars import ContextVar
+
 from prompt_toolkit.layout.containers import Window
+from prompt_toolkit.layout.controls import UIControl
+from prompt_toolkit.layout.dimension import AnyDimension
 from prompt_toolkit.layout.mouse_handlers import MouseHandler, MouseHandlers
 from prompt_toolkit.layout.screen import Screen, WritePosition
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+
+# prompt_toolkit constructs a new MouseEvent during translation. Carry the
+# mapped-release check across that synchronous dispatch, not on the event.
+_mapped_release = ContextVar("mapped_transcript_release", default=False)
 
 
 class _TranscriptMouseHandlers(MouseHandlers):
@@ -27,12 +36,34 @@ class _TranscriptMouseHandlers(MouseHandlers):
                 # position (or clamp y to a different row). Ignore that release.
                 if first is None or first[1] > x:
                     return NotImplemented
+                token = _mapped_release.set(True)
+                try:
+                    return handler(event)
+                finally:
+                    _mapped_release.reset(token)
             return handler(event)
 
         super().set_mouse_handler_for_range(x_min, x_max, y_min, y_max, dispatch)
 
 
 class TranscriptWindow(Window):
+    """Build every transcript surface with the same paint and input mapping."""
+
+    def __init__(
+        self,
+        control: UIControl,
+        *,
+        get_vertical_scroll: Callable[[Window], int],
+        height: AnyDimension | None = None,
+    ) -> None:
+        super().__init__(
+            control, height=height, wrap_lines=False, get_vertical_scroll=get_vertical_scroll
+        )
+
+    @staticmethod
+    def is_mapped_release() -> bool:
+        return _mapped_release.get()
+
     def write_to_screen(
         self,
         screen: Screen,

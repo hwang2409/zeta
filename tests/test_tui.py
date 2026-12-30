@@ -48,7 +48,7 @@ from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import HSplit, Layout
+from prompt_toolkit.layout import HSplit, Layout, VSplit
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.screen import Screen, WritePosition
@@ -7708,6 +7708,18 @@ async def test_code_cell_shortcut_reveals_source(tmp_path: Path, resume: bool) -
                 assert label in before
             assert "target-name" not in before
             assert script not in before, "code cell source must start collapsed"
+            def nested_receipts_painted() -> bool:
+                screen = session.app.renderer.last_rendered_screen
+                if screen is None:
+                    return False
+                rows = [
+                    "".join(cell.char for _, cell in sorted(row.items()))
+                    for row in screen.data_buffer.values()
+                ]
+                return all(any(label in row for row in rows) for label in ("read pointer", "⏺ grep"))
+
+            session.app.invalidate()
+            await wait_until(nested_receipts_painted)
             # The following character confirms the key processor consumed the chord.
             pipe.send_text("\x18\x0fx")
             await wait_until(lambda: session.default_buffer.text == "x")
@@ -12518,7 +12530,7 @@ def test_full_screen_layout_pins_composer_and_footer(tmp_path: Path) -> None:
     bottom = wheel_router.content
     assert bottom.__class__.__name__ == "HSplit"
     footer = bottom.children[-1]
-    assert footer.__class__.__name__ == "VSplit"
+    assert isinstance(footer, VSplit)
     assert footer.children[0].__class__.__name__ == "Window"
     assert footer.children[1].__class__.__name__ == "ConditionalContainer"
 

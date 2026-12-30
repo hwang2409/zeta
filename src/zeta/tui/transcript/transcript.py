@@ -1434,8 +1434,8 @@ class TranscriptWidget(
 
         if mouse_event.event_type is MouseEventType.MOUSE_UP:
             # No button check: X10/urxvt encodings report a release as an
-            # unknown button. The window drops releases with no painted cell.
-            if self._click_fold(mouse_event.position):
+            # unknown button. Reject releases that bypassed TranscriptWindow.
+            if TranscriptWindow.is_mapped_release() and self._click_fold(mouse_event.position):
                 return None
             return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
@@ -1450,11 +1450,10 @@ class TranscriptWidget(
             return None
         return NotImplemented
 
-    def window(self, *, height: AnyDimension | None = None) -> Window:
+    def window(self, *, height: AnyDimension | None = None) -> TranscriptWindow:
         return TranscriptWindow(
             self,
             height=height or Dimension(weight=1, min=1),
-            wrap_lines=False,
             get_vertical_scroll=self.vertical_scroll,
         )
 

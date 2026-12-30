@@ -840,6 +840,8 @@ class AgentNavigation:
     """Own the current session path, list selection, and child transcript."""
 
     def __init__(self, store: ConversationStore, history_pager: Any = None) -> None:
+        from .transcript.transcript_window import TranscriptWindow
+
         self.store = store
         self.root_path = store.session_dir
         self.current_path = self.root_path
@@ -864,9 +866,8 @@ class AgentNavigation:
             height=Dimension(min=1, max=MAX_AGENT_LIST_ROWS),
             wrap_lines=False,
         )
-        self.transcript_window = Window(
-            content=self.transcript_control,
-            wrap_lines=False,
+        self.transcript_window = TranscriptWindow(
+            self.transcript_control,
             get_vertical_scroll=self.transcript_control.vertical_scroll,
         )
         self.breadcrumb_window = Window(
