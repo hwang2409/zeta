@@ -12,6 +12,7 @@ from ..protocol import MAX_REQUEST_ID_BYTES, ErrorDescriptor, FrameCodec, Protoc
 from ..runtime import ServerRuntime
 from . import child_run_lifecycle
 from .history_projection import (
+    _MAX_CACHED_TRANSCRIPT_BYTES,
     HistoryProjection,
     _cache,
     _CachedProjection,
@@ -19,6 +20,7 @@ from .history_projection import (
     _empty_history_page_size,
     _generation,
     _history_endpoint,
+    _history_feature_key,
     _history_group,
     _history_group_fits,
     _publish_cache,
@@ -186,6 +188,7 @@ def _fit_history_groups(
     delivery_policy: bool = False,
     window_budget: bool = False,
     notification_context: bool = False,
+    retain_prefix: bool = True,
 ) -> tuple[
     list[dict[str, object]],
     list[int],
@@ -217,8 +220,12 @@ def _fit_history_groups(
         else None
     )
     for index in indexes:
-        while index >= len(groups):
-            next_index = len(groups)
+        if index < len(groups):
+            group, size = groups[index], sizes[index]
+        missing = range(len(groups), index + 1) if retain_prefix else (
+            (index,) if index >= len(groups) else ()
+        )
+        for next_index in missing:
             group, size, forward, forward_size = _history_group(
                 projection,
                 next_index,
@@ -237,10 +244,11 @@ def _fit_history_groups(
                 forward_empty_size=forward_end_empty,
                 backward_empty_size=backward_end_empty,
             )
-            cache_groups.append(forward)
-            cache_sizes.append(forward_size)
-            groups.append(group)
-            sizes.append(size)
+            if retain_prefix:
+                cache_groups.append(forward)
+                cache_sizes.append(forward_size)
+                groups.append(group)
+                sizes.append(size)
         cursor = index if backward else index + 1
         raw_group = projection.entry_groups[index]
         page_empty_size = (
@@ -253,13 +261,13 @@ def _fit_history_groups(
                 else None
             )
         )
-        reserve = child_run_lifecycle.baseline_reserve(groups[index]) if backward and child_runs else 0
+        reserve = child_run_lifecycle.baseline_reserve(group) if backward and child_runs else 0
         while True:
-            fits, group, size = _history_group_fits(
+            fits, fitted_group, fitted_size = _history_group_fits(
                 codec,
                 request_id,
-                groups[index],
-                sizes[index],
+                group,
+                size,
                 body_size=body_size + reserve,
                 rows=rows,
                 cursor=cursor,
@@ -281,11 +289,10 @@ def _fit_history_groups(
             reserve = 0
         if not fits:
             break
-        groups[index], sizes[index] = group, size
-        rows.extend(group)
-        body_size += int(bool(rows[: -len(group)] and group)) + size + reserve if group else 0
+        body_size += int(bool(rows)) + fitted_size + reserve if fitted_group else 0
+        rows.extend(fitted_group)
         selected.append(index)
-        response_groups.append(group)
+        response_groups.append(fitted_group)
     return (
         rows,
         selected,
@@ -357,6 +364,7 @@ def _backward_page_history(
     window_budget: bool = False,
     notification_context: bool = False,
     snapshot_checked: bool = False,
+    retain_prefix: bool = True,
 ) -> tuple[dict[str, object], HistoryProjection]:
     end = len(projection.entry_groups) - 1
     stable_end = validator["end"]
@@ -388,6 +396,7 @@ def _backward_page_history(
         backward=True,
         validator=validator,
         child_runs=child_runs,
+        retain_prefix=retain_prefix,
     )
     selected.reverse()
     response_groups.reverse()
@@ -497,77 +506,60 @@ def _publish_projected_page(
     return result
 
 
-def _backward_history_page(
-    runtime: ServerRuntime,
-    params: dict,
+def _legacy_replay_history(
+    store,
+    supplied_validator: object,
     *,
-    include_delivery_id: bool,
-    fidelity: bool,
-    content_read: bool,
     served_turn_end: bool,
-    child_runs: bool = False,
-    approval_origin: bool = False,
-    delivery_policy: bool = False,
-    window_budget: bool = False,
-    notification_context: bool = False,
-    supplied_validator: object = _MISSING_VALIDATOR,
+    **row_features: bool,
 ) -> tuple[dict, int, str | None]:
-    before = params["before"]
-    store = runtime.opened.store
     generation = _generation(store)
-    projection = history_projection(
-        store,
-        include_delivery_id=include_delivery_id,
-        fidelity=fidelity,
-        content_read=content_read,
-        served_turn_end=served_turn_end,
-        child_runs=child_runs,
-        approval_origin=approval_origin,
-        delivery_policy=delivery_policy,
-        window_budget=window_budget,
-        notification_context=notification_context,
-    )
-    end, validator = _projected_history_validator(
-        projection,
-        store.repair_generation,
-        supplied_validator
-        if supplied_validator is not _MISSING_VALIDATOR
-        else params.get("history_validator", _MISSING_VALIDATOR),
-    )
-    if before is None:
-        cursor, first_page = end + 1, True
-    else:
-        cursor, first_page = before, False
-    result, expanded = page_history(
-        projection,
-        cursor,
-        include_delivery_id=include_delivery_id,
-        fidelity=fidelity,
-        content_read=content_read,
-        approval_origin=approval_origin,
-        delivery_policy=delivery_policy,
-        window_budget=window_budget,
-        notification_context=notification_context,
-        backward=True,
-        validator=validator,
-        first_page=first_page,
-        child_runs=child_runs,
-    )
-    return _publish_projected_page(
-        store,
+    if supplied_validator is not _MISSING_VALIDATOR:
+        supplied_validator = history_validator(supplied=supplied_validator)
+    key = (
         generation,
-        result,
-        expanded,
-        include_delivery_id=include_delivery_id,
-        fidelity=fidelity,
-        content_read=content_read,
-        served_turn_end=served_turn_end,
-        child_runs=child_runs,
-        approval_origin=approval_origin,
-        delivery_policy=delivery_policy,
-        window_budget=window_budget,
-        notification_context=notification_context,
-    ), projection.frontier, projection.frontier_row_id
+        store.repair_generation,
+        _history_feature_key(served_turn_end=served_turn_end, **row_features),
+    )
+    cached = getattr(store, "_serve_legacy_join_page", None)
+    if cached is not None and cached[0] == key:
+        page = cached[1]
+        if supplied_validator is _MISSING_VALIDATOR or supplied_validator == page[0]["history_validator"]:
+            return page
+
+    # For a branch above the projection cache's byte cap, a forward prefix
+    # built while sizing this backward page would just be thrown away. Cache
+    # one frame-sized result instead. Child lifecycle rows can change without
+    # advancing the transcript, so leave those reads on the uncached path.
+    cache_page = (
+        not row_features["child_runs"]
+        and generation[0] > _MAX_CACHED_TRANSCRIPT_BYTES
+        and sum(getattr(ref, "length", 0) for ref in store.branch_refs()) > _MAX_CACHED_TRANSCRIPT_BYTES
+    )
+    projection = history_projection(store, served_turn_end=served_turn_end, **row_features)
+    end, validator = _projected_history_validator(
+        projection, store.repair_generation, supplied_validator,
+    )
+    result, expanded = _backward_page_history(
+        projection, end + 1, validator, first_page=True,
+        retain_prefix=not cache_page, **row_features,
+    )
+    page = result, projection.frontier, projection.frontier_row_id
+    if cache_page:
+        # An older validator selects a different page on the same branch. It
+        # must not overwrite the newest page used by validator-less joins.
+        if (
+            end == len(projection.entry_groups) - 1
+            and generation == _generation(store)
+            and key[1] == store.repair_generation
+        ):
+            store._serve_legacy_join_page = key, page
+    else:
+        _publish_projected_page(
+            store, generation, result, expanded,
+            served_turn_end=served_turn_end, **row_features,
+        )
+    return page
 
 
 def replay_history(
@@ -597,9 +589,9 @@ def replay_history(
         )
     return _stable_history_read(
         lambda _final: store,
-        lambda _store: _backward_history_page(
-            runtime,
-            {"before": None},
+        lambda store: _legacy_replay_history(
+            store,
+            supplied_validator,
             include_delivery_id=include_delivery_id,
             fidelity=fidelity,
             content_read=content_read,
@@ -609,7 +601,6 @@ def replay_history(
             delivery_policy=delivery_policy,
             window_budget=window_budget,
             notification_context=notification_context,
-            supplied_validator=supplied_validator,
         ),
         has_end=supplied_validator is not _MISSING_VALIDATOR,
     )
