@@ -32,13 +32,7 @@ from tests.test_server_delivery import (
 from tests.test_tui import wait_until
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import (
-    Message,
-    MessageOrigin,
-    MessageRole,
-    TextContent,
-    with_message_origin,
-)
+from zeta.protocol.types import MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.server import ZetaServer
@@ -130,19 +124,33 @@ async def test_pasted_oauth_callback_redacted_when_ingested(tmp_path, callback, 
             await close_serve(server, writer)
 
 
+_CREATE_STORED_CALLBACK = """
+import sys
+from zeta.core.session import SessionManager
+from zeta.protocol.types import Message, MessageOrigin, MessageRole, TextContent, with_message_origin
+
+opened = SessionManager().create(provider="codex", model="offline", auto_project=False)
+try:
+    opened.store.append_message(with_message_origin(
+        Message(MessageRole.USER, [TextContent(sys.stdin.read())]), MessageOrigin.USER,
+    ))
+finally:
+    opened.store.close()
+"""
+
+
 @pytest.mark.platform
 def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback):
     text, code = callback.text, callback.code
-    manager = SessionManager(tmp_path, project_registry_state=ProjectRegistryState(None))
-    opened = manager.create(provider="codex", model="offline", auto_project=False)
-    directory = opened.store.session_dir
-    try:
-        opened.store.append_message(
-            with_message_origin(Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER)
-        )
-    finally:
-        opened.store.close()
-        manager._storage_lease.close()
+    # Use a separate process to model shutdown, including every retained lease.
+    created = subprocess.run(
+        [sys.executable, "-c", _CREATE_STORED_CALLBACK],
+        env={**os.environ, "ZETA_HOME": str(tmp_path)}, input=text.encode(),
+        capture_output=True, check=False, timeout=hang_guard(30),
+    )
+    _safe(created.stdout + created.stderr, code, "fixture creation")
+    assert created.returncode == 0
+    (directory,) = (tmp_path / "sessions").glob("[0-9a-f]*")
     (directory / "draft").write_text(text)
     cache = directory / "history-index.sqlite3"
     cache.touch(exist_ok=True)

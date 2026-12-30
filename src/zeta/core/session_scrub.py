@@ -66,7 +66,7 @@ def scrub_sessions(home: Path) -> int:
     except SessionScrubError:
         raise
     except BlockingIOError:
-        raise SessionScrubError("home is in use; stop all zeta writers and retry") from None
+        raise SessionScrubError(f"home is in use while {stage}; stop all zeta writers and retry") from None
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         raise SessionScrubError(
             f"scrub stopped while {stage}: incompatible, unsafe, or unreadable storage; "
@@ -90,9 +90,9 @@ def _check_named(directory: int, name: str, expected: os.stat_result) -> None:
 
 
 @contextmanager
-def _file(directory: int, name: str, *, optional: bool = False) -> Iterator[int | None]:
+def _file(directory: int, name: str, *, optional: bool = False, flags: int = os.O_RDONLY) -> Iterator[int | None]:
     try:
-        fd = open_session_file(directory, name, os.O_RDONLY)
+        fd = open_session_file(directory, name, flags)
     except FileNotFoundError:
         if not optional:
             raise
@@ -140,7 +140,7 @@ def _sessions(root: int | None, visit: Callable[[int], int], *, child: bool = Fa
         with _directory(root, name) as directory:
             assert directory is not None
             _lock(directory)
-            with _file(directory, RUNTIME_LEASE_NAME, optional=True) as execution:
+            with _file(directory, RUNTIME_LEASE_NAME, optional=True, flags=os.O_RDWR) as execution:
                 if execution is not None:
                     _lock(execution)
                 yield visit(directory)
@@ -174,7 +174,7 @@ def _invalidate_projects(home_fd: int) -> Iterator[None]:
                 continue
             for name in sorted(names):
                 if _PROJECT_LOCK.fullmatch(name):
-                    fd = pins.enter_context(_file(directory, name))
+                    fd = pins.enter_context(_file(directory, name, flags=os.O_RDWR))
                     assert fd is not None
                     _lock(fd)
             directories.append(directory)
