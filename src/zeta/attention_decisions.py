@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -85,12 +88,56 @@ def attention_owners(
             metadata = read_session_metadata(sessions, sid)
         except (OSError, SessionError, ValueError):
             continue
-        owner_project = metadata.project_id
-        if metadata.parent_session_id is not None or (
-            project_id is not None and owner_project != project_id
-        ) or (unassigned_session is not None and owner_project is not None):
+        if _owner_selected(metadata, project_id, unassigned_session):
+            yield metadata, session_dir
+
+
+def _owner_selected(
+    metadata: SessionMetadata, project_id: str | None, unassigned_session: str | None
+) -> bool:
+    owner_project = metadata.project_id
+    return not (
+        metadata.parent_session_id is not None
+        or (project_id is not None and owner_project != project_id)
+        or (unassigned_session is not None and (
+            owner_project is not None or metadata.session_id != unassigned_session
+        ))
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerRecords:
+    """One top-level attention owner with every record it stores."""
+
+    metadata: SessionMetadata
+    session_dir: Path
+    records: tuple[AttentionRecord | Broken, ...]
+
+
+def read_attention_owners(home: Path) -> tuple[OwnerRecords, ...]:
+    """Walk every top-level owner and its records once, for views that filter one walk."""
+    owners = []
+    epoch = None
+    for metadata, session_dir in attention_owners(Path(home), None):
+        try:
+            if epoch is None:
+                epoch = verify(home).writer_epoch
+            records = AttentionStore(session_dir, writer_epoch=epoch).list()
+        except (OSError, ValueError):
             continue
-        yield metadata, session_dir
+        owners.append(OwnerRecords(metadata, session_dir, records))
+    return tuple(owners)
+
+
+def _owner_records(
+    project_id: str | None,
+    unassigned_session: str | None,
+    owners: tuple[OwnerRecords, ...],
+) -> Iterator[OwnerRecords]:
+    return (
+        owner for owner in owners
+        if _owner_selected(owner.metadata, project_id, unassigned_session)
+    )
 
 
 def _is_open_for_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
@@ -233,12 +280,20 @@ def open_attention_items(
     *,
     unassigned_session: str | None = None,
     epoch: int | None = None,
+    owners: tuple[OwnerRecords, ...] | None = None,
 ) -> Iterator[ProjectAttentionItem]:
     """Read validated open records, including dead top-level predecessors.
 
     Without a project, serve reads all queues; an unassigned interactive session
-    instead reads only its own records.
+    instead reads only its own records. `owners` filters one shared
+    `read_attention_owners` walk instead of reading the store again.
     """
+    if owners is not None:
+        for owner in _owner_records(project_id, unassigned_session, owners):
+            for record in owner.records:
+                if isinstance(record, Broken) or _is_open_for_owner(record, owner.metadata):
+                    yield ProjectAttentionItem(owner.metadata.session_id, record)
+        return
     for metadata, session_dir in attention_owners(home, project_id, unassigned_session=unassigned_session):
         try:
             if epoch is None:
@@ -336,8 +391,13 @@ def open_decisions(
     home: Path,
     session_id: str,
     registry_state: ProjectRegistryState | None = None,
+    *,
+    owners: tuple[OwnerRecords, ...] | None = None,
 ) -> tuple[DecisionItem, ...]:
-    """Show the viewed project's queue, then open decisions of other projects."""
+    """Show the viewed project's queue, then open decisions of other projects.
+
+    `owners` is one `read_attention_owners` walk shared with `closed_by_reply`.
+    """
     home = Path(home)
     try:
         project_id = read_session_metadata(home / "sessions", session_id).project_id
@@ -347,12 +407,14 @@ def open_decisions(
     names = _project_names(state.registry)
     items = (
         _decision_item(item.session_id, item.record, names)
-        for item in open_attention_items(home, project_id, unassigned_session=session_id if project_id is None else None)
+        for item in open_attention_items(
+            home, project_id, unassigned_session=session_id if project_id is None else None, owners=owners
+        )
     )
     # A decision only the user can make stalls its project with no signal elsewhere.
     elsewhere = (
         _decision_item(item.session_id, item.record, names, other_project=True)
-        for item in open_attention_items(home, None)
+        for item in open_attention_items(home, None, owners=owners)
         if isinstance(item.record, AttentionRecord)
         and item.record.requires_action
         and item.record.project_id not in (None, project_id)
@@ -370,6 +432,7 @@ def closed_by_reply(
     *,
     limit: int = CLOSED_LIMIT,
     now: datetime | None = None,
+    owners: tuple[OwnerRecords, ...] | None = None,
 ) -> tuple[ProjectAttentionItem, ...]:
     """Items of the viewed project's queue closed by a reply in the last 7 days, newest first."""
     home = Path(home)
@@ -380,14 +443,19 @@ def closed_by_reply(
     cutoff = (now or datetime.now(UTC)).timestamp() - CLOSED_DAYS * 86_400
     epoch = verify(home).writer_epoch
     rows = []
-    for metadata, session_dir in attention_owners(
-        home, project_id, unassigned_session=session_id if project_id is None else None
-    ):
-        try:
-            records = AttentionStore(session_dir, writer_epoch=epoch).list()
-        except (OSError, ValueError):
-            continue
-        for record in records:
+    unassigned = session_id if project_id is None else None
+    if owners is None:
+        owners = []
+        for metadata, session_dir in attention_owners(home, project_id, unassigned_session=unassigned):
+            try:
+                owners.append(OwnerRecords(
+                    metadata, session_dir, AttentionStore(session_dir, writer_epoch=epoch).list()
+                ))
+            except (OSError, ValueError):
+                continue
+    for owner in _owner_records(project_id, unassigned, tuple(owners)):
+        metadata = owner.metadata
+        for record in owner.records:
             if (
                 isinstance(record, AttentionRecord)
                 and record.resolved_by is not None
@@ -397,6 +465,108 @@ def closed_by_reply(
                 rows.append(ProjectAttentionItem(metadata.session_id, record))
     rows.sort(key=lambda item: _timestamp(item.record.resolved_at), reverse=True)
     return tuple(rows[:limit])
+
+
+# A stamp written this close to the time it was taken may hide a later write
+# with the same timestamp (coarse clocks), so it never proves "unchanged".
+RACY_WINDOW_NS = 2_000_000_000
+# Reuse is bounded: out-of-band writers that keep directory stamps, and the
+# 7-day closed cutoff, are at most this stale.
+FULL_SCAN_BACKSTOP = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionsStamp:
+    """Stat stamps of every input of one decisions scan, taken before the scan."""
+
+    key: tuple[object, ...]
+    settled: bool
+
+
+def decisions_scan_stamp(
+    home: Path, session_id: str, *, now_ns: int | None = None
+) -> DecisionsStamp | None:
+    """Stat the scan inputs without reading them; None when stats cannot prove reuse.
+
+    Every zeta writer of these inputs publishes by temp file plus rename (or
+    unlinks), so each write changes a stamped directory. The key covers the
+    storage manifest, project records, the sessions directory, the viewed
+    session's meta, and each root's attention/, attention/staged/ and meta.
+    """
+    home = Path(home)
+    sessions = home / "sessions"
+    paths = [home / "storage-format.json", home / "projects", sessions, sessions / session_id / "meta.json"]
+    try:
+        projects = sorted(os.listdir(home / "projects"))
+    except (FileNotFoundError, NotADirectoryError):
+        projects = []
+    except OSError:
+        return None
+    paths.extend(home / "projects" / name / "project.json" for name in projects)
+    try:
+        entries = sorted(os.listdir(sessions))
+    except (FileNotFoundError, NotADirectoryError):
+        entries = []
+    except OSError:
+        return None
+    key: list[object] = []
+    newest = 0
+
+    def stamp(path: Path) -> os.stat_result | None:
+        nonlocal newest
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            key.append((str(path), None))
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise _Unprovable
+        key.append((str(path), stat.S_IFMT(info.st_mode), info.st_dev, info.st_ino, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns))
+        newest = max(newest, info.st_mtime_ns)
+        return info
+
+    try:
+        for path in paths:
+            stamp(path)
+        for name in entries:
+            attention = stamp(sessions / name / "attention")
+            if attention is not None and stat.S_ISDIR(attention.st_mode):
+                stamp(sessions / name / "attention" / "staged")
+                stamp(sessions / name / "meta.json")
+    except _Unprovable:
+        return None
+    except OSError:
+        return None
+    taken = time.time_ns() if now_ns is None else now_ns
+    return DecisionsStamp(tuple(key), newest < taken - RACY_WINDOW_NS)
+
+
+class _Unprovable(Exception):
+    """A symlink's own stamp does not follow its target."""
+
+
+class DecisionsScanGate:
+    """Remember the stamp taken before the last full scan; prove a poll can skip the next one."""
+
+    def __init__(self) -> None:
+        self._last: tuple[DecisionsStamp, float] | None = None
+
+    def record(self, stamp: DecisionsStamp | None, *, now: float) -> None:
+        self._last = None if stamp is None else (stamp, now)
+
+    def clear(self) -> None:
+        self._last = None
+
+    def reusable(self, stamp: DecisionsStamp | None, *, now: float) -> bool:
+        last = self._last
+        return (
+            stamp is not None
+            and last is not None
+            and last[0].settled
+            and last[0].key == stamp.key
+            and 0 <= now - last[1] < FULL_SCAN_BACKSTOP
+        )
 
 
 def _timestamp(value: str | None) -> float:

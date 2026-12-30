@@ -12,12 +12,18 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import weakref
 from pathlib import Path
 
 from prompt_toolkit.document import Document
 
-from ...attention_decisions import format_closed_decisions, format_open_decisions
+from ...attention_decisions import (
+    DecisionsScanGate,
+    decisions_scan_stamp,
+    format_closed_decisions,
+    format_open_decisions,
+)
 from ...attention_records import Broken, broken_record_refusal
 from ...protocol.types import StreamEvent, StreamEventType
 from ...runtime.project_registry_state import (
@@ -59,7 +65,11 @@ def _scan_decisions(
     loop: asyncio.AbstractEventLoop,
     work: asyncio.Future[tuple],
 ) -> None:
-    from ...attention_decisions import closed_by_reply, open_decisions
+    from ...attention_decisions import (
+        closed_by_reply,
+        open_decisions,
+        read_attention_owners,
+    )
 
     attention_dir = home / "sessions" / session_id / "attention"
 
@@ -82,9 +92,11 @@ def _scan_decisions(
     try:
         for attempt in range(_SCAN_RETRY_LIMIT + 1):
             signature_before = signature()
+            # One owner walk feeds both views (three filters).
+            owners = read_attention_owners(home)
             result = (
-                open_decisions(home, session_id, registry_state),
-                closed_by_reply(home, session_id),
+                open_decisions(home, session_id, registry_state, owners=owners),
+                closed_by_reply(home, session_id, owners=owners),
             )
             # Keep the projection and its validation on the worker.
             if signature() == signature_before or attempt == _SCAN_RETRY_LIMIT:
@@ -191,6 +203,7 @@ class DecisionsMixin:
         self._decisions_error: str | None = None
         self._decisions_scan_task: asyncio.Task[None] | None = None
         self._decisions_scan_owner = _DecisionsScanOwner()
+        self._decisions_scan_gate = DecisionsScanGate()
         self._decisions_scan_requested = asyncio.Event()
         self._decisions_stopping = False
         self._decisions_restore_text = ""
@@ -318,11 +331,14 @@ class DecisionsMixin:
             )
 
     async def _decisions_scan_loop(self) -> None:
+        # A requested refresh always scans; only a plain poll may reuse.
+        poll = False
         while True:
             self._decisions_scan_requested.clear()
-            scanned = await self._scan_decisions_with_retries()
+            scanned = await self._scan_decisions_with_retries(poll=poll)
             if not scanned:
                 await self._decisions_scan_requested.wait()
+                poll = False
                 continue
             # The completed scan includes every request received while it ran.
             self._decisions_scan_requested.clear()
@@ -330,13 +346,14 @@ class DecisionsMixin:
                 await asyncio.wait_for(
                     self._decisions_scan_requested.wait(), timeout=_POLL_INTERVAL
                 )
+                poll = False
             except TimeoutError:
-                pass
+                poll = True
 
-    async def _scan_decisions_with_retries(self) -> bool:
+    async def _scan_decisions_with_retries(self, *, poll: bool = False) -> bool:
         for attempt in range(_SCAN_RETRY_LIMIT + 1):
             try:
-                await self._decisions_tick()
+                await self._decisions_tick(poll=poll)
                 return True
             except asyncio.CancelledError:
                 raise
@@ -357,7 +374,21 @@ class DecisionsMixin:
     ) -> tuple:
         return await self._decisions_scan_owner.read(self, timeout, generation)
 
-    async def _decisions_tick(self) -> None:
+    async def _decisions_tick(self, *, poll: bool = False) -> None:
+        # Stat before the scan, so a write during it changes the next stamp.
+        stamped_at = time.monotonic()
+        stamp = await asyncio.to_thread(
+            decisions_scan_stamp, self._home, self._decisions_session_id
+        )
+        gate = self._decisions_scan_gate
+        if (
+            poll
+            and not self._decisions_panel_open
+            and self._decisions_error is None
+            and gate.reusable(stamp, now=time.monotonic())
+        ):
+            return
+        gate.clear()
         generation = self._advance_decisions_generation()
         try:
             items, closed = await self._read_decisions(_SCAN_TIMEOUT, generation)
@@ -397,6 +428,7 @@ class DecisionsMixin:
             self._decisions_staged_count,
         ) = counts
         self._decisions_error = None
+        gate.record(stamp, now=stamped_at)
         if self._decisions_panel_open:
             self._decisions_panel.set_items(items, staged, closed=closed)
             self._decisions_panel_control.set_lines(

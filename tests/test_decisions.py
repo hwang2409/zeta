@@ -239,6 +239,61 @@ async def test_decisions_tick_counts_project_while_viewing_agent(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_decisions_poll_reads_no_records_while_the_home_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    import zeta.tui.slash_handlers.decisions_panel as panel_module
+
+    manager = SessionManager(tmp_path)
+    project = await asyncio.to_thread(manager.project_registry.create_project, "alpha", "git")
+    current = await asyncio.to_thread(_session, tmp_path, project.project_id)
+    other = await asyncio.to_thread(_session, tmp_path, project.project_id)
+    await asyncio.to_thread(_request, current, project.project_id, "Current", "This one.")
+    await asyncio.to_thread(_request, other, project.project_id, "Other", "That one.")
+    app = _decisions_app(tmp_path, current)
+    # Age every stamp past the racy window, as on a home that sat idle.
+    aged = time.time_ns() - 10 * 10**9
+    for path in (tmp_path, *tmp_path.rglob("*")):
+        os.utime(path, ns=(aged, aged), follow_symlinks=False)
+    reads = 0
+    real_state = AttentionStore.record_state
+
+    def counted_state(self, attention_id):
+        nonlocal reads
+        reads += 1
+        return real_state(self, attention_id)
+
+    ticks: list[int] = []
+    polled = asyncio.Event()
+    real_tick = app._decisions_tick
+
+    async def counted_tick(*args, **kwargs):
+        await real_tick(*args, **kwargs)
+        ticks.append(reads)
+        if len(ticks) >= 6:
+            polled.set()
+
+    monkeypatch.setattr(AttentionStore, "record_state", counted_state)
+    app._decisions_tick = counted_tick
+    # test-contract: seam poll cadence is shortened; the gate and its stamps are unchanged
+    monkeypatch.setattr(panel_module, "_POLL_INTERVAL", 0.01)
+    try:
+        app.start_decisions_poll()
+        await await_or_fail(polled.wait(), what="six decision polls")
+        assert app.decisions_count == 2
+        assert ticks[0] > 0
+        assert ticks[-1] == ticks[0], f"polls re-read records: {ticks}"
+    finally:
+        await _stop_decisions(app)
+        await app.close()
+        current.store.close()
+        other.store.close()
+
+
+@pytest.mark.asyncio
 async def test_decisions_tick_clears_after_resolve_attention(tmp_path: Path) -> None:
     manager = SessionManager(tmp_path)
     project = await asyncio.to_thread(manager.project_registry.create_project, "alpha", "git")
