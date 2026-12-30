@@ -18,15 +18,8 @@ export function deliveries(refresh) {
     value.steers.set(record.id, record.text);
     while (value.steers.size > limit) value.steers.delete(value.steers.keys().next().value);
   }
-  function rowText(row) {
-    if (typeof row?.text === "string") return row.text;
-    if (!Array.isArray(row?.content)) return "";
-    return row.content.filter((block) => block?.type === "text" && typeof block.text === "string")
-      .map((block) => block.text).join("");
-  }
   function matchesPending(row, record) {
-    if (typeof row.delivery_id === "string") return row.delivery_id === record.id;
-    return Boolean(record.text) && rowText(row) === record.text;
+    return row.delivery_id === record.id;
   }
   function restoreIfEmpty(value, text) {
     if (!value.text && text) {
@@ -84,11 +77,6 @@ export function deliveries(refresh) {
       if (record && typeof frame.delivery_id === "string" && frame.delivery_id === record.id) {
         if (frame.event === "delivery_status") settle(value, record, frame.status);
         else if (frame.event === "user_message") settle(value, record, record.method === "send" ? "delivered" : "queued");
-        return;
-      }
-      if (record && !record.owner && record.state === "uncertain" && frame.event === "user_message" &&
-          typeof frame.delivery_id !== "string" && record.text && frame.text === record.text) {
-        settle(value, record, record.method === "send" ? "delivered" : "queued");
         return;
       }
       if (typeof frame.delivery_id === "string" && frame.event === "delivery_status" && value.steers.has(frame.delivery_id)) {
