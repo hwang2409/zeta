@@ -810,6 +810,7 @@ class AgentStateMixin:
             )
             if lifecycle_was_running:
                 _clear_terminal_suspension(self._agent_lifecycle, current_step)
+                self._agent_lifecycle.pop("parked_count", None)
                 self._agent_lifecycle["state"] = "canceled"
                 self._agent_lifecycle["finished_at"] = _now()
                 self._agent_lifecycle["final_result"] = "tool execution canceled"

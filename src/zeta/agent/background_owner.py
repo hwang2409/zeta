@@ -633,12 +633,16 @@ class BackgroundAgentOwner:
     def clear_stalled(self, instance_id: str) -> None:
         self._stalled.pop(instance_id, None)
 
-    def owns_wake_source(self, parent_instance_id: str) -> bool:
-        """Whether an owned child runs or can still wake; a stalled idle child cannot."""
-        return any(
-            (check := self._stalled.get(child)) is None or check()
-            for child, _description in self.owned_running(parent_instance_id)
+    def owned_wake_sources(self, parent_instance_id: str) -> tuple[tuple[str, str], ...]:
+        """Owned children that run or can still wake; a stalled idle child cannot."""
+        return tuple(
+            (child, description)
+            for child, description in self.owned_running(parent_instance_id)
+            if (check := self._stalled.get(child)) is None or check()
         )
+
+    def owns_wake_source(self, parent_instance_id: str) -> bool:
+        return bool(self.owned_wake_sources(parent_instance_id))
 
     async def wait_for_store_closes(self) -> None:
         """Wait until all scheduled child-store lease releases finish."""

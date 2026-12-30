@@ -245,6 +245,7 @@ def transition_child_run(
         ChildRunPhase.STARTING,
         ChildRunPhase.CANCELING,
         ChildRunPhase.FINISHING,
+        ChildRunPhase.PARKED,
     }:
         progress = facts.progress
         if (
