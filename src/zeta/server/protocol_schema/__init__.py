@@ -310,6 +310,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.MODEL_AVAILABILITY_V1: (
+        '`set_settings`, `new_session`, and `child_run_spawn` refuse a model the serving account cannot use '
+        'with `-32005` `model_unavailable` and bounded typed data; see '
+        '[model availability](#model-availability-model_availability_v1-feature)'
+    ),
 }
 
 
@@ -391,7 +396,7 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
             ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
         }
-        or item is ErrorDescriptor.SECRET_DETECTED
+        or item in {ErrorDescriptor.SECRET_DETECTED, ErrorDescriptor.MODEL_UNAVAILABLE}
     ):
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))

@@ -638,6 +638,13 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),
+    "MODEL_UNAVAILABLE": ({
+        "reason": {"const": "model_not_in_accessible_catalog"}, "model": STRING, "account": STRING,
+        "available_models": {"type": "array", "maxItems": 12, "items": STRING},
+        "available_count": _NONNEGATIVE,
+        "available_on": {"type": "array", "maxItems": 12, "items": STRING},
+        "checked_at": STRING,
+    }, {}),
     "TRACE_NOT_FOUND": ({"id": STRING}, {}),
     "TELEMETRY_OPERATION_NOT_FOUND": ({"operation_id": STRING}, {}),
     "TELEMETRY_EVIDENCE_NOT_FOUND": ({"operation_id": STRING, "relation": STRING, "series_id": STRING}, {}),

@@ -6662,6 +6662,60 @@
       "data_code": null,
       "meaning": "method or negotiated feature is not supported"
     },
+    "model_unavailable": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "available_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_models": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "available_on": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "code": {
+            "const": "model_unavailable"
+          },
+          "model": {
+            "type": "string"
+          },
+          "reason": {
+            "const": "model_not_in_accessible_catalog"
+          }
+        },
+        "required": [
+          "account",
+          "available_count",
+          "available_models",
+          "available_on",
+          "checked_at",
+          "code",
+          "model",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "model_unavailable",
+      "meaning": "the serving account's current model list does not include the requested model"
+    },
     "new_session_operation_collision": {
       "code": -32005,
       "data": {
@@ -11602,6 +11656,10 @@
       ]
     },
     "memory_updated": {
+      "implies": [],
+      "requires": []
+    },
+    "model_availability_v1": {
       "implies": [],
       "requires": []
     },

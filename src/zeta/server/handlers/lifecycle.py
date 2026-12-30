@@ -48,6 +48,7 @@ from ...mcp.config import (
     load_mcp_config,
     load_mcp_config_overlay,
 )
+from ...models.catalog import ModelUnavailableError
 from ...protocol.types import StreamEvent, StreamEventType
 from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
@@ -403,6 +404,11 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
             raise _setup_error(exc.outcome) from None
         except HomeSettingsError as exc:
             raise home_settings_error(exc) from None
+        except ModelUnavailableError as exc:
+            raise model_selection.unavailable_error(
+                exc.refusal, typed="model_availability_v1" in self.features,
+                legacy=ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid initial session settings"),
+            ) from None
         except (ProtocolError, OSError, ValueError):
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid initial session settings") from None
 
@@ -463,9 +469,15 @@ async def _new_session(
             model_selection.validate(initial_model, initial_mode)
         candidate = host_commands(self, params)
         provider = validation.optional_string(params, "provider")
-        preflight = await asyncio.to_thread(
-            controller.runtime.prepare_session, cwd, provider, initial_model
-        )
+        typed_refusal = "model_availability_v1" in self.features
+        try:
+            preflight = await asyncio.to_thread(
+                controller.runtime.prepare_session, cwd, provider, initial_model
+            )
+        except ModelUnavailableError as exc:
+            raise model_selection.unavailable_error(
+                exc.refusal, typed=typed_refusal, legacy=model_selection.invalid_settings(),
+            ) from None
         if isinstance(preflight, NeedsSetup):
             raise _setup_error(preflight)
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
@@ -490,7 +502,7 @@ async def _new_session(
                     controller = self.server.attach(incoming, self)
             if initial_model is not None and initial_mode is not None:
                 await model_selection.apply_rpc(
-                    controller.runtime, initial_model, initial_mode
+                    controller.runtime, initial_model, initial_mode, typed_refusal=typed_refusal,
                 )
             if bindings is not None:
                 headers, configs = bindings

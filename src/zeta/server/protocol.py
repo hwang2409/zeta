@@ -292,6 +292,9 @@ class ErrorDescriptor(Enum):
     )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
     SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
+    MODEL_UNAVAILABLE = (
+        -32005, "model_unavailable", "the serving account's current model list does not include the requested model",
+    )
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -435,6 +438,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    MODEL_AVAILABILITY_V1 = "model_availability_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)

@@ -12,6 +12,7 @@ from typing import Any
 
 from ..accounts import SessionAccountContext
 from ..accounts.home import AccountHome, AccountHomes
+from ..accounts.registry import AccountId
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -131,6 +132,7 @@ def compose_runtime(
     backend: CompletionBackend | None = None,
     account_context: SessionAccountContext | None = None,
     defer_account_context: bool = False,
+    prepared_account: AccountId | None = None,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -207,6 +209,8 @@ def compose_runtime(
                 account_context = SessionAccountContext.load(
                     home, manager, metadata, account_runtime=homes.open(account_home(home))
                 )
+            if prepared_account is not None:
+                account_context.pin_prepared(provider, selected_model, prepared_account)
             if require_selected_account:
                 account_context.require_active_available(provider, selected_model, recorder=capture_recorder)
             backend_kwargs.update(account_context.backend_kwargs(

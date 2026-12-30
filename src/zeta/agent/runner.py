@@ -501,13 +501,13 @@ async def _run_child(
 
     def failure(
         text: str, *, code: str = "invalid_params", public_detail: bool = False,
-        refusal: ChildRefusalClass | None = None,
+        refusal: ChildRefusalClass | None = None, terminal_error: TerminalError | None = None,
     ) -> dict[str, object]:
         if external:
             raise ChildControlError(code, detail=text if public_detail else None)
         if observation is not None and refusal is not None:
             observation.refuse(refusal)
-        return loop._child_result_payload(tool_call.id, text, state="failed")
+        return loop._child_result_payload(tool_call.id, text, state="failed", terminal_error=terminal_error)
 
     try:
         prompt = arguments.get("prompt")
@@ -598,6 +598,14 @@ async def _run_child(
                     )
             if external and isinstance(backend_error, ChildControlError):
                 raise backend_error
+            if isinstance(backend_error, ChildControlError) and backend_error.refusal is not None:
+                # the selected account's fresh listing omits the model: nothing is allocated
+                return failure(
+                    backend_error.detail or backend_error.code, refusal="model_unavailable",
+                    terminal_error=backend_error.refusal.terminal_error() if feature_enabled(
+                        loop.store._storage_lease.observed_epoch, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+                    ) else None,
+                )
             if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
                 return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable", refusal="backend_resolution")
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
@@ -613,6 +621,8 @@ async def _run_child(
     except ChildControlError as exc:
         if idempotent_op is not None and idempotent_op.is_reserved and exc.code != "operation_busy":
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
+            if exc.refusal is not None:
+                raise  # this call names the refusal; a replay of the failed operation reads state_unavailable
             raise ChildControlError("state_unavailable") from None
         raise
     accepts_follow_ups = has_follow_up_loop(accepts_follow_ups=preset.accepts_follow_ups, background=background)
