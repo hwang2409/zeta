@@ -1432,7 +1432,10 @@ def test_injected_context_names_instruction_file_presence(
     assert "<zeta-root-instructions" not in ctx_override.system_prompt
 
 
-@pytest.fixture(params=["repository", "outside-git", "linked-worktree", "nested-registered-worktree"])
+@pytest.fixture(params=[
+    "repository", "outside-git", "linked-worktree", "nested-registered-worktree",
+    "nested-registered-worktree-separate-git-dir",
+])
 def instruction_checkout(
     request: pytest.FixtureRequest, tmp_path: Path,
 ) -> tuple[Path, Path, Path | None]:
@@ -1444,7 +1447,13 @@ def instruction_checkout(
     def git(*args: str) -> None:
         subprocess.run(["git", "-C", str(primary), *args], check=True, capture_output=True)
 
-    if request.param != "outside-git":
+    separate_git_dir = request.param == "nested-registered-worktree-separate-git-dir"
+    if separate_git_dir:
+        # A primary Git directory under a folder named worktrees is not a linked gitdir.
+        git_dirs = tmp_path / "worktrees"
+        git_dirs.mkdir()
+        git("init", "--separate-git-dir", str(git_dirs / "main.git"))
+    elif request.param != "outside-git":
         git("init")
     if request.param in {"repository", "outside-git"}:
         return primary, primary, None
@@ -1454,7 +1463,7 @@ def instruction_checkout(
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
         "commit", "--allow-empty", "-m", "init",
     )
-    registered_primary = primary if request.param == "nested-registered-worktree" else None
+    registered_primary = primary if separate_git_dir or request.param == "nested-registered-worktree" else None
     checkout = tmp_path / "linked"
     if registered_primary is not None:
         worktrees = primary / ".worktrees"

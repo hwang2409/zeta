@@ -256,26 +256,23 @@ def discover_project(
 
 
 def _checkout_common_dir(path: Path) -> Path | None:
-    """Read a checkout's .git pointer without spawning another Git process."""
+    """Read a checkout's Git metadata without spawning another Git process."""
 
     marker = path / ".git"
-    if marker.is_dir():
-        return marker.resolve()
     try:
-        line = marker.read_text(encoding="utf-8").strip()
+        if marker.is_dir():
+            git_dir = marker.resolve()
+        else:
+            line = marker.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir: "):
+                return None
+            git_dir = (marker.parent / line.removeprefix("gitdir: ")).resolve()
+        commondir = git_dir / "commondir"
+        if commondir.is_file():
+            return (git_dir / commondir.read_text(encoding="utf-8").strip()).resolve()
+        return git_dir
     except OSError:
         return None
-    if not line.startswith("gitdir: "):
-        return None
-    target = Path(line.removeprefix("gitdir: "))
-    target = (
-        (marker.parent / target).resolve()
-        if not target.is_absolute()
-        else target.resolve()
-    )
-    if target.parent.name == "worktrees":
-        return target.parent.parent
-    return target
 
 
 def _repository_identity(directory: Path) -> Path | None:
