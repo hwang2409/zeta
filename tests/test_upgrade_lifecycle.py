@@ -417,7 +417,7 @@ _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, '-B', *
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["allow", "refuse", "child-running"])
+@pytest.mark.parametrize("kind", ["allow", "refuse", "child-running", "unknown-ingress"])
 async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade_home, monkeypatch, kind):
     from zeta.storage_format import open_writer
     from zeta.upgrade import _waiter
@@ -440,6 +440,8 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
 
         def inventory(self):
             assert self.closed
+            if kind == "unknown-ingress":
+                return None
             return (life.RootDrain(fixture.root, True, True, kind != "child-running", (joined,), "parked_recoverable"),)
 
     fence = Fence()
@@ -452,7 +454,7 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
 
     # test-contract: seam intercept only the final destructive process replacement.
     monkeypatch.setattr(_waiter, "exec_waiter", capture_exec)
-    deadline = time.monotonic() + (0.01 if kind == "child-running" else hang_guard(10))
+    deadline = time.monotonic() + (0.01 if kind in {"child-running", "unknown-ingress"} else hang_guard(10))
     finished = None
     try:
         finished = await finish_host(home=home, surface="tui", attempt=fixture.attempt, fence=fence,
@@ -475,3 +477,34 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
         writer.close()
         if finished is not None:
             finished._pin.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["done", "aborted"])
+async def test_ordered_reopen_does_not_acknowledge_replaced_root(upgrade_home, outcome):
+    from zeta.upgrade.reopen import reopen_roots, verify_opened_root
+
+    fixture = upgrade_home("serve")
+    proof = await fixture.prove(quiet(fixture.root), quiet(fixture.second))
+    life.publish_finish(home=fixture.home, proof=proof)
+    fixture.park()
+    if outcome == "done":
+        fixture.epoch(27)
+    fixture.publish(outcome)
+    fixture.launch(fixture.target if outcome == "done" else fixture.old, fixture.handoff)
+    restored = []
+
+    async def activate(claim):
+        session_id = claim.root.session_id
+        if claim.root == fixture.second:
+            # A replacement between the precheck and the leased, pre-composition check.
+            state_file(fixture.home / "sessions" / session_id / ".session-incarnation", "3" * 32 + "\n")
+        verify_opened_root(home=fixture.home, session_id=session_id)
+        restored.append(session_id)
+
+    with pytest.raises(life.RecoveryRequired, match=f"session {fixture.second.session_id}"):
+        await reopen_roots(home=fixture.home, surface="serve", activate=activate)
+    assert restored == [fixture.root.session_id]
+    assert tuple(claim.root for claim in fixture.pending()) == (fixture.second,)
+    assert fixture.resolve(fixture.second) is None
+    assert (fixture.resolve() is not None) == (outcome == "done")
