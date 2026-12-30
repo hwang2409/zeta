@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from contextlib import AsyncExitStack, ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts.session import SessionAccountContext
@@ -566,6 +567,8 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
 
     active = asyncio.Queue()
     held = asyncio.Event()
+    release = asyncio.Event()
+    closing = None
 
     async def consume(_consume, child, prompt, **kwargs):
         active.put_nowait(child)
@@ -615,7 +618,6 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
                 pytest.fail("child store lease was not held before close")
 
             entered = asyncio.Event()
-            release = asyncio.Event()
 
             async def fail_watch():
                 raise RuntimeError("watch close boom")
@@ -625,7 +627,7 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
 
             async def block_close():
                 entered.set()
-                await release.wait()
+                await await_or_fail(release.wait(), what="release gated shutdown")
 
             if stage == "watches_error":
                 pair.loop._runtime_watches = SimpleNamespace(close=fail_watch)
@@ -664,6 +666,8 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
         finally:
             held.set()
             release.set()
+            if closing is not None:
+                await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="drain shutdown")
             pair.loop._runtime_watches = None
             monkeypatch.undo()
             await await_or_fail(pair.loop.close(), what="idempotent close for owner accounting")
@@ -672,7 +676,10 @@ async def test_early_close_failure_or_cancellation_still_joins_original_source_l
             await registry.close()
 
 
-@pytest.mark.parametrize("case", ["foreign_flow", "flow_init_error", "claim_cancel", "second_source_failure"])
+@pytest.mark.parametrize("case", [
+    "foreign_flow", "flow_init_error", "flow_init_error_then_writer_release_failure",
+    "claim_cancel", "claim_cancel_then_rollback_failure", "second_source_failure",
+])
 async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel(tmp_path, monkeypatch, case):
     home = tmp_path / "isolated"
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -729,34 +736,61 @@ async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel
                     await await_or_fail(pair.loop.activate(), what="refuse second root delivery owner")
                 # Must refuse without overwriting or removing the pre-existing owner.
                 assert ctx_a.source.owner.conversation_channel._delivery_targets[None].flow is foreign_flow
-            elif case == "flow_init_error":
+            elif case in {"flow_init_error", "flow_init_error_then_writer_release_failure"}:
                 async def fail_warm():
                     raise OSError("writer warm boom")
 
                 # test-contract: seam inject a durable writer warm failure before registration.
                 monkeypatch.setattr(ctx_a.store, "warm_step_delivery_writer", fail_warm)
-                with pytest.raises(OSError, match="writer warm boom"):
+                if case == "flow_init_error_then_writer_release_failure":
+                    real_release = ctx_a.store.release_durable_writer
+
+                    def fail_release():
+                        real_release()
+                        raise RuntimeError("writer release boom")
+
+                    # test-contract: seam fail the actual writer release after initialization fails.
+                    monkeypatch.setattr(ctx_a.store, "release_durable_writer", fail_release)
+                with pytest.raises(OSError, match="writer warm boom") as exc_info:
                     await await_or_fail(pair.loop.activate(), what="fail during delivery writer warm")
+                if case == "flow_init_error_then_writer_release_failure":
+                    assert any("writer release boom" in note for note in getattr(exc_info.value, "__notes__", ()))
                 assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
                 assert ctx_a.store._durable_writer is None
-            elif case == "claim_cancel":
+            elif case in {"claim_cancel", "claim_cancel_then_rollback_failure"}:
                 entered = asyncio.Event()
                 release = asyncio.Event()
                 real_warm = ctx_a.store.warm_step_delivery_writer
 
                 async def slow_warm():
                     entered.set()
-                    await release.wait()
+                    await await_or_fail(release.wait(), what="release source writer warm")
                     await real_warm()
 
                 # test-contract: seam pause writer warm to cancel activation during claim.
                 monkeypatch.setattr(ctx_a.store, "warm_step_delivery_writer", slow_warm)
+                if case == "claim_cancel_then_rollback_failure":
+                    channel = ctx_a.source.owner.conversation_channel
+                    real_unregister = channel.unregister_delivery_flow
+
+                    async def fail_unregister(*args, **kwargs):
+                        await real_unregister(*args, **kwargs)
+                        raise RuntimeError("claim rollback boom")
+
+                    # test-contract: seam fail flow unregister after doing the real rollback work.
+                    monkeypatch.setattr(channel, "unregister_delivery_flow", fail_unregister)
                 activating = asyncio.create_task(pair.loop.activate())
-                await await_or_fail(entered.wait(), what="enter source claim warm")
-                activating.cancel()
-                release.set()
-                with pytest.raises(asyncio.CancelledError):
-                    await await_or_fail(activating, what="join cancelled activation")
+                try:
+                    await await_or_fail(entered.wait(), what="enter source claim warm")
+                    activating.cancel("cancel source claim")
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError, match="cancel source claim") as exc_info:
+                        await await_or_fail(activating, what="join cancelled activation")
+                    if case == "claim_cancel_then_rollback_failure":
+                        assert any("claim rollback boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+                finally:
+                    release.set()
+                    await await_or_fail(asyncio.gather(activating, return_exceptions=True), what="drain activation")
                 assert not ctx_a.source.owner.conversation_channel.has_delivery_flow(None)
                 assert ctx_a.store._durable_writer is None
             else:
@@ -776,7 +810,9 @@ async def test_source_delivery_registration_cleans_up_on_early_failure_or_cancel
                 await registry.close()
 
 
-async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path, monkeypatch):
+@pytest.mark.platform
+@pytest.mark.parametrize("phase", ["checking_ownership", "admitted_to_produce"])
+async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path, monkeypatch, phase):
     home = tmp_path / "isolated"
     monkeypatch.setenv("ZETA_HOME", str(home))
     initialize_storage_home(home)
@@ -803,36 +839,82 @@ async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path
             agent_catalog=AgentCatalog.empty(), child_recovery_sources=(source_ctx,),
         )
         try:
-            await await_or_fail(pair.loop.activate(), what="activate source before lease close")
             channel = source_ctx.source.owner.conversation_channel
-            assert channel.has_delivery_flow(None)
-            target = channel._delivery_targets[None]
-            assert target.fence is not None
+            item = NotificationInput(
+                "child_completion",
+                ConversationStore._agent_notification_data(
+                    f"{opened.metadata.session_id}:1",
+                    child_session_path=str(source_ctx.store.session_dir / "agents" / "1"),
+                    description="during source close",
+                    status="error",
+                    text="must not land",
+                    stats=None,
+                    killed_task_ids=None,
+                    killed_task_count=None,
+                    killed_task_ids_truncated=False,
+                ),
+                dedupe_key=f"{opened.metadata.session_id}:1",
+            )
+            frontend = asyncio.get_running_loop()
+            frontend_thread = threading.get_ident()
+            entered = asyncio.Event()
+            release = threading.Event()
+            fence_threads = []
+            armed = False
+            real_fence = SourceExecution.assert_owned
 
-            # Releasing the source store lease must immediately evict registration and trip the fence.
-            source_ctx.store.close()
-            assert not channel.has_delivery_flow(None)
-            with pytest.raises(RoleError):
-                target.fence()
-            with pytest.raises(LookupError):
-                await channel.produce_to(
-                    None,
-                    NotificationInput(
-                        "child_completion",
-                        ConversationStore._agent_notification_data(
-                            f"{opened.metadata.session_id}:1",
-                            child_session_path=str(source_ctx.store.session_dir / "agents" / "1"),
-                            description="after lease",
-                            status="error",
-                            text="must not land",
-                            stats=None,
-                            killed_task_ids=None,
-                            killed_task_count=None,
-                            killed_task_ids_truncated=False,
-                        ),
-                        dedupe_key=f"{opened.metadata.session_id}:1",
-                    ),
-                )
+            def gated_fence(source):
+                if armed and source is source_ctx.source:
+                    fence_threads.append(threading.get_ident())
+                    frontend.call_soon_threadsafe(entered.set)
+                    # Do not deadlock even on the incorrect implementation.
+                    if threading.get_ident() != frontend_thread:
+                        assert release.wait(hang_guard(20)), "source fence release timed out"
+                real_fence(source)
+
+            produce_release = asyncio.Event()
+            real_commit = source_ctx.store.commit_delivery_input
+
+            async def gated_commit(*args, **kwargs):
+                entered.set()
+                await await_or_fail(produce_release.wait(), what="release source delivery commit")
+                return await real_commit(*args, **kwargs)
+
+            if phase == "checking_ownership":
+                # test-contract: seam pause the real ownership check, not the delivery code.
+                monkeypatch.setattr(SourceExecution, "assert_owned", gated_fence)
+            else:
+                # test-contract: seam hold a real admitted delivery before its durable commit.
+                monkeypatch.setattr(source_ctx.store, "commit_delivery_input", gated_commit)
+            await await_or_fail(pair.loop.activate(), what="activate source before lease close")
+            assert channel.has_delivery_flow(None)
+            armed = True
+            delivering = asyncio.create_task(channel.produce_to(None, item))
+            try:
+                await await_or_fail(entered.wait(), what="start actual source fence")
+                if phase == "checking_ownership":
+                    assert frontend_thread not in fence_threads, "source fence ran on the frontend loop"
+                assert not delivering.done()
+                await await_or_fail(asyncio.to_thread(source_ctx.store.close), what="close source with fence paused")
+                assert not channel.has_delivery_flow(None)
+                if phase == "checking_ownership":
+                    release.set()
+                    with pytest.raises(RoleError):
+                        await await_or_fail(delivering, what="join stale source delivery")
+                else:
+                    with pytest.raises(SessionOwnedError), await asyncio.to_thread(
+                        ConversationStore, home / "sessions", session_id=opened.metadata.session_id, _must_exist=True,
+                    ):
+                        pytest.fail("source ownership escaped before the admitted delivery finished")
+                    produce_release.set()
+                    with pytest.raises(ValueError, match="session store is closed"):
+                        await await_or_fail(delivering, what="join admitted delivery after source close")
+                with pytest.raises(LookupError):
+                    await await_or_fail(channel.produce_to(None, item), what="reject new delivery after source close")
+            finally:
+                release.set()
+                produce_release.set()
+                await await_or_fail(asyncio.gather(delivering, return_exceptions=True), what="drain source delivery")
             # The underlying source lease must be free to reopen cleanly.
             with await asyncio.to_thread(
                 ConversationStore, home / "sessions", session_id=opened.metadata.session_id, _must_exist=True,
@@ -849,6 +931,7 @@ async def test_source_delivery_registration_cannot_outlive_source_lease(tmp_path
         "watches_error_and_compaction_error",
         "watches_error_and_source_join_error",
         "watches_cancel_and_compaction_error",
+        "cancel_during_source_join_then_join_failure",
         "compaction_cancel_and_source_join_error",
     ],
 )
@@ -862,6 +945,8 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
 
     active = asyncio.Queue()
     held = asyncio.Event()
+    release = asyncio.Event()
+    closing = None
 
     async def consume(_consume, child, prompt, **kwargs):
         active.put_nowait(child)
@@ -907,7 +992,6 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
             assert source_ctx.source.owner.conversation_channel.has_delivery_flow(None)
 
             entered = asyncio.Event()
-            release = asyncio.Event()
             real_close_children = source_ctx.source.owner.close_children
 
             async def fail_watch():
@@ -918,7 +1002,7 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
 
             async def block_close():
                 entered.set()
-                await release.wait()
+                await await_or_fail(release.wait(), what="release gated shutdown")
 
             async def close_children_then_fail():
                 await real_close_children()
@@ -949,6 +1033,20 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
                     await await_or_fail(closing, what="join cancelled watches close with failing compaction")
                 assert closing.cancelled()
                 assert any("compaction close boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+            elif case == "cancel_during_source_join_then_join_failure":
+                async def gated_source_close():
+                    await block_close()
+                    await close_children_then_fail()
+
+                # test-contract: seam cancel the successor while it is joining the inherited source.
+                monkeypatch.setattr(source_ctx.source.owner, "close_children", gated_source_close)
+                closing = asyncio.create_task(pair.loop.close())
+                await await_or_fail(entered.wait(), what="enter inherited source join")
+                closing.cancel("cancel inherited source join")
+                release.set()
+                with pytest.raises(asyncio.CancelledError, match="cancel inherited source join") as exc_info:
+                    await await_or_fail(closing, what="join cancelled shutdown with failing source close")
+                assert any("source join boom" in note for note in getattr(exc_info.value, "__notes__", ()))
             else:
                 # test-contract: seam pause compaction close for cancel and inject failing source join cleanup.
                 monkeypatch.setattr(pair.loop.idle_compaction, "close", block_close)
@@ -971,6 +1069,8 @@ async def test_close_preserves_first_failure_or_cancel_when_cleanup_also_fails(t
         finally:
             held.set()
             release.set()
+            if closing is not None:
+                await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="drain shutdown")
             pair.loop._runtime_watches = None
             monkeypatch.undo()
             await await_or_fail(pair.loop.close(), what="idempotent close for owner accounting")

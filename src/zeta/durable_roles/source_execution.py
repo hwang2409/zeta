@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from ..core.child_spawn_operation import ChildSpawnOperationIdentity, ParentGeneration
+from ..core.session_execution import StaleSessionOwnerError
 from .records import RoleError, RoleRef, check_id
 from .references import authorize_roots, open_roots, resolve_refs
 
@@ -132,6 +133,16 @@ class SourceExecution:
         except (OSError, ValueError):
             pass
         raise RoleError(_UNAVAILABLE)
+
+    def retain_delivery_lease(self) -> SessionExecutionLease:
+        """Pin the original execution lock through an admitted delivery, off-loop."""
+        try:
+            self.assert_owned()
+            # Retain checks the exact capability again under the registry lock.
+            # A close between the generation check and this pin refuses admission.
+            return self.execution.retain()
+        except StaleSessionOwnerError as exc:
+            raise RoleError(_UNAVAILABLE) from exc
 
 
 class ChildAction(StrEnum):

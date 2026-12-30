@@ -333,24 +333,26 @@ class SessionExecutionLease:
     def retain(self) -> SessionExecutionLease:
         """Return another capability retaining this exact kernel lock and epoch."""
 
-        self.assert_owned(self.epoch)
         with _REGISTRY_LOCK:
+            self._assert_owned_locked(self.epoch)
             self._owned.refs += 1
         return type(self)(self._owned, self.epoch)
 
     def assert_owned(self, epoch: str | None = None) -> None:
         """Fence mutations made by closed, releasing, or replaced capabilities."""
 
-        owned = self._owned
-        expected = self.epoch if epoch is None else epoch
         with _REGISTRY_LOCK:
-            if (
-                self._closed
-                or owned.state not in {"owned", "recovery"}
-                or expected != owned.epoch
-                or _REGISTRY.get(owned.identity) is not owned
-            ):
-                raise StaleSessionOwnerError("session execution capability is stale")
+            self._assert_owned_locked(self.epoch if epoch is None else epoch)
+
+    def _assert_owned_locked(self, epoch: str) -> None:
+        owned = self._owned
+        if (
+            self._closed
+            or owned.state not in {"owned", "recovery"}
+            or epoch != owned.epoch
+            or _REGISTRY.get(owned.identity) is not owned
+        ):
+            raise StaleSessionOwnerError("session execution capability is stale")
 
     @contextmanager
     def serialize_mutation(self) -> Iterator[None]:

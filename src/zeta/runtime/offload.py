@@ -3,7 +3,50 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import logging
+from collections.abc import Awaitable, Callable
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class JoinedLifetime:
+    """Retain the first outcome while joining every owned cleanup step.
+
+    The waiter records cancellation; the joined task records its own failure
+    before it finishes. Neither needs the other to return normally, and nested
+    cleanup can record directly into the same outcome.
+    """
+
+    def __init__(self) -> None:
+        self.error: BaseException | None = None
+
+    def record(self, stage: str, error: BaseException) -> None:
+        if self.error is None:
+            self.error = error
+        elif error is not self.error:
+            message = f"{stage} also failed: {error!r}"
+            self.error.add_note(message)
+            _LOGGER.warning("%s", message, exc_info=error)
+
+    async def step[T](self, stage: str, work: Awaitable[T]) -> T | None:
+        try:
+            return await work
+        except BaseException as exc:  # noqa: BLE001 - report after lifetime cleanup
+            self.record(stage, exc)
+            return None
+
+    async def join[T](self, stage: str, work: Awaitable[T]) -> T | None:
+        task = asyncio.create_task(self.step(stage, work))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                self.record(stage, exc)
+        return task.result()
+
+    def finish(self) -> None:
+        if self.error is not None:
+            raise self.error
 
 
 async def join_offload[**P, R](

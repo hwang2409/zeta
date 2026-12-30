@@ -16,6 +16,7 @@ from ..core.agent_state import (
 )
 from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
+from ..runtime.offload import JoinedLifetime
 
 if TYPE_CHECKING:
     from ..core.delivery_tool_policy import PolicyRevision
@@ -158,21 +159,13 @@ def _has_recovery_work(loop: AgentLoopForRecovery) -> bool:
     )
 
 
-async def _close_sources(loop: AgentLoop, sources: tuple[SourceRecovery, ...]) -> None:
-    results = await asyncio.gather(*(
-        source.close(loop) for source in sources
-    ), return_exceptions=True)
-    first_error: BaseException | None = None
-    for result in results:
-        if isinstance(result, BaseException):
-            if first_error is None:
-                first_error = result
-            else:
-                message = f"another child recovery source close also failed: {result!r}"
-                first_error.add_note(message)
-                _LOGGER.warning("%s", message, exc_info=result)
-    if first_error is not None:
-        raise first_error
+async def _close_sources(
+    loop: AgentLoop, sources: tuple[SourceRecovery, ...], lifetime: JoinedLifetime,
+) -> None:
+    await asyncio.gather(*(
+        lifetime.step("child recovery source close", source.close(loop, lifetime=lifetime))
+        for source in sources
+    ))
 
 
 async def activate_agent_children(loop: AgentLoop) -> None:
@@ -193,28 +186,20 @@ async def activate_agent_children(loop: AgentLoop) -> None:
                     await _activate_tree(source, source=source)
             except BaseException as exc:
                 if newly_claimed:
-                    from .background_lifecycle import _complete_despite_cancellation
-
-                    try:
-                        await _complete_despite_cancellation(
-                            asyncio.create_task(_close_sources(loop, tuple(newly_claimed)))
-                        )
-                    except BaseException as cleanup_error:
-                        message = f"child recovery source rollback also failed: {cleanup_error!r}"
-                        exc.add_note(message)
-                        _LOGGER.warning("%s", message, exc_info=cleanup_error)
+                    lifetime = JoinedLifetime()
+                    lifetime.record("child recovery source activation", exc)
+                    await lifetime.join(
+                        "child recovery source rollback", _close_sources(loop, tuple(newly_claimed), lifetime),
+                    )
                 raise
 
 
-async def close_child_recovery_sources(loop: AgentLoop) -> None:
-    from .background_lifecycle import _complete_despite_cancellation
-
-    async def join() -> None:
+async def close_child_recovery_sources(loop: AgentLoop, lifetime: JoinedLifetime) -> None:
+    async def close_sources() -> None:
         async with loop._source_recovery_lock:
-            await _close_sources(loop, loop._child_recovery_sources)
+            await _close_sources(loop, loop._child_recovery_sources, lifetime)
 
-    if await _complete_despite_cancellation(asyncio.create_task(join())):
-        raise asyncio.CancelledError
+    await lifetime.join("child recovery source close", close_sources())
 
 
 async def _activate_tree(
