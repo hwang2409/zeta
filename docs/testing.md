@@ -56,11 +56,16 @@ main also target the self-hosted runner in attempt 1 and execute sequentially on
 | any rerun (attempt 2 or later) | `macos-latest` | `macos-latest` |
 
 ```
-launchd (system) -- dev.zeta.ghrunner --> /Users/ghrunner/runner/run.sh   (user ghrunner, nice 10, low-priority IO)
+launchd (system) -- dev.zeta.ghrunner --> /Users/ghrunner/runner/run.sh   (user ghrunner, nice 10, normal IO priority)
                                             HOME=/Users/ghrunner/home, TMPDIR=/Users/ghrunner/tmp/, jobs in runner/_work
                                             hooks: /usr/local/libexec/zeta-ghrunner/job_started.sh, job_completed.sh (root-owned)
 cron (admin)   -- every minute ----------> /usr/local/libexec/zeta-ghrunner/supervise.sh -> gh variable set MACOS_RUNNER
 ```
+
+The daemon keeps normal IO priority and QoS (`ProcessType Standard`, no `LowPriorityIO`): with
+throttled IO a job's cold Python startups stall behind any sustained disk writer on the host, and
+timing tests then fail that pass on hosted runners (2026-12-30, ZETA-583). `Nice 10` and the
+supervisor's load check keep the host usable.
 
 The LaunchDaemon starts at boot without a login (FileVault is off on the Mac mini) and restarts the
 runner when it exits. `ghrunner` has its own group, no password, no shell, and is hidden; it is not

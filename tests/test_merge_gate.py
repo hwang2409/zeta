@@ -493,6 +493,7 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     assert train_parents(gate) == [[git(gate.repo.origin, "rev-parse", "train/gate-1^1"), heads[13]],
                                    [gate.repo.main, heads[12]]]
     assert (git(gate.repo.work, "status", "--porcelain"), git(gate.repo.work, "rev-parse", "HEAD")) == checkout
+    assert not (gate.repo.work / ".git" / "FETCH_HEAD").exists()
     keys = gate.call_keys()
     assert {"PATCH pulls/12", "PATCH pulls/13", "POST issues/12/comments", "POST issues/13/comments"} <= set(keys)
     receipt = gate.receipt(merge_sha(TRAIN))
@@ -2403,3 +2404,19 @@ def test_parked_red_main_fix_loses_priority_when_main_turns_green(gate: Harness)
     receipt = gate.receipt(merge_sha(30))
     assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
     assert receipt["solo"] == "resuming after fresh macOS", receipt
+
+
+def test_gate_fetch_writes_no_fetch_head(gate: Harness) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"c.txt": "c"})
+    final = gate.repo.merge_main_into(12, mac)
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN))
+    gate.set(f"GET commits/{final}/check-runs", runs_reply((MAC, "queued", None)))
+    git(gate.repo.work, "update-ref", "-d", "refs/remotes/origin/main")
+    fetch_head = gate.repo.work / ".git" / "FETCH_HEAD"
+    assert not fetch_head.exists()
+    code, output = gate.run("macos-cover", "12", final)
+    assert code == 0 and f"macOS covered by {mac} + main merge {final}" in output, output
+    assert not fetch_head.exists()
+    assert git(gate.repo.work, "rev-parse", "origin/main") == gate.repo.main
+    assert git(gate.repo.work, "rev-parse", "--verify", f"{final}^{{commit}}") == final
