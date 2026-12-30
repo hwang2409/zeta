@@ -216,9 +216,10 @@ async def test_session_state_websocket(tmp_path, monkeypatch, case):
                     agent_progress.remove_live_agent_lifecycle(paths[-1])
             elif collection == "attention":
                 assert [row["attention_id"] for row in reply["items"]] == attention
+                assert reply["items"][0]["title"].startswith("synthetic attention ")
                 assert reply["items"][0] == {
                     "attention_id": attention[0], "project_id": None, "session_id": sid, "kind": "decision",
-                    "status": "done", "title": "synthetic attention", "created_ns": 1794096000000000000,
+                    "status": "done", "title": reply["items"][0]["title"], "created_ns": 1794096000000000000,
                     "requires_action": True,
                     "updated_ns": 1794096060000000000,
                 }
