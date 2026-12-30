@@ -1294,6 +1294,7 @@ class BackgroundChildAndForegroundToolBackend(OfflineBackend):
         self.command = command
         self.child_started = asyncio.Event()
         self.release_child = asyncio.Event()
+        self.child_fails = False
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
@@ -1336,6 +1337,8 @@ class BackgroundChildAndForegroundToolBackend(OfflineBackend):
                 await await_or_fail(
                     self.release_child.wait(), what="release background child"
                 )
+                if self.child_fails:
+                    raise RuntimeError("child failed")
                 blocks = [TextContent("child complete")]
             elif last_user == "run slowly":
                 blocks = [
@@ -2530,10 +2533,16 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
                     params = frame.get("params", {})
                     event = params.get("event")
                     tool_call = params.get("tool_call")
+                    # A root child's cancel is board-only: no parent turn follows, so
+                    # the child's terminal receipt frame closes its lifecycle.
                     if (
                         event == "tool_end"
                         and isinstance(tool_call, dict)
-                        and tool_call.get("id") == "child-call"
+                        and (
+                            tool_call.get("id") == "child-call"
+                            or tool_call.get("id") == agent.id
+                            and "notification_id" in params.get("data", {})
+                        )
                     ) or event in {"turn_end", "turn_aborted", "agent_end"}:
                         break
         except TimeoutError:
@@ -5422,6 +5431,8 @@ async def test_session_swap_reserves_child_completion_during_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = BackgroundChildAndForegroundToolBackend("unused")
+    # A failed child is urgent at root, so its completion still wakes the parent.
+    backend.child_fails = True
     server = ZetaServer(
         provider="codex",
         home=tmp_path,
