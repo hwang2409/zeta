@@ -458,16 +458,23 @@ async def _bash(
         pending: set[asyncio.Task[Any]] = set(process_tasks) | {abort_wait, timeout_wait}
         while True:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            aborted = abort_wait in done and abort_signal.is_set()
-            if not aborted and all(task.done() for task in process_tasks):
-                process_wait.result()
+            aborted = abort_signal.is_set()
+            reader_failed = any(
+                reader.done() and (reader.cancelled() or reader.exception() is not None)
+                for reader in (stdout_reader, stderr_reader)
+            )
+            complete = all(task.done() for task in process_tasks)
+            if not aborted and complete:
+                if not reader_failed:
+                    process_wait.result()
                 break
-            if aborted or timeout_wait in done:
-                timed_out = not aborted
+            if aborted or reader_failed or timeout_wait in done:
+                # A dead reader can keep the process blocked on a full pipe.
+                timed_out = not aborted and not reader_failed
                 reaping = True
                 await _kill_and_reap(process, process_tasks)
                 reaping = False
-                if aborted:
+                if aborted or abort_signal.is_set():
                     if effect is not None:
                         code, signal = _process_exit_facts(process.returncode)
                         effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
@@ -479,7 +486,7 @@ async def _bash(
         outcome: ProcessFailed | ProcessSuccess
         if timed_out:
             outcome = ProcessFailed("failed", "timeout", code, signal, True, duration)
-        elif any(reader.cancelled() or reader.exception() is not None for reader in (stdout_reader, stderr_reader)):
+        elif reader_failed:
             outcome = ProcessFailed("failed", "output_pipe", code, signal, False, duration)
         elif code == 0:
             outcome = ProcessSuccess("success", 0, duration)

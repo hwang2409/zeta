@@ -225,21 +225,26 @@ async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_rejec
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("failure", ["signal", "output_pipe"])
+@pytest.mark.parametrize("failure", ["signal", "output_pipe", "blocked_output_pipe"])
 async def test_bash_process_failure_rejects_even_with_exit_status(tmp_path, monkeypatch, failure):
     from zeta.tools import bash
 
-    if failure == "output_pipe":
+    if failure != "signal":
         read_pipe = bash._read_pipe
 
         async def broken_reader(pipe, capture, name, *args):
-            await read_pipe(pipe, capture, name, *args)
+            if name != "stdout" or failure == "output_pipe":
+                await read_pipe(pipe, capture, name, *args)
             if name == "stdout":
                 raise OSError("reader fixture failure")
 
         # test-contract: seam inject an output reader fault behind the real bash process.
         monkeypatch.setattr(bash, "_read_pipe", broken_reader)
-    command = "kill -TERM $$" if failure == "signal" else "exit 23"
+    command = {
+        "signal": "kill -TERM $$",
+        "output_pipe": "exit 23",
+        "blocked_output_pipe": "head -c 2000000 /dev/zero; exit 23",
+    }[failure]
     policy = ApprovalPolicy()
 
     def approve(event):
@@ -247,12 +252,61 @@ async def test_bash_process_failure_rejects_even_with_exit_status(tmp_path, monk
             assert policy.resolve(event.tool_call.id, "allow")
 
     result, _, _ = await run_script(tmp_path, f'''
-        try {{ await tools.bash({{command: {json.dumps(command)}}}); output("resolved"); }}
+        try {{ await tools.bash({{command: {json.dumps(command)}, timeout: 1}}); output("resolved"); }}
         catch (e) {{ output(e.name); }}
     ''', policy=policy, on_event=approve)
     assert json.loads(result.content) == "ToolError", "abnormal bash must reject, not resolve"
     call, = result.structured_content["code_mode"]["calls"]
-    assert call["error"]["kind"] == failure
+    assert call["error"]["kind"] == ("signal" if failure == "signal" else "output_pipe")
+
+
+@pytest.mark.parametrize("later", ["tool", "javascript"])
+async def test_uncaught_error_attributes_only_the_actual_failure(tmp_path, later):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    script = "try { await tools.bash({command: 'sleep 5', timeout: 0.2}); } catch (_) {}\n"
+    script += "await tools.read({path: 'missing-after-timeout'});" if later == "tool" else "null.x;"
+    result, _, _ = await run_script(tmp_path, script, policy=policy, on_event=approve)
+    assert result.is_error
+    assert "Nested call 1:" not in result.content, "caught timeout must not be reported as uncaught"
+    if later == "tool":
+        assert "missing-after-timeout" in result.content
+        assert "Nested call 2: read (error)." in result.content
+    else:
+        assert result.content.startswith("uncaught TypeError (line 2:1):")
+        assert "Nested call" not in result.content
+    assert result.structured_content["code_mode"]["calls"][0]["error"]["timed_out"] is True
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-diagnostic", "no-diagnostic"])
+async def test_registry_keeps_retry_excerpt_out_of_uncaught_diagnostics(tmp_path, monkeypatch, explicit):
+    from zeta.tools import read
+
+    async def read_miss(registry, arguments, abort_signal, *, execution_context):
+        structured = {"current_excerpt": "private-excerpt-canary"}
+        if explicit:
+            structured["error"] = {"kind": "error", "message": "the requested text did not match"}
+        return {
+            "content": [{"type": "text", "text": "retry with private-excerpt-canary"}],
+            "isError": True,
+            "structuredContent": structured,
+        }
+
+    # test-contract: seam return a retry-bearing result from the packaged read handler.
+    monkeypatch.setattr(read, "_read", read_miss)
+    caught, _, _ = await run_script(tmp_path, """
+        try { await tools.read({path: 'missing'}); }
+        catch (e) { output([e.content, e.structuredContent.current_excerpt]); }
+    """)
+    assert json.loads(caught.content) == ["retry with private-excerpt-canary", "private-excerpt-canary"]
+    uncaught, _, _ = await run_script(tmp_path, "await tools.read({path: 'missing'});", session_id="test-uncaught")
+    assert uncaught.is_error
+    assert "private-excerpt-canary" not in json.dumps(uncaught.to_dict())
+    assert ("the requested text did not match" in uncaught.content) is explicit
 
 
 async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_path):
@@ -1816,9 +1870,10 @@ async def test_code_bash_timeout_through_connected_serve_and_tui_replay(tmp_path
             frames += await _frames_until_event(reader, "turn_end")
         ends = {end["tool_result"]["tool_call_id"]: end["tool_result"] for end in _named_events(frames, "tool_end")}
         inner = ends["outer:code:1"]
-        assert "stdout-timeout-canary" in inner["content"]
-        assert "stderr-timeout-canary" in inner["content"]
         spill_path = inner["content_blocks"][0]["spill_path"]
+        saved_output = Path(spill_path).read_text()
+        assert "stdout-timeout-canary" in saved_output
+        assert "stderr-timeout-canary" in saved_output
         outer = store.tool_result("outer")
         assert outer is not None and outer.is_error is not caught
         page = (await _request(reader, writer, 4, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]

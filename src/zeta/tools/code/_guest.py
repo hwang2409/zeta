@@ -47,7 +47,9 @@ Dispatch = Callable[[str, dict[str, Any], int, ApprovalWait, WallLeft], Awaitabl
 
 
 class GuestError(ValueError):
-    pass
+    def __init__(self, message: str, *, call_index: int | None = None) -> None:
+        super().__init__(message)
+        self.call_index = call_index
 
 
 RUNTIME_MISSING = (
@@ -181,7 +183,7 @@ def _bound_utf8(text: str, limit: int) -> str:
     return encoded[:max(0, limit - len(suffix))].decode("utf-8", errors="ignore") + _TRUNCATED_SUFFIX
 
 
-def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
+def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> GuestError:
     """One bounded report for an uncaught script error; unselected tool text never leaks."""
     name = report["name"] if report["name"] in ERROR_NAMES else "Error" if report["name"] else "value"
     where = _script_position(report["stack"], header)
@@ -192,14 +194,16 @@ def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
         diagnostic = reply.get("diagnostic")
         if isinstance(error, dict) and error.get("name") in ERROR_NAMES:
             name = error["name"]
-        bounded = _bound_utf8(diagnostic, NESTED_TOOL_ERROR_LIMIT).rstrip("\n") if isinstance(diagnostic, str) else ""
-        return f"uncaught {name}{where}: {bounded}" if bounded else f"uncaught {name}{where}"
+            bounded = _bound_utf8(diagnostic, NESTED_TOOL_ERROR_LIMIT).rstrip("\n") if isinstance(diagnostic, str) else ""
+            text = f"uncaught {name}{where}"
+            return GuestError(f"{text}: {bounded}" if bounded else text, call_index=index)
+        return GuestError(f"uncaught {name}{where}")
     message = report["message"][:256]
     if name == "InternalError" and message == "out of memory":
-        return f"code mode ran out of memory (limit {MEMORY // 1024**2} MiB){where}"
+        return GuestError(f"code mode ran out of memory (limit {MEMORY // 1024**2} MiB){where}")
     if _holds_tool_text(message, replies):
-        return f"uncaught {name}{where}; its message repeats tool output and is not shown"
-    return f"uncaught {name}{where}: {message}"
+        return GuestError(f"uncaught {name}{where}; its message repeats tool output and is not shown")
+    return GuestError(f"uncaught {name}{where}: {message}")
 
 
 def _json_bytes(value: object) -> bytes:
@@ -255,7 +259,7 @@ class _Bridge:
             if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not int
                     or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
                 raise GuestError("invalid error report")
-            raise GuestError(_uncaught(message, self.header, self.replies))
+            raise _uncaught(message, self.header, self.replies)
         if self.incoming:
             raise GuestError("invalid call frame")
         if op == "call" and set(message) == {"op", "text", "end"}:
@@ -417,6 +421,8 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
                 diagnostic = "script execution stopped" if reason is None else f"script execution stopped: {reason.name}"
             raise GuestError(diagnostic) from exc
         finally:
+            if isinstance(bridge.error, GuestError):
+                raise bridge.error
             if bridge.error is not None:
                 raise GuestError(str(bridge.error)) from bridge.error
         if bridge.frames or bridge.incoming or bridge.pending_output or not bridge.emitted:
@@ -585,6 +591,8 @@ async def run_guest(
             deadline = None
         if timeout_reason[0]:
             raise GuestError(timeout_reason[0]) from error
+        if isinstance(error, GuestError):
+            raise error
         if error is not None:
             raise GuestError(str(error)) from error
         return value

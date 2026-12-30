@@ -110,7 +110,7 @@ def _nested_error(result: ToolResult, error_class: str) -> dict[str, str | int |
 
 def _finalize_result(
     source: str, content: str, output_bytes: int, summaries: list[dict[str, Any]], *, error: bool,
-    started: list[str],
+    started: list[str], uncaught_call: int | None,
 ) -> StructuredToolResult:
     calls = sorted(summaries, key=lambda summary: summary["index"])
     projection = {
@@ -121,10 +121,10 @@ def _finalize_result(
     while calls and len(json.dumps(projection).encode()) > FRAME:
         calls.pop()
         projection["omitted_calls"] += 1
-    failed = next(filter(lambda row: row.get("error") is not None, calls), {})
-    diagnostic = failed.get("error", {})
-    exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
-    if error and failed:
+    failed = next((row for row in calls if row["index"] == uncaught_call and "error" in row), None)
+    if failed is not None:
+        diagnostic = failed["error"]
+        exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
         content += f"\nNested call {failed['index']}: {failed['name']} ({diagnostic['kind']}{exit_suffix})."
     if error and started:
         # The children keep running after a failed script; the model must know their handles.
@@ -204,13 +204,18 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
     source = arguments["script"]
     error = False
     emitted = b""
+    uncaught_call = None
     try:
         emitted = await run_guest(source, sorted(execute.exposed_names), dispatch)
         content = _bounded_output(emitted)
     except (GuestError, TimeoutError, UnicodeError) as exc:
         error = True
         content = str(exc) or "code mode wall deadline exceeded"
-    return _finalize_result(source, content, len(emitted), summaries, error=error, started=started)
+        if isinstance(exc, GuestError):
+            uncaught_call = exc.call_index
+    return _finalize_result(
+        source, content, len(emitted), summaries, error=error, started=started, uncaught_call=uncaught_call,
+    )
 
 
 def register(registry: ToolRegistry) -> None:
