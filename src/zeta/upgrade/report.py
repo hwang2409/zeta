@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
+OUT_OF_SCOPE = "a host outside this connection's read scope"
+
 
 def _short(sha: str | None) -> str:
     return "unknown" if sha is None else sha[:12]
@@ -63,3 +68,41 @@ def render_status(value: dict) -> str:
     if value["steps"]:
         lines += ["  next", *(f"    {step}" for step in value["steps"])]
     return "\n".join(lines)
+
+
+def scope_plan(plan: dict, visible: frozenset[str], own_pid: int) -> dict:
+    """A plan as a scoped reader sees it: only hosts with a root in `visible` (and the
+    reader's own `own_pid` server), only their visible roots, and no text naming the rest."""
+    hosts, hidden = _scope_hosts(plan["hosts"], visible, own_pid)
+    return {**plan, "hosts": hosts, "blockers": _redact(plan["blockers"], hidden)}
+
+
+def scope_status(status: dict, visible: frozenset[str], own_pid: int) -> dict:
+    attempt = status["attempt"]
+    if attempt is None:
+        return status
+    hosts, hidden = _scope_hosts(attempt["hosts"], visible, own_pid)
+    shown = {host["pid"] for host in hosts}
+    error = attempt["error"] and "; ".join(_redact(attempt["error"].split("; "), hidden))
+    return {**status, "steps": _redact(status["steps"], hidden, marker=False), "attempt": {
+        **attempt, "hosts": hosts, "error": error,
+        "parked": [pid for pid in attempt["parked"] if pid in shown],
+        "reopened": [pid for pid in attempt["reopened"] if pid in shown]}}
+
+
+def _scope_hosts(hosts: list[dict], visible: frozenset[str], own_pid: int) -> tuple[list[dict], list[re.Pattern]]:
+    shown, hidden = [], []
+    for host in hosts:
+        roots = [root for root in host["roots"] if root in visible]
+        hidden += [re.compile(re.escape(root)) for root in host["roots"] if root not in visible]
+        if roots or host["pid"] == own_pid:
+            shown.append({**host, "roots": roots})
+        else:
+            hidden.append(re.compile(rf"\bpid {host['pid']}\b"))
+    return shown, hidden
+
+
+def _redact(texts: Iterable[str], hidden: list[re.Pattern], *, marker: bool = True) -> list[str]:
+    texts = list(texts)
+    kept = [text for text in texts if not any(pattern.search(text) for pattern in hidden)]
+    return kept if len(kept) == len(texts) or not marker else [*kept, OUT_OF_SCOPE]

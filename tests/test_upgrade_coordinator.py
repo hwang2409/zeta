@@ -8,6 +8,7 @@ process, with the real receipts the parked waiter and the relaunch read.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -772,3 +773,59 @@ def test_a_plan_with_unknown_sides_is_not_up_to_date_and_names_only_the_install_
     # The host is not "not the checkout": nobody knows the checkout's build, and the install blocker says why.
     assert plan.blockers == (blocked.problem(),), plan.blockers
     assert "None" not in render_plan(plan.to_json())
+
+
+@pytest.mark.asyncio
+async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope(tmp_path):
+    from tests.support.serve_close import close_serve
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness
+    from zeta.upgrade._provenance import birth_of
+    from zeta.upgrade.report import OUT_OF_SCOPE
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)  # this serve reads project alpha
+    mine = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    hidden = await asyncio.to_thread(harness.session, harness.other_project)
+    home = harness.server.home
+    # Two live TUI hosts: one holds an alpha root and a beta root, one only a beta root.
+    hosts = [await asyncio.create_subprocess_exec(sys.executable, "-c", "import sys; sys.stdin.read()",
+                                                  stdin=asyncio.subprocess.PIPE) for _ in range(2)]
+    partial, foreign = (host.pid for host in hosts)
+    try:
+        with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records, \
+                life._receipt.directory(records, watch.HOSTS, create=True) as directory:
+            for pid, roots in ((partial, [mine, other]), (foreign, [hidden])):
+                life._receipt.replace(directory, f"{pid}.json", {
+                    "pid": pid, "birth": birth_of(pid), "surface": "tui", "build": None, "roots": roots, "idle": True})
+        coordinator._write_journal(home, coordinator.Journal(
+            "b" * 32, "aborted", str(tmp_path), "1" * 40, "2" * 40, OLD_EPOCH, TARGET_EPOCH, False,
+            [{"pid": partial, "surface": "tui", "roots": [mine, other], "idle": True, "sha": "1" * 40},
+             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40}],
+            step="aborted", parked=[partial, foreign],
+            error=f"tui pid {partial} ({mine}, {other}) was still busy; tui pid {foreign} ({hidden}) could not drain"))
+        await harness.server.start()
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
+        harness.writers.append(writer)
+        client = ServeClient(reader, writer)
+        hello = await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["upgrade_v1"]})
+        assert "result" in hello, hello
+        plan = (await client.request("plan", "upgrade_plan", {}))["result"]
+        status = (await client.request("status", "upgrade_status", {}))["result"]
+
+        shown = {host["pid"]: host["roots"] for host in plan["hosts"]}
+        assert shown[partial] == [mine] and foreign not in shown, shown
+        attempt = status["attempt"]
+        assert [(host["pid"], host["roots"]) for host in attempt["hosts"]] == [(partial, [mine])]
+        assert attempt["parked"] == [partial] and attempt["error"] == OUT_OF_SCOPE, attempt
+        assert OUT_OF_SCOPE in plan["blockers"]
+        for text in (json.dumps(plan), json.dumps(status)):
+            assert other not in text and hidden not in text and f"pid {foreign}" not in text, text
+        assert any(mine in step for step in status["steps"]), "an in-scope root keeps its resume step"
+        # The home's owner (the CLI and TUI) still sees every host.
+        assert {host.pid for host in coordinator.plan(home, fetch=False).hosts} >= {partial, foreign}
+    finally:
+        for host in hosts:
+            host.stdin.close()
+            await await_or_fail(host.wait(), what="fake host exit")
+        await close_serve(harness.server, *harness.writers)

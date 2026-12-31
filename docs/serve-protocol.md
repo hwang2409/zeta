@@ -4970,13 +4970,20 @@ and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
 `recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
 attempt names its `backup`, the `parked` host PIDs that closed for it and the
 `reopened` ones that came back, and the detached coordinator's `log` file.
+Both replies are cut to the connection's read scope: `hosts` lists only hosts
+with a root the scope may read (and this server itself), each with only those
+roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+`error` that names any other host or root is replaced by
+`a host outside this connection's read scope`. `up_to_date` is `false` while
+any SHA or epoch is unknown (`null`).
 
 `upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
 user reviewed. It replies `{"state":"started"}` once a detached coordinator
 runs, or `{"state":"refused","reason":"..."}` when the target moved, the plan
 has blockers, or the install is up to date. The coordinator then drains this
-server like every other host: requests that could start work wait, every
-resident root must finish its work by itself, and the server closes with
+server like every other host: a request that could start work declines the
+drain at once and runs, so the attempt aborts and names this server; otherwise
+every resident root must finish its work by itself, and the server closes with
 `server_closing` and relaunches with the same command on the outcome's build,
 reopening the same roots before its listener starts. Clients reconnect
 normally. Plan and status are reads (observers may call them); apply needs a
