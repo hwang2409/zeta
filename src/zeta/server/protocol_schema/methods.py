@@ -7,6 +7,7 @@ fields stay valid. Legacy methods read only the params they know, so their param
 
 from __future__ import annotations
 
+from ...cli import usage
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
@@ -232,6 +233,11 @@ DEFS: dict[str, dict[str, object]] = {
 
 _PAGE = {"type": "integer", "minimum": 1, "maximum": 200}
 _CURSOR = _nullable(STRING)
+_USAGE_HANDLE = "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(:[1-9][0-9]{0,17}){0,16}$"
+_USAGE_STATS = {
+    name: INTEGER if name in ("requests", "missing_input", "missing_output") else _nullable(INTEGER)
+    for name in usage.STAT_FIELDS
+}
 _ROWS = _array(OBJECT)
 
 
@@ -519,6 +525,21 @@ _TELEMETRY = {
             "next_cursor": _CURSOR,
         }),
     ),
+    "usage_query": (
+        _params(optional={
+            "since": _nullable({"type": "string", "pattern": "^(all|[1-9][0-9]{0,4}[mhdw])$"}),
+            "by": _enum("session", "model", "project"),
+            "session_id": {"type": "string", "pattern": _USAGE_HANDLE},
+            "limit": _PAGE, "cursor": _CURSOR,
+        }),
+        _object({
+            "scope": _enum("session", "project"), "since": STRING, "start": _nullable(STRING), "as_of": STRING,
+            "by": _enum("session", "model", "project"),
+            "rows": _array(_object({"key": OBJECT, **_USAGE_STATS})), "total": _object(_USAGE_STATS),
+            "coverage": _object({"partial": BOOLEAN, **{name: INTEGER for name in usage.COVERAGE_FIELDS}}),
+            "account_attribution": {"const": "unavailable"}, "next_cursor": _CURSOR,
+        }),
+    ),
     "telemetry_operation_evidence": (
         _params({"session_id": _HEX_ID, "operation_id": _HEX_ID}, {"cursor": STRING, "limit": _LIMIT}),
         _object({
@@ -778,6 +799,23 @@ _SESSION = {
         _object(_SESSION_ID, {"include_unavailable": BOOLEAN}),
         _object({"commands": _array(_object({"name": STRING, "description": STRING, "kind": STRING})), "notices": STRINGS}),
     ),
+    "attention_form": (
+        {"oneOf": [
+            _params({**_SESSION_ID, "operation": {"const": "detail"}, "id": STRING}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"const": "accept"}, "content": OBJECT}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"enum": ["decline", "cancel"]}}),
+        ]},
+        {"oneOf": [
+            _params({"state": {"const": "claimed"}}),
+            _params({"form": _object({
+                "id": STRING, "kind": {"const": "server_form"}, "server": STRING,
+                "tool": STRING, "tool_call_id": STRING, "expires_at": {"type": "number"},
+                "message": STRING, "requested_schema": OBJECT, "warning": STRING,
+            }, {"code_parent_id": STRING})}),
+        ]},
+    ),
     "slash_run": (_object({**_SESSION_ID, "text": STRING}), _object({"kind": STRING})),
     # the resource variant (account_list_idle_v1) needs no session and wraps the rows
     "account_list": (
@@ -981,7 +1019,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             {"kind": _enum(*sorted(KINDS)), "title": _TEXT, "body": STRING, "delivery_id": STRING},
             {"to_session": STRING, "in_reply_to": STRING},
         )}),
-        "result": _data({"message_id": STRING, "pending": BOOLEAN}),
+        "result": _data(
+            {"message_id": STRING, "pending": BOOLEAN},
+            {"close_status": _enum("pending", "failed")},
+        ),
     },
     "project_init": {
         "params": _params({"directory": _TEXT}, {"name": _nullable(STRING)}),
@@ -997,6 +1038,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "kind": STRING, "text": STRING, "remaining_seconds": INTEGER, "owner_pid": INTEGER,
             "owner_start_nonce": True,
         }))}),
+    },
+    "resume_candidates": {
+        "params": _params(),
+        "result": _object({"sessions": _array(_object({
+            "session_id": STRING, "name": STRING, "updated_at": STRING,
+            "unfinished_children": INTEGER, "latest_child": STRING,
+        }, closed=True)), "complete": BOOLEAN}, closed=True),
     },
     "session_compact": {
         "params": _params({"session_id": STRING}),

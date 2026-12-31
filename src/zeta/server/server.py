@@ -8,7 +8,6 @@ import secrets
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -18,7 +17,7 @@ from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
-from ..core.session import SessionError
+from ..core.session import SessionError, env_home
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -31,10 +30,8 @@ from ..storage_format import (
     drain_releases,
     feature_enabled,
     pending_releases,
-    storage_upgrade,
 )
 from ..telemetry import Telemetry, TelemetryError
-from ..tools.code._guest import missing_runtime_notice
 from ..upgrade.hooks import serve_startup
 from . import (
     accounts,
@@ -44,12 +41,17 @@ from . import control as control_module
 from .accounts import AccountOperations
 from .approval_settlement import RequestSettlement, request_settlement
 from .approval_settlement.owner import ExcInfo, queue_traceback
+from .attention_forms import (
+    bind_attention_forms,
+    detach_attention_forms,
+    stage_attention_forms,
+)
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
+from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
-from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
 from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
@@ -58,18 +60,12 @@ from .protocol import (
     MAX_FRAME_BYTES,
     ErrorDescriptor,
     EventDescriptor,
-    FeatureDescriptor,
     FrameCodec,
     FrameWriteOwner,
     MethodDescriptor,
     ProtocolError,
     _Frame,
-    hello_result,
-    negotiate_protocol_version,
-    negotiated_features,
     resource_error,
-    storage_gated_off,
-    storage_upgrade_signal,
 )
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
@@ -154,7 +150,7 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser() if home is not None else _home()
+        self.home = Path(home).expanduser() if home is not None else env_home()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -366,6 +362,12 @@ class ZetaServer:
             await record.control._event(
                 envelope.event, session_id=envelope.source.session_id, turn_id=turn_id,
             )
+
+    def publish_operator_notice(self, data: dict[str, object], source: SessionEventSource | None = None) -> None:
+        """The operator notice sideband (ReplayOutput.publish_notice); a TUI's observer passes no source."""
+        source = source or self._borrowed_source
+        if self.connections is not None and source is not None and source.session_id is not None:
+            self.connections.publish_notice(self.controllers.event_owner(source), source.session_id, data)
 
     def publish_session_event(
         self, source: SessionEventSource, event: EventDescriptor, **fields: Any,
@@ -652,16 +654,6 @@ class ZetaServer:
         await client.run(hello)
 
 
-@dataclass(frozen=True)
-class _HelloNegotiation:
-    protocol_version: str
-    client_version: str | None
-    features: tuple[str, ...]
-    role: object
-    extended: bool
-    requested_features: bool
-
-
 class _Client:
     def __init__(
         self,
@@ -680,6 +672,8 @@ class _Client:
         self.connections = server.connections
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
+        self._attention_forms = None
+        self._staged_attention_forms = None
         self.handshaken = False
         # sticky: a legacy hello, the controller role, or a subscription exempts it from the unattached idle deadline
         self._attached = False
@@ -838,7 +832,11 @@ class _Client:
             except ProtocolError as exc:
                 request = exc
             descriptor = MethodDescriptor.for_wire(request["method"]) if isinstance(request, dict) else None
-            if descriptor is not None and descriptor.control_lane:
+            decisions_read = (
+                isinstance(request, dict) and request["method"] == "slash_run"
+                and request["params"].get("text") in ("/decisions", "/decisions action")
+            )
+            if descriptor is not None and (descriptor.control_lane or decisions_read):
                 task = asyncio.create_task(self._handle(request))
                 self._control.add(task)
                 task.add_done_callback(self._control.discard)
@@ -849,6 +847,7 @@ class _Client:
         """Peer EOF while a request runs: start no new request, hold the slot
         until the handler and the control requests sent before EOF end, and
         cancel them only once another controller contends for the slot."""
+        detach_attention_forms(self)
         if self.connections.frozen:
             return
         if self._local_close:
@@ -1135,6 +1134,7 @@ class _Client:
         )
 
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
+        detach_attention_forms(self)
         if self._controller_release is not None:
             return self._controller_release
         if (
@@ -1234,7 +1234,7 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
-        hello = self._negotiate_hello(params)
+        hello = negotiate_hello(self, params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if hello.role == "controller":
             start = time.monotonic()
@@ -1246,30 +1246,36 @@ class _Client:
         admission = None
         acquisition = None
         try:
-            admission = self._admit_controller_hello(hello)
-            multi = admission is not None and admission.mode == "multi"
-            # Multi must refuse a conflicting hello before claiming its output queue.
-            role = "controller" if multi else self._claim_hello_role(hello)
-            result = self._hello_result(hello, role)
-            if role == "controller":
-                requested_id = params.get("session_id")
-                session_id = requested_id if multi and isinstance(requested_id, str) else None
-                with self.server.controllers.owned(self, session_id) as controller:
-                    acquisition = controller.acquisition
-                    if multi:
-                        self._claim_hello_role(hello)
-                    with controller.control.hold_wake_start():
-                        await self._setup_controller_hello(params, deadline, controller)
-            elif "mcp_bindings" in params:
-                raise ProtocolError(
-                    ErrorDescriptor.INVALID_PARAMS,
-                    "mcp_bindings require a controller connection",
-                )
-            if admission is not None:
-                self.server.controllers.commit_hello(admission)
-            if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
-            self.handshaken = True
+            with contextlib.ExitStack() as setup:
+                admission = self._admit_controller_hello(hello)
+                multi = admission is not None and admission.mode == "multi"
+                # Multi must refuse a conflicting hello before claiming its output queue.
+                role = "controller" if multi else self._claim_hello_role(hello)
+                result = hello_reply(self, hello, role)
+                if role == "controller":
+                    requested_id = params.get("session_id")
+                    session_id = requested_id if multi and isinstance(requested_id, str) else None
+                    with self.server.controllers.owned(self, session_id) as controller:
+                        acquisition = controller.acquisition
+                        if multi:
+                            self._claim_hello_role(hello)
+                        with controller.control.hold_wake_start():
+                            await self._setup_controller_hello(params, deadline, controller, setup)
+                elif "mcp_bindings" in params:
+                    raise ProtocolError(
+                        ErrorDescriptor.INVALID_PARAMS,
+                        "mcp_bindings require a controller connection",
+                    )
+                if admission is not None:
+                    self.server.controllers.commit_hello(admission)
+                if acquisition is not None:
+                    with self.server.controllers.commit_session(
+                        acquisition, self.resident_release_policy
+                    ) as committed:
+                        bind_attention_forms(self, committed, commit=True)
+                elif role == "controller":
+                    bind_attention_forms(self, controller, commit=True)
+                self.handshaken = True
         except BaseException:
             try:
                 if acquisition is not None:
@@ -1281,7 +1287,7 @@ class _Client:
             raise
         return True, result
 
-    def _admit_controller_hello(self, hello: _HelloNegotiation) -> HelloAdmission | None:
+    def _admit_controller_hello(self, hello: HelloNegotiation) -> HelloAdmission | None:
         if hello.role != "controller":
             return None
         try:
@@ -1296,7 +1302,7 @@ class _Client:
         self._hello_admission = admission
         return admission
 
-    def _claim_hello_role(self, hello: _HelloNegotiation) -> str:
+    def _claim_hello_role(self, hello: HelloNegotiation) -> str:
         return self.connections.negotiate_role(
             self,
             hello.role,
@@ -1322,7 +1328,8 @@ class _Client:
         self,
         params: dict[str, Any],
         deadline: float,
-        controller: SessionController,
+        controller: SessionUse,
+        setup: contextlib.ExitStack,
     ) -> None:
         reconnect_bindings = None
         if "mcp_bindings" in params:
@@ -1362,6 +1369,7 @@ class _Client:
                 require_host_binding=require_host_binding,
             )
         if reconnect_bindings is not None:
+            setup.enter_context(stage_attention_forms(self, controller.control, existing=True))
             await controller.control.reattach_mcp_bindings(*reconnect_bindings)
         self.connections.activate_controller(self)
         if not reconnect:
@@ -1385,91 +1393,6 @@ class _Client:
 
     _dispatch = _dispatch_request
 
-    def _negotiate_hello(self, params: dict[str, Any]) -> _HelloNegotiation:
-        if self.handshaken:
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_REQUEST, "hello may only be sent once"
-            )
-        version = params.get("protocol_version")
-        raw_client_version = params.get("client_version")
-        client_version = raw_client_version if isinstance(raw_client_version, str) else None
-        protocol_version = negotiate_protocol_version(version, client_version)
-        requested = params.get("features")
-        if requested is not None and (
-            not isinstance(requested, list)
-            or not all(isinstance(item, str) for item in requested)
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "features must be an array of strings"
-            )
-        extended = protocol_version != "1.0"
-        offered = set(requested or ()) if extended else set()
-        # features this server cannot serve; the registry then drops their dependents
-        if "state_read_v1" in offered and not state_read_available():
-            offered.discard("state_read_v1")
-        if self.server.projects is None:
-            offered = {item for item in offered if not item.startswith("projects")}
-        if self.server._borrowed:
-            offered.discard("session_park")
-        offered.difference_update(storage_gated_off(self.server.manager.observed_storage_epoch))
-        if protocol_version == "1.1":
-            offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
-        if protocol_version != "1.2":
-            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1)
-            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1)
-            offered.discard(FeatureDescriptor.RESIDENT_HEALTH_V1)
-            offered.discard(FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1)
-        accepted = negotiated_features(offered)
-        role = params.get("role", "controller")
-        if role == "controller" and self.max_role == "observer":
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
-            )
-        return _HelloNegotiation(
-            protocol_version,
-            client_version,
-            tuple(accepted),
-            role,
-            extended,
-            requested is not None,
-        )
-
-    def _hello_result(
-        self, hello: _HelloNegotiation, role: str
-    ) -> dict[str, object]:
-        requests = MethodDescriptor.advertised(
-            hello.protocol_version, self.features, role
-        )
-        capabilities: dict[str, object] = {
-            "requests": requests,
-            "notifications": ["event"],
-        }
-        if hello.extended and hello.requested_features:
-            capabilities["features"] = list(hello.features)
-        unavailable = self.server.manager.project_registry_unavailable
-        result = hello_result(
-            hello.protocol_version,
-            capabilities,
-            unavailable.warning if unavailable is not None else None,
-        )
-        snapshot = self.server._home_approval.snapshot
-        result.update(
-            instance_id=self.server.instance_id,
-            enforce_approvals=self.server._enforce_approvals,
-            default_approval_mode=snapshot.effective_default,
-            persistent_approval_grants_allowed=not self.server._enforce_approvals,
-        )
-        startup_notices = [*self.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
-        upgrade = storage_upgrade(self.server.manager.observed_storage_epoch)
-        if upgrade is not None:
-            result["storage_upgrade"] = storage_upgrade_signal(upgrade)
-            startup_notices.append(upgrade.notice())
-        if startup_notices:
-            notices = result.setdefault("notices", [])
-            assert isinstance(notices, list)
-            notices.extend(startup_notices)
-        return result
-
     async def _write(self, payload: _Frame) -> bool:
         try:
             written = await self.connections.send(self, payload)
@@ -1483,12 +1406,6 @@ class _Client:
         return await self.server._frame_writes.write(
             self.codec, self.writer, payload, self._write_lock
         )
-
-
-def _home() -> Path:
-    from ..core.session import env_home
-
-    return env_home()
 
 
 __all__ = ["ZetaServer"]

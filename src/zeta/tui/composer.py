@@ -21,6 +21,7 @@ from rich.text import Text
 
 from ..core.abort import AbortSignal
 from ..core.slash import compaction_row_text
+from ..input_redaction import redact_oauth_callbacks
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
     FAILED_TURN_ERROR,
@@ -67,6 +68,9 @@ from .render import (
 from .user import rendered_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
+# Running tool output paints at the child-event rate: a fast writer emits one
+# update per pipe chunk, and a paint per chunk costs most of the TUI thread.
+TOOL_OUTPUT_PAINT_INTERVAL = 0.1
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +91,8 @@ class TurnConsumerMixin:
     _stream_invalidation_handle: asyncio.TimerHandle | None = None
     _stream_invalidation_pending = False
     _background_invalidation_handle: asyncio.TimerHandle | None = None
+    _tool_invalidation_handle: asyncio.TimerHandle | None = None
+    _tool_invalidation_pending = False
     _compaction_markers_seen = 0
 
     def _schedule_stream_invalidation_release(self) -> None:
@@ -123,6 +129,39 @@ class TurnConsumerMixin:
             self._stream_invalidation_handle = None
         self._stream_invalidation_pending = False
         self._invalidate_prompt()
+
+    def _invalidate_tool_output_prompt(self) -> None:
+        """Paint running tool output now, then at most once per tool frame."""
+
+        if self._tool_invalidation_handle is not None:
+            self._tool_invalidation_pending = True
+            return
+        self._invalidate_prompt()
+        self._schedule_tool_invalidation_release()
+
+    def _schedule_tool_invalidation_release(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._tool_invalidation_handle = loop.call_later(
+            TOOL_OUTPUT_PAINT_INTERVAL, self._release_tool_invalidation
+        )
+
+    def _release_tool_invalidation(self) -> None:
+        self._tool_invalidation_handle = None
+        if self._tool_invalidation_pending:
+            self._tool_invalidation_pending = False
+            self._invalidate_prompt()
+            self._schedule_tool_invalidation_release()
+
+    def _cancel_tool_invalidation(self) -> None:
+        """Drop a pending tool-output frame; the caller paints the newer state."""
+
+        if self._tool_invalidation_handle is not None:
+            self._tool_invalidation_handle.cancel()
+            self._tool_invalidation_handle = None
+        self._tool_invalidation_pending = False
 
     def _invalidate_background_prompt(self) -> None:
         """Coalesce visible background changes to ten paints per second."""
@@ -335,6 +374,10 @@ class TurnConsumerMixin:
                                 self._print_event_row(event, rendered, blank_before=None)
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
+                    if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                        self._invalidate_tool_output_prompt()
+                        continue
+                    self._cancel_tool_invalidation()
                     self._invalidate_prompt()
                     if event.type is StreamEventType.TOOL_EXECUTION_END and stop_after_tool:
                         break
@@ -367,6 +410,7 @@ class TurnConsumerMixin:
                 self._standalone_abort_signal = None
             spinner_task.cancel()
             await asyncio.gather(spinner_task, return_exceptions=True)
+            self._cancel_tool_invalidation()
             self._finish_stream_invalidation()
         return notification_failure
 
@@ -896,6 +940,15 @@ class SubmissionMixin:
             return "nothing queued; type a message and press shift+enter"
         return ""
 
+    def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
+        self._agent_navigation.transcript_control.prompt_history.append(
+            self._viewed_session_path(), redact_oauth_callbacks(value)
+        )
+        if draft_revision is None:
+            self._draft.clear()
+        else:
+            self._draft.clear_submitted(draft_revision)
+
     def _submit_input(
         self, value: str, *, internal: bool = False, steer: bool = False
     ) -> None:
@@ -907,7 +960,7 @@ class SubmissionMixin:
         # Any submission retires an open model picker: its card would otherwise
         # linger with keys that no longer do anything.
         self._dismiss_model_picker()
-        text, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(redact_oauth_callbacks(value))
         if passthrough is not None:
             self._draft.mark_submitted()
             task = asyncio.create_task(self._run_shell_passthrough(passthrough))
@@ -940,7 +993,7 @@ class SubmissionMixin:
             self._submit_input(value, steer=steer)
             await asyncio.sleep(0)
             return
-        text, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(redact_oauth_callbacks(value))
         if passthrough is not None:
             self._draft.mark_submitted()
             await self._run_shell_passthrough(passthrough)
