@@ -2913,8 +2913,8 @@ cached limit windows; a known active exhaustion can still show 100 when the
 cache is stale. The server does not refresh usage to produce this row. A count
 of zero means no alternatives are known from the cache, not that the provider
 is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
-This count, `account_limit.alternative`, and automatic child moves and provider
-switches skip an account that the provider rejected for spent extra usage
+This count and automatic moves and provider switches (of children and root
+sessions) skip an account that the provider rejected for spent extra usage
 until a request on that login succeeds, and an account that signs in to the
 same provider login as a spent or rejected account. The server keeps the
 rejection in memory only, so a restart forgets it.
@@ -3992,7 +3992,14 @@ whose list holds the successor. The event is live only and is not stored.
 
 A native child held at a usage limit, refused for an account limit or login, or
 refused a model continues on another account of its model, or on the next model
-of its model class, with the same conversation and worktree. Each switch sends
+of its model class, with the same conversation and worktree. A root session
+does the same on its own account context: the model class is the home
+`settings.toml` top-level `model_class` (absent: account moves on the session's
+own model only), the account change goes through the same commit as
+`account_switch`, and the model change through the same commit as a model change
+in `set_settings`. The account a user chose with `account_switch` (or `/accounts`)
+is a preference: failover tries it first while it has room, and it never stops a
+move. Each switch sends
 one live `account_failover` event to clients that negotiated
 `account_failover_v1` (offered only on a home with the account pool):
 
@@ -4000,12 +4007,17 @@ one live `account_failover` event to clients that negotiated
 {"agent_instance_id":"s1:1","cause":"usage_limit","class":"frontier","from_account":"anthropic:work","to_account":"codex:work2","from_model":"claude-opus-5-5","to_model":"gpt-6.2-sol"}
 ```
 
+`agent_instance_id` names the child; a root session's own switch omits it.
 `cause` is `usage_limit`, `account_limit`, `login_required`, or
-`model_unavailable`; `class` is the class name, or `null` for a profile with one
-model; `from_account` is `null` when unknown. Accounts are `provider:name`
+`model_unavailable`; `class` is the class name, or `null` for a profile (or a
+root) with one model; `from_account` is `null` when unknown. Accounts are `provider:name`
 labels, never identities or tokens. A switch wakes no agent; the child's row
 `provider_switch` shows the last one. Only a child with no target left wakes its
-parent, with `child_hold`.
+parent, with `child_hold`. A root session with no target keeps its subscription
+hold; a user turn refused for a login or a model sends a `retry` event with
+`data.kind` `account_wait`, `reason` (the cause), `until` (seconds since the
+epoch, the next check), and `text`, and waits until the pool has an account for
+it. A notification turn does not wait: it ends as before.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -5505,20 +5517,22 @@ credential/account changes. This kind can include these fields:
 A subscription limit (Codex HTTP 429 with `error.type: "usage_limit_reached"`)
 uses the same kind with `limit: "subscription"`. The turn holds until the
 reset time instead of ending, and `text` reads `<account> subscription limit
-until <local reset>; switch account or log in to resume`. An Anthropic
+until <local reset>; log in to resume`. An Anthropic
 extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
-provider; checking again at <local time>; switch account or log in to resume
+provider; checking again at <local time>; log in to resume
 (<provider hint>)`. `reset_known` is additive. A re-login or a user account
-switch wakes the hold at once and probes again. The runtime never switches
-accounts by itself: an `account_limit` event with the recovery suggestion
-follows the `retry` event, and only the client or user acts on it.
+switch wakes the hold at once and probes again. An `account_limit` event naming
+the spent account follows the `retry` event; on a home with the account pool the
+session then fails over by itself to another account or model with room (see
+[account failover](#account-failover-account_failover_v1-feature)) and the hold
+ends.
 
 An OpenAI-compatible endpoint account that answers HTTP 402 (insufficient
 credits) does not hold in place, even with `Retry-After`: a user turn ends at
-once with `account_limit` (`reset_known: false`, `action: "accounts"`,
-`alternative: null`, and fixed Zeta `detail`, never the endpoint's own text)
+once with `account_limit` (`reset_known: false` and fixed Zeta `detail`, never
+the endpoint's own text)
 and `error` `subscription_limit`. Its five-minute next check only gates
 notification turns.
 
@@ -6046,15 +6060,14 @@ error code and message. Provider status and origin remain internal.
 - `account_switch`: takes `session_id` and `account` (`provider:name`), requires
   an idle session, and switches only that session through the native-context
   boundary. Its response contains the selected `account` and `replay: false`.
-  The client uses this after an `account_limit` event; Zeta never retries the
+  The selected account is a preference: account failover tries it first while
+  it has room and moves away from it when it is spent. Zeta never retries the
   failed request. `account_limit.data` contains `account`, UTC `resets_at`,
-  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
-  `action` (`switch`, `accounts`, or `none`), an optional single
-  `alternative`, and `detail` (string) only when the provider gave a recovery
-  hint: its own text on one printable line, at most 300 characters. For an
-  OpenAI-compatible endpoint account (HTTP 402, insufficient credits) `detail`
-  is fixed Zeta text, `action` is `accounts` (or `none` in a child), and there is
-  never an `alternative`: an endpoint names at most one account. When
+  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean), and
+  `detail` (string) only when the provider gave a recovery hint: its own text on
+  one printable line, at most 300 characters. For an OpenAI-compatible endpoint
+  account (HTTP 402, insufficient credits) `detail` is fixed Zeta text; endpoint
+  accounts never fail over. When
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients

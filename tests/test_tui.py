@@ -2507,7 +2507,6 @@ def test_scrollback_stream_events_render() -> None:
             data={
                 "account": "codex:work",
                 "resets_at": "2026-10-27T18:31:48Z",
-                "action": "accounts",
             },
         ),
         StreamEventType.ACCOUNT_STATE_UNKNOWN: StreamEvent(
@@ -17957,146 +17956,10 @@ def test_accounts_picker_rename_and_email_render(tmp_path: Path) -> None:
     assert "n rename" in plain
 
 
-def _limit_tui(
-    tmp_path: Path,
-) -> tuple[TUIApp, SessionAccountContext, ConversationStore]:
-    home = tmp_path / "home"
-    first = AccountId("codex", "first")
-    second = AccountId("codex", "second")
-    for account in (first, second):
-        named_account_credentials(home, account.provider, account.name).save(
-            OAuthTokens(account.name, "refresh", 9_999_999_999)
-        )
-    AccountStore(home).set_default(first)
-    manager = SessionManager(home)
-    opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
-    context = SessionAccountContext.load(home, manager, opened.metadata)
-    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
-    loop.manager = manager
-    loop.session_metadata = opened.metadata
-    loop.account_context = context
-    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-    app._presenter.print_unit = Mock()
-    return app, context, opened.store
-
-
 def test_tui_renders_account_state_unknown() -> None:
     rendered = render_event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN))
     assert "account state unknown" in renderable_plain(rendered)
     assert "/accounts" in renderable_plain(rendered)
-
-
-@pytest.mark.asyncio
-async def test_limit_notice_renders_and_switch_key_switches_session(
-    tmp_path: Path,
-) -> None:
-    app, context, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    event = StreamEvent(
-        StreamEventType.ACCOUNT_LIMIT,
-        data={
-            "account": "codex:first",
-            "resets_at": "2026-10-27T18:31:48Z",
-            "action": "switch",
-            "alternative": "codex:second",
-        },
-    )
-    assert "codex:first" in renderable_plain(render_event(event))
-    await app._handle_account_limit(event)
-    assert app._accounts_picker is not None
-    assert app._accounts_picker.accounts == (AccountId("codex", "second"),)
-    task = app.accounts_picker_select()
-    assert task is not None
-    await task
-    assert await asyncio.to_thread(context.resolve, "codex") == AccountId(
-        "codex", "second"
-    )
-    store.close()
-
-
-@pytest.mark.asyncio
-async def test_limit_without_single_alternative_opens_accounts(
-    tmp_path: Path,
-) -> None:
-    app, _, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    await app._handle_account_limit(
-        StreamEvent(
-            StreamEventType.ACCOUNT_LIMIT,
-            data={
-                "account": "codex:first",
-                "resets_at": "2026-10-27T18:31:48Z",
-                "action": "accounts",
-                "alternative": None,
-            },
-        )
-    )
-    assert app._accounts_picker is not None
-    assert len(app._accounts_picker.accounts) == 2
-    store.close()
-
-
-@pytest.mark.asyncio
-async def test_account_limit_event_lists_accounts_off_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    alternative = AccountId("codex", "second")
-    locked = threading.Event()
-    release = threading.Event()
-    waiting = threading.Event()
-
-    def hold_lifecycle_lock() -> None:
-        with AccountStore(app.loop.account_context.home).lifecycle_guard(alternative):
-            locked.set()
-            assert release.wait(5)
-
-    holder = threading.Thread(target=hold_lifecycle_lock)
-    holder.start()
-    assert await asyncio.to_thread(locked.wait, 1)
-    original_list_display = AccountStore.list_display
-
-    def waiting_list_display(account_store):
-        waiting.set()
-        with account_store.lifecycle_guard(alternative):
-            return original_list_display(account_store)
-
-    monkeypatch.setattr(AccountStore, "list_display", waiting_list_display)
-    ticks = 0
-    stop = asyncio.Event()
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop.is_set():
-            ticks += 1
-            await asyncio.sleep(0)
-
-    ticker_task = asyncio.create_task(ticker())
-    try:
-        task = app._handle_account_limit(
-            StreamEvent(
-                StreamEventType.ACCOUNT_LIMIT,
-                data={
-                    "account": "codex:first",
-                    "resets_at": "2026-10-27T18:31:48Z",
-                    "action": "switch",
-                    "alternative": str(alternative),
-                },
-            )
-        )
-        assert task is not None
-        assert await asyncio.to_thread(waiting.wait, 1)
-        for _ in range(3):
-            await asyncio.sleep(0.01)
-        assert ticks > 1
-        release.set()
-        await asyncio.wait_for(task, 5)
-        assert app._accounts_picker is not None
-        assert app._accounts_picker.accounts == (alternative,)
-    finally:
-        release.set()
-        stop.set()
-        await ticker_task
-        holder.join(timeout=1)
-        store.close()
 
 
 @pytest.mark.asyncio

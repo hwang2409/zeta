@@ -12739,7 +12739,7 @@ async def test_serve_cross_provider_model_change_updates_account_context(
 
 
 @pytest.mark.asyncio
-async def test_serve_limit_event_and_switch_action(tmp_path: Path) -> None:
+async def test_serve_limit_event_and_account_switch(tmp_path: Path) -> None:
     home = tmp_path / "home"
     first = AccountId("codex", "first")
     second = AccountId("codex", "second")
@@ -12768,8 +12768,6 @@ async def test_serve_limit_event_and_switch_action(tmp_path: Path) -> None:
         "resets_at": "2026-10-27T18:31:48Z",
         "reset_local": "oct 27 18:31 pdt",
         "window_minutes": 10080,
-        "action": "switch",
-        "alternative": "codex:second",
     }
     await client._event(
         StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data),

@@ -8247,7 +8247,6 @@
               }
             },
             "required": [
-              "agent_instance_id",
               "cause",
               "class",
               "from_account",
@@ -8286,23 +8285,6 @@
               "account": {
                 "type": "string"
               },
-              "action": {
-                "enum": [
-                  "none",
-                  "switch",
-                  "accounts"
-                ]
-              },
-              "alternative": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "detail": {
                 "type": "string"
               },
@@ -8321,8 +8303,6 @@
             },
             "required": [
               "account",
-              "action",
-              "alternative",
               "reset_local",
               "resets_at",
               "window_minutes"
