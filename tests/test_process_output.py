@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import sys
 from typing import Any
 
 import pytest
@@ -190,6 +191,37 @@ def test_output_page_matches_token_fitter_on_random_pages() -> None:
         }
         expected = _page_or_error(_reference_page, data, **kwargs)
         assert _page_or_error(fit_output_page, data, **kwargs) == expected, (case, size, kwargs)
+
+
+def test_ascii_output_page_matches_token_fitter_at_digit_crossings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Put the binding fit end just before, at and after each place where the
+    # cursor or remaining-byte count gains a digit, under a binding wire cap
+    # and under a binding text budget.
+    module = sys.modules[__name__]
+    size = 24
+    data = bytes(b"ab c\n"[i % 5] for i in range(size))
+    cases = 0
+    for power in (1, 2, 3, 4, 7):
+        for crossing in (1, 2, 11, size - 1, size):
+            start = 10**power - crossing
+            totals = {start + size, start + size + 1, start + 10**power}
+            totals |= {start + end + 10**j + d for end in (crossing, 13) for j in range(4) for d in (-1, 0, 1)}
+            for total in sorted(t for t in totals if t >= start + size):
+                kwargs: dict[str, Any] = {
+                    "task_id": "t1", "start": start, "total": total, "running": False,
+                    "exit_code": 0, "note": None, "raw_limit": size,
+                }
+                full = _reference_page(data, **kwargs, text_budget=None)
+                overhead = len(full.content) - len(full.result["output"])
+                for limit in range(overhead - size - 3, overhead + size + 3):
+                    for wire, text_budget in ((limit, None), (TOOL_OUTPUT_MAX_BYTES, limit)):
+                        monkeypatch.setattr(process_output, "TOOL_OUTPUT_MAX_BYTES", wire)
+                        monkeypatch.setattr(module, "TOOL_OUTPUT_MAX_BYTES", wire)
+                        call = dict(kwargs, text_budget=text_budget)
+                        expected = _page_or_error(_reference_page, data, **call)
+                        assert _page_or_error(fit_output_page, data, **call) == expected, (wire, call)
+                        cases += 1
+    assert cases > 10_000
 
 
 def test_ascii_output_page_does_not_tokenize_each_byte(monkeypatch: pytest.MonkeyPatch) -> None:
