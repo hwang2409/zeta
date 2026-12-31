@@ -62,8 +62,10 @@ def capability_mutates_sessions(capability: _Capability, cwd: str | None, sessio
             # cannot import (core never imports tools); move it to core if a third owner appears.
             cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(requested)))
     if kind == "path":
-        return (capability.tool in _WRITE_TOOLS and isinstance(value, str)
-                and path_in_sessions(value, cwd, sessions))
+        values = value if isinstance(value, tuple) else (value,)
+        return capability.tool in _WRITE_TOOLS and any(
+            isinstance(path, str) and path_in_sessions(path, cwd, sessions) for path in values
+        )
     # A BashApprovalBatch carries one command per inline shell span.
     commands = (value,) if isinstance(value, str) else getattr(value, "commands", ())
     return any(

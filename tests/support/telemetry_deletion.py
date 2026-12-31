@@ -42,7 +42,7 @@ def deletion_environment(home, state, monkeypatch):
             # test-contract: seam simulate an OS process creation failure without a subprocess
             patch.setattr(autostart, "_launch", fail_launch)
             # test-contract: seam run one real launch attempt without starting the retry loop
-            assert not autostart.ReceiverSupervisor(home, "test-home")._launch_once()
+            assert autostart.ReceiverSupervisor(home, "test-home")._launch_once() is autostart._Launch.FAILED
         # test-contract: seam trap even an accidental launch that is caught by deletion code
         patch.setattr(autostart, "_launch", forbidden)
         patch.setattr(Telemetry, "configure", forbidden)

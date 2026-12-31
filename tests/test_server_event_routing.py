@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     Transport,
@@ -14,8 +15,10 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from tests.test_server_replay_table import _backend_factory
-from zeta.protocol.types import StreamEvent, StreamEventType
-from zeta.server.protocol import EventDescriptor
+from zeta.core.abort import AbortSignal
+from zeta.mcp.forms import FormConnection, FormOperation
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
+from zeta.server.protocol import Access, EventDescriptor
 from zeta.storage_format import advance
 
 
@@ -27,14 +30,19 @@ from zeta.storage_format import advance
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
     ("unix", "notification-context"), ("websocket", "notification-context"),
     ("unix", "budget-config"), ("websocket", "budget-config"),
+    ("unix", "attention-forms"), ("websocket", "attention-forms"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 56
+    assert len(EventDescriptor) == 58
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 52, "connection": 2, "global": 2,
+        "session": 54, "connection": 2, "global": 2,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.destination == "session"
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.features == {"attention_form_v1"}
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.access is Access.CONTROLLER_READ
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.legacy_observers is False
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     elif case == "budget-config":
@@ -88,7 +96,91 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 ]
                 assert received == [(name, session_id, {"items": [expected_item]})]
             return
-        if case == "budget-config":
+        if case == "attention-forms":
+            other_controller = await connect_replay(server, transport)
+            legacy_observer = await connect_replay(server, transport)
+            clients.extend((other_controller, legacy_observer))
+            feature = "attention_form_v1"
+            descriptor = EventDescriptor.ATTENTION_FORMS_CHANGED
+            for client, observer, replay, extra in (
+                (first, False, True, ("multi_controller", feature)),
+                (second, True, True, (feature,)),
+                (other_controller, False, True, ("multi_controller", feature)),
+                (legacy_observer, True, False, (feature,)),
+            ):
+                hello = await negotiate(client, replay=replay, observer=observer, extra=extra, protocol_version="1.2")
+                assert "result" in hello, hello
+                assert feature in hello["result"]["capabilities"]["features"]
+                assert ("attention_form" in hello["result"]["capabilities"]["requests"]) == (not observer)
+            created = await first.request(2, "new_session", {})
+            session_id = created["result"]["session"]["session_id"]
+            assert "result" in await other_controller.request(2, "new_session", {})
+            for client in (first, second):
+                joined = await client.request(3, "session_history_and_subscribe", {"session_id": session_id})
+                assert "result" in joined, joined
+            first_record = server.controllers.resident(session_id)
+            assert first_record is not None and first_record.runtime.loop is not None
+            forms = first_record.runtime.loop.tool_registry.mcp_forms
+            canary = "form-routing-prompt-canary"
+            operation = FormOperation(
+                forms, "fixture", "ask", "call-1", lambda: True, AbortSignal(),
+                deadline=asyncio.get_running_loop().time() + 30,
+            )
+            peer = FormConnection(True)
+            replies: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+            try:
+                peer.sent(1, operation)
+                assert peer.dispatch(
+                    {
+                        "jsonrpc": "2.0", "id": "peer-1", "method": "elicitation/create",
+                        "params": {
+                            "message": canary,
+                            "requestedSchema": {"type": "object", "properties": {"label": {"type": "string"}}},
+                        },
+                    },
+                    replies.put,
+                    parent=1,
+                )
+                [row] = forms.list()  # A rejected peer form cannot emit an event.
+                published = await first.event(descriptor.value)
+                assert published["session_id"] == session_id
+                assert published["data"] == {"count": 1}
+                assert canary not in str(published)
+                observer_denied = await second.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert observer_denied["error"]["data"]["code"] == "observer_read_only"
+                assert canary not in str(observer_denied)
+                other_denied = await other_controller.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert "error" in other_denied and canary not in str(other_denied)
+                rejoined = await second.request(
+                    5, "session_history_and_subscribe", {"session_id": session_id},
+                )
+                assert "result" in rejoined, rejoined
+                assert canary not in str(rejoined)
+                assert not any(
+                    entry.get("event") == descriptor.value
+                    for entry in rejoined["result"].get("history", ())
+                )
+            finally:
+                peer.close()
+            cleared = await first.event(descriptor.value)
+            assert cleared["session_id"] == session_id
+            assert cleared["data"] == {"count": 0}
+            assert canary not in str(cleared)
+            for index, client in enumerate(clients):
+                await client.request(98, "status", {})
+                assert canary not in str(client.wire_received)
+                assert not any(
+                    frame.get("params", {}).get("event") == "replay_stream_ended"
+                    for frame in client.wire_received
+                    if not (index == 1 and frame.get("params", {}).get("reason") == "rejoined")
+                ), f"attention_forms_changed evicted replay stream on client {index}"
+            name = descriptor.value
+            expected = [[session_id, session_id], [], [], []]
+        elif case == "budget-config":
             legacy = await connect_replay(server, transport)
             clients.append(legacy)
             budget = ("session_tree_budget_v1",)
@@ -179,6 +271,149 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                         if (params := frame.get("params", {})).get("event") == name]
             assert received == expected[index], f"{case}: physical client {index} must get exactly its selected copies"
     finally:
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_operator_notification_is_live_only_and_keeps_old_subscribers_joined(tmp_path: Path) -> None:
+    """Joined capable and old subscribers: a real approval wait and turn end are filtered, never a replay miss."""
+    call = ToolCall("read-1", "read", {"path": str(tmp_path / "input")})
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn(content=[TextContent("done")])])
+    server = replay_server(tmp_path, "unix", lambda _p, model, _h: (backend, model or "offline"))
+    await server.start()
+    feature = "operator_notification_v1"
+    owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    late = None
+    try:
+        for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
+            hello = await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
+            assert (feature in hello["result"]["capabilities"]["features"]) == (client is not old)
+        created = await owner.request(2, "new_session", {})
+        session_id = created["result"]["session"]["session_id"]
+        for client in (capable, old):
+            joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+            assert "result" in joined, joined
+        await owner.request(3, "send", {"text": "read it"})
+        await owner.event("operator_notification", match={"data": {"kind": "approval"}})
+        await owner.request(4, "deny", {"request_id": "read-1"})
+        await owner.event("operator_notification", match={"data": {"kind": "completion"}})
+        await capable.event("operator_notification", match={"data": {"kind": "completion"}})
+        # an ordinary live event after them still reaches every joined peer
+        await server.controllers.attached().control._event(
+            StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN), session_id=session_id,
+        )
+        for client in clients:
+            # A response drains prior output on that connection.
+            await client.request(99, "status", {})
+            events = [(params.get("event"), params.get("data"))
+                      for frame in client.wire_received if (params := frame.get("params", {})).get("event")]
+            notices = [data for name, data in events if name == "operator_notification"]
+            assert notices == ([] if client is old else [{"kind": "approval"}, {"kind": "completion"}])
+            assert "account_state_unknown" in {name for name, _ in events}
+            assert "replay_stream_ended" not in {name for name, _ in events}, "the join was dropped"
+        # a later join and history read never recreate a past notice
+        late = await connect_replay(server, "unix")
+        await negotiate(late, observer=True, extra=(feature,), protocol_version="1.2")
+        joined = await late.request(2, "session_history_and_subscribe", {"session_id": session_id})
+        assert "result" in joined, joined
+        assert all(row.get("event") != "operator_notification" for row in joined["result"]["messages"])
+        await late.request(3, "status", {})
+        assert all(frame.get("params", {}).get("event") != "operator_notification" for frame in late.wire_received)
+    finally:
+        for client in (*clients, late):
+            if client is not None:
+                await client.close()
+        await server.close()
+
+
+# One matrix for the notice sideband. Each case has a capable owner, a capable joined
+# observer, and a legacy joined observer:
+#   normal         every capable peer gets one unsequenced notice; legacy gets none
+#   deferred       a publish-first replay row is still deferred for the root
+#   last_capacity  the joined writer is stalled with room for exactly one more frame,
+#                  and a required frame follows the notice at once
+@pytest.mark.parametrize("case", ["normal", "deferred", "last_capacity"])
+@pytest.mark.asyncio
+async def test_operator_notice_sideband_never_touches_the_event_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from zeta.server import connections as connections_module
+    from zeta.server.session_replay import DeferredFrame, ReplayScopeId
+
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    await server.start()
+    feature = "operator_notification_v1"
+    owner, capable, old = clients = [await connect_replay(server, "unix") for _ in range(3)]
+    gate = asyncio.Event()
+    try:
+        for client, extra in ((owner, (feature,)), (capable, (feature,)), (old, ())):
+            assert "result" in await negotiate(client, observer=client is not owner, extra=extra, protocol_version="1.2")
+        session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        for client in (capable, old):
+            assert "result" in await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+        registry = server.connections
+        source = server.controllers.attached().control.event_source(session_id)
+        scope = ReplayScopeId.top(session_id)
+        required = EventDescriptor.ACCOUNT_STATE_UNKNOWN
+        server.publish_session_event(source, required, data={})
+        if case == "deferred":
+            registry._defer_replay(scope, DeferredFrame(required, session_id, {}, None, None, 16))
+        held = registry.replay.deferred(scope)
+        joined = registry._connections[registry.clients()[1]]
+        if case == "last_capacity":
+            original = joined.connection._write_physical
+
+            async def stalled(payload: bytes) -> bool:
+                await await_or_fail(gate.wait(), what="stalled joined writer")
+                return await original(payload)
+
+            # test-contract: seam the joined peer's socket stops draining
+            monkeypatch.setattr(joined.connection, "_write_physical", stalled)
+            server.publish_session_event(source, required, data={})
+            await asyncio.sleep(0)  # the writer takes the frame and stalls on it
+            # room for exactly one more frame beside the overflow reserve
+            monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", joined.output.retained_frames + 2)
+
+        def untouched(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the notice reached replay admission")
+
+        with monkeypatch.context() as patch:
+            for name in ("_replay_covers", "release_deferred_replay", "_reserve_replay", "_publish_replay"):
+                # test-contract: seam the sideband never calls the replay admission path
+                patch.setattr(registry, name, untouched)
+            server.publish_operator_notice({"kind": "completion"}, source)
+        assert registry.replay.deferred(scope) == held, f"{case}: the notice drained deferred replay"
+        admitted = server.publish_session_event(source, required, data={})
+        assert admitted.kind == "admitted", f"{case}: the notice cost a required frame its place"
+        gate.set()
+        for client, role in zip(clients, ("owner", "joined", "old"), strict=True):
+            # the notice goes only after every queued frame, so a reply can overtake it
+            if role != "old":
+                await client.event("operator_notification")
+            await client.request(99, "status", {})
+            events = [params for frame in client.wire_received if (params := frame.get("params", {})).get("event")]
+            names = [params["event"] for params in events]
+            notices = [params for params in events if params["event"] == "operator_notification"]
+            assert notices == ([] if role == "old" else [{"event": "operator_notification", "session_id": session_id,
+                                                          "data": {"kind": "completion"}}]), (case, role)
+            if role != "old":
+                # never queued ahead of a required frame
+                assert names.index("operator_notification") > max(
+                    index for index, name in enumerate(names) if name == "account_state_unknown"
+                ), (case, role, names)
+            seqs = [params["seq"] for params in events if "seq" in params]
+            assert seqs == list(range(seqs[0], seqs[0] + len(seqs))) if seqs else True, (case, role, seqs)
+            # the later required publication (not the notice) may release the deferred copy
+            sent = names.count("account_state_unknown") - (case == "deferred" and role != "owner" and len(held) > 0)
+            assert sent == (3 if case == "last_capacity" else 2), (case, role, names)
+            assert "replay_stream_ended" not in names, f"{case}: a join ended"
+            assert not any("error" in frame and frame.get("id") is None for frame in client.wire_received), (
+                f"{case}: the peer was sent an overflow"
+            )
+    finally:
+        gate.set()
         for client in clients:
             await client.close()
         await server.close()

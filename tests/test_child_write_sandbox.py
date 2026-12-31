@@ -518,3 +518,36 @@ def test_child_run_background_enforces_the_write_sandbox(layout: Layout) -> None
     assert EPERM in result["output"]
     assert not (layout.checkout / "x").exists()
     assert (work / "ok").exists()
+
+
+def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> None:
+    """A child's bash call from inside `code` (the owned argv spawn) runs in the write sandbox."""
+    work = layout.t / "fake" / "work"
+    work.mkdir()
+    scope = enforced(layout.scope(work))
+
+    async def nested_bash() -> dict:
+        store = ConversationStore(
+            layout.t / "sessions", session_id=uuid.uuid4().hex, cwd=str(work), bash_cwd=str(work),
+        )
+        root = ToolRegistry(work, skill_catalog=SkillCatalog.empty())
+        child = root.clone_for_session(store, cwd=work, write_scope=scope)
+        try:
+            return await child.execute(
+                ToolCall("call-code-bash", "bash", {
+                    "command": f"touch ./ok; touch {layout.checkout}/x", "timeout": hang_guard(60),
+                }),
+                _code_frame=True,
+            )
+        finally:
+            await child.close()
+            await root.close()
+            store.close()
+
+    result = asyncio.run(nested_bash())
+    content = result["structuredContent"]
+    assert content["exit_code"] != 0 and EPERM in content["stderr"], result
+    assert content["error"]["kind"] == "exit_nonzero"
+    assert content["sandbox"] == {"state": "on", "reason": None}
+    assert (work / "ok").exists()
+    assert not (layout.checkout / "x").exists()
