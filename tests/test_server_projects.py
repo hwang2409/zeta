@@ -14,12 +14,12 @@ from typing import Any
 
 import pytest
 
-import zeta.project_inbox_view as project_inbox_view
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
+from zeta import project_inbox_view
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import Message, MessageRole, TextContent

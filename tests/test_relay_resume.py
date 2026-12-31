@@ -13,6 +13,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.support.owned import await_or_fail
 from tests.support.server_client import event, open_serve_tcp, request
 from zeta.core.slash import UsageTracker, build_slash_status
 from zeta.project_inbox import ProjectInbox
@@ -153,7 +154,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
                 await asyncio.wait_for(ack.wait(), 10)
                 await asyncio.wait_for(wake_claimed.wait(), 10)
             inbox = ProjectInbox(restarted.manager.project_registry, sessions_root=home / "sessions")
-            imported = (await asyncio.wait_for(asyncio.to_thread(inbox.snapshot, project.project_id), 10))["new"]
+            imported = (await await_or_fail(asyncio.to_thread(inbox.snapshot, project.project_id), what="inbox snapshot"))["new"]
             assert [(row["id"], row["origin"]) for row in imported] == [("a" * 32, "relay")]
             assert all(ids == ("a" * 32,) for ids, _ in wakes)
             assert sum(outcome is True for _, outcome in wakes) == 1
