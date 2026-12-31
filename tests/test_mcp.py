@@ -2352,8 +2352,10 @@ async def test_tool_search_includes_native_and_inactive_mcp(
         assert "Activated for the next turn: catalog__read_inactive" in activated["content"][0]["text"]
         assert "catalog__read_inactive" in registry.registered_names
         after = await registry.execute(ToolCall("s-after", "mcp_discover", {"query": "read_inactive"}))
+        # Once active, the tool is also callable from `code`, whose description names it.
         assert [(item["name"], item["availability"]) for item in after["structuredContent"]["matches"]] == [
             ("catalog__read_inactive", "callable"),
+            ("code", "callable"),
         ]
     finally:
         if child is not None:
