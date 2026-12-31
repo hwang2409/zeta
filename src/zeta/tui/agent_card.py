@@ -112,6 +112,7 @@ __all__ = [
 
 _AGENT_REFRESH_INTERVAL_SECONDS = 1.0
 _AGENT_IDLE_REFRESH_INTERVAL_SECONDS = 4.0
+_AGENT_RECONCILE_INTERVAL_SECONDS = 30.0
 
 
 async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[Any, ...]:
@@ -889,6 +890,7 @@ class AgentNavigation:
         self._metadata_cache: dict[Path, tuple[tuple[object, ...], dict[str, Any]]] = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
+        self._reconciled_at = float("-inf")
         self._refresh_handle: asyncio.TimerHandle | None = None
         self._invalidate: Callable[[], None] | None = None
         self._root_state: Callable[[], str] | None = None
@@ -1167,23 +1169,16 @@ class AgentNavigation:
             self._resize_list_window()
             return False
         self._last_refresh_at = now
-        owned_refresh = self.transcript_control._root_source is not None
-        transcript_changed = (
-            self.transcript_control.request_sync(self.current_path, self._invalidate)
-            if owned_refresh
-            else False
-        )
+        if self.transcript_control._root_source is not None:
+            return self._refresh_owned(now, force)
         todo_changed = (
             self._todo_control.request(self.current_path, self._invalidate)
             if self.child_view_active
             else False
         )
-        if owned_refresh:
-            self._resize_list_window()
-            return transcript_changed or todo_changed
         signature = self._agent_tree_signature()
-        if not force and signature == self._refresh_signature:
-            return transcript_changed or todo_changed
+        if not self._tree_changed(signature, force):
+            return todo_changed
         was_list_focused = bool(self.entries) and self.list_focused()
         selected_path = self.entries[self.selected_index].path if self.entries else None
         previous_index = self.selected_index
@@ -1223,6 +1218,39 @@ class AgentNavigation:
         if was_list_focused and not self.entries:
             self.focus_composer()
         return True
+
+    def _tree_changed(self, signature: tuple[object, ...], force: bool) -> bool:
+        return force or signature != self._refresh_signature
+
+    def _refresh_owned(self, now: float, force: bool) -> bool:
+        """Sync the owned view; the root list re-reads only when its tree changed.
+
+        A started sync publishes and invalidates from its own task, so only a
+        synchronous todo change asks the caller to repaint.
+        """
+
+        at_root = not self.child_view_active
+        signature = self._agent_tree_signature() if at_root else None
+        if (
+            signature is not None
+            and not self._tree_changed(signature, force)
+            # A periodic re-read bounds any change the stat signature cannot see.
+            and now - self._reconciled_at < _AGENT_RECONCILE_INTERVAL_SECONDS
+        ):
+            self._resize_list_window()
+            return False
+        started = self.transcript_control.request_sync(self.current_path, self._invalidate)
+        if signature is not None and started:
+            # The pre-read signature: a change during the read shows at the next tick.
+            self._refresh_signature = signature
+            self._reconciled_at = now
+        todo_changed = (
+            self._todo_control.request(self.current_path, self._invalidate)
+            if self.child_view_active
+            else False
+        )
+        self._resize_list_window()
+        return todo_changed
 
     def _resize_list_window(self) -> None:
         list_height = min(self.list_height, MAX_AGENT_LIST_ROWS)
@@ -1387,6 +1415,8 @@ class AgentNavigation:
         snapshot = self._navigation_snapshot
         self._navigation_generation = None
         self._navigation_snapshot = None
+        # The rolled-back read published nothing; the next tick must read again.
+        self._refresh_signature = None
         if snapshot is None:
             return
         self.current_path = snapshot.current_path
@@ -1483,7 +1513,8 @@ class AgentNavigation:
                 previous_index, max(0, len(self.entries) - 1)
             )
         self._resize_list_window()
-        self._refresh_signature = None
+        if path != previous:
+            self._refresh_signature = None
         self._switch_transcript()
         if path == previous:
             # A refresh of the same view keeps the user's focus.
