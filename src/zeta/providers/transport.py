@@ -380,6 +380,36 @@ def request_error[ErrorT: RuntimeError](
 
 
 
+# an aborted response close still gets this long to close its socket
+ABORTED_RESPONSE_CLOSE_BOUND = 2.0
+
+
+async def _uncut_response_close(
+    close: Awaitable[object], report_failure: Callable[[BaseException], None]
+) -> object:
+    """Close a response even when its caller is cancelled (an abort).
+
+    An abort cancels the transport closes one step in. A cut httpx response
+    close stops before it closes its connection, so the socket (and the
+    provider's generation) stays open until the client closes. The close runs
+    as its own task that only ``ABORTED_RESPONSE_CLOSE_BOUND`` can cancel; a
+    cancelled caller stops waiting for it at once.
+    """
+    task = asyncio.ensure_future(close)
+    bound = asyncio.get_running_loop().call_later(
+        ABORTED_RESPONSE_CLOSE_BOUND, task.cancel
+    )
+    task.add_done_callback(lambda _task: bound.cancel())
+    try:
+        # test-contract: seam the caller's abort stops this wait, not the close
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():
+            raise
+        _retain_background_closes((task,), lambda _index, error: report_failure(error))
+        raise
+
+
 async def cleanup_transport[ErrorT: RuntimeError](
     *,
     stream_context: object | None,
@@ -397,10 +427,13 @@ async def cleanup_transport[ErrorT: RuntimeError](
     resources: list[str] = []
     if entered and stream_context is not None:
         closes.append(
-            stream_context.__aexit__(  # type: ignore[attr-defined]
-                type(primary_exception) if primary_exception else None,
-                primary_exception,
-                primary_exception.__traceback__ if primary_exception else None,
+            _uncut_response_close(
+                stream_context.__aexit__(  # type: ignore[attr-defined]
+                    type(primary_exception) if primary_exception else None,
+                    primary_exception,
+                    primary_exception.__traceback__ if primary_exception else None,
+                ),
+                lambda error: schedule_failure(0, error),
             )
         )
         resources.append("response")
