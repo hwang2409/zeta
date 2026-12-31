@@ -683,12 +683,12 @@ def test_a_host_that_appears_after_the_plan_without_a_build_refuses_apply(world,
 
 def test_plan_fetch_failure_names_only_the_exit_code(world):
     home, repo = world
-    secret = "/nonexistent/fixture-remote-path-x9"
-    repo.git("remote", "add", "origin", secret)
+    # A refused local port: git fails at once and its stderr names the remote URL.
+    secret = "fixture-remote-path-x9"
+    repo.git("remote", "add", "origin", f"https://127.0.0.1:9/{secret}.git")
     plan = coordinator.plan(home, install=Install(repo.root))
-    assert any("fetch failed" in note for note in plan.notes), plan.notes
     assert secret not in " ".join(plan.notes), plan.notes
-    assert any("exit" in note for note in plan.notes), plan.notes
+    assert any("fetch failed (exit" in note for note in plan.notes), plan.notes
     unfetched = coordinator.plan(home, install=FixtureInstall(repo.root), fetch=False)
     assert any("not fetched" in note for note in unfetched.notes), unfetched.notes
 
