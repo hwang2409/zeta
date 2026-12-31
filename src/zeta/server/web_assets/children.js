@@ -9,6 +9,7 @@ const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -320
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const maxNestedRefresh = 8;
 const discoverHint = "Open a run to discover its nested children.";
+const storedNotice = "Stored child transcript · read-only. Refresh child agents for newer messages.";
 const deliveredNotice = "Follow-up delivered.";
 const readError = (error) => ({
   [-32001]: "No observer slot for this root. Close another view and refresh.",
@@ -96,6 +97,7 @@ export function childrenView() {
   const tree = childTree(select);
   let root, scope, selection;
   let savedRootScroll = null;
+  let shownRows; // the last tree, kept on screen while a reopened panel reads it again
   let fastRefreshTimer;
   const drafts = new Map();
   const nested = new Map();
@@ -104,8 +106,11 @@ export function childrenView() {
   const paneOpen = () => !panel.hidden;
   const params = (s) => ({session_id: root.id, run_id: s.id});
   const unsupported = () => !root?.catalog?.connected ? "Offline. Connect to read child agents." :
-    root.row.in_scope === false ? "The parent is outside this server’s project scope." :
-    !(root.live || root.row.resident === true) ? "Child reads require a parent resident on this serve. Stored and other-process parents are unsupported." : "";
+    root.row.in_scope === false ? "The parent is outside this server’s project scope." : "";
+  // Not resident here (stored, or owned by another process): serve reads the whole tree
+  // from stored data, read-only; follow-ups need the parent open on this serve.
+  const storedRoot = () => !(root.live || root.row.resident === true);
+  const canFollowUp = () => !storedRoot() && root.catalog?.role === "controller" && has(root.owner, "child_run_send", "child_runs");
 
   for (const id of ["child-refresh", "child-older", "child-latest"]) {
     $(id).addEventListener("blur", (event) => {
@@ -136,6 +141,7 @@ export function childrenView() {
   }
   function close(focus = false) {
     if (!paneOpen()) return;
+    shownRows = scope?.rows ?? shownRows;
     panel.hidden = true;
     $("transcript").classList.remove("child-view-open");
     if (savedRootScroll != null) {
@@ -253,6 +259,7 @@ export function childrenView() {
     return false;
   }
   function writeScope(s, row) {
+    if (storedRoot()) return ""; // the replay status already says the transcript is read-only
     if (!scope?.rows || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
     if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
@@ -271,9 +278,11 @@ export function childrenView() {
     const s = selection;
     const listedRow = scope?.rows?.get(s?.id);
     const row = listedRow ?? nested.get(s?.id) ?? s?.baseline;
-    tree.update(scope?.rows, nested, s?.id, {stale: staleNested, hints: childHints, approvals: approvalRunIds()});
+    tree.update(scope?.rows ?? shownRows, nested, s?.id, {stale: staleNested, hints: childHints, approvals: approvalRunIds()});
     detail.hidden = !s;
     $("child-detail-empty").hidden = Boolean(s);
+    note("child-detail-empty-help", canFollowUp() ?
+      "Select a child run to inspect its transcript and send follow-ups." : "Select a child run to read its transcript.");
     if (!s) return;
     const terminal = isTerminal(row?.status);
     const stale = !listedRow && !terminal && staleNested.has(s.id);
@@ -328,6 +337,7 @@ export function childrenView() {
     paint();
   }
   async function refreshNested(reader) {
+    if (storedRoot()) return; // a stored listing already has every depth
     const parents = new Map();
     for (const row of nested.values()) {
       if (isTerminal(row.status)) { staleNested.delete(row.run_id); continue; }
@@ -416,6 +426,7 @@ export function childrenView() {
         offset = page.next_offset;
       } while (offset != null && offset < 1000);
       reader.rows = rows;
+      shownRows = undefined;
       await refreshNested(reader);
       if (scope !== reader) return;
       if (selection) {
@@ -429,7 +440,7 @@ export function childrenView() {
         }
       }
       note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
-        (nested.size === 0 || hasUndiscoveredNested()) ? discoverHint : "") : "No child runs under this parent.");
+        !storedRoot() && (nested.size === 0 || hasUndiscoveredNested()) ? discoverHint : "") : "No child runs under this parent.");
       if (selection && !known(selection.id)) {
         selection.live = false;
         selection.receiver = null;
@@ -438,7 +449,7 @@ export function childrenView() {
       } else if (manual && selection) void join();
       else if (selection?.live) void syncSelectedHistory(selection, reader);
       paint();
-      reader.timer = setTimeout(() => void refresh(false), 5000);
+      reader.timer = setTimeout(() => void refresh(false), storedRoot() ? 15000 : 5000);
     } catch (error) {
       if (reader && scope === reader) lost(reader, readError(error));
       else if (!reader) note("child-list-status", readError(error));
@@ -497,7 +508,7 @@ export function childrenView() {
     s.receiver = stream.receive;
     paint(true);
     try {
-      if (!has(reader.link, "child_run_events", "child_run_events")) {
+      if (storedRoot() || !has(reader.link, "child_run_events", "child_run_events")) {
         if (!has(reader.link, "child_run_history", "child_run_history")) throw {code: -32601};
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
@@ -505,7 +516,7 @@ export function childrenView() {
         discover(s, page.messages);
         s.older = null;
         s.historyOnly = true;
-        s.notice = "Child history snapshot · live replay is unsupported for this connection.";
+        s.notice = storedRoot() ? storedNotice : "Child history snapshot · live replay is unsupported for this connection.";
         return;
       }
       const page = await reader.link.rpc.call("child_run_events", query);
@@ -653,6 +664,7 @@ export function childrenView() {
         close();
         selection = undefined;
         drafts.clear();
+        shownRows = undefined;
         nested.clear();
         staleNested.clear();
         childHints.clear();

@@ -2312,6 +2312,8 @@ def check_browser(
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
         check_followups(browser, base, tokens, home, release, artifacts)
+        child_stored = runpy.run_path(str(Path(__file__).with_name("smoke_web_child_stored.py")))
+        child_stored["check_child_stored"](browser, base, tokens, home, artifacts)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
 
