@@ -414,6 +414,10 @@ def query_usage(
                     }[group]
                     total.add(fact)
                     groups.setdefault(key, _Sum()).add(fact)
+    except FileNotFoundError:
+        if os.path.lexists(root):
+            scan.directory_gaps += 1
+        # A valid home with no sessions directory has no usage yet: no data, not a gap.
     except (OSError, ValueError):
         scan.directory_gaps += 1
     partial = bool(scan.unreadable or scan.capped or scan.directory_gaps or scan.metadata_gaps
