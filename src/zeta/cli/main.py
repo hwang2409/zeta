@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
+from ..core.gc_policy import freeze_heap_at_exit
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
 from ..remote.update import add_remote_parser, run_remote_update
@@ -1472,6 +1473,7 @@ def _raise_open_file_limit() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    freeze_heap_at_exit()
     _raise_open_file_limit()
     return _run_console(lambda: _main(argv))
 
