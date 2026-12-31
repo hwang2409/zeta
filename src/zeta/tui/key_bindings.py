@@ -237,10 +237,11 @@ def _report_modified_keys_with_paste(output: Output) -> None:
 
 
 # A key's own follow-up tasks (completer, suggestion, validation) finish within
-# a few loop passes and invalidate again. This short postpone lets them join
-# the key's draw (one draw per key), but stops the 10 ms wait behind child
-# streams or a history scan.
-KEY_REDRAW_POSTPONE: Final = 0.001
+# a few fast loop passes and invalidate again. This short postpone lets them
+# join the key's draw (one draw per key; with no postpone a held key draws
+# twice per key), but stops the 10 ms wait behind child streams or a history
+# scan.
+KEY_REDRAW_POSTPONE: Final = 0.0005
 
 
 class _InputFirstKeyProcessor(KeyProcessor):

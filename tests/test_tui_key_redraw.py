@@ -26,7 +26,7 @@ from zeta.tui.key_bindings import FullScreenPromptSession
 # Each spin is one event-loop pass with this coroutine ready, so the loop is
 # never idle and a postponed redraw waits for its deadline. The postpone clock
 # advances one step per reading: 20 spins pass about 5 ms of postpone time,
-# past a key's 1 ms deadline and short of the 10 ms background deadline.
+# past a key's 0.5 ms deadline and short of the 10 ms background deadline.
 BUSY_SPINS = 20
 CLOCK_STEP = 0.00025
 
