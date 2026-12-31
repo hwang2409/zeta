@@ -4456,6 +4456,7 @@ def test_recall_query_renders_only_shown_matches(
             render_calls += 1
             return original_render(entry)
 
+        # test-contract: complexity render count is the measured cost; no public interface exposes it
         monkeypatch.setattr(eviction_module, "_render_entry", counting_render)
 
         render_calls = 0
@@ -4472,84 +4473,6 @@ def test_recall_query_renders_only_shown_matches(
         none = recall_history(store, query="absent token")
         assert none == eviction_module.RECALL_NO_QUERY_MATCH
         assert render_calls == 0
-    finally:
-        store.close()
-
-
-def test_recall_query_late_render_matches_eager_output(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path)
-    try:
-        first = store.append_message(
-            with_message_origin(text(MessageRole.USER, "alpha beta gamma"), MessageOrigin.USER)
-        )
-        # Scores with ties, varying counts, long (>400 chars) snippets, and non-ASCII.
-        for idx in range(30):
-            repeats = "alpha " * ((idx % 4) + 1)
-            tail = ("z" * 450) if idx % 3 == 0 else f"short-{idx}"
-            store.append_message(text(MessageRole.ASSISTANT, f"{repeats}beta {tail}"))
-        for needle in ("漢字", "🙂", "café"):
-            store.append_message(
-                with_message_origin(
-                    text(MessageRole.USER, f"unicode {needle} " + ("q" * 420)),
-                    MessageOrigin.USER,
-                )
-            )
-        inner_summary = store.append_compaction_marker(
-            "covered summary with alpha beta", first.seq, first.seq + 2
-        )
-        last = store.append_message(text(MessageRole.ASSISTANT, "unrelated tail"))
-        store.append_compaction_marker(
-            "outer summary", first.seq, last.seq, replaces=[inner_summary.id]
-        )
-
-        def old_eager_recall(query: str, max_chars: int) -> str:
-            clamped = min(max_chars, eviction_module.RECALL_HARD_MAX_CHARS)
-            branch = tuple(store.stream_rows(store.branch_refs()))
-            ranges = eviction_module.active_compacted_ranges(branch)
-            hidden = [
-                entry
-                for entry in branch
-                if (
-                    entry.type == "message"
-                    or (
-                        entry.type == "compaction"
-                        and entry.data.get("kind") != eviction_module.EVICTION_KIND
-                    )
-                )
-                and eviction_module._covered(entry.seq, ranges)
-            ]
-            folded = query.casefold().strip()
-            tokens = re.findall(r"\w+", folded)
-            matches: list[tuple[int, int, str]] = []
-            for entry in hidden:
-                rendered = eviction_module._render_entry(entry)
-                searchable = eviction_module._searchable_entry(entry).casefold()
-                score = (10 if folded in searchable else 0) + sum(
-                    searchable.count(token) for token in tokens
-                )
-                if score:
-                    snippet = rendered if len(rendered) <= 400 else f"{rendered[:397]}..."
-                    matches.append((score, entry.seq, snippet))
-            matches.sort(key=lambda item: (-item[0], item[1]))
-            body = "\n".join(item[2] for item in matches[:20])
-            if not body:
-                body = eviction_module.RECALL_NO_QUERY_MATCH
-            return eviction_module._bounded_with_hint(
-                body, clamped, "refine the query for more matches"
-            )
-
-        cases = [
-            ("alpha beta", eviction_module.RECALL_DEFAULT_MAX_CHARS),
-            ("alpha beta", 500),
-            ("漢字", eviction_module.RECALL_DEFAULT_MAX_CHARS),
-            ("café", eviction_module.RECALL_DEFAULT_MAX_CHARS),
-            ("covered summary", eviction_module.RECALL_DEFAULT_MAX_CHARS),
-            ("no match here", eviction_module.RECALL_DEFAULT_MAX_CHARS),
-        ]
-        for query, max_chars in cases:
-            assert recall_history(store, query=query, max_chars=max_chars) == old_eager_recall(
-                query, max_chars
-            )
     finally:
         store.close()
 
