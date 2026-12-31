@@ -118,7 +118,7 @@ with open(scenario_path + ".lock", "a") as lock:
     if "branch" in reply:  # like github, a PR's head is the tip of its branch
         tip = subprocess.run(["git", "--git-dir", os.environ["GH_FAKE_ORIGIN"], "rev-parse", "refs/heads/" + reply["branch"]],
                              capture_output=True, text=True, check=True).stdout.strip()
-        reply = {**reply, "body": {**reply["body"], "head": {"sha": tip}}}
+        reply = {**reply, "body": {**reply["body"], "head": {**reply["body"].get("head", {}), "sha": tip}}}
     number = key.removeprefix("GET pulls/")
     if number.isdigit() and "merged " + number in counts and isinstance(reply.get("body"), dict):
         reply = {**reply, "body": {**reply["body"], "merged": True, "merge_commit_sha": counts["merged " + number]}}
@@ -223,10 +223,9 @@ def runs_reply(*runs: tuple[str, str, str | None]) -> dict:
     ]}}
 
 
-# PR macOS is green only with its shards: a passed aggregate check alone may be a covered skip
 MAC_GREEN = [(f"pytest (macos-latest, shard {n}/2)", "completed", "success") for n in (1, 2)] + [
     (MAC, "completed", "success")]
-GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, PY312]], *MAC_GREEN)
+GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, PY312, "merge resolution"]], *MAC_GREEN)
 PENDING = runs_reply(*[(name, "in_progress", None) for name in REQUIRED])
 
 
@@ -328,7 +327,7 @@ class Harness:
         fake_clock = fake_clock or args[0] == "verify"
         github = 20 if fake_clock else 0.02  # 20 fake-clock seconds take 20 ms of real time
         flags = {"poll_seconds": 0.02, "github_poll_seconds": github, "rate_limit_seconds": github,
-                 "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
+                 "queue_grace_seconds": 900, **intervals}
         clock = ["-c", FAKE_CLOCK] if fake_clock else []
         command = [sys.executable, *clock, str(SCRIPT), "--state-dir", str(self.state), *args]
         if args[0] in ("run", "verify"):
@@ -392,8 +391,8 @@ class Harness:
                 pytest.fail(f"{args} never finished; last exit {code}:\n{output}")
 
 
-@pytest.fixture
-def gate(tmp_path: Path):
+def harnessed(tmp_path: Path):
+    """The gate fixture's body: a Harness, and every check on its runs and gh calls at teardown."""
     harness = Harness(tmp_path)
     try:
         yield harness
@@ -412,6 +411,11 @@ def gate(tmp_path: Path):
         assert not any("--admin" in call["argv"] for call in harness.calls())
         # every gh call reached a scripted fake reply
         assert not [c for c in harness.calls() if c["key"] in ("UNSCRIPTED", "FAKE ERROR")], harness.calls()
+
+
+@pytest.fixture
+def gate(tmp_path: Path):
+    yield from harnessed(tmp_path)
 
 
 def hold_pending(gate: Harness, pr: int, head: str) -> Path:
@@ -453,7 +457,7 @@ def test_queue_entry_keeps_the_reviewed_head_and_the_receipt_times_queue_lock_an
     go.touch()
     assert a.finish() == 0, a.output
     assert b.finish() == 0, b.output
-    assert [(e["pr"], e.get("head"), e.get("mac_head")) for e in queued] == [(13, h13, None)]
+    assert [(e["pr"], e.get("head")) for e in queued] == [(13, h13)]
     first, second = gate.receipt(merge_sha(12)), gate.receipt(merge_sha(13))
     assert second["queued_at"] <= first["merged_at"] <= second["lock_at"] <= second["merged_at"], (first, second)
     assert first["queued_at"] <= first["lock_at"] <= first["merged_at"], first
@@ -510,6 +514,7 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     assert train_parents(gate) == [[git(gate.repo.origin, "rev-parse", "train/gate-1^1"), heads[13]],
                                    [gate.repo.main, heads[12]]]
     assert (git(gate.repo.work, "status", "--porcelain"), git(gate.repo.work, "rev-parse", "HEAD")) == checkout
+    assert not (gate.repo.work / ".git" / "FETCH_HEAD").exists()
     keys = gate.call_keys()
     assert {"PATCH pulls/12", "PATCH pulls/13", "POST issues/12/comments", "POST issues/13/comments"} <= set(keys)
     receipt = gate.receipt(merge_sha(TRAIN))
@@ -519,12 +524,14 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     }
     assert "macos_covered_by" not in receipt
     assert [(m["pr"], m["head"]) for m in receipt["members"]] == [(12, heads[12]), (13, heads[13])]
+    # each member has its own admission, settled with the train's merge
     assert len({m["admission_key"] for m in receipt["members"]}) == 2
     for member in receipt["members"]:
         result = json.loads(admission_path(gate, member["admission_key"]).read_text())
-        assert (result["pr"], result["reviewed_head"], result["state"], result["merge_sha"]) == (
-            member["pr"], member["head"], "green", merge_sha(TRAIN),
-        )
+        assert {key: result[key] for key in ("pr", "head", "state", "merge_sha", "merge_head", "train_pr")} == {
+            "pr": member["pr"], "head": member["head"], "state": "green", "merge_sha": merge_sha(TRAIN),
+            "merge_head": member["head"], "train_pr": TRAIN}
+        assert result["required_check_conclusions"][MAC] == "success"
     assert not list(gate.state.glob("outcome-*.json"))
     body = next(c["argv"] for c in gate.calls() if c["key"] == "POST pulls")
     assert all(f"#{pr} | l{pr} | `{heads[pr]}`" in " ".join(body) for pr in (12, 13))
@@ -539,6 +546,8 @@ def test_a_member_that_needs_a_hand_merge_is_dropped_and_the_rest_ride(gate: Har
     assert first.finish() == 0, first.output
     assert b.finish() == 4, b.output
     assert "#13 conflicts with #12; merge by hand" in b.output
+    dropped = [r for r in admissions(gate) if r["pr"] == 13]
+    assert [(r["state"], r["exit_code"], r["merge_sha"]) for r in dropped] == [("abandoned", 4, None)]
     assert a.finish() == 0, a.output
     assert c.finish() == 0, c.output
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
@@ -629,32 +638,6 @@ def test_two_writer_epoch_bumpers_never_share_a_train(gate: Harness) -> None:
     assert b.finish() == 0, b.output
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), "13"]
     assert [parents[1] for parents in train_parents(gate)] == [heads[14], heads[12]]
-
-
-@pytest.mark.parametrize("overlap", [False, True])
-def test_a_labeled_member_rides_only_when_its_macos_head_covers_the_train(gate: Harness, overlap: bool) -> None:
-    old_main = gate.repo.main
-    mac_head = gate.repo.pull(13, {"a.txt": "1\n2\n3\n4\nmac\n"}, base=old_main)
-    gate.repo.advance_main({"main.txt": "main"})
-    heads = {11: gate.repo.pull(11, {"11.txt": "11"}),
-             12: gate.repo.pull(12, {"a.txt": "co\n2\n3\n4\n5\n"} if overlap else {"12.txt": "12"}),
-             13: gate.repo.merge_main_into(13, mac_head)}
-    train_scenario(gate, heads)
-    gate.set("GET pulls/13", pr_reply(heads[13], ("macos",)))
-    # green macOS only on the earlier head: the queue entry's mac_head is what covers the merged head
-    gate.set(f"GET commits/{heads[13]}/check-runs", runs_reply(*[(n, "completed", "success") for n in REQUIRED]))
-    first, go, (a, b) = queue_behind_11(gate, heads, **{"13": ["--macos-head", mac_head]})
-    go.touch()
-    assert first.finish() == 0, first.output
-    assert a.finish() == 0, a.output
-    assert b.finish() == 0, b.output
-    if overlap:
-        assert [argv[2] for argv in gate.merges()] == ["11", "12", "13"]
-        assert f"macOS green on {mac_head[:12]} does not cover train/gate-1" in gate.receipt(merge_sha(13))["solo"]
-    else:
-        assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
-        members = gate.receipt(merge_sha(TRAIN))["members"]
-        assert [(m["pr"], m.get("macos_covered_by")) for m in members] == [(12, None), (13, mac_head)]
 
 
 def test_killed_owner_frees_the_lock_without_an_age_wait(gate: Harness) -> None:
@@ -818,19 +801,32 @@ def test_a_long_queue_wait_does_not_count_against_the_lock_hold_bound(gate: Harn
     assert [argv[5] for argv in gate.merges()] == [h11, new]
 
 
-def put_train_success(gate: Harness, member_head: str, *, legacy: bool = False) -> None:
+def admission_path(gate: Harness, key: str) -> Path:
+    return gate.state / "receipts" / "admissions" / f"{key}.json"
+
+
+def admissions(gate: Harness) -> list[dict]:
+    return [json.loads(path.read_text()) for path in sorted(admission_path(gate, "x").parent.glob("*.json"))]
+
+
+def put_train_success(gate: Harness, member_head: str, key: str | None = None) -> None:
+    """What a captain leaves once its train landed: the train's verifying receipt naming the member's admission, then
+    that admission's merge_sha. Without key, the member's admission is the one queued for #12."""
     sha = merge_sha(TRAIN)
     put_receipt(gate, sha, "verifying", TRAIN)
-    member = {"pr": 12, "head": member_head}
-    if not legacy:
-        member["admission_key"] = json.loads((gate.state / "queue.json").read_text())[0]["admission_key"]
     target = gate.state / "receipts" / f"{sha}.json"
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps({**gate.receipt(sha), "merge_sha": sha, "schema_version": 1, "members": [member]}))
-    tmp.replace(target)
-    if legacy:
-        (gate.state / "outcome-12.json").write_text(json.dumps({"code": 0, "head": member_head, "train_pr": TRAIN,
-                                                              "train_head": "e" * 40}))
+    if key is None:
+        key = next(e for e in json.loads((gate.state / "queue.json").read_text()) if e["pr"] == 12)["admission_key"]
+        record = json.loads(admission_path(gate, key).read_text())
+    else:
+        admission_path(gate, key).parent.mkdir(parents=True, exist_ok=True)
+        record = {"schema_version": 1, "admission_key": key, "pr": 12, "kind": "run", "head": member_head,
+                  "state": "active", "admitted_at": time.time()}
+    target.write_text(json.dumps({**json.loads(target.read_text()), "schema_version": 1, "merge_sha": sha,
+                                  "members": [{"pr": 12, "head": member_head, "admission_key": key}]}))
+    tmp = admission_path(gate, key).with_suffix(".tmp")
+    tmp.write_text(json.dumps({**record, "merge_sha": sha, "train_pr": TRAIN}))
+    tmp.replace(admission_path(gate, key))
 
 
 def test_a_train_member_near_queue_expiry_can_verify_for_almost_50_minutes(gate: Harness) -> None:
@@ -852,11 +848,9 @@ def test_a_train_member_near_queue_expiry_can_verify_for_almost_50_minutes(gate:
 
 def test_a_rerun_on_a_successful_train_outcome_stops_verifying_at_50_minutes(gate: Harness) -> None:
     head = gate.repo.pull(12, {"b.txt": "b"})
-    reply = pr_reply(head)
-    reply["body"]["state"] = "closed"
-    gate.set("GET pulls/12", reply)
+    gate.set("GET pulls/12", pr_reply(head))
     main = merge_sha(TRAIN)
-    put_train_success(gate, head, legacy=True)
+    put_train_success(gate, head, "a" * 32)
     # Main would be green at 3000 s, outside the verification bound but inside the 180 min queue bound.
     gate.set(f"GET commits/{main}/check-runs", PENDING, PENDING, PENDING, GREEN)
     code, output = gate.run("run", "12", "--head", head, fake_clock=True, github_poll_seconds=1000)
@@ -916,50 +910,51 @@ def test_update_branch_conflict_exits_4(gate: Harness) -> None:
     assert gate.lock_free("merge.lock")
 
 
-def test_macos_gate_uses_the_exact_check_name_and_never_queues_when_not_green(gate: Harness) -> None:
+def test_a_labeled_pr_merges_on_required_checks_and_merge_resolution_while_macos_is_queued(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
-    gate.set(f"GET commits/{h12}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED],
-        ("pytest (macos-latest, shard 1/2)", "completed", "success"),
-        (MAC, "completed", "failure"),
-    ))
-    code, output = gate.run("run", "12", "--lane", "a")
-    assert code == 3 and "macOS not green" in output
-    assert "took the merge lock" not in output
-    assert not (gate.state / "queue.json").exists() and not (gate.state / "owner.json").exists()
+    green = [(name, "completed", "success") for name in REQUIRED]
+    resolution = gate.tmp / "merge-resolution"
+    gate.set(f"GET commits/{h12}/check-runs", {**runs_reply(*green, ("pytest (macos-latest, shard 1/2)", "queued", None),
+                                                            (MAC, "queued", None)), "until": str(resolution)},
+             runs_reply(*green, ("merge resolution", "completed", "success"),
+                        ("pytest (macos-latest, shard 1/2)", "queued", None), (MAC, "queued", None)))
+    a = gate.start("run", "12", "--lane", "a", "--head", h12)
+    a.wait_for("merge resolution=missing")  # merge resolution is waited for, like a required check
     assert gate.merges() == []
+    resolution.touch()
+    assert a.finish() == 0, a.output
+    assert [argv[5] for argv in gate.merges()] == [h12]
+    # no macOS wait, job read, or rerun; check_runs reads only each macOS check's run event (dispatched)
+    assert not [key for key in gate.call_keys()
+                if key.startswith(("GET actions/", "rerun ")) and not re.fullmatch(r"GET actions/runs/\d+", key)]
 
 
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-12 exists"
 
 
-@pytest.mark.parametrize(("route", "case", "attempt", "shard", "note"), [
-    *[(route, *row) for route in ("pr", "main") for row in [
-        ("not acquired", 1, "cancelled", NO_RUNNER),
-        ("not acquired again", 2, "cancelled", NO_RUNNER),
-        ("test failure", 1, "failure", NO_RUNNER),
-        ("normal cancel", 1, "cancelled", SUPERSEDED),
-    ]],
-    ("main", "duplicate verify", 1, "cancelled", NO_RUNNER),
-    ("main", "ruff red", 1, "cancelled", NO_RUNNER),
-    ("main", "run in progress", 1, "cancelled", NO_RUNNER),
+@pytest.mark.parametrize(("case", "attempt", "shard", "note"), [
+    ("not acquired", 1, "cancelled", NO_RUNNER),
+    ("not acquired again", 2, "cancelled", NO_RUNNER),
+    ("test failure", 1, "failure", NO_RUNNER),
+    ("normal cancel", 1, "cancelled", SUPERSEDED),
+    ("duplicate verify", 1, "cancelled", NO_RUNNER),
+    ("ruff red", 1, "cancelled", NO_RUNNER),
+    ("run in progress", 1, "cancelled", NO_RUNNER),
 ])
-def test_macos_shard_not_acquired_by_a_runner_is_rerun(
-    gate: Harness, route: str, case: str, attempt: int, shard: str, note: str
+def test_main_macos_shard_not_acquired_by_a_runner_is_rerun(
+    gate: Harness, case: str, attempt: int, shard: str, note: str
 ) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     main = merge_sha(12)
-    gate.set("GET pulls/12", pr_reply(h12, ("macos",) if route == "pr" else ()))
+    gate.set("GET pulls/12", pr_reply(h12))
     red_mac = runs_reply(*[(name, "completed", "failure" if case == "ruff red" and name == "ruff" else "success")
                            for name in REQUIRED],
                          ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"),
                          (PY312, "completed", "success"))
     go = gate.tmp / "go-main"
-    if route == "pr":
-        gate.set(f"GET commits/{h12}/check-runs", red_mac)
-    elif case == "duplicate verify":  # GitHub lists the rerun's new check runs late: the cancelled one stays latest
+    if case == "duplicate verify":  # GitHub lists the rerun's new check runs late: the cancelled one stays latest
         gate.set(f"GET commits/{main}/check-runs", {**red_mac, "until": str(go)}, GREEN)
     elif case == "run in progress":  # the macOS aggregate check completes before its run does
         gate.set(f"GET commits/{main}/check-runs", red_mac, red_mac, GREEN)
@@ -982,11 +977,7 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun(
         return [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
 
     reran = f"macOS shard not acquired by a runner: reran jobs 902 of run 504 attempt {attempt}"
-    if route == "pr":
-        code, output = gate.run("run", "12", "--lane", "a")
-        assert code == 3 and "macOS not green" in output, output
-        assert "took the merge lock" not in output and gate.merges() == []
-    elif case == "duplicate verify":
+    if case == "duplicate verify":
         a = gate.start("run", "12", "--lane", "a")
         a.wait_for(reran)
         lock = gate.state / "receipts" / f"{main}.lock"
@@ -1021,327 +1012,10 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun(
     if rerunning:
         assert reruns() == [["run", "rerun", "504", "--failed"]], reruns()
         assert reran in output or case == "duplicate verify", output
-        receipt = gate.receipt(f"12-{h12}" if route == "pr" else main)
+        receipt = gate.receipt(main)
         assert [(r["run"], r["attempt"], r["jobs"]) for r in receipt["macos_reruns"]] == [(504, attempt, [902])]
     else:
         assert reruns() == [], reruns()
-
-
-NOT_TAKEN_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
-                           ("pytest (macos-latest, shard 2/2)", "completed", "cancelled"), (MAC, "completed", "failure"))
-REQUIRED_MAC_GREEN = runs_reply(*[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN)
-
-
-@pytest.mark.parametrize("route", ["update-branch", "gate train", "parked for fresh macOS"])
-def test_pr_macos_reruns_reach_the_merge_receipt(gate: Harness, route: str) -> None:
-    """A PR head's rerun of a shard no runner took is listed in the merge receipt, whichever head merges."""
-    labeled = ("macos",)
-    old = gate.repo.pull(12, {"b.txt": "b"})
-    go = gate.tmp / "macos-green"
-    gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
-        {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
-        {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "cancelled"},
-    ]}})
-    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": 1, "conclusion": "failure"}})
-    gate.set("GET check-runs/*/annotations", {"body": [{"message": NO_RUNNER}]})
-    gate.set("rerun *", {})
-    if route == "update-branch":  # rerun before the queue on old; main moves; the gate merges the updated head
-        gate.repo.advance_main({"c.txt": "c"})
-        merged = gate.repo.merge_main_into(12, old)
-        gate.set("GET pulls/12", {**pr_reply(old, labeled), "until": str(go)}, *[pr_reply(old, labeled)] * 3,
-                 pr_reply(merged, labeled))
-        gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
-        gate.set(f"GET commits/{old}/check-runs", {**NOT_TAKEN_MAC, "until": str(go)}, REQUIRED_MAC_GREEN)
-        code, output = gate.run("run", "12", "--lane", "a")
-        assert code == 3 and "macOS not green" in output, output
-        go.touch()
-        code, output = gate.run("run", "12", "--lane", "a")
-        assert code == 0, output
-        listed = gate.receipt(merge_sha(12))
-    elif route == "gate train":  # rerun before the queue on #12's head; #12 then rides a train with #13
-        heads = {11: gate.repo.pull(11, {"11.txt": "11"}), 12: old, 13: gate.repo.pull(13, {"13.txt": "13"})}
-        train_scenario(gate, heads)
-        gate.set("GET pulls/12", pr_reply(old, labeled))
-        gate.set(f"GET commits/{old}/check-runs", {**NOT_TAKEN_MAC, "until": str(go)}, TRAIN_GREEN)
-        code, output = gate.run("run", "12", "--lane", "l12")
-        assert code == 3 and "macOS not green" in output, output
-        go.touch()
-        first, go11, (a, b) = queue_behind_11(gate, heads)
-        go11.touch()
-        assert first.finish() == 0, first.output
-        assert a.finish() == 0, a.output
-        assert b.finish() == 0, b.output
-        assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
-        listed = next(m for m in gate.receipt(merge_sha(TRAIN))["members"] if m["pr"] == 12)
-    else:  # main changed a macOS environment file: the updated head waits for fresh macOS outside the lock
-        gate.repo.advance_main({"pyproject.toml": "x"})
-        fresh = gate.repo.merge_main_into(12, old)
-        gate.set("GET pulls/12", *[pr_reply(old, labeled)] * 3, pr_reply(fresh, labeled))
-        gate.set("PUT pulls/12/update-branch", {"status": 202})
-        gate.set(f"GET commits/{old}/check-runs", REQUIRED_MAC_GREEN)
-        # GitHub lists the not-acquired red until the rerun's checks appear
-        gate.set(f"GET commits/{fresh}/check-runs", *[NOT_TAKEN_MAC] * 3, REQUIRED_MAC_GREEN)
-        code, output = gate.run("run", "12", "--head", old, "--lane", "a", macos_wait_seconds=10)
-        assert code == 0, output
-        assert f"waiting for macOS on {fresh[:12]}" in output, output
-        listed = gate.receipt(merge_sha(12))
-    assert [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")] == [
-        ["run", "rerun", "504", "--failed"]]
-    assert [(r["run"], r["attempt"], r["jobs"]) for r in listed.get("macos_reruns", [])] == [(504, 1, [902])], listed
-    # the merge receipt replaces the PR head receipts that listed the rerun
-    assert not [key for key in os.listdir(gate.state / "receipts") if key.startswith("12-")]
-
-
-@pytest.mark.parametrize("overlap", [False, True])
-def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
-    gate: Harness, overlap: bool
-) -> None:
-    mac_head = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
-    gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"} if overlap else {"c.txt": "c"})
-    final = gate.repo.merge_main_into(12, mac_head)
-    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
-    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply(*MAC_GREEN))
-    gate.set(f"GET commits/{final}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED], (MAC, "queued", None)
-    ))
-    code, output = gate.run("run", "12", "--lane", "a", "--macos-head", mac_head)
-    if overlap:
-        assert code == 3 and "macOS still queued" in output, output
-        assert gate.merges() == [] and gate.lock_free("merge.lock")
-    else:
-        assert code == 0, output
-        assert "covers" in output
-        assert [argv[5] for argv in gate.merges()] == [final]
-
-
-def test_skipped_and_cancelled_macos_duplicates_are_waited_past_on_the_final_head(gate: Harness) -> None:
-    mac_head = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
-    gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"})
-    final = gate.repo.merge_main_into(12, mac_head)
-    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
-    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply(*MAC_GREEN))
-    green = [(name, "completed", "success") for name in REQUIRED]
-    # real shape: ci.yml's skipped job, a superseded cancelled duplicate, a newer skipped one, then the real run
-    early = [*green, (MAC, "completed", "skipped"), (MAC, "completed", "cancelled"), (MAC, "completed", "skipped")]
-    gate.set(f"GET commits/{final}/check-runs", runs_reply(*early), runs_reply(*early),
-             runs_reply(*early, (MAC, "queued", None)), runs_reply(*early, *MAC_GREEN))
-    code, output = gate.run("run", "12", "--lane", "a", "--macos-head", mac_head, macos_wait_seconds=10)
-    assert code == 0, output
-    assert [argv[5] for argv in gate.merges()] == [final]
-
-
-def test_green_macos_head_stays_green_after_a_newer_skipped_run(gate: Harness) -> None:
-    h12 = gate.repo.pull(12, {"b.txt": "b"})
-    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
-    gate.set(f"GET commits/{h12}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN, (MAC, "completed", "skipped"),
-    ))
-    code, output = gate.run("run", "12", "--lane", "a")
-    assert code == 0 and f"macOS green on {h12[:12]}" in output, output
-    assert [argv[5] for argv in gate.merges()] == [h12]
-
-
-COVERED_SKIP = runs_reply(("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"),
-                          (MAC, "completed", "success"))
-
-
-@pytest.mark.parametrize(("case", "covered"), [
-    ("covered", True),
-    ("covered past a covered skip", True),
-    ("main merge touches a PR file", False),
-    ("main merge touches an environment file", False),
-    ("main merge touches tests/support", False),
-    ("no green ancestor", False),
-    ("green ancestor red later", False),
-    ("api failure", False),
-    ("non-merge new commit", False),
-])
-def test_macos_cover_skips_only_a_green_head_plus_main_merges_that_touch_nothing_it_tested(
-    gate: Harness, case: str, covered: bool
-) -> None:
-    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
-    gate.set(f"GET commits/{mac}/check-runs", runs_reply((MAC, "queued", None)) if case == "no green ancestor"
-             else runs_reply(*MAC_GREEN))
-    tip = mac
-    if case in ("covered past a covered skip", "green ancestor red later"):
-        gate.repo.advance_main({"c.txt": "c"})
-        tip = gate.repo.merge_main_into(12, mac)
-        gate.set(f"GET commits/{tip}/check-runs", COVERED_SKIP if case == "covered past a covered skip"
-                 else runs_reply((MAC, "completed", "failure")))
-    if case == "non-merge new commit":
-        tip = gate.repo.pull(12, {"d.txt": "d"}, base=mac)
-        gate.set(f"GET commits/{tip}/check-runs", runs_reply((MAC, "completed", "cancelled")))
-    (gate.repo.work / "tests/support").mkdir(parents=True, exist_ok=True)
-    gate.repo.advance_main({
-        "main merge touches a PR file": {"a.txt": "1\n2\n3\n4\nmain\n"},
-        "main merge touches an environment file": {"pyproject.toml": "x"},
-        "main merge touches tests/support": {"tests/support/owned.py": "x"},
-    }.get(case, {"e.txt": "e"}))
-    final = gate.repo.merge_main_into(12, tip)
-    # the PR workflow decides while its own macOS check on final is queued
-    gate.set(f"GET commits/{final}/check-runs", {"status": 502, "body": {}} if case == "api failure"
-             else runs_reply((MAC, "queued", None)))
-    code, output = gate.run("macos-cover", "12", final)
-    if covered:
-        assert code == 0 and f"macOS covered by {mac} + main merge {final}" in output, output
-    else:
-        assert code != 0 and "macOS covered" not in output, output
-
-
-@pytest.mark.parametrize("valid", [True, False])
-def test_gate_settles_a_covered_skip_head_from_its_green_ancestor_and_never_from_the_skip(
-    gate: Harness, valid: bool
-) -> None:
-    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
-    gate.repo.advance_main({"c.txt": "c"})
-    final = gate.repo.merge_main_into(12, mac)
-    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
-    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN) if valid else runs_reply(*[
-        (name, "completed", "success") for name in REQUIRED]))
-    gate.set(f"GET commits/{final}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED],
-        ("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"), (MAC, "completed", "success"),
-    ))
-    code, output = gate.run("run", "12", "--lane", "a")
-    if valid:
-        assert code == 0 and f"macOS green on {mac[:12]} covers {final[:12]}" in output, output
-        assert [argv[5] for argv in gate.merges()] == [final]
-    else:
-        assert code == 3 and "macOS not green" in output, output
-        assert gate.merges() == []
-
-
-def test_covered_skip_head_behind_an_environment_change_on_main_updates_and_waits_for_real_macos(
-    gate: Harness,
-) -> None:
-    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
-    gate.repo.advance_main({"c.txt": "c"})
-    skipped = gate.repo.merge_main_into(12, mac)
-    gate.repo.advance_main({"pyproject.toml": "x"})
-    new = gate.repo.merge_main_into(12, skipped)
-    gate.set("GET pulls/12", *[pr_reply(skipped, ("macos",))] * 3, pr_reply(new, ("macos",)))
-    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
-    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN))
-    gate.set(f"GET commits/{skipped}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED],
-        ("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"), (MAC, "completed", "success"),
-    ))
-    gate.set(f"GET commits/{new}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN))
-    code, output = gate.run("run", "12", "--lane", "a")
-    assert code == 0, output
-    assert f"waiting for macOS on {new[:12]}" in output, output
-    assert [argv[5] for argv in gate.merges()] == [new]
-
-
-@pytest.mark.parametrize("next_delta", [None, "disjoint", "overlap"])
-def test_fresh_macos_keeps_its_queue_place_without_holding_the_merge_lock(
-    gate: Harness, next_delta: str | None,
-) -> None:
-    old = gate.repo.pull(12, {"b.txt": "b"})
-    gate.repo.advance_main({"pyproject.toml": "x"})
-    fresh = gate.repo.merge_main_into(12, old)
-    other = gate.repo.pull(13, {"c.txt": "c"})
-    green = gate.tmp / "macos-green"
-    after = fresh
-    if next_delta:
-        # Prepare the next update without moving main until the other PR has merged.
-        git(gate.repo.work, "checkout", "-q", "main")
-        next_main = gate.repo.commit("merge 13", {"c.txt": "c", **(
-            {"pyproject.toml": "y"} if next_delta == "overlap" else {})})
-        after = gate.repo.merge_main_into(12, fresh)
-    labeled = ("macos",)
-    gate.set("GET pulls/12", *[pr_reply(old, labeled)] * 3, pr_reply(fresh, labeled),
-             {**pr_reply(fresh, labeled), "until": str(green)},
-             *[pr_reply(fresh, labeled)] * 2, pr_reply(after, labeled))
-    gate.set("PUT pulls/12/update-branch", {"status": 202})
-    gate.set("GET pulls/13", pr_reply(other))
-    required_green = [(name, "completed", "success") for name in REQUIRED]
-    mac_green = runs_reply(*required_green, *MAC_GREEN)
-    gate.set(f"GET commits/{old}/check-runs", mac_green)
-    gate.set(f"GET commits/{fresh}/check-runs", {**runs_reply(
-        *required_green, (MAC, "queued", None)), "until": str(green)}, mac_green)
-    if next_delta:
-        gate.set(f"GET commits/{after}/check-runs", runs_reply(
-            *required_green, (MAC, "queued", None)), mac_green if next_delta == "overlap" else GREEN)
-
-    a = gate.start("run", "12", "--head", old, fake_clock=True, macos_wait_seconds=2400)
-    a.wait_for(f"waiting for macOS on {fresh[:12]}")
-    assert gate.lock_free("merge.lock"), "queued macOS still holds the merge lock"
-    assert gate.queue_prs() == [12]
-    joined_at = json.loads((gate.state / "queue.json").read_text())[0]["joined_at"]
-    b = gate.start("run", "13", "--head", other)
-    assert b.finish() == 0, b.output
-    assert gate.queue_prs() == [12]
-    assert [args[2] for args in gate.merges()] == ["13"]
-    if next_delta:
-        git(gate.repo.work, "push", "-q", "origin", f"{next_main}:refs/heads/main")
-    green.touch()
-    assert a.finish() == 0, a.output
-    assert [(args[2], args[5]) for args in gate.merges()] == [("13", other), ("12", after)]
-    assert gate.receipt(merge_sha(12))["queued_at"] == joined_at
-    assert gate.call_keys().count("PUT pulls/12/update-branch") == (2 if next_delta else 1)
-    if next_delta:
-        assert (f"waiting for macOS on {after[:12]}" in a.output) == (next_delta == "overlap")
-
-
-@pytest.mark.parametrize("macos_wait,queue_max,why", [(60, "180", "macOS wait deadline"),
-                                                     (2400, "1.5", "queue bound reached (1.5 min")])
-def test_stuck_fresh_macos_gives_up_its_queue_place_and_records_why(
-    gate: Harness, macos_wait: int, queue_max: str, why: str,
-) -> None:
-    old = gate.repo.pull(12, {"b.txt": "b"})
-    gate.repo.advance_main({"pyproject.toml": "x"})
-    fresh = gate.repo.merge_main_into(12, old)
-    gate.set("GET pulls/12", *[pr_reply(old, ("macos",))] * 3, pr_reply(fresh, ("macos",)))
-    gate.set("PUT pulls/12/update-branch", {"status": 202})
-    gate.set(f"GET commits/{old}/check-runs", runs_reply(*MAC_GREEN))
-    gate.set(f"GET commits/{fresh}/check-runs", runs_reply((MAC, "queued", None)))
-    a = gate.start("run", "12", "--head", old, "--queue-max-min", queue_max, fake_clock=True,
-                   macos_wait_seconds=macos_wait)
-    assert a.finish() == 3, a.output
-    assert gate.lock_free("merge.lock") and gate.queue_prs() == []
-    assert gate.merges() == []
-    receipt = gate.receipt(f"12-{fresh}")
-    assert receipt is not None, "macOS deadline left no receipt"
-    assert receipt["state"] == "abandoned"
-    assert why in receipt["reason"] and "gave up its queue place" in receipt["reason"], receipt
-
-
-def test_parking_for_macos_and_taking_the_lock_again_never_resets_the_queue_bound(gate: Harness) -> None:
-    old = gate.repo.pull(12, {"b.txt": "b"})
-    gate.repo.advance_main({"pyproject.toml": "x"})
-    fresh = gate.repo.merge_main_into(12, old)
-    git(gate.repo.work, "checkout", "-q", "main")
-    next_main = gate.repo.commit("main moves again", {"pyproject.toml": "y"})
-    after = gate.repo.merge_main_into(12, fresh)
-    green = gate.tmp / "macos-green"
-    labeled = ("macos",)
-    gate.set("GET pulls/12", *[pr_reply(old, labeled)] * 3, pr_reply(fresh, labeled),
-             {**pr_reply(fresh, labeled), "until": str(green)}, *[pr_reply(fresh, labeled)] * 2,
-             pr_reply(after, labeled))
-    gate.set("PUT pulls/12/update-branch", {"status": 202})
-    required_green = [(name, "completed", "success") for name in REQUIRED]
-    queued_mac = runs_reply(*required_green, (MAC, "queued", None))
-    gate.set(f"GET commits/{old}/check-runs", runs_reply(*required_green, *MAC_GREEN))
-    # the first park spends at least 12 polls (12 min) of the 30 min queue bound; the second park never sees green
-    gate.set(f"GET commits/{fresh}/check-runs", {**queued_mac, "until": str(green)}, *[queued_mac] * 12,
-             runs_reply(*required_green, *MAC_GREEN))
-    gate.set(f"GET commits/{after}/check-runs", queued_mac)
-    a = gate.start("run", "12", "--head", old, "--queue-max-min", "30", fake_clock=True,
-                   github_poll_seconds=60, macos_wait_seconds=7200)
-    a.wait_for(f"waiting for macOS on {fresh[:12]}")
-    git(gate.repo.work, "push", "-q", "origin", f"{next_main}:refs/heads/main")
-    green.touch()
-    assert a.finish() == 3, a.output
-    assert f"waiting for macOS on {after[:12]}" in a.output
-    receipt = gate.receipt(f"12-{after}")
-    assert receipt is not None and "queue bound reached (30 min" in receipt["reason"], receipt
-    keys = gate.call_keys()
-    parked = keys.count(f"GET commits/{fresh}/check-runs") + keys.count(f"GET commits/{after}/check-runs")
-    # 60 s polls: both parks together fit in one 30 min bound (30 sleeps, plus one first read per park and the green)
-    assert parked <= 33, parked
-    assert gate.merges() == []
 
 
 def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
@@ -1361,7 +1035,7 @@ def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) 
 def test_403_text_in_urls_or_a_plain_forbidden_is_not_a_rate_limit(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12))
-    green = runs_reply(*[(name, "completed", "success") for name in REQUIRED])
+    green = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]])
     for run in green["body"]["check_runs"]:
         run["details_url"] = "https://github.com/o/r/actions/runs/403/job/4031?status=403"
         run["output"] = {"summary": "HTTP 403 rate limit text in a log"}
@@ -1597,9 +1271,11 @@ def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     assert gate.lock_free("merge.lock")
     assert gate.receipt(f"12-{h12}") is None
     times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
-    assert gate.receipt(main) | times == {
-        "admission_key": gate.receipt(main)["admission_key"],
-        "schema_version": 1, "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+    receipt = gate.receipt(main)
+    assert receipt | times == {"admission_key": receipt["admission_key"], "schema_version": 1, "state": "verifying",
+                               "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+    pending = json.loads(admission_path(gate, receipt["admission_key"]).read_text())
+    assert (pending["state"], pending["merge_sha"], pending["macos_coverage"]) == ("active", main, "pending")
     worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
     assert worker != a.proc.pid
     a.proc.send_signal(signal.SIGKILL)
@@ -1673,13 +1349,7 @@ def test_failed_merge_call_leaves_a_merging_receipt_that_verify_settles(gate: Ha
     gate.set("merge *", {"exit": 1, "stderr": "HTTP 502: Bad Gateway"})
     code, output = gate.run("run", "12", "--lane", "a")
     assert code == 1 and "502" in output and "merge may have landed" in output, output
-    intent = gate.receipt(f"12-{h12}")
-    assert intent["state"] == "merging"
-    outcome_path = admission_path(gate, intent["admission_key"])
-    assert json.loads(outcome_path.read_text())["state"] == "active"
-    if landed:  # cut after promoting the canonical SHA, before removing the original intent
-        target = gate.state / "receipts" / f"{merge_sha(12)}.json"
-        target.write_text(json.dumps({**intent, "state": "verifying", "merge_sha": merge_sha(12)}))
+    assert gate.receipt(f"12-{h12}")["state"] == "merging"
     code, output = gate.run("verify")
     assert code == 0, output
     assert gate.receipt(f"12-{h12}") is None
@@ -1687,13 +1357,6 @@ def test_failed_merge_call_leaves_a_merging_receipt_that_verify_settles(gate: Ha
         assert gate.receipt(merge_sha(12))["state"] == "green"
     else:
         assert "#12 did not merge" in output and gate.receipt(merge_sha(12)) is None
-    outcome = json.loads(outcome_path.read_text())
-    assert outcome["reviewed_head"] == h12
-    assert outcome["state"] == ("green" if landed else "abandoned")
-    before = outcome_path.read_bytes()
-    assert gate.run("verify")[0] == 0
-    assert outcome_path.read_bytes() == before
-    assert len(gate.merges()) == 1
 
 
 @pytest.mark.parametrize("broken", [("ruff", "failure"), (MAC, "cancelled"), (PY312, "failure")])
@@ -1714,8 +1377,11 @@ def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, 
     calls = len(gate.calls())
     code, output = gate.run("verify", main)
     assert code == 6 and "already red" in output, output
-    # one read to see that no newer attempt exists, and no polling loop
-    assert gate.call_keys()[calls:] == [f"GET commits/{main}/check-runs"]
+    # one read to see that no newer attempt exists (plus the event of its macOS run: a dispatch is not main's), and
+    # no polling loop
+    reads = gate.call_keys()[calls:]
+    assert reads[0] == f"GET commits/{main}/check-runs" and all(key.startswith("GET actions/runs/") for key in reads[1:])
+    assert len(reads) <= 2, reads
 
 
 RED_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
@@ -1926,31 +1592,32 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
 
 
 @pytest.mark.parametrize("case, run, shards, at_tip, reran, expected", [
-    ("0 run unreadable", None, [OK, NOT_TAKEN], True, False, "red"),
-    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, True,
+    ("0 run unreadable", None, [OK, NOT_TAKEN], True, None, "red"),
+    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, 1,
      "wait"),
-    ("2 jobs unreadable", FRESH, None, True, False, "red"),
-    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
-    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
-    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
-    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
+    ("2 jobs unreadable", FRESH, None, True, None, "red"),
+    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, None, "red"),
+    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, None, "red"),
+    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, 1, "red"),
+    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, None, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
-     True, "green"),
-    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, False, "wait"),
-    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, False, "no result"),
-    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, False, "red"),
-    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, False, "red no tests"),
-    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
-    ("5a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
-    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
-    ("5c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
-    ("5d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
-    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
+     1, "green"),
+    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, None, "wait"),
+    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, None, "no result"),
+    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, None, "red"),
+    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, None, "red no tests"),
+    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, 1, "wait"),
+    ("5a not acquired again on a rerun the gate did not make", USED, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a not acquired again after the gate's one rerun", USED, [OK, NOT_TAKEN], True, 1, "no result"),
+    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, None, "no result"),
+    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, 1, "no result"),
+    ("5c replaced rerun lists no jobs", REPLACED, [], True, 1, "no result"),
+    ("5d another cancel", FRESH, [OK, CANCEL], True, None, "red no tests"),
+    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, None, "red no tests"),
 ])
 def test_macos_decision_applies_its_rules_in_order(
-    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
+    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: int | None, expected: str
 ) -> None:
     assert load_gate_module().macos_decision(run, shards, at_tip, reran) == expected
 
@@ -2044,17 +1711,21 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "success", False, 5, {"macos_reruns": [(777, 2, [972])]}),
     ("a marked rerun of this attempt waits", ["success", None, None, None, "not acquired"], 4, USED, "success",
      True, 5, {"macos_reruns": [(777, 2, [972])]}),
+    # one rerun per run: a rerun that again found no runner is no result (a later commit's run covers it), never
+    # another rerun into a backlogged hosted queue
+    ("not acquired again at the tip after a rerun is not rerun again", ["success", None, None, None, "not acquired"],
+     4, USED, "success", 1, 5, {"macos_reruns": [(777, 1, [972])]}),
 ])
 def test_main_macos_verify_settles_from_the_commit_that_ran_it(
-    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool, code: int,
+    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool | int, code: int,
     expect: dict,
 ) -> None:
     commits = main_macos(gate, macs, run777, shard1)
     sha = commits[target]
     put_receipt(gate, sha, "verifying", 21 + target)
-    if marked:  # its verifier reran this attempt: the receipt lists it
+    if marked:  # its verifier reran this attempt (True) or the given earlier attempt: the receipt lists it
         path = gate.state / "receipts" / f"{sha}.json"
-        done = {"run": 777, "attempt": run777["run_attempt"], "jobs": [972], "at": 0}
+        done = {"run": 777, "attempt": run777["run_attempt"] if marked is True else marked, "jobs": [972], "at": 0}
         path.write_text(json.dumps({**json.loads(path.read_text()), "macos_reruns": [done]}))
     got, output = gate.run("verify", sha, "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(sha)
@@ -2126,19 +1797,20 @@ CONCURRENCY = [{**REAL_NOT_ACQUIRED_NOTES[0], "message": "Canceling since a high
 AGAIN, LATE = (REAL_NOT_ACQUIRED_NOTES, "success", WAITS), "0.3"  # LATE: below one 20 s poll, no time for a rerun
 
 
-@pytest.mark.parametrize("case, attempts, reruns, stopped", [
-    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min
-    ("not acquired at attempts 1, 2, 3", [AGAIN, AGAIN, AGAIN], [1, 2, 3], False),
-    ("deadline reached", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [1], True),
-    ("a rerun after a deadline stop clears the stop", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN],
-     [1, 3], False),
+@pytest.mark.parametrize("case, attempts, reruns, codes, stopped", [
+    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min;
+    # the verify exit code per attempt (5 waits, 6 red) and the attempt whose rerun the deadline stopped
+    ("one rerun: not acquired again is no result", [AGAIN, AGAIN, AGAIN], [1], [5, 5, 5], None),
+    ("deadline reached", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [], [5], 1),
+    ("a rerun after a deadline stop clears the stop", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN, AGAIN],
+     [2], [5, 5, 5], None),
     ("a test failure beside a shard no runner took", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "failure", SETTLES)], [1],
-     False),
-    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], False),
-    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], False),
+     [5, 6], None),
+    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], [5, 6], None),
+    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], [6], None),
 ])
-def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadline(
-    gate: Harness, case: str, attempts: list, reruns: list[int], stopped: bool
+def test_main_tip_reruns_a_shard_no_runner_took_once_per_run(
+    gate: Harness, case: str, attempts: list, reruns: list[int], codes: list[int], stopped: int | None
 ) -> None:
     commits = main_macos(gate, ["success", None, None, None, "not acquired"], FRESH)
     tip = commits[4]
@@ -2154,15 +1826,16 @@ def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadl
         before = len([call for call in gate.calls() if call["key"].startswith("rerun")])
         got, output = gate.run("verify", tip, "--deadline-min", deadline)
         made = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")][before:]
-        rerun = attempt in reruns
-        # a rerun waits for its result; a red that ran tests, or a cancel GitHub did not mark not-acquired, is red
-        assert got == (5 if rerun or deadline == LATE else 6), (attempt, output)
-        assert made == ([["run", "rerun", "777", "--failed"]] if rerun else []), (attempt, made)
+        # a rerun, or a rerun's not-acquired again (no result), waits; a red that ran tests, or a cancel GitHub did
+        # not mark not-acquired, is red
+        assert got == codes[attempt - 1], (attempt, output)
+        assert made == ([["run", "rerun", "777", "--failed"]] if attempt in reruns else []), (attempt, made)
     receipt = gate.receipt(tip)
     listed = [(entry["run"], entry["attempt"], entry["jobs"]) for entry in receipt.get("macos_reruns", [])]
     assert listed == [(777, attempt, [1000 + attempt]) for attempt in reruns], receipt
     assert all(isinstance(entry["at"], float) for entry in receipt.get("macos_reruns", [])), receipt
-    assert ("deadline reached: no rerun of run 777 attempt 2" == receipt.get("macos_rerun_stopped")) == stopped, receipt
+    stop = f"deadline reached: no rerun of run 777 attempt {stopped}" if stopped else None
+    assert receipt.get("macos_rerun_stopped") == stop, receipt
 
 
 def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
@@ -2279,6 +1952,8 @@ def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     ("hold refuses a PR touching the failing test", ["success", None, None, "failure", None], "test", 1, RANGE),
     ("hold admits an unrelated PR", ["success", None, None, "failure", None], "other", 0, RANGE),
     ("hold admits a fix green on labeled macOS", ["success", None, None, "failure", None], "test macos", 0, RANGE),
+    ("hold never waits for a labeled fix's macOS", ["success", None, None, "failure", None], "test macos queued", 1,
+     RANGE),
     ("hold clears after a later green", ["success", None, None, "failure", "success"], "test", 0, RANGE),
     ("unreadable log holds nothing", ["success", None, None, "failure", None], "test unreadable", 0, RANGE),
     # a red no runner took ran no test: the hold stays on the older real red, the range walks past it
@@ -2295,12 +1970,17 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
     (gate.repo.work / "tests").mkdir(exist_ok=True)
     head = gate.repo.pull(30, {"tests/test_x.py" if "test" in action else "other.txt": "fix"})
     gate.set("GET pulls/30", pr_reply(head, ("macos",) if "macos" in action else ()))
+    # the PR head's macOS check exists only on the label route; queued: one read, no wait
+    mac = [] if "macos" not in action else [(MAC, "queued", None)] if "queued" in action else MAC_GREEN
+    gate.set(f"GET commits/{head}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]], *mac))
     got, output = gate.run("run", "30", "--lane", "a")
     assert got == code, output
     held = f"main macOS red on {red} (merged in range: {rng}) fails tests/test_x.py"
     if code:
         assert held in output and "add the `macos` label" in output and gate.merges() == [], output
         assert "took the merge lock" not in output, output  # refused before the queue
+        assert gate.call_keys().count(f"GET commits/{head}/check-runs") == 1, gate.call_keys()  # never waits
     elif "macos" in action:
         assert f"{held}; admitted: macOS green on {head[:12]}" in output, output
     elif "unreadable" in action:
@@ -2309,6 +1989,29 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
         assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
     if not code:
         assert len(gate.merges()) == 1, output
+
+
+@pytest.mark.parametrize("push", ["success", None])
+def test_a_red_dispatch_run_on_a_main_sha_holds_nothing(gate: Harness, push: str | None) -> None:
+    """A manual dispatch of ci-macos-main.yml (a self-hosted proof run) on main's sha reports under main's macOS
+    check names; only the push run is main macOS, so its red never holds a PR (ZETA-639)."""
+    commits = main_macos(gate, ["success", None, None, push, None], USED)
+    reply = ci(push)
+    reply["body"]["check_runs"] += [
+        {"id": 90 + index, "name": name, "status": "completed", "conclusion": "failure",
+         "details_url": "https://github.com/o/r/actions/runs/888/job/988"}
+        for index, name in enumerate([MAC, "pytest (macos-latest, shard 2/2)"])]
+    gate.set(f"GET commits/{commits[3]}/check-runs", reply)
+    gate.set("GET actions/runs/888", {"body": {**FRESH, "event": "workflow_dispatch"}})
+    gate.set("GET actions/runs/888/jobs", {"body": {"jobs": [
+        {"id": 988, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"}]}})
+    gate.set("LOG actions/jobs/988/logs", {"text": FAILED_LOG})
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head))
+    got, output = gate.run("run", "30", "--lane", "a")
+    assert got == 0 and "main macOS red" not in output, output
+    assert len(gate.merges()) == 1, output
 
 
 def red_main(gate: Harness, red: str) -> str:
@@ -2447,185 +2150,101 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
     assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
 
 
-def test_parked_red_main_fix_loses_priority_when_main_turns_green(gate: Harness) -> None:
-    red_main(gate, "macos")
-    old = gate.repo.pull(30, {"tests/test_x.py": "fixed\n"})
-    main = gate.repo.advance_main({"pyproject.toml": "x"})
-    fresh = gate.repo.merge_main_into(30, old)
-    other = gate.repo.pull(13, {"c.txt": "c"})
-    main_green = gate.tmp / "main-green"
-    pr_green = gate.tmp / "pr-green"
-    labeled = ("macos",)
-    gate.set("GET pulls/30", *[pr_reply(old, labeled)] * 4, pr_reply(fresh, labeled))
-    gate.set("PUT pulls/30/update-branch", {"status": 202})
-    gate.set("GET pulls/13", pr_reply(other))
-    gate.set(f"GET commits/{main}/check-runs", {**ci(None), "until": str(main_green)}, ci("success"))
-    gate.set(f"GET commits/{old}/check-runs", GREEN)
-    gate.set(f"GET commits/{fresh}/check-runs", {
-        **runs_reply((MAC, "queued", None)), "until": str(pr_green),
-    }, GREEN)
-
-    fix = gate.start("run", "30", "--head", old, "--red-main-fix", fake_clock=True, macos_wait_seconds=2400)
-    fix.wait_for(f"waiting for macOS on {fresh[:12]} outside the merge lock")
-    assert gate.lock_free("merge.lock")
-    assert gate.queue_prs() == [30]
-    code, output = gate.run("run", "13", "--head", other, fake_clock=True)
+def test_gate_fetch_writes_no_fetch_head(gate: Harness) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"c.txt": "c"})
+    new = gate.repo.merge_main_into(12, old)
+    gate.set("GET pulls/12", pr_reply(old), pr_reply(old), pr_reply(old), pr_reply(new))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    git(gate.repo.work, "update-ref", "-d", "refs/remotes/origin/main")
+    fetch_head = gate.repo.work / ".git" / "FETCH_HEAD"
+    assert not fetch_head.exists()
+    code, output = gate.run("run", "12", "--lane", "a")
     assert code == 0, output
-    assert [args[2] for args in gate.merges()] == ["13"]
-
-    main_green.touch()
-    pr_green.touch()
-    assert fix.finish() == 0, fix.output
-    reason = "main is not red on macOS or a required check"
-    assert f"#30 lost its red-main-fix priority ({reason})" in fix.output, fix.output
-    assert fix.output.count("#30 took the merge lock") == 3, fix.output
-    assert [(args[2], args[5]) for args in gate.merges()] == [("13", other), ("30", fresh)]
-    receipt = gate.receipt(merge_sha(30))
-    assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
-    assert receipt["solo"] == "resuming after fresh macOS", receipt
+    assert not fetch_head.exists()
+    assert git(gate.repo.work, "rev-parse", "origin/main") == gate.repo.main
+    assert git(gate.repo.work, "rev-parse", "--verify", f"{new}^{{commit}}") == new
 
 
-def admission_path(gate: Harness, key: str) -> Path:
-    return gate.state / "receipts" / "admissions" / f"{key}.json"
-
-
-@pytest.mark.parametrize("actual", ["merge", "missing", "other"])
-def test_repeat_admission_retains_old_bytes_and_reports_actual_macos_sha(gate: Harness, actual: str) -> None:
-    pr = 12
-    head = gate.repo.pull(pr, {"b.txt": "b"})
-    sha = merge_sha(pr)
+def test_a_readmission_of_the_same_pr_keeps_the_earlier_admission_outcome(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    sha = merge_sha(12)
     gate.set("GET pulls/12", pr_reply(head))
     gate.set(f"GET commits/{head}/check-runs", runs_reply(("ruff", "completed", "failure")), GREEN)
-    main_runs = json.loads(json.dumps(GREEN))
-    for check in main_runs["body"]["check_runs"]:
-        if actual != "missing":
-            check["head_sha"] = sha if actual == "merge" else "f" * 40
-    gate.set(f"GET commits/{sha}/check-runs", main_runs)
-    code, output = gate.run("run", str(pr), "--head", head)
-    assert code == 1 and "required check failed: ruff" in output
-    [old_path] = list(admission_path(gate, "*").parent.glob("*.json"))
-    old = old_path.read_bytes()
-    first = json.loads(old)
-    assert first["state"] == "abandoned" and first["merge_sha"] is None
-    assert first["required_check_conclusions"]["ruff"] == "failure"
-    code, output = gate.run("run", str(pr), "--head", head)
+    gate.set(f"GET commits/{sha}/check-runs", GREEN)
+    code, output = gate.run("run", "12", "--head", head)
+    assert code == 1 and "required check failed: ruff" in output, output
+    [first] = admissions(gate)
+    old = admission_path(gate, first["admission_key"]).read_bytes()
+    assert (first["state"], first["exit_code"], first["head"], first["merge_sha"]) == ("abandoned", 1, head, None)
+    assert first["required_check_conclusions"]["ruff"] == "failure" and first["checks_sha"] == head
+    code, output = gate.run("run", "12", "--head", head)  # same PR, same reviewed head: a new admission
     assert code == 0, output
     canonical = gate.receipt(sha)
     assert canonical["admission_key"] != first["admission_key"]
-    assert old_path.read_bytes() == old
+    assert admission_path(gate, first["admission_key"]).read_bytes() == old
     second = json.loads(admission_path(gate, canonical["admission_key"]).read_text())
-    assert second["schema_version"] == 1
-    assert (second["state"], second["reviewed_head"], second["merge_sha"]) == ("green", head, sha)
+    assert (second["state"], second["head"], second["merge_sha"]) == ("green", head, sha)
     assert second["required_check_conclusions"] == {name: "success" for name in [*REQUIRED, MAC, PY312]}
-    assert second["macos_covered_by"] == (sha if actual == "merge" else None)
-    assert second["macos_exact_sha"] is (actual == "merge")
-    assert "macos_covered_by" not in canonical
+    assert gate.run("run", "12", "--head", head)[0] == 0  # a re-run reports the merge, admits nothing new
+    assert len(admissions(gate)) == 2 and len(gate.merges()) == 1
 
 
-@pytest.mark.parametrize("maintenance", ["status", "verify"])
-def test_torn_train_projection_is_repaired_before_canonical_prune(gate: Harness, maintenance: str) -> None:
-    sha = merge_sha(TRAIN)
-    keys = ["a" * 32, "b" * 32]
-    members = [{"pr": pr, "head": str(pr % 10) * 40, "admission_key": key}
-               for pr, key in zip((12, 13), keys, strict=True)]
-    folder = admission_path(gate, keys[0]).parent
-    folder.mkdir(parents=True)
-    for member in members:
-        admission_path(gate, member["admission_key"]).write_text(json.dumps({
-            "schema_version": 1, "state": "active", "pr": member["pr"], "reviewed_head": member["head"],
-            "admission_key": member["admission_key"],
-        }))
-    keep = 14 * 86400
-    put_receipt(gate, sha, "red", TRAIN, age=keep + 60)
-    target = gate.state / "receipts" / f"{sha}.json"
-    receipt = {**gate.receipt(sha), "schema_version": 1, "merge_sha": sha, "members": members,
-               "admission_terminal": {"state": "red", "required_check_conclusions": {"ruff": "failure", MAC: "pending"},
-                                      "macos_covered_by": None}}
-    target.write_text(json.dumps(receipt))
-    first = admission_path(gate, keys[0])
-    existing = {**json.loads(first.read_text()), "terminal_at": time.time() - keep + 60, "state": "red",
-                "merge_sha": sha, "required_check_conclusions": {"ruff": "failure", MAC: "pending"},
-                "macos_covered_by": None, "macos_exact_sha": False}
-    first.write_text(json.dumps(existing))
-    before = first.read_bytes()
-    os.utime(first, (0, 0))  # mtime is not the retention clock
-    with target.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        assert gate.run(maintenance)[0] == 0
-        assert target.exists()
-        assert json.loads(admission_path(gate, keys[1]).read_text())["state"] == "active"
-    assert gate.run(maintenance)[0] == 0
-    assert not target.exists()
-    assert first.read_bytes() == before
-    second = admission_path(gate, keys[1])
-    facts = json.loads(second.read_text())
-    assert facts["state"] == "red" and facts["merge_sha"] == sha
-    assert facts["required_check_conclusions"] == {"ruff": "failure", MAC: "pending"}
-    assert facts["macos_covered_by"] is None and facts["macos_exact_sha"] is False
-    assert facts["terminal_at"] > receipt["updated_at"] + keep
-    second.write_text(json.dumps({**facts, "terminal_at": time.time() - keep - 60}))
-    target.write_text(json.dumps({**receipt, "updated_at": time.time()}))
-    assert gate.run("status")[0] == 0
-    assert not second.exists() and target.exists()
-    assert gate.run("status")[0] == 0
-    assert not second.exists() and first.read_bytes() == before
-
-
-@pytest.mark.parametrize("location", ["wrong-name", "wrong-sha", "symlink"])
-def test_unexpected_receipt_path_cannot_settle_or_claim_an_admission(gate: Harness, location: str) -> None:
-    head = gate.repo.pull(12, {"b.txt": "b"})
-    gate.set("GET pulls/12", pr_reply(head))
-    sha, key = merge_sha(TRAIN), "a" * 32
-    path = admission_path(gate, key)
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"schema_version": 1, "admission_key": key, "pr": 12,
-                                "reviewed_head": head, "state": "active"}))
-    receipt_dir = path.parent.parent
-    source = receipt_dir / (f"{'f' * 40}.json" if location == "wrong-sha" else "unexpected.json")
-    source.write_text(json.dumps({
-        "schema_version": 1, "pr": TRAIN, "head": "e" * 40, "state": "green", "merge_sha": sha,
-        "members": [{"pr": 12, "head": head, "admission_key": key}], "updated_at": time.time(),
-        "admission_terminal": {"state": "green", "required_check_conclusions": {}, "macos_covered_by": sha},
-    }))
-    if location == "symlink":
-        (receipt_dir / f"{sha}.json").symlink_to(source)
-    (gate.state / "outcome-12.json").write_text(json.dumps({"code": 0, "head": head, "train_pr": TRAIN,
-                                                          "train_head": "e" * 40}))
-    code, output = gate.run("run", "12", "--head", head)
-    assert code == 0, output
-    assert [argv[2] for argv in gate.merges()] == ["12"]
-    assert json.loads(path.read_text())["state"] == "abandoned"
-    assert gate.receipt(merge_sha(12))["admission_key"] != key
-
-
-def test_first_red_facts_keep_the_later_macos_sha_after_exact_green_rerun(gate: Harness) -> None:
+@pytest.mark.parametrize("cover", ["merge", "later", "no head sha"])
+def test_admission_macos_coverage_is_exact_only_on_the_merge_sha(gate: Harness, cover: str) -> None:
     sha = land(gate, 12)
     later = land(gate, 13)
-    reviewed = git(gate.repo.origin, "rev-parse", f"{sha}^2")
     key = "a" * 32
-    path = admission_path(gate, key)
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"schema_version": 1, "pr": 12, "admission_key": key,
-                                "reviewed_head": reviewed, "state": "active"}))
+    admission_path(gate, key).parent.mkdir(parents=True)
+    admission_path(gate, key).write_text(json.dumps({"schema_version": 1, "admission_key": key, "pr": 12,
+                                                     "kind": "run", "head": "e" * 40, "state": "active"}))
     put_receipt(gate, sha, "verifying", 12)
-    (path.parent.parent / f"{sha}.json").write_text(json.dumps({
-        **gate.receipt(sha), "schema_version": 1, "admission_key": key, "head": reviewed, "merge_sha": sha,
-    }))
-    red = runs_reply(*[(n, "completed", "success" if n != "ruff" else "failure") for n in [*REQUIRED, PY312]])
-    covering = ci("success")
+    target = gate.state / "receipts" / f"{sha}.json"
+    target.write_text(json.dumps({**json.loads(target.read_text()), "merge_sha": sha, "admission_key": key}))
+    own, covering = ci("success"), ci("success")
+    own["body"]["check_runs"][-1]["head_sha"] = sha
     covering["body"]["check_runs"][-1]["head_sha"] = later
-    gate.set(f"GET commits/{sha}/check-runs", red)
+    if cover == "later":
+        own = ci(None)  # no macOS run of its own: the later commit's run settles macOS
+    elif cover == "no head sha":
+        del own["body"]["check_runs"][-1]["head_sha"]
+    gate.set(f"GET commits/{sha}/check-runs", own)
     gate.set(f"GET commits/{later}/check-runs", covering)
     code, output = gate.run("verify", sha)
-    assert code == 6, output
-    first = path.read_bytes()
-    facts = json.loads(first)
-    assert facts["state"] == "red" and facts["required_check_conclusions"]["ruff"] == "failure"
-    assert facts["macos_covered_by"] == later and facts["macos_exact_sha"] is False
-    green = ci("success")
-    for check in green["body"]["check_runs"]:
-        check.update(head_sha=sha, id=check["id"] + 100)
-    gate.set(f"GET commits/{sha}/check-runs", green)
-    code, output = gate.run("verify", sha)
-    assert code == 0 and gate.receipt(sha)["state"] == "green", output
-    assert path.read_bytes() == first
+    assert code == 0, output
+    facts = json.loads(admission_path(gate, key).read_text())
+    expected = {"merge": (sha, True, "exact"), "later": (later, False, "later"), "no head sha": (None, False, "unknown")}
+    assert (facts["macos_covered_by"], facts["macos_exact_sha"], facts["macos_coverage"]) == expected[cover]
+    assert (facts["state"], facts["merge_sha"]) == ("green", sha)
+    assert ("macos_covered_by" in gate.receipt(sha)) is (cover == "later")  # the receipt field keeps its meaning
+
+
+def test_a_settled_admission_outlives_its_pruned_receipt_for_14_days(gate: Harness) -> None:
+    sha, keep = merge_sha(TRAIN), 14 * 86400
+    members = [{"pr": pr, "head": str(pr % 10) * 40, "admission_key": key} for pr, key in ((12, "a" * 32), (13, "b" * 32))]
+    admission_path(gate, "a" * 32).parent.mkdir(parents=True)
+    for member in members:
+        admission_path(gate, member["admission_key"]).write_text(json.dumps({
+            "schema_version": 1, "kind": "run", "state": "active", "merge_sha": sha, **member}))
+    # a red train receipt past retention whose result a stopped verifier never published to its admissions
+    put_receipt(gate, sha, "red", TRAIN, age=keep + 60)
+    target = gate.state / "receipts" / f"{sha}.json"
+    target.write_text(json.dumps({**json.loads(target.read_text()), "schema_version": 1, "merge_sha": sha,
+                                  "train": "train/gate-1", "check_conclusions": {"ruff": "failure", MAC: "pending"},
+                                  "macos_run_sha": None, "members": members}))
+    assert gate.run("status")[0] == 0
+    assert not target.exists()
+    for member in members:
+        facts = json.loads(admission_path(gate, member["admission_key"]).read_text())
+        assert {k: facts[k] for k in ("state", "merge_sha", "head", "train_pr", "required_check_conclusions",
+                                      "macos_covered_by", "macos_exact_sha", "macos_coverage")} == {
+            "state": "red", "merge_sha": sha, "head": member["head"], "train_pr": TRAIN,
+            "required_check_conclusions": {"ruff": "failure", MAC: "pending"},
+            "macos_covered_by": None, "macos_exact_sha": False, "macos_coverage": "unknown"}
+    first, second = (admission_path(gate, m["admission_key"]) for m in members)
+    kept = first.read_bytes()
+    os.utime(first, (0, 0))  # mtime is not the retention clock
+    second.write_text(json.dumps({**json.loads(second.read_text()), "terminal_at": time.time() - keep - 60}))
+    assert gate.run("status")[0] == 0
+    assert first.read_bytes() == kept
+    assert not second.exists()

@@ -131,6 +131,10 @@ class ObserverHost:
             return str(exc) or type(exc).__name__
         return None
 
+    def publish_operator_notice(self, kind: str) -> None:
+        if self._server is not None:
+            self._server.publish_operator_notice({"kind": kind})
+
     async def publish_update(self, old_revision: str, new_revision: str) -> None:
         if self._server is not None:
             await self._server.publish_update(old_revision, new_revision)
