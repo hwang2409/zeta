@@ -284,7 +284,7 @@ def make_builds(tmp_path):
     source = Path(life.__file__).resolve().parents[1]
     for name in ("__init__.py", "_unix_permissions.py", "session_incarnation/__init__.py",
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
-                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py"):
+                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
