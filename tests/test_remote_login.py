@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import os
 import threading
 import time
 from io import StringIO
@@ -32,6 +33,7 @@ from tests.test_server_login import rpc
 from zeta.accounts import AccountLockBusyError, AccountStore
 from zeta.accounts.login import login_named_account
 from zeta.accounts.pool import PoolFact, pool_wake_stamp
+from zeta.accounts.registry import AccountId
 from zeta.accounts.remote_login import LoginBroker
 from zeta.core import login_flow
 from zeta.core.session import account_home
@@ -93,9 +95,13 @@ def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, epoch: int | None 
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    store = AccountStore(home)
     for provider in ("anthropic", "codex"):
         named_account_credentials(home, provider, "work").save(OAuthTokens(_codex_token("old"), "old", 4_000_000_000))
-    AccountStore(home).pool.commit([
+        # a flag older than oauth.json is stale; these logins predate the flag
+        stamp = time.time() - 120
+        os.utime(store.credential_path(AccountId(provider, "work")), (stamp, stamp))
+    store.pool.commit([
         PoolFact(f"{provider}:work", "login", time.time() - 60) for provider in ("anthropic", "codex")
     ])
     return home
