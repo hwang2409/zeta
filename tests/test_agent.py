@@ -21213,7 +21213,7 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
 
     async def confirm() -> bool:
         await asyncio.wait_for(release.wait(), 10)
-        return await fence.cancel()
+        return await fence.cancel("unspecified")
 
     def cancel() -> CancellationRequest:
         nonlocal attempts
@@ -23784,7 +23784,7 @@ async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
     )
     finish_ready.set()
     assert await await_or_fail(nudge, what="join terminal transition") is False
-    assert await finish_fence.cancel() is False
+    assert await finish_fence.cancel("unspecified") is False
     assert (await finish_fence.background_outcome())[1] == {"status": "done", "summary": "done"}
 
     cancel_store = ConversationStore(tmp_path, session_id="cancel")
@@ -23797,7 +23797,7 @@ async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
         return await cancel_fence.reserve_idle_nudge()
 
     nudge = asyncio.create_task(nudge_after_cancel())
-    assert await cancel_fence.cancel() is True
+    assert await cancel_fence.cancel("unspecified") is True
     cancel_ready.set()
     assert await await_or_fail(nudge, what="join terminal transition") is False
 
@@ -23813,7 +23813,7 @@ async def test_explicit_finish_cancel_wins_before_acceptance(tmp_path: Path) -> 
         return await fence.accept_finish({"status": "done", "summary": "late"})
 
     finish_task = asyncio.create_task(finish_after_cancel())
-    assert await fence.cancel() is True
+    assert await fence.cancel("unspecified") is True
     cancel_won.set()
     assert await await_or_fail(finish_task, what="join terminal transition") == "child is canceled"
 
@@ -23833,7 +23833,7 @@ async def test_explicit_finish_cancel_after_acceptance_keeps_report(
 
     finish_task = asyncio.create_task(accept_finish())
     await await_or_fail(finish_accepted.wait(), what="finish accepted")
-    assert await fence.cancel() is False
+    assert await fence.cancel("unspecified") is False
     await await_or_fail(finish_task, what="join terminal transition")
     assert (
         await asyncio.to_thread(store.pending_prompt_queue.explicit_finish_report)

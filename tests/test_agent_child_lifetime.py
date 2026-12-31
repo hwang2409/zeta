@@ -186,10 +186,10 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
                 if point == "cancel_reread":
                     original_cancel = owner.cancel_and_wait
 
-                    async def cancel_after_exit(run_id):
-                        owner.cancel(run_id)
+                    async def cancel_after_exit(run_id, reason):
+                        owner.cancel(run_id, reason)
                         await await_or_fail(owner.wait(), what="child exits before confirmation")
-                        return await original_cancel(run_id)
+                        return await original_cancel(run_id, reason)
 
                     monkeypatch.setattr(owner, "cancel_and_wait", cancel_after_exit)
                 if point == "success":

@@ -211,10 +211,10 @@ async def test_serve_spawn_lifecycle_and_cancel_race(tmp_path, monkeypatch, winn
             # test-contract: seam force finish to complete while cancellation is at the run owner
             original_cancel = ChildRunTransitionOwner.cancel
 
-            async def finish_before_cancel(owner):
+            async def finish_before_cancel(owner, reason):
                 backend.release.set()
                 await await_or_fail(loop._background_owner.wait(), what="finish wins")
-                return await original_cancel(owner)
+                return await original_cancel(owner, reason)
 
             if winner == "completed":
                 monkeypatch.setattr(ChildRunTransitionOwner, "cancel", finish_before_cancel)

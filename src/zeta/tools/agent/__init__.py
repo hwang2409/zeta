@@ -1257,7 +1257,8 @@ def agent_model_policy(
                     "in the repository of your bash session cwd, and start the child there. "
                     "Pass cwd or worktree, not both; unavailable in plan mode. When the child ends, "
                     "the worktree is removed if it is clean and its HEAD is base or pushed; otherwise "
-                    "it stays, and the completion or agent_status says why. The branch always stays. "
+                    "it stays, and the completion or agent_status says why. A canceled child's "
+                    "worktree always stays, with its HEAD and dirty state. The branch always stays. "
                     "Gitignored files in the worktree are removed with it."
                 ),
             },
