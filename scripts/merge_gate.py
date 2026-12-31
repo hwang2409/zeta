@@ -77,7 +77,7 @@ red_main, red_check, matched, and fix_head.
 
 macOS revert (ZETA-639): `repair-macos` is one pass of the protected revert controller in
 scripts/merge_gate_repair.py (a host timer runs it; see that module). For a confirmed red main macOS it opens one
-same-repo PR whose tree is the exact rollback of the red range and keeps one `run <pr> --head <h> --macos-revert`
+same-repo PR whose tree is the exact rollback of the range's members its failing tests reach and keeps one `run <pr> --head <h> --macos-revert`
 alive for it. That run is admitted (else exit 7) only on the controller's proposed intent, the intent's branch,
 main macOS still red from that red after that boundary (macos_streak), and the exact tree; it then queues as a
 fix, never rides a train, passes the macOS file hold (not branch protection), waits for the required checks and
@@ -306,9 +306,9 @@ RECEIPT_KEEP_SECONDS = 14 * 86400
 PLACE_KEEP_SECONDS = 86400  # a re-run this soon after a non-fault exit 3 takes back its original queue place
 RECOVERY_COOLDOWN_SECONDS = 300
 TERMINAL = ("green", "red", "abandoned")
-# repair-macos (ZETA-639): intent phases; the last seven are terminal for their red commit
-REPAIR_PHASES = ("observed", "confirming", "confirmed", "proposed",
-                 "unreproduced", "inconclusive", "conflict", "blocked", "closed", "merged", "superseded")
+# repair-macos (ZETA-639): intent phases; the last eight are terminal for their red commit
+REPAIR_PHASES = ("observed", "confirming", "confirmed", "proposed", "unreproduced", "inconclusive", "unattributed",
+                 "conflict", "blocked", "closed", "merged", "superseded")
 REPAIR_OPEN = ("observed", "confirming", "confirmed", "proposed")
 CONFIRM_BRANCH = "repair/macos-confirm-{red}"
 
@@ -3033,9 +3033,11 @@ def macos_streak(gate: Gate) -> tuple[str, dict, str] | None:
 
 
 def rollback(gate: Gate, intent: dict, main_tip: str):
-    """The RevertTreeResult of reverting every merge of (boundary, red] onto main_tip; RevertTreeError when none."""
+    """The RevertTreeResult of reverting the intent's attributed merges (attribution.revert: the members the failing
+    tests reach), else every merge of (boundary, red], onto main_tip; RevertTreeError when none."""
     return revert_tree_module().compute_revert_tree(gate.git, good_commit=intent["boundary"], red_commit=intent["red"],
-                                                    main_tip=main_tip, max_commits=MAIN_WALK)
+                                                    main_tip=main_tip, max_commits=MAIN_WALK,
+                                                    merges=(intent.get("attribution") or {}).get("revert"))
 
 
 def revert_tree_matches(gate: Gate, intent: dict, head: str) -> bool:
