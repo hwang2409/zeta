@@ -1,8 +1,10 @@
-"""The child write sandbox under the real macOS kernel (ZETA-620 S1).
+"""The child write sandbox under the real kernel: macOS Seatbelt (ZETA-620 S1), Linux landlock (S2-c).
 
 Each row runs real commands through a child registry's bash tool with a real
-``child_write_scope``. When this test process already runs inside a sandboxed child,
-Seatbelt cannot nest: the rows assert the ``inherited`` state instead (CI is not sandboxed).
+``child_write_scope``. When this test process already runs inside a sandboxed child on
+macOS, Seatbelt cannot nest: the rows assert the ``inherited`` state instead (CI is not
+sandboxed). On Linux the same rows run with no skip; the rows and assertions that a
+landlock grant cannot express (named Linux residuals) are macOS only.
 """
 
 from __future__ import annotations
@@ -36,9 +38,13 @@ from zeta.tools.registry import ToolRegistry
 
 pytestmark = [
     pytest.mark.platform,
-    pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt; Linux enforcement is not shipped"),
+    pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="no child write sandbox on this OS"),
 ]
-EPERM = "Operation not permitted"
+LINUX = sys.platform == "linux"
+macos_only = pytest.mark.skipif(LINUX, reason="a Linux residual: landlock grants cannot express it (S2-c)")
+# Seatbelt denies with EPERM, landlock with EACCES.
+EPERM = "Permission denied" if LINUX else "Operation not permitted"
+TMP = "/tmp" if LINUX else "/private/tmp"
 ROOT = Path(__file__).parents[1]
 
 
@@ -193,11 +199,16 @@ def test_zeta_running_from_a_worktree_protects_the_main_checkout_and_that_worktr
         f"touch {running}/x",
         f"git worktree add -q --detach {layout.checkout}/.worktrees/t HEAD",
     )
-    for denied in (*from_src, from_sibling[0]):
+    for denied in (*from_src, *([] if LINUX else [from_sibling[0]])):
         assert code(denied) != 0 and EPERM in stderr(denied)
     assert code(from_sibling[1]) == 0, stderr(from_sibling[1])
     assert (layout.checkout / ".git" / "HEAD").read_text() == head
-    assert not (src / "x").exists() and not (running / "x").exists()
+    assert not (src / "x").exists()
+    residual = f"linux: running worktree {running} inside {layout.checkout}/.worktrees not protected"
+    if LINUX:  # Y2: `.worktrees` is granted whole, so the running worktree is writable and named
+        assert residual in (sibling.reason or "")
+    else:
+        assert not (running / "x").exists() and residual not in (sibling.reason or "")
 
 
 def test_scratch_is_writable_and_live_state_is_not(layout: Layout) -> None:
@@ -272,7 +283,7 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
 
     first = enforced(build(first_key))
     second: ChildWriteScope | None = None
-    base = f"/private/tmp/zt-{os.getuid()}"
+    base = f"{TMP}/zt-{os.getuid()}"
     labels = [
         f"zeta-uxtest-{os.getpid()}-{token[:6]}",
         (f"zeta-{os.getpid()}-{token[:8]}-" + "x" * 35)[:40],
@@ -299,13 +310,12 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
             assert code(result) == 0, stderr(result)
             assert path.startswith(first.tmux_dir + "/") and len(path.encode()) < 104
         assert os.path.isdir(first.tmux_dir), "a live server keeps its dir after the child closes"
-        sibling = run(
-            layout, second, work,
-            f"touch {probe_child}", f"touch {probe_base}", f"tmux -S {paths[0]} ls",
-        )
-        for denied in sibling[:2]:
+        # Linux: the tmux base and sibling dirs in /tmp are a residual (D14), so no touch probes.
+        probes = [] if LINUX else [f"touch {probe_child}", f"touch {probe_base}"]
+        *denials, reached = run(layout, second, work, *probes, f"tmux -S {paths[0]} ls")
+        for denied in denials:
             assert code(denied) != 0 and EPERM in stderr(denied)
-        assert code(sibling[2]) == 0, stderr(sibling[2])
+        assert code(reached) == 0, stderr(reached)
         # kill-server returns before the server exits; the child waits until it refuses connections.
         stopped = run(layout, first, work, *(
             f"tmux -L {label} kill-server && while tmux -L {label} has-session 2>/dev/null; do sleep 0.05; done"
@@ -343,6 +353,7 @@ def test_a_tmux_base_another_user_could_reach_is_not_used(layout: Layout) -> Non
     scope.release()
 
 
+@macos_only
 def test_host_tmux_dir_is_protected_and_tmp_stays_writable(tmp_path: Path) -> None:
     """S1-g (M5) and S1-n (N4) with the production temp roots and TMPDIR unset."""
     layout = make_layout(tmp_path)
@@ -378,7 +389,8 @@ def test_hard_links_out_of_a_protected_tree_fail(layout: Layout) -> None:
     secret.write_text("key")
     scope = enforced(layout.scope(work))
     [result] = run(layout, scope, work, f"ln {secret} ./id")
-    assert code(result) != 0 and EPERM in stderr(result)
+    # landlock: REFER is not granted on the protected source dir, so the link is EXDEV.
+    assert code(result) != 0 and ("Invalid cross-device link" if LINUX else EPERM) in stderr(result)
     assert os.stat(secret).st_nlink == 1 and not (work / "id").exists()
 
 
@@ -409,14 +421,20 @@ def test_plain_repository_child_commits_but_cannot_touch_git_config(layout: Layo
     git(repo, "commit", "-q", "--allow-empty", "-m", "base")
     (repo / ".git" / "info").mkdir(exist_ok=True)
     commit = f"echo x >> a && git add a && git {' '.join(IDENTITY)} commit -qm c"
+    scope = enforced(layout.scope(repo))
     top = run(
-        layout, enforced(layout.scope(repo)), repo,
+        layout, scope, repo,
         commit, "git checkout -q -b feat",
         "echo >> .git/config", "touch .git/hooks/pre-commit", "touch .git/info/attributes",
     )
     [nested] = run(layout, layout.scope(repo / "src"), repo / "src", commit)
     for result in (*top[:2], nested):
         assert code(result) == 0, stderr(result)
+    residual = f"linux: {repo}/.git config, hooks, and info not protected"
+    if LINUX:  # S2-h: landlock grants the plain repo's .git whole; the residual is named
+        assert residual in (scope.reason or "")
+        return
+    assert residual not in (scope.reason or "")
     for denied in top[2:]:
         assert code(denied) != 0 and EPERM in stderr(denied)
 
@@ -428,16 +446,29 @@ def test_ancestors_of_protected_entries_cannot_be_moved(layout: Layout) -> None:
         (home / name).mkdir(parents=True)
     shutil.move(str(layout.checkout), home / "fun" / "zeta")
     zeta_file = str(home / "fun" / "zeta" / "src" / "zeta" / "__init__.py")
+    # Linux cannot create entries directly in an expanded dir (3.3), so those creates are macOS only.
+    creates = "" if LINUX else (
+        f"touch {home}/.config/x && mkdir {home}/.config/d && mv {home}/.config/d {home}/.config/e"
+        f" && rm -rf {home}/.config/e && "
+    )
     results = run(
         layout, enforced(layout.scope(home, zeta_file=zeta_file)), home,
         f"mv {home}/.config {home}/z",
-        f"touch {home}/.config/x && mkdir {home}/.config/d && mv {home}/.config/d {home}/.config/e"
-        f" && rm -rf {home}/.config/e && touch {home}/.config/other/x"
+        f"{creates}touch {home}/.config/other/x"
         f" && python3 -c 'import os; os.makedirs(\"{home}/.config\", exist_ok=True)'",
     )
     assert code(results[0]) != 0 and EPERM in stderr(results[0])
     assert (home / ".config" / "gh").is_dir()
     assert code(results[1]) == 0, stderr(results[1])
+    fun = home / "fun"
+    in_fun = run(
+        layout, enforced(layout.scope(fun, zeta_file=zeta_file)), fun,
+        f"mv {fun} {layout.tmp}/f", f"touch {fun}/x",
+    )
+    assert code(in_fun[0]) != 0 and EPERM in stderr(in_fun[0])
+    if LINUX:  # the nested-root case is the D14 residual (a ZETA_HOME in a temp root)
+        return
+    assert code(in_fun[1]) == 0, stderr(in_fun[1])
     nested = layout.tmp / "c"
     (nested / "home").mkdir(parents=True)
     [moved] = run(
@@ -450,13 +481,6 @@ def test_ancestors_of_protected_entries_cannot_be_moved(layout: Layout) -> None:
         f"mv {nested} {layout.tmp}/d",
     )
     assert code(moved) != 0 and EPERM in stderr(moved)
-    fun = home / "fun"
-    in_fun = run(
-        layout, enforced(layout.scope(fun, zeta_file=zeta_file)), fun,
-        f"mv {fun} {layout.tmp}/f", f"touch {fun}/x",
-    )
-    assert code(in_fun[0]) != 0 and EPERM in stderr(in_fun[0])
-    assert code(in_fun[1]) == 0, stderr(in_fun[1])
 
 
 def test_worktrees_dir_above_the_running_worktree_cannot_be_moved(layout: Layout) -> None:
@@ -470,6 +494,7 @@ def test_worktrees_dir_above_the_running_worktree_cannot_be_moved(layout: Layout
     assert running.is_dir()
 
 
+@macos_only
 def test_a_test_process_under_sandbox_exec_reports_inherited(layout: Layout) -> None:
     """S1-h: an outer sandbox gives `inherited`; zeta's scope is not applied on top of it."""
     if process_is_sandboxed():

@@ -1,6 +1,6 @@
 """Denials of a child's OS write sandbox: the darwin kernel-report monitor and the stderr fallback.
 
-Every sandboxed spawn carries its own token (``OsSandbox.token``); the kernel tags each
+Every sandboxed spawn carries its own token (``SeatbeltSandbox.token``); the kernel tags each
 denial report of that spawn with it. One ``log stream`` per zeta process reads the reports
 that carry this process's nonce in a reader thread, so no event loop ever blocks on it and
 the stream outlives any one loop. A spawn first waits until the stream prints its
@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import IO, Literal, Protocol
 
-from .os_sandbox import TOKEN_PREFIX, OsSandbox
+from .os_sandbox import TOKEN_PREFIX, SeatbeltSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +203,7 @@ class DenialMonitor:
     def running(self) -> bool:
         return self._process is not None
 
-    async def watch(self, payload: OsSandbox) -> DenialWatch | None:
+    async def watch(self, payload: SeatbeltSandbox) -> DenialWatch | None:
         """Register one spawn's token once the stream is ready; ``None`` means use the classifier."""
 
         loop = asyncio.get_running_loop()
@@ -240,7 +240,7 @@ class DenialMonitor:
             return None
         return watch
 
-    async def finish(self, payload: OsSandbox, watch: DenialWatch) -> SandboxDenials:
+    async def finish(self, payload: SeatbeltSandbox, watch: DenialWatch) -> SandboxDenials:
         """Write the fence, wait for its report (bounded), and return this spawn's denials."""
 
         loop = asyncio.get_running_loop()

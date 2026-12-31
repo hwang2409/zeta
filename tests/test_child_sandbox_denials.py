@@ -27,8 +27,8 @@ from zeta.agent.tool_results import validated_tool_result
 from zeta.core.process import sandbox_denials
 from zeta.core.process.os_sandbox import (
     TOKEN_PREFIX,
-    OsSandbox,
     SandboxLayer,
+    SeatbeltSandbox,
     process_is_sandboxed,
 )
 from zeta.core.process.sandbox_denials import (
@@ -350,7 +350,7 @@ def test_a_dead_monitor_hands_over_to_the_classifier_and_renders_probable(layout
 async def test_a_fence_that_is_never_reported_returns_incomplete_within_the_bound(tmp_path: Path, monitor) -> None:
     """S4-d bound: a stream that never reports the fence still returns in 200 ms, `complete: false`."""
     fake = monitor(DenialMonitor(("/bin/sh", "-c", "echo 'Filtering the log data using x'; exec sleep 30")))
-    payload = OsSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
+    payload = SeatbeltSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
     watch = await fake.watch(payload)
     assert watch is not None
     started = time.monotonic()
@@ -376,7 +376,7 @@ async def test_a_watch_cancelled_while_the_stream_starts_still_lets_it_stop_when
             pass
 
     fake = monitor(DenialMonitor(("/bin/sh", "-c", "exec sleep 30"), timer=FakeTimer))
-    payload = OsSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
+    payload = SeatbeltSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     real_start = fake._start
