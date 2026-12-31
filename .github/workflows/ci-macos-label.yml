@@ -1,8 +1,11 @@
 name: CI macOS PR
 
+# PR macOS runs only on request (ZETA-639): adding the `macos` label runs it on the current head (remove and re-add
+# it for a fresh run), and the merge gate does that itself when the red-main hold needs a result. A push starts
+# nothing: the account's few hosted macOS slots go to main macOS, the auto-revert controller's backstop.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, closed]
+    types: [labeled, closed]
 
 concurrency:
   # An unrelated label event must not cancel an active macOS run. A closed event joins the PR's group
@@ -16,9 +19,10 @@ permissions:
 
 jobs:
   # Advisory (ZETA-639): the merge gate never waits for this run. It reads the aggregate check only to let a PR that
-  # changes a test file red main macOS fails pass the red-main hold, with one read and no wait.
+  # changes a test file red main macOS fails pass the red-main hold, with one read and no wait; with no result on
+  # the head it re-adds the label once and refuses until a re-run finds it green.
   macos-shards:
-    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos' }}
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
     # While the repository variable MACOS_RUNNER is `self-hosted` (scripts/ci_runner/supervise.sh sets
     # it from cron while the ghrunner runner is idle), both shards of a PR from a branch of this
@@ -74,7 +78,7 @@ jobs:
   macos:
     name: pytest (macos-latest)
     needs: macos-shards
-    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && always() && !cancelled() }}
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos' && always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
