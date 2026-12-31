@@ -1135,7 +1135,8 @@ class SandboxRun:
             allows = self.scope.allows_write
             denials = await asyncio.to_thread(classify_stderr, output, cwd, lambda path: not allows(path))
         self.scope._denials[0] += denials.total
-        return denials, nested_sandbox(exit_code if exit_code is not None else 0, output)
+        nested = isinstance(self.payload, SeatbeltSandbox) and nested_sandbox(exit_code or 0, output)
+        return denials, nested
 
     def discard(self) -> None:
         """Forget a command that ended without ``finish`` (cancelled, or failed to start)."""
