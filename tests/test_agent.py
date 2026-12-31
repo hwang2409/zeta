@@ -3259,7 +3259,7 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
             text="second",
         )
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await _collect(loop.run_notification_turn())
 
     notification_events_seen = [
@@ -3312,7 +3312,7 @@ async def test_background_completion_during_setup_is_drained_at_turn_start(
         backend.release_child.set()
         await await_or_fail(committed.wait(), what="failed child completion")
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await await_or_fail(
         _collect(loop.run_turn("follow up", origin=MessageOrigin.USER)), what="follow-up turn"
     )
@@ -6765,9 +6765,10 @@ async def test_restricted_child_cannot_use_mounted_mcp_write_tool(
     mount_calls = 0
 
     async def mount_write_tool(
-        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None
+        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None,
+        wait_seconds=None,
     ) -> MCPMount:
-        del config, notice_sink, home, telemetry
+        del config, notice_sink, home, telemetry, wait_seconds
         nonlocal mount_calls
         mount_calls += 1
 

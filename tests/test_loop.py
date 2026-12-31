@@ -3360,7 +3360,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
     store = ConversationStore(tmp_path)
     backend = ParallelChildFailureBackend()
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
-    original_ensure = AgentLoop._ensure_mcp_servers
+    original_ensure = AgentLoop.ensure_mcp_servers_for_dispatch
     child_ids: list[str] = []
     sibling_ended = asyncio.Event()
 
@@ -3384,7 +3384,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
             ):
                 sibling_ended.set()
 
-    with patch.object(AgentLoop, "_ensure_mcp_servers", fail_first_child):
+    with patch.object(AgentLoop, "ensure_mcp_servers_for_dispatch", fail_first_child):
         await asyncio.wait_for(run(), 10)
 
     assert "1" in child_ids
