@@ -13,7 +13,10 @@
   <a class="skip" href="#catalog" id="skip">Skip to sessions</a>
   <header class="masthead">
     <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
-      <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
+      <span class="masthead-connection">
+        <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
+        <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
+      </span>
     </div>
   </header>
   <main class="layout">
@@ -45,10 +48,16 @@
           <button type="button" id="new-session" hidden>New session</button></div>
       </div>
       <p class="help catalog-note">Select a session to read it. Opening it for work is a separate action.</p>
-      <div class="project-filter" id="projects" hidden>
-        <label for="project">Project</label>
-        <select id="project"><option value="">All projects</option></select>
-        <button type="button" id="more-projects" hidden>More projects</button>
+      <div class="catalog-filters" id="catalog-filters" hidden>
+        <div class="project-filter" id="projects" hidden>
+          <label for="project">Project</label>
+          <select id="project"><option value="">All projects</option></select>
+          <button type="button" id="more-projects" hidden>More projects</button>
+        </div>
+        <div class="session-filter">
+          <label for="session-filter">Filter</label>
+          <input id="session-filter" type="search" placeholder="Title, preview, or path…" autocomplete="off" spellcheck="false">
+        </div>
       </div>
       <p role="status" id="project-status" class="help"></p>
       <details id="project-inbox" hidden>
@@ -75,8 +84,9 @@
         <p id="inbox-feedback" class="help" role="status"></p>
         <form id="inbox-compose" hidden aria-labelledby="inbox-compose-title" novalidate>
           <h3 id="inbox-compose-title">Send project message</h3>
-          <p id="inbox-write-sender" class="meta"></p>
+          <p id="inbox-compose-meta" class="meta" hidden></p>
           <div id="inbox-question" class="inbox-question" hidden></div>
+          <p id="inbox-write-sender" class="meta"></p>
           <div id="inbox-message-fields">
             <label for="inbox-kind">Message kind</label>
             <select id="inbox-kind">

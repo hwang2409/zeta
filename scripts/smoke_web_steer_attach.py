@@ -25,6 +25,17 @@ def _shot(page, shots_dir: Path | None, name: str) -> None:
         page.screenshot(path=shots_dir / f"{name}.png")
 
 
+def _take_explicitly(page) -> None:
+    """A tab that never owned a resident session reads it; Join live work, then Reclaim session takes it."""
+    from playwright.sync_api import expect
+
+    acquire = page.locator("#acquire")
+    expect(acquire).to_have_text("Join live work", timeout=15000)
+    acquire.click()
+    expect(acquire).to_have_text("Reclaim session", timeout=15000)
+    acquire.click()
+
+
 def _open_as_owner(page, session_id: str | None) -> str:
     from playwright.sync_api import expect
 
@@ -32,6 +43,7 @@ def _open_as_owner(page, session_id: str | None) -> str:
         page.get_by_role("button", name="New session").click()
     else:
         page.locator(f'.session-select[data-session="{session_id}"]').click()
+        _take_explicitly(page)
     expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
     return page.locator("#session-meta").inner_text().split(" · ")[0]
 
@@ -88,6 +100,10 @@ def check_m3_reload_steer(
         expect(draft).to_have_value("")
         copy_btn.click()
         expect(draft).to_have_value(steer_text, timeout=15000)
+        # Follow-up from #2738: copyToDraft appends with a blank line to a non-empty draft.
+        draft.fill("existing note")
+        copy_btn.click()
+        expect(draft).to_have_value(f"existing note\n\n{steer_text}", timeout=15000)
         expect(draft).to_be_focused(timeout=15000)
         return root
 
@@ -130,10 +146,11 @@ def check_m5_owner_takeover(
         client_ws.close()
         expect(a.locator("#access")).to_have_text("Interrupted", timeout=15000)
 
-        # Tab B opens the resident session during grace and becomes owner.
+        # Tab B opens the resident session during grace as a reader, then takes it explicitly.
         b = ctx_b.new_page()
         _connect(b, base, tokens["controller_token"])
         b.locator(f'.session-select[data-session="{root}"]').click()
+        _take_explicitly(b)
         expect(b.locator("#access")).to_have_text("Live · owner", timeout=15000)
 
         # Tab A comes back online; scheduled reclaim receives -32014 (session_controlled).

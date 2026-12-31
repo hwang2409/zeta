@@ -7,7 +7,6 @@ from ...resource_protocol import Access, ResourceMethod
 from . import (
     account_list,
     agent_catalog,
-    attention_detail,
     child_control,
     home_instruction,
     home_settings,
@@ -68,6 +67,5 @@ FAMILIES = (
     resident_health,
     session_compact,
     resume_candidates,
-    attention_detail,
     usage,
 )

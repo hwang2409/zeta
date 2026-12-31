@@ -650,7 +650,6 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
-| `state_attention_detail` | `1.0` | `state_attention_detail_v1` | `controller_read` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
@@ -2166,7 +2165,6 @@ requested method. Without feature negotiation the methods return `-32601`.
 | `state_inbox` | `project_id`, `status?`, `limit?`, `cursor?` | Page of Inbox | `created_ns`, `message_id` |
 | `state_inbox_detail` | `project_id`, `message_id` | `{message, body, truncated}` | — |
 | `state_attention` | `project_id?`, `status?`, `list?`, `limit?`, `cursor?` | Page of Attention | `created_ns`, `attention_id` |
-| `state_attention_detail` | `project_id`, `attention_id` | `{attention, why, options, recommendation, truncated}` | — |
 
 Ids are strings. Use `null` or omit a filter to include all values. Memory
 `kind` is `brief`, `decision`, `state`, `backlog`, `changelog`, or `legacy`.
@@ -2246,23 +2244,6 @@ bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
 `truncated` reports whether any bytes were omitted. Detail bodies are not
 cached. These methods share the state catalog's errors and single snapshot
 retry; invalid ids or a missing detail item return `-32602` `invalid_params`.
-
-`state_attention_detail` needs the `state_attention_detail_v1` feature, which
-requires `state_read_v1`; it is the detail method of `state_attention` and
-follows the same detail rules (controllers only, an observer gets `-32008`
-`observer_read_only`). `attention_id` is 32 lowercase hex characters.
-`attention` is the item's Attention row. `why`, `options` (a list of strings,
-in stored order), and `recommendation` (a string or `null`) are the text the
-TUI decisions view shows for the item; non-decision kinds have no options and
-a `null` recommendation. Each text is capped at 64 KiB on a UTF-8 character
-boundary; `truncated` reports whether any of them lost bytes. The item must
-belong to `project_id`: an unknown id, or an item of another project, returns
-`-32602` `invalid_params`. A broken stored slot with that id returns `-32000`
-`corrupt_state` with `resource: "attention"`.
-
-```json
-{"attention":{"attention_id":"…","project_id":"…","session_id":"…","kind":"decision","requires_action":true,"status":"open","title":"Pick a cache","created_ns":1,"updated_ns":1},"why":"…","options":["redis","memcached"],"recommendation":"redis","truncated":false}
-```
 
 ### session state (`state_read_v1` feature)
 
@@ -6289,7 +6270,6 @@ negotiate a feature sees the behavior from before the feature existed.
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
-| `state_attention_detail_v1` | `state_read_v1` | none | adds controller-only `state_attention_detail`: one attention item with its `why`, `options`, and `recommendation`; see [project state](#project-state-state_read_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->
 

@@ -29,8 +29,7 @@ MAX_FILE_LINES = 1510
 # 26 for server/handlers/resources/: one module per negotiated feature family, and
 # openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602).
 # 27 for resume_candidates_v1 (ZETA-619): the first-screen resume choice in serve.
-# 28 when state_attention_detail_v1 (ZETA-637, web client inbox) joined them.
-MAX_FILES_PER_DIRECTORY = 28
+MAX_FILES_PER_DIRECTORY = 27
 
 
 def test_module_limits() -> None:

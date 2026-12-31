@@ -1,5 +1,6 @@
 // One chronological root projection. A child view will need its own projection and stream.
 import {buildToolDiff} from "./diff.js";
+import {summarizeToolCall} from "./tool-summary.js";
 
 const entryLimit = 256;
 const textLimit = 12000;
@@ -15,7 +16,7 @@ export function formatArguments(args) {
     return `${key}: ${JSON.stringify(value, null, 2)}`;
   }).join("\n");
 }
-const contentText = (content) => {
+export const contentText = (content) => {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.map((block) => {
@@ -37,6 +38,12 @@ export function rememberToolName(toolNames, id, name) {
   toolNames.delete(id);
   toolNames.set(id, name);
   while (toolNames.size > maxToolNames) toolNames.delete(toolNames.keys().next().value);
+}
+
+export function staticSettleState(row) {
+  if (row?.event === "served_turn_end") return row.data?.reason === "user_stop" ? "Stopped" : "Done";
+  if (row?.event === "turn_aborted") return "Stopped";
+  return null;
 }
 
 export function projection(toolNames = null, {fidelity = false} = {}) {
@@ -138,9 +145,13 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
     const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
     const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
     const groupKey = previous?.groupKey !== undefined ? previous.groupKey : meta?.groupKey;
+    const args = call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments));
+    // An approval request that carries no arguments has none on any page either.
+    const argsUnavailable = args === undefined && Boolean(meta?.approval || previous?.argsUnavailable);
     put(key, {
-      kind: "tool", toolId: id, name,
-      args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
+      kind: "tool", toolId: id, name, args,
+      ...(argsUnavailable ? {argsUnavailable} : {}),
+      summary: summarizeToolCall(name, call?.arguments, result, previous?.summary ?? ""),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
       ...fidelityFields(call, result, previous, state, name),
@@ -174,18 +185,37 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       const delivery = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
       const extra = delivery ? {...baseMeta, ...delivery} : baseMeta;
       const blocks = Array.isArray(row.content) ? row.content : [];
+      let pendingText = "";
+      let pendingIdx = -1;
+      function flushText() {
+        if (!pendingText) return;
+        const stableKey = rowId ? `row:${rowId}:${pendingIdx}` :
+          (delivery ? `delivery:${delivery.deliveryId}:${pendingIdx}` : undefined);
+        const useReplace = !replaced && replaceKey !== undefined && row.role === "assistant";
+        const key = useReplace ? replaceKey : stableKey;
+        if (useReplace) replaced = true;
+        text(row.role, pendingText, key, extra);
+        pendingText = "";
+        pendingIdx = -1;
+      }
       for (let idx = 0; idx < blocks.length; idx++) {
         const block = blocks[idx];
-        const stableKey = rowId ? `row:${rowId}:${idx}` :
-          (delivery ? `delivery:${delivery.deliveryId}:${idx}` : undefined);
-        if (block.type === "text") {
-          const useReplace = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text;
-          const key = useReplace ? replaceKey : stableKey;
-          if (useReplace) replaced = true;
-          text(row.role, block.text, key, extra);
-        } else if (block.type === "tool_use") tool(block.tool_call, null, null, null, baseMeta);
-        else if (block.type === "image") text(row.role, "[Image attachment]", stableKey, extra);
+        if (block?.type === "text") {
+          if (typeof block.text === "string" && block.text) {
+            if (pendingIdx === -1) pendingIdx = idx;
+            pendingText += block.text;
+          }
+        } else if (block?.type === "tool_use") {
+          flushText();
+          tool(block.tool_call, null, null, null, baseMeta);
+        } else if (block?.type === "image") {
+          flushText();
+          const stableKey = rowId ? `row:${rowId}:${idx}` :
+            (delivery ? `delivery:${delivery.deliveryId}:${idx}` : undefined);
+          text(row.role, "[Image attachment]", stableKey, extra);
+        }
       }
+      flushText();
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
       markDropped(row.delivery_id);
@@ -193,6 +223,9 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
         (typeof row.delivery_id === "string" && row.delivery_id ? `delivery:${row.delivery_id}:dropped` : undefined);
       text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`,
         droppedKey, droppedText ? {...baseMeta, droppedText} : baseMeta);
+    } else if (row.event === "served_turn_end" && row.data?.reason === "user_stop") {
+      const stoppedKey = rowId ? `row:${rowId}:stopped` : undefined;
+      text("notice", "Stopped", stoppedKey, baseMeta);
     }
     return replaced;
   }
@@ -267,7 +300,12 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       if (row.kind !== "tool" || (row.name && row.name !== "Tool")) continue;
       const resolved = names.get(row.toolId ?? String(key).slice(5));
       if (resolved) {
-        entries.set(key, {...row, name: resolved, ...fidelityFields(null, null, row, row.state, resolved)});
+        const result = row.structuredContent ? {structured_content: row.structuredContent} : null;
+        entries.set(key, {
+          ...row, name: resolved,
+          summary: summarizeToolCall(resolved, row.rawArgs, result, row.summary ?? ""),
+          ...fidelityFields(null, null, row, row.state, resolved),
+        });
         changed = true;
       }
     }
@@ -299,7 +337,7 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       case "approval_request":
         if (frame.tool_call?.id) {
           if (typeof frame.request_id === "string") pendingApprovals.set(frame.request_id, frame.tool_call.id);
-          tool(frame.tool_call, null, null, "Waiting for approval");
+          tool(frame.tool_call, null, null, "Waiting for approval", {approval: true});
         }
         break;
       case "approval_end": {
@@ -324,7 +362,7 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       case "tool_end": tool(frame.tool_call, frame.tool_result, frame.output); break;
       case "turn_aborted": settleTurn(true); break;
       case "served_turn_end":
-      case "agent_end": settleTurn(frame.data?.reason === "aborted"); break;
+      case "agent_end": settleTurn(frame.data?.reason === "aborted" || frame.data?.reason === "user_stop"); break;
       case "delivery_status": message(frame); break;
       case "error": text("notice", frame.error?.message ?? "The turn failed."); break;
     }

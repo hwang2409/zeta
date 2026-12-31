@@ -1,5 +1,6 @@
 // Inline diff computation ported from src/zeta/tui/cards/tool.py, plus tool card DOM rendering.
 // All file contents and tool metadata are inserted strictly via textContent (never innerHTML).
+import {renderPlainToolCard} from "./tool-summary.js";
 
 const MAX_CARD_LINES = 15;
 const MAX_CARD_COLUMNS = 240;
@@ -638,26 +639,11 @@ function el(tag, className, text = "") {
   return node;
 }
 
-export function renderToolCard(details, row) {
+export function renderToolCard(details, row, opts = {}) {
   if (!row.diff) {
     details.classList.remove("tool-diff");
     delete details.dataset.diff;
-    if (details.dataset.mode !== "plain") {
-      const summary = el("summary");
-      summary.append(el("strong"), el("span"));
-      const body = el("div", "tool-body");
-      body.append(
-        el("p", "entry-label", "Arguments"), el("pre", "tool-output"),
-        el("p", "entry-label", "Output"), el("pre", "tool-output"),
-      );
-      details.replaceChildren(summary, body);
-      details.dataset.mode = "plain";
-    }
-    const [summary, body] = details.children;
-    summary.firstChild.textContent = row.name;
-    summary.lastChild.textContent = row.state;
-    body.children[1].textContent = row.args || "Not available";
-    body.children[3].textContent = row.text || "No output";
+    renderPlainToolCard(details, row, opts);
     return;
   }
 
@@ -676,12 +662,19 @@ export function renderToolCard(details, row) {
   }
 
   const pathLabel = `${stripDisplayControls(diff.path)}${diff.lineRange || ""}`;
-  const summaryKey = JSON.stringify([row.name, pathLabel, diff.added, diff.removed, Boolean(diff.truncated), row.state]);
+  // The one-line summary is the path for edit and write; show it only when it adds to the path.
+  const summaryText = row.summary && row.summary !== stripDisplayControls(diff.path) ? row.summary : "";
+  const summaryKey = JSON.stringify([row.name, pathLabel, summaryText, diff.added, diff.removed, Boolean(diff.truncated), row.state]);
   if (summary.dataset.summaryKey !== summaryKey) {
     const summaryParts = [
       el("strong", "", row.name),
       el("code", "diff-path", pathLabel),
     ];
+    if (summaryText) {
+      const line = el("code", "tool-summary", summaryText);
+      line.title = summaryText;
+      summaryParts.push(line);
+    }
     const counts = el("span", "diff-counts");
     counts.append(
       el("span", "diff-count-add", `+${diff.added}`),

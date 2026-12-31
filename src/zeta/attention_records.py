@@ -720,10 +720,10 @@ def state_attention_generation(session_dir: Path) -> object:
 def _attention_sessions(sessions_dir: Path) -> tuple[Path, ...]:
     if sessions_dir.is_symlink():
         raise ValueError("unsafe sessions directory")
-    return tuple(path for path in sorted(sessions_dir.glob("*")) if is_attention_id(path.name))
+    return tuple(path for path in sorted(sessions_dir.glob("*")) if _is_attention_id(path.name))
 
 
-def is_attention_id(value: str) -> bool:
+def _is_attention_id(value: str) -> bool:
     return len(value) == 32 and all(character in "0123456789abcdef" for character in value)
 
 
@@ -743,38 +743,6 @@ def state_attention_home_rows(
         if (project_id is None or row["project_id"] == project_id)
         and (status is None or row["status"] == status)
     ]
-
-
-def state_attention_detail(
-    sessions_dir: Path, epoch: int, project_id: str, attention_id: str,
-) -> dict[str, Any] | None:
-    """One item of a project with the text the decisions view shows, or None when absent.
-
-    An item of another project is absent too; a broken slot with that id is invalid state.
-    """
-    from .state_snapshot import BODY_BYTES, clip
-
-    _check_id(attention_id)
-    for session_dir in _attention_sessions(sessions_dir):
-        if session_dir.is_symlink() or (session_dir / "attention").is_symlink():
-            raise ValueError("unsafe attention directory")
-        state = AttentionStore(session_dir, writer_epoch=epoch).record_state(attention_id)
-        if isinstance(state, Missing):
-            continue
-        if isinstance(state, Broken) or state.value.session_id != session_dir.name:
-            raise ValueError("invalid attention record")
-        record = state.value
-        if record.project_id != project_id:
-            return None
-        why, cut = clip(record.why, BODY_BYTES)
-        options = [clip(option, BODY_BYTES) for option in record.options]
-        recommendation = None if record.recommendation is None else clip(record.recommendation, BODY_BYTES)
-        return {
-            "attention": record.state_row(), "why": why, "options": [text for text, _ in options],
-            "recommendation": None if recommendation is None else recommendation[0],
-            "truncated": cut or any(part for _, part in options) or bool(recommendation and recommendation[1]),
-        }
-    return None
 
 
 def remove_fork_session_links(
@@ -816,7 +784,7 @@ def _remove_store_fork_links(store, remove_ids, charge) -> None:
 
 
 def _check_id(attention_id: str) -> None:
-    if not is_attention_id(attention_id):
+    if not _is_attention_id(attention_id):
         raise ValueError("invalid attention id")
 
 
