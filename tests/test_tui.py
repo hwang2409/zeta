@@ -2192,6 +2192,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
+    from zeta.tools.lane import register as register_lane
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
     from zeta.tools.watch import register as register_watch
@@ -2201,7 +2202,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
     (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
-        for index in range(5)
+        for index in range(6)
     ]
     top_level = ToolRegistry(
         tmp_path,
@@ -2256,6 +2257,13 @@ async def test_every_session_mode_tool_renders_start_and_end(
     attention_fork.unregister("request_attention")
     register_fork(attention_fork)
     register_relay(top_level, lambda: pytest.fail("tool rendering must not access relay"))
+    # Composition registers lane only on a durable role's root session.
+    role_root = top_level.clone_for_session(stores[5])
+    register_lane(role_root, SimpleNamespace(
+        _role_opened=SimpleNamespace(
+            metadata=SimpleNamespace(project_id="project-1"), record=SimpleNamespace(role_id="role-1"),
+        ),
+    ))
 
     async def no_watch_action(_arguments: dict[str, object]) -> list[dict[str, object]]:
         pytest.fail("tool rendering must not run watch actions")
@@ -2270,6 +2278,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
         "background child": background_child,
         "background child with explicit finish": explicit_child,
         "attention fork": attention_fork,
+        "role root": role_root,
     }
     try:
         runtime_names = set().union(
