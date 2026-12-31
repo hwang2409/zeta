@@ -114,7 +114,7 @@ async def state_roles(client, request_id, params, controller):
             rows.append({
                 "role_id": record.role_id, "current_root": root, "generation": record.generation,
                 "brief": text,
-                "hosted_by": "this serve" if root in hosted else role_holder(server.manager, root),
+                "hosted_by": "this serve" if root in hosted else role_holder(server.manager.sessions_dir, root),
             })
         return {"roles": rows}
 

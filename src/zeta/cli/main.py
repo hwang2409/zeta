@@ -1184,6 +1184,18 @@ def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
     return open_session
 
 
+def _role_opener(args: argparse.Namespace) -> Callable[[str], object]:
+    """Open `/role <id>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
+    from ..tui.bootstrap import create_app
+
+    def open_role(role_id: str) -> object:
+        role_args = copy.copy(args)
+        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role_id, False
+        return create_app(role_args)
+
+    return open_role
+
+
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     """Run the main TUI, keeping it live while discussion forks are shown.
 
@@ -1208,6 +1220,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         return await asyncio.to_thread(_build_fork, fork_id)
 
     app.resume_choices.opener = _resume_opener(args)
+    app.resume_choices.role_opener = _role_opener(args)
 
     return await run_fork_stack(app, build_fork)
 

@@ -5899,6 +5899,7 @@ The shared slash registry has this order and surface availability:
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
 | `watch` | no | register, list or cancel watches for this view |
+| `role` | no | list this project's roles, or take one over: /role [<role-id>] |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |

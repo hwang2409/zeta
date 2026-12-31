@@ -305,9 +305,9 @@ def _holder(sessions: Path, root: str) -> tuple[str, int] | None:
     return owner[0], owner[1]
 
 
-def role_holder(manager: SessionManager, root: str) -> str | None:
+def role_holder(sessions: Path, root: str) -> str | None:
     """`<surface> pid <N>` of another process hosting `root`, or None. Call off-loop."""
-    holder = _holder(manager.sessions_dir, root)
+    holder = _holder(sessions, root)
     return None if holder is None else f"{holder[0]} pid {holder[1]}"
 
 
