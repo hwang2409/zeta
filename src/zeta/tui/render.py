@@ -243,6 +243,8 @@ def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
         title = "project registry busy"
     elif code == "secret_detected":
         title = "write refused"
+    elif code == "session_tree_budget_exhausted":
+        title = "budget exhausted"
     elif code == "auth_error" or (error is not None and error.provider_auth_failure):
         title = "login required"
     else:
