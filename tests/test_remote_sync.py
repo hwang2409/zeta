@@ -37,6 +37,7 @@ from zeta.core.session_files import (
     reservation_path,
 )
 from zeta.core.store import ConversationStore
+from zeta.fleet.machine_identity import valid_machine_id
 from zeta.memory.entry_store import _KIND_KEY
 from zeta.memory.profiles import memory_profile
 from zeta.project_registry import MAX_MEMORY_FILE_SIZE, ProjectRegistry
@@ -3357,6 +3358,36 @@ def test_ssh_machine_id_script_concurrent_agree(
             )
     assert len(set(values)) == 1
     assert values[0] == (remote / ".machine-id").read_text(encoding="ascii").strip()
+
+
+def test_machine_id_lock_create_race_enoent_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # macOS openat(O_CREAT) fails with ENOENT when another process creates the
+    # same name at that moment; the racing creator's lock file then exists.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / ".machine-id").write_text("corrupt\n", encoding="ascii")
+    from zeta.fleet import machine_identity
+
+    real_open = os.open
+    raced: list[str] = []
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if path == ".machine-id.lock" and flags & os.O_CREAT and not raced:
+            os.close(real_open(path, flags, *args, **kwargs))
+            raced.append("enoent")
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(machine_identity.os, "open", racing_open)
+    try:
+        value = _machine_id(home)
+    except RemoteSyncError as exc:
+        value = f"failed: {exc.__cause__!r}"
+    assert raced == ["enoent"]
+    assert valid_machine_id(value), value
+    assert value == (home / ".machine-id").read_text(encoding="ascii").strip()
 
 
 def test_machine_id_temp_file_cleaned_after_write_failure(
