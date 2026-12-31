@@ -225,6 +225,7 @@ _RAW_DELETION = {
     ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
+    ("web_devices/__init__.py", "_publish", "unlink"),
     ("storage_format.py", "_publish_manifest", "unlink"),
     ("storage_format.py", "delete", "unlink"),
     ("session_retention/transaction.py", "_unlink_tree_entry", "unlink"),
