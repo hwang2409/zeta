@@ -781,18 +781,37 @@ class ProjectInbox:
         """
         with _storage_errors():
             for _ in range(_SNAPSHOT_ATTEMPTS):
-                before = self.state_generation(project_id)
+                before = self._inbox_stamp(project_id)
                 try:
                     result = self._snapshot_once(project_id, bodies=bodies)
                 except (InboxError, OSError):
-                    if self.state_generation(project_id) == before:
+                    if self._inbox_stamp(project_id) == before:
                         raise
                     continue
-                if self.state_generation(project_id) == before:
+                if self._inbox_stamp(project_id) == before:
                     break
             else:
                 raise InboxBusyError("inbox changed during read; retry")
         return result
+
+    def _inbox_stamp(self, project_id: str) -> object:
+        """What a snapshot depends on. Unlike ``state_generation`` it ignores the
+        project directory's own mtime, which other domains' lock and link files
+        change all the time while a session runs."""
+        from .state_snapshot import stamps
+
+        project = self.registry.root / project_id
+        inbox = project / "inbox"
+        try:
+            identity = os.stat(project, follow_symlinks=False).st_ino
+        except FileNotFoundError:
+            identity = None
+        return (
+            self.generation.project_generation(project_id),
+            identity,
+            stamps([project / "project.json", inbox, inbox / "delegations.json",
+                    *(inbox / status for status in ("new", "claimed", "done", "bodies"))]),
+        )
 
     def _snapshot_once(self, project_id: str, *, bodies: bool) -> dict[str, list[dict[str, Any]]]:
         invalid: list[dict[str, str]] = []
