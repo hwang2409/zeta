@@ -64,7 +64,9 @@ async def lanes(tmp_path, monkeypatch):
     manager = await asyncio.to_thread(SessionManager, home)
     registry = await asyncio.to_thread(lambda: manager.project_registry)
     project = (await asyncio.to_thread(registry.create_project, "lanes", "lane fixture", tmp_path)).project_id
-    root = "1" * 32
+    opened = await asyncio.to_thread(manager.create, provider="codex", model=MODEL, cwd=tmp_path, project_id=project)
+    opened.store.close()
+    root = opened.metadata.session_id
 
     def adopt():
         with claim_role(registry, project, ROLE) as claim:

@@ -16,18 +16,21 @@ from ..durable_roles.serve_reopen import RoleReopen
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+    from .runtime import ServerRuntime
     from .server import ZetaServer
     from .session_controllers import SessionUse
 
 
 class ServeRoleHosting:
-    def __init__(self, server: ZetaServer) -> None:
+    def __init__(self, server: ZetaServer, launch: ServerRuntime) -> None:
         self._server = server
+        # The launch runtime: every re-hosted pair is its sibling, as a client's new pair is.
+        self._launch = launch
         self.host = RoleHost(self._loops)
         self.reopen: RoleReopen | None = None
         if not server._borrowed:
             # Every pair's runtime (siblings copy it) hands the fence to the loops it composes.
-            server.controllers.attached().runtime.role_host = self.host
+            launch.role_host = self.host
 
     def _loops(self) -> Iterator[AgentLoop]:
         for record in self._server.controllers.records():
@@ -64,7 +67,7 @@ class ServeRoleHosting:
     async def open_root(self, root_id: str) -> SessionUse:
         server = self._server
         controllers = server.controllers
-        use = controllers.register(lambda: server._make_sibling_control(controllers.attached().runtime))
+        use = controllers.register(lambda: server._make_sibling_control(self._launch))
         try:
             # A headless open (no role target): a role held elsewhere raises role_busy, never a takeover.
             await use.runtime.resume_session(root_id)

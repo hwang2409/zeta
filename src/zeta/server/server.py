@@ -271,7 +271,7 @@ class ZetaServer:
         self.controllers = SessionControllers(
             control, owns_runtime=not self._borrowed, retention_owner=self._retention_owner, drain_events=self._drain_record_events,
         )
-        self.role_hosting = ServeRoleHosting(self)
+        self.role_hosting = ServeRoleHosting(self, runtime)
         self.account_operations = AccountOperations(
             self.controllers.records,
             lambda: self.controllers.controller_mode == "multi",
