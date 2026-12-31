@@ -36,9 +36,9 @@ from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 59
+    assert len(EventDescriptor) == 60
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 55, "connection": 2, "global": 2,
+        "session": 56, "connection": 2, "global": 2,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     assert EventDescriptor.MODEL_SUCCESSOR.features == {"model_successor_v1"}
