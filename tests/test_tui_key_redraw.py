@@ -21,7 +21,7 @@ from prompt_toolkit.output import DummyOutput
 
 from tests.support.owned import await_or_fail
 from zeta.tui.key_bindings import FullScreenPromptSession
-from zeta.tui.key_redraw import KEY_REDRAW_POSTPONE
+from zeta.tui.runtime.key_redraw import KEY_REDRAW_POSTPONE
 
 # Each spin is one event-loop pass with this coroutine ready, so the loop is
 # never idle and a postponed redraw waits for its deadline. The postpone clock
