@@ -21,9 +21,12 @@ which `list` reports as an orphan.
 `cleanup` is a dry run unless --apply. It removes a worktree only when its
 receipt exists, the owner matches, the worktree is still registered at the
 receipt path on the receipt branch, and it has no tracked changes and no
-untracked non-ignored files. It runs `git worktree remove` without --force,
-then deletes the receipt. The branch stays. Worktrees without a receipt are
-never touched.
+untracked non-ignored files. It then moves the worktree to
+`.worktrees/.trash-<name>-<hex>` (the name is free at once), deletes the
+receipt, and returns while a background process runs `git worktree remove`
+without --force on the trash path. If git refuses the move, it runs
+`git worktree remove` on the worktree itself, as before. The branch stays.
+Worktrees without a receipt are never touched.
 
 `stale` is a dry run unless --apply. It runs the cleanup checks for every
 receipt whose owner_pid has no live process, with three more checks: HEAD is
@@ -43,7 +46,8 @@ never removes worktrees: the original receipt PID does not tell us whether
 the lane has resumed.
 
 `list` prints each receipt with its state (present, dirty, mismatched,
-missing, gone, invalid) and each orphan. cleanup refuses every state but
+missing, gone, invalid), each orphan, and each trash worktree whose delete has
+not finished (the next deferred removal retries it). cleanup refuses every state but
 present, except gone (path absent and not registered), where it deletes only
 the receipt. It also refuses when another registered worktree is nested inside
 the target, since `.worktrees/` is ignored and `git status` cannot see it.
@@ -184,7 +188,7 @@ def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
         if receipt.get("owner") != owner:
             raise Refused(f"{name} is owned by {receipt.get('owner')!r}, not {owner!r}")
 
-    print(remove(repo, name, apply, owned))
+    print(remove(repo, name, apply, owned, defer_delete=True))
 
 
 def stale_one(repo: Repo, name: str, apply: bool, cwds: list[Path]) -> None:
@@ -288,7 +292,7 @@ def sweep(repo: Repo, name: str | None, owner: str | None, apply: bool) -> None:
         names = [name]
     else:
         names = {p.stem for p in repo.receipts.glob("*.json")}
-        names.update(p.name for p in repo.registered() if p.parent == repo.root / ".worktrees")
+        names.update(p.name for p in repo.registered() if p.parent == repo.root / ".worktrees" and not core.is_trash(repo, p))
     for selected in sorted(names):
         try:
             path = repo.path(selected)
@@ -317,6 +321,8 @@ def list_worktrees(repo: Repo) -> None:
     for name in sorted(tried - set(names)):
         if repo.path(name).exists():
             print(f"{'orphan':<10} {name}  no receipt {repo.path(name)}")
+    for path in sorted(p for p in repo.registered() if core.is_trash(repo, p)):
+        print(f"{'trash':<10} {path.name}  removed; delete not finished {path}")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
