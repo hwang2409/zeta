@@ -116,6 +116,7 @@ _MODULES = {
     "zeta.server.diagnostics": SOCKETS,
     "zeta.tools._atomic_replace": FILESYSTEM,
     "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tools._shared.write_scope": FILESYSTEM,
     "zeta.tools.websearch": SOCKETS,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }

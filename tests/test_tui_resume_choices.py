@@ -213,7 +213,7 @@ async def test_ctrl_x_digit_opens_the_row_first_and_keeps_this_session_when_it_c
     args = cli_main_module.build_parser().parse_args(["--provider", "codex"])
     app = await asyncio.to_thread(_bootstrap, home, here, monkeypatch)
     app.vim_mode = mode is EditingMode.VI
-    app.resume_choices.opener = getattr(cli_main_module, "_resume_opener", lambda _args: None)(args)
+    app.resume_choices.opener = cli_main_module._bootstrap_opener(args, "resume")
     changed = asyncio.Event()
     notices: list[str] = []
     app._handle_background_notice = lambda text: (notices.append(text), changed.set())  # type: ignore[method-assign]
@@ -346,7 +346,7 @@ def test_picked_row_reopens_through_the_resume_route(
         runs.append(app.loop.store.session_id)
         if len(runs) == 1:
             exited = asyncio.Event()
-            app.resume_choices.opener = cli_main_module._resume_opener(args)
+            app.resume_choices.opener = cli_main_module._bootstrap_opener(args, "resume")
             await await_or_fail(app.resume_choices.start(lambda: None), what="candidates")
             app.resume_choices.choose(0, request_exit=exited.set, notice=print, invalidate=lambda: None)
             await await_or_fail(exited.wait(), what="target opened")

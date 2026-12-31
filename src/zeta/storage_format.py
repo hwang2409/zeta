@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 31
+WRITER_EPOCH: Final = 33
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -77,6 +77,7 @@ class StorageFeature(StrEnum):
     ATTENTION_DEFAULT = "attention_default"
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
+    INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -92,8 +93,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.CHILD_PARK: 31,
-    StorageFeature.WATCH_INPUT: 31,
+    StorageFeature.CHILD_PARK: 33,
+    StorageFeature.WATCH_INPUT: 33,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -119,6 +120,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
+    StorageFeature.INBOX_RETIREMENT: 32,  # 31 is claimed by open PRs #2728 and #2733
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -432,7 +434,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "watch_spec.child": frozenset({"selector", "handle"}),
     "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
     "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
-    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 31.
+    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 33.
     "runtime_lease_owner": frozenset({"execution_epoch", "pid", "process_start", "surface", "control"}),
 }
 
@@ -484,6 +486,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
     "inbox.schema_version": frozenset({1}),
+    "inbox.disposition": frozenset({"undeliverable", "discarded"}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),

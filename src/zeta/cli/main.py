@@ -1171,28 +1171,17 @@ def _run_tui_command(
     return exit_status
 
 
-def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open a first-screen pick through the ``--resume`` bootstrap, off the event loop."""
+def _bootstrap_opener(args: argparse.Namespace, target: str) -> Callable[[str], object]:
+    """Open a first-screen pick (``resume``) or `/role <name>` (``role``) through its CLI bootstrap, off the event loop."""
     from ..tui.bootstrap import create_app
 
-    def open_session(session_id: str) -> object:
-        resume_args = copy.copy(args)
-        resume_args.resume, resume_args.continue_session = session_id, False
-        return create_app(resume_args)
+    def open_target(value: str) -> object:
+        opened = copy.copy(args)
+        opened.resume, opened.continue_session, opened.role, opened.new = None, False, None, False
+        setattr(opened, target, value)
+        return create_app(opened)
 
-    return open_session
-
-
-def _role_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open `/role <name>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
-    from ..tui.bootstrap import create_app
-
-    def open_role(role: str) -> object:
-        role_args = copy.copy(args)
-        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role, False
-        return create_app(role_args)
-
-    return open_role
+    return open_target
 
 
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
@@ -1218,21 +1207,29 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
 
-    app.resume_choices.opener = _resume_opener(args)
-    app.resume_choices.role_opener = _role_opener(args)
+    app.resume_choices.opener = _bootstrap_opener(args, "resume")
+    app.resume_choices.role_opener = _bootstrap_opener(args, "role")
 
     return await run_fork_stack(app, build_fork)
 
 
-def _main(argv: list[str] | None = None) -> int:
+def _main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
     if original_argv[:2] == ["subscription-proxy", "codex"]:
         from ..subscription_proxy.codex_command import run_codex
 
+        if name_process is not None:
+            name_process()
         return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    # The installed launcher names the process only once the route is known, so a
+    # read-only route (it sets names_process=False) never publishes the alias.
+    if name_process is not None and getattr(args, "names_process", True):
+        name_process()
     if args.command == "relay":
         return args.relay_handler(args)
     if args.command == "resident":
@@ -1502,9 +1499,11 @@ def _raise_open_file_limit() -> None:
         pass  # kern.maxfilesperproc may be lower; keep the inherited limit
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+) -> int:
     _raise_open_file_limit()
-    return _run_console(lambda: _main(argv))
+    return _run_console(lambda: _main(argv, name_process=name_process))
 
 
 __all__ = ["build_parser", "main"]

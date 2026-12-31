@@ -22,8 +22,6 @@ from rich.text import Text
 
 from ..agent.child_stream import live_child_text, started_child_calls
 from ..core.agent_progress import (
-    live_agent_lifecycle,
-    overlay_agent_progress,
     register_child_run_sink,
 )
 from ..core.checkpoints import ConversationIntegrityError
@@ -63,10 +61,13 @@ from .cards.agent_list import (
 )
 from .cards.agent_shutdown import close_agent_owners
 from .cards.agent_sync import (
+    AgentMetadataCache,
     AgentTodoControl,
+    agent_child_entries,
     agent_child_paths,
     agent_path_signature,
     agent_tree_signature,
+    cached_agent_metadata,
     candidate_paths,
     registered_child_markers,
 )
@@ -113,6 +114,7 @@ __all__ = [
 
 _AGENT_REFRESH_INTERVAL_SECONDS = 1.0
 _AGENT_IDLE_REFRESH_INTERVAL_SECONDS = 4.0
+_AGENT_RECONCILE_INTERVAL_SECONDS = 30.0
 
 
 class AgentTranscriptControl(UIControl):
@@ -868,9 +870,10 @@ class AgentNavigation:
         self._external_view_container: Any = None
         self._external_view_transcript: Any = None
         self._todo_control = AgentTodoControl(cwd=self.store.cwd)
-        self._metadata_cache: dict[Path, tuple[tuple[object, ...], dict[str, Any]]] = {}
+        self._metadata_cache: AgentMetadataCache = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
+        self._reconciled_at = float("-inf")
         self._refresh_handle: asyncio.TimerHandle | None = None
         self._invalidate: Callable[[], None] | None = None
         self._root_state: Callable[[], str] | None = None
@@ -1149,23 +1152,16 @@ class AgentNavigation:
             self._resize_list_window()
             return False
         self._last_refresh_at = now
-        owned_refresh = self.transcript_control._root_source is not None
-        transcript_changed = (
-            self.transcript_control.request_sync(self.current_path, self._invalidate)
-            if owned_refresh
-            else False
-        )
+        if self.transcript_control._root_source is not None:
+            return self._refresh_owned(now, force)
         todo_changed = (
             self._todo_control.request(self.current_path, self._invalidate)
             if self.child_view_active
             else False
         )
-        if owned_refresh:
-            self._resize_list_window()
-            return transcript_changed or todo_changed
         signature = self._agent_tree_signature()
-        if not force and signature == self._refresh_signature:
-            return transcript_changed or todo_changed
+        if not self._tree_changed(signature, force):
+            return todo_changed
         was_list_focused = bool(self.entries) and self.list_focused()
         selected_path = self.entries[self.selected_index].path if self.entries else None
         previous_index = self.selected_index
@@ -1206,6 +1202,39 @@ class AgentNavigation:
             self.focus_composer()
         return True
 
+    def _tree_changed(self, signature: tuple[object, ...], force: bool) -> bool:
+        return force or signature != self._refresh_signature
+
+    def _refresh_owned(self, now: float, force: bool) -> bool:
+        """Sync the owned view; the root list re-reads only when its tree changed.
+
+        A started sync publishes and invalidates from its own task, so only a
+        synchronous todo change asks the caller to repaint.
+        """
+
+        at_root = not self.child_view_active
+        signature = self._agent_tree_signature() if at_root else None
+        if (
+            signature is not None
+            and not self._tree_changed(signature, force)
+            # A periodic re-read bounds any change the stat signature cannot see.
+            and now - self._reconciled_at < _AGENT_RECONCILE_INTERVAL_SECONDS
+        ):
+            self._resize_list_window()
+            return False
+        started = self.transcript_control.request_sync(self.current_path, self._invalidate)
+        if signature is not None and started:
+            # The pre-read signature: a change during the read shows at the next tick.
+            self._refresh_signature = signature
+            self._reconciled_at = now
+        todo_changed = (
+            self._todo_control.request(self.current_path, self._invalidate)
+            if self.child_view_active
+            else False
+        )
+        self._resize_list_window()
+        return todo_changed
+
     def _resize_list_window(self) -> None:
         list_height = min(self.list_height, MAX_AGENT_LIST_ROWS)
         self.list_window.height = Dimension(
@@ -1218,47 +1247,15 @@ class AgentNavigation:
         self, path: Path, fallback: dict[Path, dict[str, Any]], *,
         candidates: set[Path] | None = None,
     ) -> list[AgentEntry]:
-        children = agent_child_paths(path, candidates)
-        entries: list[AgentEntry] = []
-        for child in children:
-            metadata = self._cached_agent_metadata(child, fallback.get(child))
-            entries.append(
-                AgentEntry(
-                    child,
-                    str(metadata.get("description") or f"child {child.name}"),
-                    str(metadata.get("agent_type") or "child"),
-                    str(metadata.get("state") or "running"),
-                )
-            )
-        candidate_set = set(children)
-        self._metadata_cache = {
-            child: cached
-            for child, cached in self._metadata_cache.items()
-            if child == self.root_path or child in candidate_set
-        }
-        return [
-            entry for entry in entries if entry.state not in _TERMINAL_AGENT_STATES
-        ]
+        entries, self._metadata_cache = agent_child_entries(
+            path, fallback, candidates, self._metadata_cache, self.root_path
+        )
+        return entries
 
     def _cached_agent_metadata(
         self, path: Path, fallback: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        lifecycle_path = path / "agent_lifecycle.json"
-        try:
-            stat = lifecycle_path.stat()
-            key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-        except OSError:
-            # No lifecycle yet: the parent's marker, written later, supplies the label.
-            try:
-                stat = (path / "session_state.json").stat()
-                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
-            except OSError:
-                key = (0, 0, 0, 0, fallback)
-        cached = self._metadata_cache.get(path)
-        if cached is None or cached[0] != key:
-            cached = (key, _durable_agent_metadata(path, fallback))
-            self._metadata_cache[path] = cached
-        return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
+        return cached_agent_metadata(self._metadata_cache, path, fallback)
 
     def _root_entry(self, metadata: dict[str, Any] | None = None) -> AgentEntry:
         if metadata is None:
@@ -1370,6 +1367,8 @@ class AgentNavigation:
         snapshot = self._navigation_snapshot
         self._navigation_generation = None
         self._navigation_snapshot = None
+        # The rolled-back read published nothing; the next tick must read again.
+        self._refresh_signature = None
         if snapshot is None:
             return
         self._publish_view_owner(snapshot.current_path, snapshot.child_handle)
@@ -1476,7 +1475,8 @@ class AgentNavigation:
                 previous_index, max(0, len(self.entries) - 1)
             )
         self._resize_list_window()
-        self._refresh_signature = None
+        if path != previous:
+            self._refresh_signature = None
         self._switch_transcript()
         if path == previous:
             # A refresh of the same view keeps the user's focus.

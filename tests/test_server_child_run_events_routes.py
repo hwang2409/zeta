@@ -14,11 +14,13 @@ import shutil
 import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
@@ -32,6 +34,7 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from tests.support.storage_homes import initialize_storage_home
+from zeta.agent.presets import AGENT_PRESETS
 from zeta.core.checkpoints import load_session_json
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
@@ -39,6 +42,7 @@ from zeta.core.store._async_writes import _AppendApprovalHistoryCommand
 from zeta.protocol.types import (
     Message,
     MessageRole,
+    StreamEvent,
     StreamEventType,
     TextContent,
     ToolCall,
@@ -47,6 +51,7 @@ from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.server.approval_settlement.owner import queue_traceback
+from zeta.tui.render import render_event
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -273,6 +278,66 @@ async def test_child_assistant_delta_is_live_and_scoped(tmp_path, transport, mon
         assert not any(event.get("delta") == text for event in await serve.drain(parent))
     finally:
         finish.set()
+        backend.release_all()
+        await _close(serve)
+
+
+@pytest.mark.asyncio
+async def test_oversize_finish_completes_and_shows_truncation_in_serve_and_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True))
+    (tmp_path / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+    spawn = ToolCall("spawn", "agent", {
+        "prompt": "child-work", "description": "worker", "agent_type": "run", "background": True,
+    })
+    finish = ToolCall("finish-long", "finish", {
+        "status": "done", "verdict": "pass", "head_sha": "0123456789abcdef",
+        "summary": "verified the change. " * 500,
+    })
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[spawn]), _text("parent done")],
+        "child-work": [ScriptedTurn(tool_calls=[finish]), _text("fallback without a report")],
+    }, gate={"child-work"})
+    serve = await _open(tmp_path, "unix", backend)
+    try:
+        observer = await serve.observer()
+        await serve.join(observer, None)
+        await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
+        await await_or_fail(backend.entered["child-work"].wait(), what="child model reached gate")
+        child = await serve.observer()
+        await serve.join(child, f"{serve.session_id}:1")
+        backend.release["child-work"].set()
+
+        finish_events = await _until(child, "tool_end")
+        result = finish_events[-1]["tool_result"]
+        assert result["tool_call_id"] == "finish-long"
+        assert result["is_error"] is False, result["content"]
+        assert "[summary truncated]" in result["structured_content"]["summary"]
+        ended = await _until(observer, "child_ended", f"{serve.session_id}:1")
+        assert ended[-1]["child"]["status"] == "completed"
+        history = await observer.request(serve.request_id(), "session_history", {
+            "session_id": serve.session_id,
+        })
+        report, = (
+            row["notification"] for row in history["result"]["messages"]
+            if row.get("notification", {}).get("report_status") == "done"
+        )
+        assert report.get("report_status") == "done", report
+        assert report["status"] == "completed"
+        assert report["verdict"] == "pass"
+        assert report["head_sha"] == "0123456789abcdef"
+        assert len(report["summary"]) <= 8_000
+        assert "[summary truncated]" in report["summary"]
+        assert "verified the change." in report["summary"]
+
+        card = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=report))
+        assert card is not None
+        output = StringIO()
+        Console(file=output, width=80, color_system=None).print(card)
+        assert "[summary truncated]" in output.getvalue()
+        assert "verdict: pass" in output.getvalue()
+    finally:
         backend.release_all()
         await _close(serve)
 

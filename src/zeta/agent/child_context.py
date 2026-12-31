@@ -49,7 +49,7 @@ from ..runtime.prompt import (
     replace_owned_fragment,
 )
 from ..tools import ToolRegistry
-from ..tools._shared.sandbox import (
+from ..tools._shared.write_scope import (
     ChildWriteScope,
     child_write_scope,
     production_temp_roots,
@@ -485,6 +485,7 @@ async def _build_child_loop(
     child_registry: ToolRegistry | None = None
     child_policy: ChildApprovalPolicy | None = None
     child_loop: AgentLoop | None = None
+    write_scope: ChildWriteScope | None = None
 
     async def close_construction(*, background_task_cause: str) -> None:
         if child_loop is not None:
@@ -493,6 +494,8 @@ async def _build_child_loop(
             await loop.close_backend(child_backend, stage="child_construction")
         if child_registry is not None:
             await child_registry.close(background_task_cause=background_task_cause)
+        elif write_scope is not None:
+            await asyncio.to_thread(write_scope.release)
 
     try:
         recovering = recovered_explicit_finish is not None

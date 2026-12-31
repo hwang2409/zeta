@@ -952,6 +952,36 @@ def test_a_hold_past_the_lock_hold_bound_gives_up_with_the_reason(gate: Harness)
     assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock")
 
 
+# ZETA-643: required checks on backlogged GitHub Actions: shards and ruff queued with no runner, no aggregate yet;
+# a running advisory macOS shard (another runner pool) does not count
+QUEUED = runs_reply(*[(f"pytest (ubuntu-latest, py3.14, shard {n}/8)", "queued", None) for n in (1, 2)],
+                    ("ruff", "queued", None), ("pytest (macos-latest, shard 1/2)", "in_progress", None))
+
+
+def test_required_checks_waiting_for_a_runner_pause_the_lock_hold_bound(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    # fake clock: ten 50 s polls queued (500 s, past the 3 min bound), one running poll, then green
+    gate.set(f"GET commits/{head}/check-runs", *[QUEUED] * 10, PENDING, GREEN)
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "3", fake_clock=True,
+                            github_poll_seconds=50)
+    assert code == 0, output
+    assert [argv[5] for argv in gate.merges()] == [head]
+
+
+def test_required_checks_queued_past_the_hold_cap_give_up_naming_the_cap(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    gate.set(f"GET commits/{head}/check-runs", QUEUED)
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "3", "--hold-cap-min", "10",
+                            fake_clock=True, github_poll_seconds=50)
+    assert code == 3, output
+    assert "lock-hold cap reached (10 min since #12 took the merge lock" in output, output
+    assert "pytest (ubuntu-latest, py3.14, shard 1/8)" in output.split("lock-hold cap reached")[1], output
+    assert gate.merges() == []
+    assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock")
+
+
 def test_update_branch_conflict_exits_4(gate: Harness) -> None:
     old = gate.repo.pull(12, {"b.txt": "b"})
     gate.repo.advance_main({"c.txt": "c"})
@@ -2028,7 +2058,7 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
     mac = [] if "macos" not in action else [(MAC, "queued", None)] if "queued" in action else MAC_GREEN
     gate.set(f"GET commits/{head}/check-runs", runs_reply(
         *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]], *mac))
-    gate.set("POST issues/30/labels", {"body": [{"name": "macos"}]})
+    gate.set("POST issues/30/labels", {"body": [{"name": "macos-run"}]})
     got, output = gate.run("run", "30", "--lane", "a")
     assert got == code, output
     held = f"main macOS red on {red} (merged in range: {rng}) fails tests/test_x.py"
@@ -2049,16 +2079,16 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
 
 def test_red_main_hold_starts_pr_macos_once_per_head_and_never_waits(gate: Harness) -> None:
     """A held PR head with no macOS result gets one labeled macOS run (ZETA-639): the gate removes and re-adds the
-    `macos` label once for that head, exits 1 at once, and a re-run on the same head asks again for nothing."""
+    `macos-run` label once for that head, exits 1 at once, and a re-run on the same head asks again for nothing."""
     main_macos(gate, ["success", None, None, "failure", None], USED)
     (gate.repo.work / "tests").mkdir(exist_ok=True)
     head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
     gate.set("GET pulls/30", pr_reply(head, ("macos",)))
     gate.set(f"GET commits/{head}/check-runs", runs_reply(
         *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]]))
-    gate.set("DELETE issues/30/labels/macos", {"body": []})
-    gate.set("POST issues/30/labels", {"body": [{"name": "macos"}]})
-    requests = ["DELETE issues/30/labels/macos", "POST issues/30/labels"]
+    gate.set("DELETE issues/30/labels/macos-run", {"body": []})
+    gate.set("POST issues/30/labels", {"body": [{"name": "macos-run"}]})
+    requests = ["DELETE issues/30/labels/macos-run", "POST issues/30/labels"]
     for again in (False, True):
         got, output = gate.run("run", "30", "--lane", "a", "--head", head)
         assert got == 1 and gate.merges() == [] and "took the merge lock" not in output, output
@@ -2068,7 +2098,7 @@ def test_red_main_hold_starts_pr_macos_once_per_head_and_never_waits(gate: Harne
         assert [key for key in keys if key in requests] == requests, keys  # one request per head, never again
         assert keys.count(f"GET commits/{head}/check-runs") == (2 if again else 1), keys  # one read per run
     post = next(call for call in gate.calls() if call["key"] == "POST issues/30/labels")
-    assert "labels[]=macos" in post["argv"], post
+    assert "labels[]=macos-run" in post["argv"], post
 
 
 def test_red_main_hold_never_restarts_pr_macos_whose_shards_are_still_running(gate: Harness) -> None:
