@@ -1289,6 +1289,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             history = await client.request("history", "session_history", scope)
             [data] = [row["notification"] for row in history["result"]["messages"] if row.get("id") == notice.id]
             assert data.get("harness") == harness
+            if "mirror_of" in notice.data:
+                # serve shows a compact root mirror as the full row it replaced
+                assert "mirror_of" not in data and data["text"] == stored["text"]
             if live:
                 wire = "sub_agent_receipt" if kind == "agent_completion" else kind
                 frame = await await_or_fail(client.event(wire), what=f"live {kind}")
