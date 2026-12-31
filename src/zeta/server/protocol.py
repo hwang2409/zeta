@@ -803,6 +803,15 @@ class MethodDescriptor(Enum):
         return sorted(methods) if role == "observer" else methods
 
 
+def settles_admitted_work(wire: str, features: frozenset[str]) -> bool:
+    """A request an upgrade drain still admits: a read, or an approval or abort
+    that settles work admitted before the fence. Unknown methods start work."""
+    descriptor = MethodDescriptor.for_wire(wire, features)
+    return descriptor is not None and (
+        descriptor.control_lane or descriptor.access in (Access.READ, Access.CONTROLLER_READ)
+    )
+
+
 def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
     """One ordered descriptor view for serve negotiation, dispatch, and telemetry."""
     return _SERVED_METHODS

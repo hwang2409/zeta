@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import _receipt, lifecycle
+from .hooks import HANDOFF_ENV as _INHERITED
 from .lifecycle import Handoff, RecoveryRequired
 
-_INHERITED = "_ZETA_UPGRADE_HANDOFF_FD"
 _MAX_HANDOFF = 512  # one atomic write on POSIX, including macOS
 _POLL_SECONDS = 0.1
 # No site packages, startup customization, or new host imports in the waiter.

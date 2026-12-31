@@ -27,6 +27,8 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from ..upgrade.host import park_finished
+from ..upgrade.lifecycle import RecoveryRequired
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
@@ -1114,6 +1116,7 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
     from ..tui.stderr_capture import restore_stderr_for_cli
     restore_stderr_for_cli()
     command = _restart_argv(entrypoint, argv, session_id)
+    park_finished(command=tuple(command))
     try:
         os.execv(entrypoint, command)
     except OSError as exc:
@@ -1377,6 +1380,10 @@ def _main(argv: list[str] | None = None) -> int:
                 approval_reconnect_grace=args.approval_reconnect_grace,
             )
             asyncio.run(run_server(server))
+            park_finished(command=(entrypoint, *original_argv))
+        except RecoveryRequired as exc:
+            print(f"zeta serve: {exc}", file=sys.stderr)
+            return 1
         except ServerAlreadyListeningError as exc:
             print(
                 f"zeta serve: {exc}. Connect your client to that socket, "

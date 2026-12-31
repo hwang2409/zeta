@@ -35,7 +35,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..tools.code._guest import missing_runtime_notice
-from ..upgrade.hooks import serve_startup
+from ..upgrade.hooks import serve_request_admission, serve_startup
 from . import (
     accounts,
     login,
@@ -68,6 +68,7 @@ from .protocol import (
     negotiate_protocol_version,
     negotiated_features,
     resource_error,
+    settles_admitted_work,
     storage_gated_off,
     storage_upgrade_signal,
 )
@@ -155,6 +156,8 @@ class ZetaServer:
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
         self.home = Path(home).expanduser() if home is not None else _home()
+        # set by a signal or an upgrade drain; `run_server` then takes the ordinary close
+        self.stop_requested = asyncio.Event()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -281,6 +284,18 @@ class ZetaServer:
         """The attached pair, then every parked pair."""
         yield self.controllers.attached().control
         yield from self.parking.pairs()
+
+    def request_stop(self) -> None:
+        self.stop_requested.set()
+
+    async def reopen_upgrade_root(self, session_id: str) -> None:
+        """Before listeners start: resume one proven root as a pair no client holds yet.
+
+        The ordinary parking policy then keeps it while it holds work and closes it once idle.
+        """
+        with self.new_pair() as use:
+            await use.runtime.resume_session(session_id)
+            self.parking.leave(use.record, None)
 
     def new_pair(
         self, owner: SessionUse | SessionController | None = None, *, connection: object | None = None
@@ -927,6 +942,7 @@ class _Client:
         request_id = request["id"]
         await self.connections.wait_until_settled(self)
         try:
+            await serve_request_admission(self, settles=settles_admitted_work(request["method"], self.features))
             with self._traced(request):
                 result = await self._dispatch(
                     request_id, request["method"], request["params"]

@@ -27,10 +27,10 @@ def _failed(root: lifecycle.Root) -> lifecycle.RecoveryRequired:
 def verify_opened_root(*, home: Path, session_id: str) -> None:
     """Call under the exact opened root's execution lease, before composing it."""
     opening = _opening.get()
-    if opening is None:
-        return
+    if opening is None or session_id != opening.claim.root.session_id:
+        return  # not the claimed root, for example a child the root's startup opens
     root = opening.claim.root
-    if home != opening.home or session_id != root.session_id or not root.is_current(home):
+    if home.resolve() != opening.home.resolve() or not root.is_current(home):
         raise _failed(root)
 
 
@@ -57,6 +57,11 @@ async def reopen_roots(
     """
     for claim in lifecycle.pending_reopens(home=home, surface=surface):
         with opening_root(home=home, claim=claim):
-            await activate(claim)
+            try:
+                await activate(claim)
+            except lifecycle.RecoveryRequired:
+                raise
+            except Exception as exc:  # name the root that did not reopen
+                raise _failed(claim.root) from exc
         if not lifecycle.record_activation(home=home, claim=claim):
             raise _failed(claim.root)
