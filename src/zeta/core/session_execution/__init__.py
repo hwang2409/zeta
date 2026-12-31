@@ -69,6 +69,7 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    exclusive: bool
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -199,7 +200,10 @@ class SessionExecutionLease:
         require_unowned: bool = False,
         home: Path | None = None,
     ) -> SessionExecutionLease:
-        """Acquire immediately or raise a typed refusal without mutating the session."""
+        """Acquire immediately or raise a typed refusal without mutating the session.
+
+        ``require_unowned`` also prevents other local callers from sharing the lease.
+        """
 
         # the loop may do non-waiting local file ops; anything that can wait or fsyncs goes off-loop
         drain_releases()  # a lease this process dropped must not refuse its next owner
@@ -212,7 +216,7 @@ class SessionExecutionLease:
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
-                if local.state not in {"owned", "recovery"} or require_unowned:
+                if local.state not in {"owned", "recovery"} or local.exclusive or require_unowned:
                     raise SessionOwnedError(session_id)
                 local.refs += 1
                 return cls(local, local.epoch)
@@ -263,13 +267,14 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
+                exclusive=require_unowned,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
 
     @classmethod
     def retain_resident(cls, directory_fd: int) -> SessionExecutionLease | None:
-        """Retain this process's resident owner, if one exists."""
+        """Retain this process's shareable resident owner, if one exists."""
 
         stat = os.fstat(directory_fd)
         identity = (stat.st_dev, stat.st_ino)
@@ -278,6 +283,7 @@ class SessionExecutionLease:
             if (
                 owned is None
                 or owned.pid != os.getpid()
+                or owned.exclusive
                 or owned.state not in {"owned", "recovery"}
             ):
                 return None
