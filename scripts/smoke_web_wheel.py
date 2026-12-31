@@ -1362,6 +1362,7 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> None:
 
 
 def check_followups(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect
 
     release.set()
@@ -1638,15 +1639,20 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         if page.locator("#access").inner_text() == "Stored · read-only":
             page.get_by_role("button", name="Resume session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
-        page.wait_for_timeout(200)
-        top_text = page.evaluate("""() => {
+        top_entry = """() => {
           const sc = document.getElementById('transcript-scroll');
           const sr = sc.getBoundingClientRect();
           for (const li of document.querySelectorAll('#entries > li')) {
             if (li.getBoundingClientRect().bottom > sr.top + 2) return li.querySelector('.entry-text')?.textContent ?? '';
           }
           return '';
-        }""")
+        }"""
+        # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
+        try:
+            page.wait_for_function(f"(target) => ({top_entry})() === target", arg=target_text, timeout=15000)
+        except PlaywrightTimeoutError:
+            pass
+        top_text = page.evaluate(top_entry)
         assert top_text == target_text, f"B4: expected stable anchor {target_text!r} after shifted rejoin, got {top_text!r}"
 
         # Drop saved position when a session disappears from the complete catalog.
