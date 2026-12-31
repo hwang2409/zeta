@@ -353,6 +353,9 @@ class SlashHandlerMixin(DevicesPanelMixin):
     def model_picker_active(self) -> bool:
         return self._model_picker is not None
 
+    async def _accounts_snapshot(self, context) -> AccountListSnapshot:
+        return await context.list_snapshot(getattr(self.loop.tool_registry, "model_classes", None))
+
     def _show_accounts_picker(self, snapshot: AccountListSnapshot) -> str:
         displays = snapshot.displays
         self._dismiss_accounts_picker()
@@ -367,6 +370,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
             self._accounts_switching_unavailable(),
             background_notice=self._accounts_background_notice(),
             pool=snapshot.pool,
+            classes=snapshot.classes,
         )
         self._accounts_picker = picker
         self._invalidate_prompt()
@@ -417,7 +421,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
         warning = await asyncio.to_thread(same_identity_warning, context.home, account)
         receipt = f"logged in as {account}" + (f"\n{warning}" if warning else "")
         try:
-            snapshot = await context.list_snapshot()
+            snapshot = await self._accounts_snapshot(context)
         except (AccountError, OSError, ValueError):
             return receipt + "; run /accounts to refresh the list"
         if snapshot.displays:
@@ -490,7 +494,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
             return await asyncio.to_thread(rename_account_command, context.store, args)
         if context is None:
             return "accounts unavailable for this session"
-        snapshot = await context.list_snapshot()
+        snapshot = await self._accounts_snapshot(context)
         if not snapshot.displays:
             unavailable = self._accounts_switching_unavailable()
             return unavailable or no_accounts_message()
@@ -501,7 +505,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
         context = self.loop.account_context
 
         async def show() -> None:
-            snapshot = await context.list_snapshot()
+            snapshot = await self._accounts_snapshot(context)
             alternative = event.data.get("alternative")
             if event.data.get("action") == "switch" and isinstance(alternative, str):
                 snapshot = AccountListSnapshot(
@@ -632,7 +636,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
                 self._repaint_accounts_picker()
                 self._print_system(f"account unchanged: {exc}")
                 return
-            snapshot = await self.loop.account_context.list_snapshot()
+            snapshot = await self._accounts_snapshot(self.loop.account_context)
             if snapshot.displays:
                 self._show_accounts_picker(snapshot)
             else:

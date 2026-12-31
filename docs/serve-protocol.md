@@ -2887,9 +2887,10 @@ metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
 A row includes `provider_switch` only when the child lifecycle records one. It
-is an object with a nonempty string `state` (`"pinned"` when the `agent` call
-passed `pin_provider: true`) and optional string-or-null fields such as
-`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+is an object with a nonempty string `state` (the last switch: `"moved"`,
+`"switched"`, or `"recovered"`; older records may say `"pinned"`) and optional
+string-or-null fields such as `reason` (the failover cause), `class`,
+`from_model`, `from_account`, `to_model`, `to_account`, and `detail`
 (at most 160 characters). Clients must accept a `state` or `reason` they do not
 know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
@@ -3984,6 +3985,25 @@ serve process sends one `model_successor` event, to clients that negotiated
 
 `source` is `profile`, `settings`, or `default`; `account` is an account
 whose list holds the successor. The event is live only and is not stored.
+
+### account failover (`account_failover_v1` feature)
+
+A native child held at a usage limit, refused for an account limit or login, or
+refused a model continues on another account of its model, or on the next model
+of its model class, with the same conversation and worktree. Each switch sends
+one live `account_failover` event to clients that negotiated
+`account_failover_v1` (offered only on a home with the account pool):
+
+```json
+{"agent_instance_id":"s1:1","cause":"usage_limit","class":"frontier","from_account":"anthropic:work","to_account":"codex:work2","from_model":"claude-opus-5-5","to_model":"gpt-6.2-sol"}
+```
+
+`cause` is `usage_limit`, `account_limit`, `login_required`, or
+`model_unavailable`; `class` is the class name, or `null` for a profile with one
+model; `from_account` is `null` when unknown. Accounts are `provider:name`
+labels, never identities or tokens. A switch wakes no agent; the child's row
+`provider_switch` shows the last one. Only a child with no target left wakes its
+parent, with `child_hold`.
 
 ### home settings (`home_settings_v1` feature)
 

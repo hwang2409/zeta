@@ -540,6 +540,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.ACCOUNT_LIMIT: EventDescriptor.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.MODEL_SUCCESSOR: EventDescriptor.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER: EventDescriptor.ACCOUNT_FAILOVER,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,

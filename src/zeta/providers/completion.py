@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial, wraps
 from typing import Any, Protocol
@@ -364,6 +364,8 @@ class CompletionControl:
     task_deadline: float | None
     # the session's account identity; a change ends a rate-limit hold at once
     account_generation: Callable[[], object] | None = None
+    # the account pool's wake stamp; a change hands the hold back to Deciding (never a bare retry)
+    pool_wake: Callable[[], object] | None = None
     # records a subscription limit and returns the user's recovery suggestion, if any
     account_limit: Callable[[object], Awaitable[dict[str, object] | None]] | None = None
     session_tree_turn: TurnLease | None = None
@@ -513,6 +515,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._retry_usage: dict[str, Any] | None = None
         self._rate_limit_hold = False
         self._rate_limit_state: object | None = None
+        self._hold_notice: StreamEvent | None = None
         self._logical_call = current_logical_call()
 
     def __aiter__(self) -> CompletionRun:
@@ -535,7 +538,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if self._pending_retry is not None:
                 plan = self._pending_retry
                 self._pending_retry = None
-                await self._wait_for_retry(plan)
+                remaining = await self._wait_for_retry(plan)
+                if remaining is not None and self._hold_notice is not None:
+                    # the pool woke: the hold notice again, so the consumer decides, then the hold goes on
+                    self._pending.append(StreamEvent(StreamEventType.RETRY, data={
+                        **self._hold_notice.data, "delay": remaining, "wake": "pool",
+                    }))
+                    self._pending_retry = replace(plan, delay=remaining)
+                    continue
                 self._control.budget.record_retry(plan)
             if self._attempt is None and not await self._open_attempt():
                 await self._terminate()
@@ -929,6 +939,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._rate_limit_hold = plan.is_rate_limit_hold
         if plan.is_rate_limit_hold:
             self._rate_limit_state = self._hold_generation()
+            self._hold_notice = notice
         return True
 
     def _reset_emitted_output(self) -> None:
@@ -939,11 +950,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
-    def _hold_generation(self) -> tuple[object, object]:
-        account = self._control.account_generation
+    def _hold_generation(self) -> tuple[object, object, object]:
+        account, pool = self._control.account_generation, self._control.pool_wake
         return (
             credential_fingerprint(getattr(self._adapter, "token_store", None)),
             account() if account is not None else None,
+            pool() if pool is not None else None,
         )
 
     def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
@@ -964,16 +976,17 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 ))
         return operation
 
-    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+    async def _wait_for_retry(self, plan: RetryPlan) -> float | None:
+        """None when the retry is due; the hold's remaining seconds when the account pool woke it."""
         operation = self._observe_retry(plan, RetryStage.WAIT)
         if operation is not None:
             start = operation.offset_ns()
         result = Result.SUCCESS
         try:
             if self._rate_limit_hold:
-                await self._wait_for_rate_limit_hold(plan.delay)
-            else:
-                await self._wait_step(plan.delay)
+                return await self._wait_for_rate_limit_hold(plan.delay)
+            await self._wait_step(plan.delay)
+            return None
         except BaseException as exc:
             result = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
             raise
@@ -982,15 +995,15 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 operation.phase(PhaseFact('wait', start, operation.offset_ns()))
                 operation.finish(OperationOutcome(Kind.MODEL, result))
 
-    async def _wait_for_rate_limit_hold(self, delay: float) -> None:
-        """Wait out a hold; a re-login wakes it, an account switch ends this run."""
+    async def _wait_for_rate_limit_hold(self, delay: float) -> float | None:
+        """Wait out a hold; a re-login wakes it, an account switch ends this run, a pool wake returns."""
 
         initial = self._rate_limit_state
         assert isinstance(initial, tuple)
         remaining = delay
         while True:
             # check before each wait: a switch made at the hold event ends it at once
-            credential, account = self._hold_generation()
+            credential, account, pool = self._hold_generation()
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
                 self._closed = True
@@ -1001,13 +1014,18 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._token = None
                 self._refreshed = False
                 self._fact(Decision.RESUME)
-                return
+                return None
+            if pool != initial[2]:
+                # an account became usable again; this account is still held, so no retry here
+                self._rate_limit_state = (*initial[:2], pool)
+                return max(remaining, 0.0)
             if remaining <= 0:
                 break
             step = min(remaining, RATE_LIMIT_CREDENTIAL_POLL_SECONDS)
             await self._wait_step(step)
             remaining -= step
         self._fact(Decision.HOLD_OUTWAITED)
+        return None
 
     async def _wait_step(self, delay: float) -> None:
         await self._await_step(

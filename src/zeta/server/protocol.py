@@ -491,6 +491,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
     FeatureDescriptor.ACCOUNT_POOL_V1: StorageFeature.ACCOUNT_POOL,
+    FeatureDescriptor.ACCOUNT_FAILOVER_V1: StorageFeature.ACCOUNT_POOL,
     FeatureDescriptor.WEB_DEVICES_V1: StorageFeature.WEB_DEVICES,
 })
 
@@ -582,6 +583,7 @@ class EventDescriptor(StrEnum):
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
     MODEL_SUCCESSOR = "model_successor", _EventRoute(("model_successor_v1",))
+    ACCOUNT_FAILOVER = "account_failover", _EventRoute(("account_failover_v1",))
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"

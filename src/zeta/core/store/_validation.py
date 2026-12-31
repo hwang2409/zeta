@@ -32,6 +32,8 @@ _MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
 CHILD_IDLE_NOTIFICATION_KIND = "child_idle"
 CHILD_HOLD_NOTIFICATION_KIND = "child_hold"
+# login_required and model_unavailable: a failover child waiting with no target (account pool epoch)
+CHILD_HOLD_REASONS = frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"})
 CHILD_STALL_NOTIFICATION_KIND = "child_stall"
 TASK_EXITED_NOTIFICATION_KIND = "task_exited"
 PROJECT_INBOX_NOTIFICATION_KIND = "project_inbox"
@@ -164,7 +166,7 @@ def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
         data.get("origin") != "notification"
         or data.get("kind") != CHILD_HOLD_NOTIFICATION_KIND
         or data.get("status") != "held"
-        or data.get("reason") not in {"rate_limit", "subscription_limit"}
+        or data.get("reason") not in CHILD_HOLD_REASONS
         or any(
             type(data.get(key)) is not str or not data[key]
             for key in (

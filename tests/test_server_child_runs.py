@@ -634,8 +634,10 @@ async def test_pinned_child_row_carries_provider_switch_over_serve(tmp_path: Pat
             with ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease) as child:
                 child.record_agent_lifecycle_start(
                     model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
-                    agent_type="general", description="work", provider_switch={"state": "pinned"},
+                    agent_type="general", description="work",
                 )
+                # an older writer's pinned record stays readable
+                child.record_agent_provider_switch(model="offline", selected_accounts={}, record={"state": "pinned"})
                 return str(child.session_dir), child.agent_lifecycle()
 
         path, lifecycle = await asyncio.to_thread(seed_child)

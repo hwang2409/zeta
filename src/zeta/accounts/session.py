@@ -7,7 +7,7 @@ import copy
 import logging
 import os
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -67,6 +67,8 @@ class AccountListSnapshot:
     defaults: dict[str, AccountId]
     # the machine-wide pool rows; None below its storage epoch
     pool: PoolStatus | None = None
+    # (class name, resolved models) for every model class; empty without the pool
+    classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,7 +369,8 @@ class SessionAccountContext:
         except (AccountError, OSError, ValueError):
             return None
 
-    async def list_snapshot(self) -> AccountListSnapshot:
+    async def list_snapshot(self, model_classes: Mapping[str, Sequence[str]] | None = None) -> AccountListSnapshot:
+        """Account rows, pool rows, and (with the pool) every model class resolved; off the event loop."""
         selected = self.selected_accounts()
 
         def load() -> AccountListSnapshot:
@@ -382,21 +385,33 @@ class SessionAccountContext:
                 pool = self.store.pool.status(displays)
             except (AccountError, OSError, ValueError):
                 pool = None
-            return AccountListSnapshot(displays, selected, defaults, pool)
+            classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+            if pool is not None:
+                from ..models.classes import DEFAULT_MODEL_CLASS, resolve_model_class
+
+                names = dict.fromkeys((*(model_classes or {}), DEFAULT_MODEL_CLASS))
+                classes = tuple((name, resolve_model_class(name, model_classes)) for name in names)
+            return AccountListSnapshot(displays, selected, defaults, pool, classes)
 
         return await asyncio.to_thread(load)
 
     def child_snapshot(
         self, provider: str | None, model: str | None = None, *, spread: bool = False,
+        account: AccountId | None = None,
     ) -> SessionAccountContext:
-        """Freeze a child's pins; ``spread`` asks the machine-wide account pool for its provider's account."""
+        """Freeze a child's pins; ``spread`` asks the machine-wide account pool for its provider's account.
+
+        ``account`` is a failover target the pool already chose: it is pinned as given.
+        """
         model = model or self.metadata.model
         key = self._pin_key(provider or "", model)
         # Only the child's own OpenAI endpoint selection is carried; others belong to the parent.
         child_pins = {name: pin for name, pin in self._pins.items() if pin.provider != "openai"}
-        child_pins["codex"] = self.resolve("codex")
+        child_pins["codex"] = account if account is not None and key == "codex" else self.resolve("codex")
         if key is not None and not api_key_mode(provider or ""):
-            child_pins[key] = self.resolve(provider or "", model)
+            if account is not None:
+                self.store.require_available(account)
+            child_pins[key] = account if account is not None else self.resolve(provider or "", model)
         # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
         if spread and key in {"anthropic", "codex"} and key in child_pins:
             child_pins[key] = self._pool_pick(child_pins[key], model)

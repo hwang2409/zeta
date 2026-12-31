@@ -876,7 +876,6 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
-        provider_switch: dict[str, str] | None = None,
         worktree: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
@@ -926,7 +925,6 @@ class AgentStateMixin:
                     if selected_accounts
                     else {}
                 ),
-                **({"provider_switch": provider_switch} if provider_switch is not None else {}),
                 **({"worktree": stored_worktree} if stored_worktree is not None else {}),
             }
             self._write_agent_lifecycle()
