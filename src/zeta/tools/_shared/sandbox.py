@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _MAX_ANCESTRY_DEPTH = 256
 _DELETED_MARKER = " (deleted)"
 _Identity = tuple[int, int]
@@ -121,9 +122,11 @@ class SandboxPolicy:
         cwd: Path,
         *,
         allow_outside: bool = True,
+        write_scope: ChildWriteScope | None = None,
     ) -> None:
         self.cwd = cwd
         self.allow_outside = allow_outside
+        self.write_scope = write_scope
 
     def resolve(self, raw_path: object) -> ResolvedPath:
         if type(raw_path) is not str or not raw_path:
@@ -150,6 +153,23 @@ class SandboxPolicy:
 def _escape_error(policy: SandboxPolicy) -> ValueError:
     return ValueError(
         f"path escaped {policy.describe_roots()}; retry with an absolute path"
+    )
+
+
+def _active_write_scope(policy: SandboxPolicy) -> ChildWriteScope | None:
+    scope = policy.write_scope
+    if scope is not None and scope.state == "on":
+        return scope
+    return None
+
+
+def _is_write_flags(flags: int) -> bool:
+    return bool(flags & _WRITE_FLAGS)
+
+
+def _write_scope_denied(real_path: str | os.PathLike[str]) -> ValueError:
+    return ValueError(
+        f"zeta sandbox denied this write outside the child's write roots: {os.fspath(real_path)}"
     )
 
 
@@ -253,6 +273,7 @@ def _open_parent_in_cwd(
     absolute: Path,
     *,
     create_parents: bool,
+    write_scope: ChildWriteScope | None = None,
 ) -> Iterator[tuple[int, Path, int]]:
     policy = registry.policy
     sandbox_fd = registry._open_cwd()
@@ -264,9 +285,17 @@ def _open_parent_in_cwd(
                 child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=parent_fd)
             except FileNotFoundError as exc:
                 if not create_parents:
+                    if write_scope is not None:
+                        missing_path = os.path.join(_path_from_fd(parent_fd), *components[index:])
+                        if not write_scope.allows_write(missing_path):
+                            raise _write_scope_denied(os.path.realpath(missing_path)) from exc
                     raise ValueError(
                         f"parent directory does not exist: {component_path}"
                     ) from exc
+                if write_scope is not None:
+                    next_path = os.path.join(_path_from_fd(parent_fd), component)
+                    if not write_scope.allows_write(next_path):
+                        raise _write_scope_denied(os.path.realpath(next_path)) from exc
                 try:
                     os.mkdir(component, 0o755, dir_fd=parent_fd)
                 except FileExistsError:
@@ -317,14 +346,20 @@ def _open_target_in_cwd(
     create_parents: bool,
 ) -> Iterator[tuple[int, Path]]:
     policy = registry.policy
+    scope = _active_write_scope(policy) if _is_write_flags(flags) else None
     components = _cwd_relative_components(registry.cwd, resolved.absolute)
     with _open_parent_in_cwd(
         registry,
         components,
         resolved.absolute,
         create_parents=create_parents,
+        write_scope=scope,
     ) as (parent_fd, fallback_path, cwd_fd):
         parent_identity = _fd_identity(parent_fd, policy)
+        if scope is not None:
+            candidate_path = os.path.join(_path_from_fd(parent_fd), components[-1])
+            if not scope.allows_write(candidate_path):
+                raise _write_scope_denied(os.path.realpath(candidate_path))
         try:
             # O_NONBLOCK: a FIFO must fail at fstat below, not block in open(2).
             target_fd = os.open(
@@ -364,6 +399,8 @@ def _open_target_in_cwd(
                 cwd_path
             ):
                 raise _escape_error(policy)
+            if scope is not None and not scope.allows_write(resolved_path):
+                raise _write_scope_denied(resolved_path)
             yield target_fd, resolved_path
         finally:
             try:
@@ -427,10 +464,136 @@ def _open_target_outside(
 
 
 @contextmanager
+def _open_outside_parent_scoped(
+    absolute: Path,
+    scope: ChildWriteScope,
+    *,
+    create_parents: bool,
+) -> Iterator[tuple[int, str, str]]:
+    """Open an outside-cwd parent dir for a scoped child, checking real paths before any mkdir."""
+
+    leaf = absolute.name
+    if not leaf:
+        raise ValueError("path must name a file")
+    parent = absolute.parent
+    missing: list[str] = []
+    probe = parent
+    while True:
+        try:
+            current_fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            break
+        except FileNotFoundError:
+            next_probe = probe.parent
+            if next_probe == probe:
+                raise ValueError(f"could not open parent directory: {parent}") from None
+            missing.append(probe.name)
+            probe = next_probe
+        except OSError as exc:
+            raise ValueError(f"could not open parent directory: {parent}: {exc}") from exc
+    missing.reverse()
+
+    try:
+        current_real = _path_from_fd(current_fd)
+        if missing:
+            if not create_parents:
+                missing_path = os.path.join(current_real, *missing, leaf)
+                if not scope.allows_write(missing_path):
+                    raise _write_scope_denied(os.path.realpath(missing_path))
+                raise ValueError(f"parent directory does not exist: {parent}")
+            for component in missing:
+                next_path = os.path.join(current_real, component)
+                if not scope.allows_write(next_path):
+                    raise _write_scope_denied(os.path.realpath(next_path))
+                try:
+                    os.mkdir(component, 0o755, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ValueError(
+                        f"could not create parent directory: {parent}: {exc}"
+                    ) from exc
+                try:
+                    child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=current_fd)
+                except OSError as exc:
+                    raise ValueError(
+                        f"could not open parent directory: {parent}: {exc}"
+                    ) from exc
+                os.close(current_fd)
+                current_fd = child_fd
+                current_real = _path_from_fd(current_fd)
+        target_path = os.path.join(current_real, leaf)
+        if not scope.allows_write(target_path):
+            raise _write_scope_denied(os.path.realpath(target_path))
+        yield current_fd, leaf, current_real
+    finally:
+        os.close(current_fd)
+
+
+@contextmanager
+def _open_target_outside_scoped(
+    absolute: Path,
+    scope: ChildWriteScope,
+    *,
+    flags: int,
+    mode: int,
+    create_parents: bool,
+) -> Iterator[tuple[int, Path]]:
+    """Open an outside-cwd write target via its verified parent fd with O_NOFOLLOW."""
+
+    with _open_outside_parent_scoped(
+        absolute,
+        scope,
+        create_parents=create_parents and bool(flags & os.O_CREAT),
+    ) as (parent_fd, leaf, parent_real):
+        target_path = os.path.join(parent_real, leaf)
+        open_flags = flags | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            target_fd = os.open(leaf, open_flags, mode, dir_fd=parent_fd)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                real_target = os.path.realpath(target_path)
+                if not scope.allows_write(real_target):
+                    raise _write_scope_denied(real_target) from exc
+                raise ValueError(
+                    f"refusing to write through symlink: {target_path}"
+                ) from exc
+            if exc.errno == errno.ENXIO:
+                raise ValueError(f"not a file: {absolute}") from exc
+            raise ValueError(f"could not open path: {absolute}: {exc}") from exc
+
+        try:
+            target_stat = os.fstat(target_fd)
+            if not stat.S_ISREG(target_stat.st_mode):
+                if stat.S_ISDIR(target_stat.st_mode):
+                    raise ValueError(
+                        f"{absolute} is a directory; "
+                        "use bash (e.g. `ls`) to list its contents"
+                    )
+                raise ValueError(f"not a file: {absolute}")
+            if flags & (os.O_WRONLY | os.O_RDWR) and target_stat.st_nlink > 1:
+                raise ValueError(
+                    "target has multiple hard links; refuse for sandbox integrity"
+                )
+            resolved_path = Path(_path_from_fd(target_fd))
+            if not scope.allows_write(resolved_path):
+                raise _write_scope_denied(resolved_path)
+            yield target_fd, resolved_path
+        finally:
+            try:
+                os.close(target_fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+
+
+@contextmanager
 def _open_approved_parent(
     binding: ApprovedPathExecution,
     *,
     create_parents: bool,
+    write_scope: ChildWriteScope | None = None,
 ) -> Iterator[tuple[int, list[str]]]:
     """Walk from the approval-time canonical root without following symlinks."""
 
@@ -456,9 +619,17 @@ def _open_approved_parent(
                 child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=parent_fd)
             except FileNotFoundError as exc:
                 if not create_parents:
+                    if write_scope is not None:
+                        missing_path = os.path.join(_path_from_fd(parent_fd), *components[index:])
+                        if not write_scope.allows_write(missing_path):
+                            raise _write_scope_denied(os.path.realpath(missing_path)) from exc
                     raise ValueError(
                         f"parent directory does not exist: {component_path}"
                     ) from exc
+                if write_scope is not None:
+                    next_path = os.path.join(_path_from_fd(parent_fd), component)
+                    if not write_scope.allows_write(next_path):
+                        raise _write_scope_denied(os.path.realpath(next_path)) from exc
                 try:
                     os.mkdir(component, 0o755, dir_fd=parent_fd)
                 except FileExistsError:
@@ -497,8 +668,15 @@ def _open_approved_target(
     flags: int,
     mode: int,
     create_parents: bool,
+    write_scope: ChildWriteScope | None = None,
 ) -> Iterator[tuple[int, Path]]:
-    with _open_approved_parent(binding, create_parents=create_parents) as (parent_fd, components):
+    with _open_approved_parent(
+        binding, create_parents=create_parents, write_scope=write_scope
+    ) as (parent_fd, components):
+        if write_scope is not None:
+            candidate_path = os.path.join(_path_from_fd(parent_fd), components[-1])
+            if not write_scope.allows_write(candidate_path):
+                raise _write_scope_denied(os.path.realpath(candidate_path))
         try:
             target_fd = os.open(
                 components[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=parent_fd,
@@ -521,7 +699,10 @@ def _open_approved_target(
                 raise ValueError(
                     "target has multiple hard links; refuse for sandbox integrity"
                 )
-            yield target_fd, Path(_path_from_fd(target_fd))
+            resolved_path = Path(_path_from_fd(target_fd))
+            if write_scope is not None and not write_scope.allows_write(resolved_path):
+                raise _write_scope_denied(resolved_path)
+            yield target_fd, resolved_path
         finally:
             try:
                 os.close(target_fd)
@@ -540,14 +721,19 @@ def open_parent(
 ) -> Iterator[tuple[int, str, Path]]:
     """Yield the verified parent descriptor for atomic absent-file publication."""
 
+    scope = _active_write_scope(registry.policy)
     candidate = _resolve_file_path(registry, raw_path)
     approved = execution_context.consume_path_binding(raw_path)
     if approved is not None:
         registry.policy.resolve(approved.target)
         try:
             with _open_approved_parent(
-                approved, create_parents=create_parents,
+                approved, create_parents=create_parents, write_scope=scope,
             ) as (parent_fd, components):
+                if scope is not None:
+                    candidate_path = os.path.join(_path_from_fd(parent_fd), components[-1])
+                    if not scope.allows_write(candidate_path):
+                        raise _write_scope_denied(os.path.realpath(candidate_path))
                 yield parent_fd, components[-1], Path(approved.target)
         except FileExistsError:
             # An atomic create did not publish. Retry via open_target with the same binding.
@@ -563,8 +749,20 @@ def open_parent(
             components,
             resolved.absolute,
             create_parents=create_parents,
+            write_scope=scope,
         ) as (parent_fd, absolute, _cwd_fd):
+            if scope is not None:
+                candidate_path = os.path.join(_path_from_fd(parent_fd), components[-1])
+                if not scope.allows_write(candidate_path):
+                    raise _write_scope_denied(os.path.realpath(candidate_path))
             yield parent_fd, components[-1], absolute
+        return
+
+    if scope is not None:
+        with _open_outside_parent_scoped(
+            resolved.absolute, scope, create_parents=create_parents
+        ) as (parent_fd, leaf, parent_real):
+            yield parent_fd, leaf, Path(parent_real) / leaf
         return
 
     if create_parents:
@@ -607,6 +805,7 @@ def open_target(
     callers must not open the target by path a second time.
     """
 
+    scope = _active_write_scope(registry.policy) if _is_write_flags(flags) else None
     candidate = _resolve_file_path(registry, raw_path)
     approved = execution_context.consume_path_binding(raw_path)
     if (
@@ -628,6 +827,7 @@ def open_target(
             flags=flags,
             mode=mode,
             create_parents=create_parents,
+            write_scope=scope,
         ) as target_info:
             yield target_info
         return
@@ -636,6 +836,15 @@ def open_target(
         with _open_target_in_cwd(
             registry,
             resolved,
+            flags=flags,
+            mode=mode,
+            create_parents=create_parents,
+        ) as target_info:
+            yield target_info
+    elif scope is not None:
+        with _open_target_outside_scoped(
+            resolved.absolute,
+            scope,
             flags=flags,
             mode=mode,
             create_parents=create_parents,
@@ -734,6 +943,10 @@ _MAX_LAYER = 4
 SandboxState = Literal["on", "inherited", "unavailable", "off"]
 
 
+def _match_path(path: str) -> str:
+    return path.casefold() if sys.platform == "darwin" else path
+
+
 @dataclass(frozen=True, slots=True)
 class _Entry:
     path: str
@@ -746,9 +959,11 @@ class _Entry:
     label: str = ""
 
     def covers(self, path: str) -> bool:
-        if self.literal or path == self.path:
-            return path == self.path
-        return path_beneath(path, self.path)
+        entry_path = _match_path(self.path)
+        candidate = _match_path(path)
+        if self.literal or candidate == entry_path:
+            return candidate == entry_path
+        return path_beneath(candidate, entry_path)
 
 
 def _governing(path: str, entries: Iterable[_Entry]) -> _Entry | None:
@@ -810,7 +1025,8 @@ class ChildWriteScope:
         real = os.path.realpath(path)
         if self.landlock is not None:
             return self.landlock.allows(real)
-        if real in self.ancestors:
+        candidate = _match_path(real)
+        if any(_match_path(ancestor) == candidate for ancestor in self.ancestors):
             return False
         entry = _governing(real, self.entries)
         return entry is not None and entry.allow
@@ -1022,11 +1238,17 @@ def _tmux_dir(tmux_root: str, child_key: str) -> tuple[str, bool]:
 
 
 def _refused_extra(path: str, home: str, zeta_home: str) -> str | None:
-    if path in {"/", home, zeta_home}:
+    candidate = _match_path(path)
+    if candidate in {"/", _match_path(home), _match_path(zeta_home)}:
         return "it is /, $HOME, or $ZETA_HOME"
     for name in _HARD_ZETA_HOME_ENTRIES:
         hard = os.path.join(zeta_home, name)
-        if path == hard or path.startswith(hard + "/") or hard.startswith(path + "/"):
+        matched_hard = _match_path(hard)
+        if (
+            candidate == matched_hard
+            or candidate.startswith(matched_hard + "/")
+            or matched_hard.startswith(candidate + "/")
+        ):
             return f"it overlaps {hard}"
     return None
 
@@ -1067,7 +1289,7 @@ def child_write_scope(
     if not isolated:
         reasons.append("tmux dir not isolated")
     fixed.append(_allow(tmux_dir, rank=2))
-    extras, refused = _extra_entries(settings.sandbox_write, home, zeta_home)
+    extras, refused = _extra_entries(settings.sandbox_write, home, zeta_home, fixed)
     fixed += extras
     reasons += refused
     derived += _derived_entries(environ, home)
@@ -1197,7 +1419,9 @@ def _git_entries(
     ], derived
 
 
-def _extra_entries(raw_extras: Sequence[str], home: str, zeta_home: str) -> tuple[list[_Entry], list[str]]:
+def _extra_entries(
+    raw_extras: Sequence[str], home: str, zeta_home: str, fixed: Sequence[_Entry],
+) -> tuple[list[_Entry], list[str]]:
     """The `[sandbox] write` roots, and why any of them is refused."""
 
     entries: list[_Entry] = []
@@ -1209,7 +1433,13 @@ def _extra_entries(raw_extras: Sequence[str], home: str, zeta_home: str) -> tupl
         if (refusal := _refused_extra(extra, home, zeta_home)) is not None:
             reasons.append(f"write extra {raw} refused: {refusal}")
         else:
-            entries.append(_allow(extra, rank=2, label="write extra"))
+            # An extra naming a protected file (e.g. ~/.gitconfig) grants that file only.
+            extra_key = _match_path(extra)
+            is_protected_literal = any(
+                not entry.allow and entry.literal and _match_path(entry.path) == extra_key
+                for entry in fixed
+            )
+            entries.append(_allow(extra, literal=is_protected_literal, rank=2, label="write extra"))
     return entries, reasons
 
 
@@ -1386,7 +1616,7 @@ def _expand(directory: str, inside: Sequence[str], protected: set[str], grants: 
 def _deduplicated(entries: Sequence[_Entry]) -> list[_Entry]:
     best: dict[tuple[str, bool], _Entry] = {}
     for entry in entries:
-        key = (entry.path, entry.literal)
+        key = (_match_path(entry.path), entry.literal)
         if key not in best or entry.rank > best[key].rank:
             best[key] = entry
     return list(best.values())
