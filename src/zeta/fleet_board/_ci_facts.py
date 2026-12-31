@@ -1,7 +1,10 @@
 """Pure GitHub facts shared by the fleet watcher and the main merge gate.
 
 Standard library only: scripts/merge_gate.py loads this file by path from its own checkout.
+It must also import under the oldest system python3 the gate can meet (macOS /usr/bin/python3 3.9).
 """
+
+from __future__ import annotations
 
 REQUIRED_CHECKS_PATH = "branches/main/protection/required_status_checks"
 MACOS_CHECK = "pytest (macos-latest)"

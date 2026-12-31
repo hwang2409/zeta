@@ -3267,8 +3267,11 @@ def test_ci_facts_is_stdlib_only_and_loads_by_path_isolated(tmp_path: Path) -> N
         "assert mod.check_outcome({'status': 'completed', 'conclusion': 'success'}) == 'success'\n"
         "assert not any(m == 'zeta' or m.startswith('zeta.') for m in sys.modules)\n"
     )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", loader, str(facts)],
-        cwd=tmp_path, capture_output=True, text=True, check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    # The gate runs under whatever python3 a shell resolves, including macOS /usr/bin/python3 (3.9).
+    interpreters = [sys.executable, *(p for p in ("/usr/bin/python3",) if Path(p).is_file())]
+    for interpreter in interpreters:
+        proc = subprocess.run(
+            [interpreter, "-I", "-c", loader, str(facts)],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"{interpreter}: {proc.stderr}"
