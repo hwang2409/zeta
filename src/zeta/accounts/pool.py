@@ -200,9 +200,10 @@ class AccountPool:
 
     # -- reads ---------------------------------------------------------------
 
-    def enabled(self) -> bool:
+    def enabled(self, feature: StorageFeature = StorageFeature.ACCOUNT_POOL) -> bool:
+        """Whether the home is at the pool's epoch (or ``feature``'s, a later pool feature)."""
         with open_writer(self._store.home, expected_identity=self._store._expected_identity) as lease:
-            return feature_enabled(lease.observed_epoch, StorageFeature.ACCOUNT_POOL)
+            return feature_enabled(lease.observed_epoch, feature)
 
     def read(self) -> PoolState | None:
         """The stored pool without the lock; None below the epoch. Off the event loop."""

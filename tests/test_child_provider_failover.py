@@ -1276,13 +1276,22 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
         decisions.append(cause)
         return await original(self, cause, held, **kwargs)
 
+    waiting = asyncio.Event()
+    publish = HoldWake.publish_waiting
+
+    async def published(self, *args, **kwargs):
+        await publish(self, *args, **kwargs)
+        waiting.set()
+
     # test-contract: seam count Deciding passes of the one waiting child
     monkeypatch.setattr(provider_failover.ChildFailover, "attempt", counted)
+    # test-contract: seam observe the waiting notice before the operator logs in
+    monkeypatch.setattr(HoldWake, "publish_waiting", published)
     monkeypatch.setattr(provider_failover, "resolve_child_backend", resolve)
     _spawn_on(monkeypatch, child)
     try:
         await tree.start()
-        await await_or_fail(_until(lambda: tree.holds()), what="the waiting notice")
+        await await_or_fail(waiting.wait(), what="the waiting notice")
         (hold,) = tree.holds()
         assert hold["reason"] == "login_required" and hold["provider_switch"]["reason"] == "exhausted"
         assert tree.wakes == 1 and decisions == ["login_required"], "one wake, one decision, no retry loop"
@@ -1300,7 +1309,3 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
     finally:
         await tree.close()
 
-
-async def _until(check) -> None:
-    while not check():
-        await asyncio.sleep(0.02)

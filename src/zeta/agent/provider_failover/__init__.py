@@ -36,6 +36,7 @@ from ...models.classes import DEFAULT_MODEL_CLASS, resolve_model_class
 from ...protocol.types import StreamEvent, StreamEventType, is_owned_completion_backend
 from ...runtime.backend_state import PreparedBackendState
 from ...runtime.offload import await_joined_offload
+from ...storage_format import StorageFeature
 from ..child_context import _child_model_and_budget, resolve_child_backend
 from .engine import Cause, Exhausted, Move, Step, Switch, class_walk, decide, plan
 
@@ -107,7 +108,8 @@ class ChildFailover:
         """Whether a refused child with no target may wait for the pool; off the event loop."""
         context = self._parent.account_context
         try:
-            return context is not None and context.store.pool.enabled()
+            # the waiting notice's login and model reasons are stored at ACCOUNT_FAILOVER
+            return context is not None and context.store.pool.enabled(StorageFeature.ACCOUNT_FAILOVER)
         except (AccountError, OSError, ValueError):
             return False
 

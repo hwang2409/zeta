@@ -19,7 +19,7 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import CLOSED_VARIANTS, reject_unknown_keys
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
@@ -32,8 +32,8 @@ _MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
 CHILD_IDLE_NOTIFICATION_KIND = "child_idle"
 CHILD_HOLD_NOTIFICATION_KIND = "child_hold"
-# login_required and model_unavailable: a failover child waiting with no target (account pool epoch)
-CHILD_HOLD_REASONS = frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"})
+# login_required and model_unavailable: a failover child waiting with no target (ACCOUNT_FAILOVER)
+CHILD_HOLD_REASONS = CLOSED_VARIANTS["child_hold.reason"]
 CHILD_STALL_NOTIFICATION_KIND = "child_stall"
 TASK_EXITED_NOTIFICATION_KIND = "task_exited"
 PROJECT_INBOX_NOTIFICATION_KIND = "project_inbox"

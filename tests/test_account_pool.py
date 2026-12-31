@@ -283,19 +283,13 @@ def test_an_unexpected_drain_failure_does_not_stop_later_marks(
     with pytest.MonkeyPatch.context() as quiet:
         quiet.setattr(threading, "excepthook", lambda args: None)
         store.pool.marks.mark(FIRST, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
-        assert await_or_fail_sync(lambda: store.pool.marks._worker is None), "the dead worker is released"
+        worker = store.pool.marks._worker
+        assert worker is not None
+        worker.join(hang_guard())
+        assert not worker.is_alive() and store.pool.marks._worker is None, "the dead worker is released"
     store.pool.marks.mark(SECOND, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
     assert store.pool.marks.wait_idle(hang_guard())
     assert "codex:second" in _stored(home).marks, "a later mark still reaches the pool"
-
-
-def await_or_fail_sync(check) -> bool:
-    deadline = time.monotonic() + hang_guard()
-    while not check():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
 
 
 @pytest.mark.asyncio
