@@ -2164,6 +2164,20 @@ Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, up
 Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
 ```
 
+An Attention row's `title` is the item's one-line ask (at most 160
+characters for items written since `attention_card_v1`; older items keep their
+topic title). When a controller connection negotiated `attention_card_v1`,
+every Attention row from `state_attention` and from `state_session` with
+`collection: "attention"` also has `options` (a list of strings, empty for
+non-decision kinds), `default` (the 0-based index in `options` of the choice
+the agent takes if the user does not answer, or `null`), `recommendation`
+(free-text advice from the older tool contract, or `null`; it never implies a
+default), and `why` (the context: at most 600 characters for a call that
+uses `ask`; a call with the older `title` name may still store up to 32,000). A
+client shows `title`, `options`, `default`, and `recommendation` before `why`.
+Observer rows and rows without the feature are unchanged. Only a home at
+storage epoch 29 or newer stores a `default`.
+
 An Attention row has two optional fields. `resolved_by`
 `{message_id, from_project, from_session}` names the inbox message that closed
 the item: a user inbox message whose `in_reply_to` names it, or the message an
@@ -6198,6 +6212,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
+| `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->

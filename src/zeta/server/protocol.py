@@ -438,6 +438,7 @@ class FeatureDescriptor(StrEnum):
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
     OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
+    ATTENTION_CARD_V1 = "attention_card_v1", ("state_read_v1",)
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
     USAGE_READ_V1 = "usage_read_v1"
 

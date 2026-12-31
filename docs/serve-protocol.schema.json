@@ -11582,6 +11582,12 @@
       "implies": [],
       "requires": []
     },
+    "attention_card_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "attention_form_v1": {
       "implies": [],
       "requires": []
