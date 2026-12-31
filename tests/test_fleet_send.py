@@ -124,6 +124,7 @@ async def test_real_tui_and_serve_socket_fleet_send_provenance_retry_activation_
             },
         )
         assert fc_hello["result"]["capabilities"]["requests"] == [
+            "fleet.brief",
             "fleet.list",
             "fleet.send",
             "ping",
