@@ -3524,6 +3524,14 @@ and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
 principal or delegation. History preserves the same envelope under
 `notification`. A fleet delivery is not a `user_message` or an approval.
 
+A notification event is live when the provider accepts the request that carries
+it. A turn that ends in `error` before that publishes the event once, before the
+`error`; a later turn that delivers the same notification does not publish it
+again. After a wake turn fails with an error that the notification retry policy
+does not retry (the TUI's "automatic retry stopped"), serve does not start a new
+wake for the same pending input when a controller attaches; new input or a
+client `send` still runs a turn.
+
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
 `orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
