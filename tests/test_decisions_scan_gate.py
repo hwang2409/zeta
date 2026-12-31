@@ -120,7 +120,7 @@ class _Home:
             age = timedelta(days=CLOSED_DAYS) - timedelta(seconds=rng.choice([1, 30, 59, 90, 3600]))
             self.store(sid).replace(replace(
                 record, status="resolved", decision="ok", resolved_at=(now - age).isoformat(),
-                resolved_by=ResolvedBy("m" * 32, record.project_id or "p", sid),
+                resolved_by=ResolvedBy("a" * 32, record.project_id or "p", sid),
             ))
         elif kind == "stage" and open_records:
             sid, record = rng.choice(open_records)
