@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -41,11 +42,41 @@ from .pending_delivery import (
 )
 from .turn_limit import project_notification_data
 
+# Operator notifications: one closed signal when a root session needs the operator.
+# The kind is the only data; every surface (terminal, serve, hooks) shows a fixed text
+# for it, so no tool, provider, or user text reaches a terminal escape.
+
+OperatorNotifyKind = Literal["completion", "approval", "error"]
+
+OPERATOR_NOTIFY_TEXT: dict[OperatorNotifyKind, str] = {
+    "completion": "zeta: turn finished",
+    "approval": "zeta: approval needed",
+    "error": "zeta: turn failed",
+}
+
+
+def turn_end_kind(outcome: str, *, settled: bool) -> OperatorNotifyKind | None:
+    """The one signal for a root turn's AGENT_END, or None when the turn did not end its work.
+
+    ``outcome`` is the turn's failure state; ``settled`` says its latest model step
+    reached TURN_END. An error turn never also reports completion, and a
+    turn stopped before its step (a wake deferred for context capacity, a refused dispatch)
+    is not a completion: it resumes later and signals then.
+    """
+
+    if outcome != "finished":
+        return "error"
+    return "completion" if settled else None
+
+
 WakeState = Literal["idle", "scheduled", "running"]
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+logger = logging.getLogger(__name__)
 
 
 class _NotificationHold:
@@ -332,6 +363,8 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        operator_notified = False
+        step_ended = False  # the latest model step reached TURN_END
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -409,6 +442,14 @@ class AgentNotificationMixin:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
+                            # one signal per root turn; the operator's own interrupt needs none
+                            kind = turn_end_kind(outcome, settled=step_ended)
+                            if (kind is not None and not operator_notified and self.agent_depth == 0
+                                    and not self._abort_admitted):
+                                operator_notified = True
+                                self._notify_operator(kind)
+                        if event.type in (StreamEventType.TURN_START, StreamEventType.TURN_END):
+                            step_ended = event.type is StreamEventType.TURN_END
                         yield event
                 finally:
                     try:
@@ -437,6 +478,11 @@ class AgentNotificationMixin:
                     self.idle_compaction.turn_ended()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
+                # a raised root failure is the turn's error signal; a cancellation stays silent
+                if (outcome == "failed" and not operator_notified and self.agent_depth == 0
+                        and not self._abort_admitted):
+                    operator_notified = True
+                    self._notify_operator("error")
                 settle(agent_span, outcome)
                 close_turn(outcome, exc)
                 raise
@@ -446,6 +492,24 @@ class AgentNotificationMixin:
                 outcome = "turn_limit"
             settle(agent_span, outcome)
             close_turn(outcome)
+
+    def _notify_operator(self, kind: OperatorNotifyKind) -> None:
+        """Signal one live root event: the frontends get a live-only event, hooks get ``notification``.
+
+        Best effort: a failing hook or frontend sink never fails the turn or approval that signals.
+        """
+
+        if self.hooks is not None:
+            try:
+                self.hooks.notification(kind)
+            except Exception:
+                logger.exception("notification hook dispatch failed")
+        try:
+            self._publish_background_event(
+                StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": kind})
+            )
+        except Exception:
+            logger.exception("operator notification publication failed")
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,

@@ -3513,6 +3513,14 @@ for the new session or resumed session. Its `data` has `notification_id`,
 or replayed. It uses the existing `sub_agent_receipt` event envelope, so this is
 additive and older clients can ignore the unknown `kind` and continue normally.
 
+A command hook can return feedback that zeta does not use: output with the
+expected keys but a wrong shape, output over the stdout limit, or a second stop
+block after the turn's one stop retry. For each, the server sends one live
+`hook_notice` notification for that session. Its `data` has `notification_id`,
+`kind` (`hook_notice`), and `text`. It is not persisted, replayed, or sent to the
+model, and it uses the same `sub_agent_receipt` envelope, so older clients can
+ignore it. Accepted feedback is a persisted `harness_notice` instead.
+
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
@@ -3545,8 +3553,10 @@ not in a provider hold, and neither it nor any live descendant made progress
 `status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
 child's subtree), `stalled_seconds` (integer), and `current_step` (string or
 null). The child stays running; progress re-arms the notice.
-`task_exit_notification.data.note` contains the task kill cause when
-the server stopped the task. `child_message_delivered` is emitted for the parent
+`task_exit_notification.data.note` contains the stop cause when the server
+stopped the task. `data.background_phase: "task_timeout"` identifies a deadline
+expiry even if the process handles TERM and exits with code `0`. The same fields
+remain in the legacy `sub_agent_receipt` envelope. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
 contains the child label and the bounded one-line message preview.
 
@@ -4863,6 +4873,44 @@ session_compact -------------------------^ (no wait, no repeat gate)   if it rea
   `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
   that wrote nothing; N is the smallest whole request that run could reach.
 
+### operator notifications (`operator_notification_v1` feature)
+
+A client that negotiates `operator_notification_v1` gets one
+`operator_notification` event when a root session needs the operator:
+
+| `data.kind` | when |
+|---|---|
+| `completion` | a root turn ended normally |
+| `error` | a root turn ended with an error or raised a failure (never also `completion`) |
+| `approval` | a new approval request in the root's tree starts waiting |
+
+- `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
+  A client shows its own fixed text for each kind (the TUI rings the terminal
+  with OSC 9 and BEL).
+- It is a best-effort **sideband**, not part of the event stream. The frame is
+  `{"method": "event", "params": {"event": "operator_notification",
+  "session_id", "data": {"kind"}}}` and never has `stream_id` or `seq`, even on
+  a peer with a joined replay stream. It takes no replay seq, so the stream's
+  seq order and acknowledgements are unchanged. A replay client must not treat
+  its missing `seq` as a gap. Every other event on a joined stream still
+  carries `stream_id` and `seq`.
+- Only the session's owner and peers already joined to that root (not still
+  joining) get it. Each peer holds at most one unsent notice; a newer one
+  replaces it. It is written only when the peer has no queued event, so it
+  never delays or displaces a required frame. It is dropped, not queued, when
+  the peer's output is backed up, overflowing, released, or closed.
+- It is live only. It has no history row: `session_history`, a join, and a
+  replay never send it. An approval recovered after a restart and a turn the
+  operator interrupted send none, and neither does a wake deferred before
+  its model step ran. Child sessions send none; their approvals notify
+  through the root.
+- It can arrive before or after the turn's `agent_end`, so it is not turn
+  state.
+- A TUI's observer endpoint sends it too, to observers that negotiate the
+  feature. The stock `/remote` view does not negotiate it.
+- The same moment runs the `notification` hook (`hooks.toml`,
+  `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -5076,6 +5124,7 @@ Event routing is:
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
 | `session_tree_budget_config_changed` | `session_tree_budget_set_v1` | `read` | session | no | `session_tree_budget_window` needs `session_tree_budget_windows_v1` | none |
 | `error` | none | `read` | session | no | none | none |
+| `operator_notification` | `operator_notification_v1` | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none | none |
 | `turn_aborted` | none | `read` | session | no | none | none |
@@ -6095,6 +6144,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
 
