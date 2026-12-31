@@ -83,15 +83,34 @@ class MCPCanceled(MCPError):
 
 
 @dataclass(frozen=True, slots=True)
+class MCPToolAnnotations:
+    read_only: bool | None = None
+    destructive: bool | None = None
+
+    @property
+    def warning(self) -> str | None:
+        if self.destructive is True:
+            return "server reports destructive"
+        if self.read_only is True:
+            return "server claims read-only; not verified"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
 class MCPTool:
     name: str
     description: str
     input_schema: dict[str, object]
+    annotations: MCPToolAnnotations
 
-    def __init__(self, name: str, description: str, input_schema: Mapping[str, object]) -> None:
+    def __init__(
+        self, name: str, description: str, input_schema: Mapping[str, object], *,
+        annotations: MCPToolAnnotations | None = None,
+    ) -> None:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "input_schema", dict(input_schema))
+        object.__setattr__(self, "annotations", annotations or MCPToolAnnotations())
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +449,13 @@ def tools_from_result(value: Mapping[str, object]) -> list[MCPTool]:
             description = ""
         if type(schema) is not dict:
             raise MCPProtocolError(f"MCP tool {name} inputSchema must be an object")
-        tools.append(MCPTool(name, description, schema))
+        annotations = item.get("annotations")
+        read_only = annotations.get("readOnlyHint") if type(annotations) is dict else None
+        destructive = annotations.get("destructiveHint") if type(annotations) is dict else None
+        tools.append(MCPTool(name, description, schema, annotations=MCPToolAnnotations(
+            read_only=read_only if type(read_only) is bool else None,
+            destructive=destructive if type(destructive) is bool else None,
+        )))
     return tools
 
 
