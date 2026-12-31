@@ -1,10 +1,10 @@
 """Serve participation in a verified upgrade drain.
 
-The drain holds every request that could start work (reads, approvals, and
-aborts still pass), waits for a positive idle snapshot of every resident root,
-and then takes the ordinary serve close. The CLI's post-close seam parks the
-process. Any in-flight or held request, unsettled record, or running work is
-not quiet, so the drain times out and reopens admission instead.
+The drain waits for a positive idle snapshot of every resident root, then takes
+the ordinary serve close; the CLI's post-close seam parks the process. Reads,
+approvals, and aborts pass. A request that could start work declines the drain
+at once and runs: the client never waits for an upgrade. An in-flight request,
+unsettled record, or running work is not quiet, so the drain waits for it.
 """
 
 from __future__ import annotations
@@ -41,6 +41,9 @@ class _ServeFence:
 
     def reopen_admission(self) -> None:
         hooks.reopen_admission()
+
+    def declined(self) -> str | None:
+        return hooks.drain_declined()
 
     def inventory(self) -> tuple[lifecycle.RootDrain, ...] | None:
         server = self._server

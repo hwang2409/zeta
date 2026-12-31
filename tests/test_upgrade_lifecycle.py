@@ -332,6 +332,38 @@ assert life._actual_build().sha == old != os.environ['ZETA_BUILD_SHA']
                    cwd=tmp_path, env=env, check=True, timeout=hang_guard(20))
 
 
+@pytest.mark.parametrize("case", ["clean", "bytecode-cache", "unignored-bytecode-cache", "same-size-edit", "assume-unchanged", "staged",
+                                  "ignored-bytecode", "deleted"])
+def test_launch_proof_trusts_only_a_source_tree_git_finds_exact(tmp_path, case):
+    # The proof reads Git's own status instead of hashing every file: each dirty form must still fail.
+    package, env, run_git, old, _ = make_builds(tmp_path)
+    source = package / "upgrade" / "hooks.py"
+    if case != "unignored-bytecode-cache":
+        (tmp_path / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    if case in {"bytecode-cache", "unignored-bytecode-cache"}:
+        (package / "__pycache__").mkdir()
+        (package / "__pycache__" / "__init__.cpython-314.pyc").write_bytes(b"derived")
+    elif case in {"same-size-edit", "assume-unchanged", "staged"}:
+        if case == "assume-unchanged":
+            run_git("update-index", "--assume-unchanged", str(source.relative_to(tmp_path)))
+        info = source.stat()
+        data = source.read_bytes()
+        source.write_bytes(data[:-2] + (b"#\n" if data[-2:] != b"#\n" else b"!\n"))
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))  # only ctime still moves
+        if case == "staged":
+            run_git("add", str(source.relative_to(tmp_path)))
+    elif case == "ignored-bytecode":
+        (package / "stray.pyc").write_bytes(b"not derived from a tracked source")
+    elif case == "deleted":
+        (package / "upgrade" / "reopen.py").unlink()
+    script = ("from zeta.upgrade import _provenance as p\n"
+              "try:\n    print(p.verify_build().sha)\nexcept ValueError as exc:\n    print('refused:', exc)\n")
+    result = subprocess.run([sys.executable, "-B", "-c", script], env=env, cwd=tmp_path, check=True,
+                            capture_output=True, text=True, timeout=hang_guard(20))
+    expected = old if case in {"clean", "bytecode-cache", "unignored-bytecode-cache"} else "refused:"
+    assert result.stdout.startswith(expected), (case, result.stdout, result.stderr)
+
+
 @pytest.mark.parametrize("case", ["done", "aborted", "wrong_build", "corrupt"])
 def test_parked_waiter_exec_preserves_identity_and_checks_outcome(tmp_path, upgrade_home, case):
     fixture = upgrade_home("serve")
@@ -543,6 +575,9 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
 
         def reopen_admission(self):
             self.closed = False
+
+        def declined(self):
+            return None
 
         async def refresh(self):
             pass

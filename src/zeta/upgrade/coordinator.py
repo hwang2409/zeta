@@ -32,6 +32,7 @@ from uuid import uuid4
 from . import _launch, _receipt, lifecycle, watch
 from ._install import Install, InstallError
 from ._provenance import Build, birth_of
+from .report import target_moved
 
 UPGRADE_LOCK = ".upgrade.lock"
 JOURNAL = "coordinator.json"
@@ -83,7 +84,9 @@ class Plan:
 
     @property
     def up_to_date(self) -> bool:
-        return self.from_sha == self.to_sha and self.from_epoch == self.to_epoch
+        # An unknown side is not a match: an uninitialized home or unreadable install is not up to date.
+        known = None not in (self.from_sha, self.to_sha, self.from_epoch, self.to_epoch)
+        return known and self.from_sha == self.to_sha and self.from_epoch == self.to_epoch
 
     def to_json(self) -> dict:
         return {**{key: value for key, value in asdict(self).items() if key != "hosts"},
@@ -313,7 +316,7 @@ def _host_problems(hosts: tuple[Host, ...], from_sha: str | None) -> list[str]:
     for host in hosts:
         if host.build is None:
             problems.append(f"{host.label()} cannot prove its build; restart it once to make it upgradable")
-        elif host.build.sha != from_sha:
+        elif from_sha is not None and host.build.sha != from_sha:  # unknown: the install blocker says why
             problems.append(f"{host.label()} runs {host.build.sha[:12]}, not the checkout; restart it first")
     if len({host.build for host in hosts}) > 1:
         problems.append("the hosts run different builds; restart them first")
@@ -439,7 +442,7 @@ def apply(home: Path, *, install: Install | None = None, target: str | None = No
                 install.fetch()
         current = _plan(home, install, locked=True)
         if target is not None and current.to_sha != target:
-            raise UpgradeError(f"the plan changed: origin/main is now {str(current.to_sha)[:12]}; plan again")
+            raise UpgradeError(f"the plan changed: {target_moved(current.to_sha, current.blockers)}; plan again")
         if current.blockers:
             raise UpgradeError("; ".join(current.blockers))
         if current.up_to_date:
@@ -535,7 +538,8 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
     while any(key not in parked for key in finished) and time.monotonic() < settle:
         time.sleep(0.2)
         finished, parked, declined = _evidence(home, attempt.attempt_id)
-    busy = [expected[key].label() + (" could not drain" if key in declined else " was still busy")
+    busy = [expected[key].label() + (" was still busy" if key not in declined else
+                                     f" declined: {declined[key]}" if declined[key] else " could not drain")
             for key in expected if key not in parked]
     raise _Abort("; ".join(busy), tuple(parked.values()))
 
@@ -569,7 +573,7 @@ def _alive(pid: int, birth: str) -> bool:
 
 
 def _evidence(home: Path, attempt_id: str):
-    finished, parked, declined = {}, {}, set()
+    finished, parked, declined = {}, {}, {}
     with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
         for name in os.listdir(records):
             if not name.startswith(attempt_id + "."):
@@ -584,7 +588,8 @@ def _evidence(home: Path, attempt_id: str):
                     handoff = lifecycle.Handoff(**raw["handoff"])
                     parked[(handoff.pid, handoff.birth)] = handoff
                 elif name.endswith(".declined.json"):
-                    declined.add((raw["pid"], raw["birth"]))
+                    reason = raw.get("reason")
+                    declined[(raw["pid"], raw["birth"])] = reason if isinstance(reason, str) else None
     return finished, parked, declined
 
 

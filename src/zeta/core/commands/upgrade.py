@@ -36,7 +36,7 @@ def register_upgrade(registry: SlashCommandRegistry, home: str | Path | None) ->
 def run_upgrade(inputs: tuple[str, str]) -> str:
     """Worker thread: Git, disk, and record reads, then a detached coordinator for apply."""
     from ...upgrade import coordinator
-    from ...upgrade.report import render_plan, render_status
+    from ...upgrade.report import render_plan, render_status, target_moved
 
     home, args = Path(inputs[0]), inputs[1]
     try:
@@ -54,7 +54,7 @@ def run_upgrade(inputs: tuple[str, str]) -> str:
             return f"upgrade unchanged: {USAGE}"
         plan = coordinator.plan(home, fetch=False)
         if plan.to_sha is None or not plan.to_sha.startswith(confirmed[1]):
-            return f"upgrade unchanged: the target is now {str(plan.to_sha)[:12]}; run /upgrade apply again"
+            return f"upgrade unchanged: {target_moved(plan.to_sha, plan.blockers)}; run /upgrade apply again"
         if plan.blockers or plan.up_to_date:
             return render_plan(plan.to_json())
         coordinator.spawn_apply(home, plan.to_sha)

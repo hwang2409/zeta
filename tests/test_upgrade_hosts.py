@@ -47,9 +47,9 @@ def park(command):
 
 
 @pytest.mark.asyncio
-async def test_closed_gate_refuses_input_and_holds_new_work_until_reopen():
+async def test_relaunch_gate_refuses_input_and_holds_new_work_until_reopen():
     assert hooks.tui_input_admission(None)
-    hooks.close_admission()
+    hooks._close_for_reopen()  # as a relaunch does until its proven roots are back
     assert not hooks.tui_input_admission(None)
     await hooks.serve_request_admission(None, settles=True)
     request = asyncio.create_task(hooks.serve_request_admission(None, settles=False))
@@ -64,6 +64,22 @@ async def test_closed_gate_refuses_input_and_holds_new_work_until_reopen():
     finally:
         request.cancel()
         turn.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arrival", "reason"), [
+    ("input", "new input arrived"), ("request", "a client request arrived"), ("turn", "new work started")])
+async def test_new_work_during_a_drain_declines_it_and_runs(arrival, reason):
+    hooks.close_admission()  # as a drain does
+    await hooks.serve_request_admission(None, settles=True)  # a settlement does not decline it
+    assert hooks.admission_closed()
+    if arrival == "input":
+        assert hooks.tui_input_admission(None)
+    elif arrival == "request":
+        await await_or_fail(hooks.serve_request_admission(None, settles=False), what="request during a drain")
+    else:
+        await await_or_fail(hooks.runtime_admission(None, notification_turn=True), what="turn during a drain")
+    assert hooks.drain_declined() == reason and not hooks.admission_closed() and hooks.admission_held() == 0
 
 
 class Controller:
@@ -109,10 +125,9 @@ BUSY = {
     "queued-wake": lambda app: setattr(app, "_submissions", SimpleNamespace(quiet=False)),
     "notification-turn": lambda app: setattr(app.loop, "notification_turn_state", "running"),
     "fork-open": lambda app: setattr(app._fork_controller, "visible", object()),
-    "held-turn": lambda app: None,
-    "retention-episode": lambda app: setattr(app, "_retention_owner", SimpleNamespace(task=live_task())),
+    "retention-episode": lambda app: setattr(app, "_retention_owner", SimpleNamespace(idle=False)),
     "idle-compaction": lambda app: setattr(app.loop.idle_compaction, "_task", live_task()),
-    "memory-worker": lambda app: setattr(app.loop, "memory_reconciler", SimpleNamespace(_worker_task=live_task())),
+    "memory-queued": lambda app: setattr(app.loop, "memory_reconciler", SimpleNamespace(idle=False)),
 }
 
 
@@ -124,12 +139,6 @@ async def test_tui_drain_closes_and_parks_only_a_quiet_root(upgrade_home, fresh_
     fixture = upgrade_home()
     app = App(fixture.root.session_id)
     BUSY.get(case, lambda app: None)(app)
-    held = None
-    if case == "held-turn":
-        # A wake that reached the runtime after the fence closed is unsettled work.
-        hooks.close_admission()
-        held = asyncio.create_task(hooks.runtime_admission(None, notification_turn=True))
-        await asyncio.sleep(0)
     check = Check(case != "lead-declined")
     quick = case in BUSY
     # A live TUI host already holds its writer lease; the drain pins that lease.
@@ -155,9 +164,6 @@ async def test_tui_drain_closes_and_parks_only_a_quiet_root(upgrade_home, fresh_
         assert [item["command"] for item in fresh_host] == [command]
     finally:
         writer.close()
-        if held is not None:
-            hooks.reopen_admission()
-            await await_or_fail(held, what="held turn after reopen")
         if host._finished is not None:
             host._finished[0]._pin.close()
 
@@ -305,7 +311,7 @@ async def test_reopen_names_a_root_whose_activation_fails(upgrade_home):  # noqa
 
 
 @pytest.mark.asyncio
-async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkeypatch, fresh_host):
+async def test_serve_request_declines_a_drain_then_an_idle_serve_closes_and_parks(tmp_path, monkeypatch, fresh_host):
     from zeta.server.upgrade_host import drain_serve
 
     home = tmp_path.resolve() / "home"
@@ -315,7 +321,6 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
     monkeypatch.setattr(life, "_launch", life._Launch(build, life.process_identity()))
     server = _server(home, GatedBackend([]))
     clients = []
-    pending = None
     try:
         clients.append(first := await _open(server, FEATURES))
         session_id = await first.new()
@@ -323,17 +328,11 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
             epoch = life._receipt.epoch(fd)
         attempt = life.Attempt("a" * 32, identity, build, replace(build, sha="2" * 40), epoch, epoch + 1)
 
-        hooks.close_admission()
-        pending = asyncio.create_task(first.frames("new_session", {"provider": "codex", "model": "gpt-5.6-sol"}))
-        async with asyncio.timeout(hang_guard(10)):
-            while hooks.admission_held() == 0:
-                await asyncio.sleep(0)
-        assert not await drain_serve(server, attempt=attempt, drain_deadline=time.monotonic() + 0.05,
-                                     park_deadline=time.monotonic() + hang_guard(10))
-        # The server's own presence record may exist; a refused drain publishes no proof.
-        assert not server.stop_requested.is_set() and not list((home / "run").glob("upgrade/*.finish.json"))
-        second_id = (await await_or_fail(pending, what="held new_session after reopen"))[-1]["result"]
-        second_id = second_id["session"]["session_id"]
+        hooks.close_admission()  # as a drain does: a request that starts work declines it and runs
+        frames = await await_or_fail(first.frames("new_session", {"provider": "codex", "model": "gpt-5.6-sol"}),
+                                     what="new_session during a drain")
+        second_id = frames[-1]["result"]["session"]["session_id"]
+        assert hooks.drain_declined() == "a client request arrived" and not hooks.admission_closed()
 
         assert await drain_serve(server, attempt=attempt, drain_deadline=time.monotonic() + hang_guard(10),
                                  park_deadline=time.monotonic() + hang_guard(10))
@@ -345,8 +344,6 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
         park(("/installed/zeta", "serve"))
         assert [item["command"] for item in fresh_host] == [("/installed/zeta", "serve")]
     finally:
-        if pending is not None:
-            pending.cancel()
         for client in clients:
             client.writer.close()
         await server.close()
@@ -417,3 +414,106 @@ def test_a_tui_and_its_observer_take_part_as_one_tui_host(tmp_path, monkeypatch,
     finally:
         if host._finished is not None:
             host._finished[0]._pin.close()
+
+
+def _real_tui(tmp_path, monkeypatch):
+    """A composed TUI root at an empty prompt, with its pinned launch build and an attempt for its home."""
+    from tests.test_session import _args
+    from zeta.tui.bootstrap import create_app
+
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700, parents=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(project)
+    build = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+    # test-contract: seam inject pinned launch evidence; real provenance has a subprocess test.
+    monkeypatch.setattr(life, "_launch", life._Launch(build, life.process_identity()))
+    app = create_app(_args())
+    with life._receipt.home_dir(home) as (fd, identity):
+        epoch = life._receipt.epoch(fd)
+    attempt = life.Attempt("a" * 32, identity, build, replace(build, sha="2" * 40), epoch, epoch + 1)
+    return app, home, attempt
+
+
+def _run_tui(app, body):
+    from zeta.tui.fork_session import ForkStackController
+
+    async def run():
+        try:
+            controller = ForkStackController(app, pytest.fail)  # run_fork_stack's controller, without its run
+            # test-contract: seam the ordinary `/restart` close; this app has no running prompt to exit.
+            controller.request_restart = lambda: None
+            await body(controller)
+        finally:
+            await close_owned_app(app)
+
+    try:
+        asyncio.run(run())
+    finally:
+        if host._finished is not None:
+            host._finished[0]._pin.close()
+
+
+def test_input_during_a_tui_drain_declines_it_at_once_and_runs(tmp_path, monkeypatch, fresh_host):
+    from zeta.tui.runtime.upgrade_host import drain_tui
+    from zeta.upgrade.coordinator import DRAIN_SECONDS
+
+    app, home, attempt = _real_tui(tmp_path, monkeypatch)
+
+    async def body(controller):
+        # Work the drain waits for: an input queued before the prompt was ready.
+        app._startup_submissions.append(("earlier", False, False))
+        drain = asyncio.create_task(drain_tui(
+            app, home=home, attempt=attempt, drain_deadline=time.monotonic() + DRAIN_SECONDS,
+            park_deadline=time.monotonic() + DRAIN_SECONDS))
+        async with asyncio.timeout(hang_guard(10)):
+            while not hooks.admission_closed():
+                await asyncio.sleep(0)
+        assert app._submit_input("/help"), "Enter during a drain must send, not keep the draft"
+        assert not app._submissions.quiet, "the input runs now"
+        # The drain ends at once, not at its deadline ten minutes later.
+        assert not await await_or_fail(drain, timeout=hang_guard(10), what="declined drain")
+        assert hooks.drain_declined() == "new input arrived" and not hooks.admission_closed()
+        assert fresh_host == [] and not list((home / "run").glob("upgrade/*.finish.json"))
+
+    _run_tui(app, body)
+
+
+def test_a_tui_at_an_empty_prompt_with_waiting_owners_drains(tmp_path, monkeypatch, fresh_host):
+    from tests.test_auto_memory import _runner
+    from zeta.session_retention.activation import RetentionActivationOwner
+    from zeta.tui.runtime.upgrade_host import drain_tui
+
+    app, home, attempt = _real_tui(tmp_path / "tui", monkeypatch)
+    (tmp_path / "memory").mkdir()
+    memory, *_ = _runner(tmp_path / "memory", transcript_count=0)
+    planned = []
+    # Nothing to plan: after one episode it waits a day for a wake.
+    retention = RetentionActivationOwner(lambda: None, lambda: planned.append(True) or 0)
+
+    async def body(controller):
+        try:
+            app._retention_owner = retention
+            app.loop.memory_reconciler = memory
+            retention.start()
+            await await_or_fail(memory.drain(), what="memory worker settles")
+            async with asyncio.timeout(hang_guard(10)):
+                while not planned or retention._episode_task is not None:
+                    await asyncio.sleep(0)
+            # Both owners keep a live task waiting for work: that is idle, not busy.
+            assert not retention.task.done() and not memory._worker_task.done()
+            assert await drain_tui(app, home=home, attempt=attempt, drain_deadline=time.monotonic() + hang_guard(10),
+                                   park_deadline=time.monotonic() + hang_guard(10)), "an idle prompt drains"
+            memory.activity(1)
+            assert not memory.idle, "a transcript append queues memory work"
+            assert retention.idle
+            retention.wake()
+            assert not retention.idle, "a wake starts an episode"
+        finally:
+            app.loop.memory_reconciler = None
+            await retention.stop()
+            await memory.close()
+
+    _run_tui(app, body)

@@ -8,6 +8,7 @@ process, with the real receipts the parked waiter and the relaunch read.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -227,9 +228,10 @@ def test_wrong_target_or_older_epoch_refuses_without_writing(world, tmp_path):
 class Host:
     """This process as one serve host: presence, request intake, finish, and parked proof."""
 
-    def __init__(self, home: Path, repo: Repo, monkeypatch, *, drains: bool = True):
+    def __init__(self, home: Path, repo: Repo, monkeypatch, *, drains: bool = True, declined: str | None = None):
         self.home = home
         self.drains = drains
+        self.declined_by = declined
         self.root = life.Root("lead", "1" * 32)
         self.old = life.Build(repo.old, str(repo.root / "src/zeta/__init__.py"), "/fixture/bin/python")
         self.handoffs: list[life.Handoff] = []
@@ -247,6 +249,9 @@ class Host:
 
     def reopen_admission(self):
         pass
+
+    def declined(self):
+        return self.declined_by
 
     def session_ids(self):
         return (self.root.session_id,)
@@ -342,14 +347,17 @@ async def test_drained_host_relaunches_its_same_root_on_the_outcome_build(world,
 
 
 @pytest.mark.asyncio
-async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world, monkeypatch):
+@pytest.mark.parametrize("declined", [None, "new input arrived"])
+async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world, monkeypatch, declined):
     home, repo = world
-    host = Host(home, repo, monkeypatch, drains=False)
+    host = Host(home, repo, monkeypatch, drains=False, declined=declined)
     install = FixtureInstall(repo.root)
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
     _, journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
                                                                      timing=slow))
-    assert journal.state == "aborted" and "could not drain" in journal.error
+    # New work that won over the drain is named, so the user sees why the upgrade stopped.
+    assert journal.state == "aborted"
+    assert ("declined: new input arrived" if declined else "could not drain") in journal.error, journal.error
     assert repo.head() == repo.old and epoch(home) == OLD_EPOCH and backups(home) == []
 
 
@@ -782,3 +790,86 @@ def test_a_home_that_is_not_private_is_a_plan_blocker_not_a_traceback(world):
         assert not (home / coordinator.UPGRADE_LOCK).exists() and repo.head() == repo.old
     finally:
         home.chmod(0o700)
+
+
+def test_a_plan_with_unknown_sides_is_not_up_to_date_and_names_only_the_install_problem(tmp_path, monkeypatch):
+    from zeta.upgrade.report import render_plan
+
+    blocked = FixtureInstall(tmp_path / "not-a-checkout")  # no editable checkout: every SHA is unknown
+    fresh = tmp_path.resolve() / "fresh"
+    fresh.mkdir(mode=0o700)  # never initialized: no epoch either
+    plan = coordinator.plan(fresh, install=blocked, fetch=False)
+    assert plan.to_json()["up_to_date"] is False, "unknown == unknown is not up to date"
+    text = render_plan(plan.to_json())
+    assert "None" not in text and "epoch   unknown -> unknown" in text, text
+    from zeta.upgrade.report import target_moved
+
+    assert target_moved(plan.to_sha, plan.blockers).startswith("the target is unknown (zeta does not run")
+
+    home = tmp_path.resolve() / "home"
+    storage_format.advance(home, expected_epoch=0, target_epoch=OLD_EPOCH)
+    build = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+    # test-contract: seam a live host on some build; the install's own SHA is unknown.
+    monkeypatch.setattr(life, "_launch", life._Launch(build, life.process_identity()))
+    watch._presence(home, "tui", ("lead",), True)
+    plan = coordinator.plan(home, install=blocked, fetch=False)
+    # The host is not "not the checkout": nobody knows the checkout's build, and the install blocker says why.
+    assert plan.blockers == (blocked.problem(),), plan.blockers
+    assert "None" not in render_plan(plan.to_json())
+
+
+@pytest.mark.asyncio
+async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope(tmp_path):
+    from tests.support.serve_close import close_serve
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness
+    from zeta.upgrade._provenance import birth_of
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)  # this serve reads project alpha
+    mine = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    hidden = await asyncio.to_thread(harness.session, harness.other_project)
+    home = harness.server.home
+    # Two live TUI hosts: one holds an alpha root and a beta root, one only a beta root.
+    hosts = [await asyncio.create_subprocess_exec(sys.executable, "-c", "import sys; sys.stdin.read()",
+                                                  stdin=asyncio.subprocess.PIPE) for _ in range(2)]
+    partial, foreign = (host.pid for host in hosts)
+    try:
+        with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records, \
+                life._receipt.directory(records, watch.HOSTS, create=True) as directory:
+            for pid, roots in ((partial, [mine, other]), (foreign, [hidden])):
+                life._receipt.replace(directory, f"{pid}.json", {
+                    "pid": pid, "birth": birth_of(pid), "surface": "tui", "build": None, "roots": roots, "idle": True})
+        coordinator._write_journal(home, coordinator.Journal(
+            "b" * 32, "aborted", str(tmp_path), "1" * 40, "2" * 40, OLD_EPOCH, TARGET_EPOCH, False,
+            [{"pid": partial, "surface": "tui", "roots": [mine, other], "idle": True, "sha": "1" * 40},
+             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40}],
+            step="aborted", parked=[partial, foreign],
+            error=f"tui pid {partial} ({mine}, {other}) was still busy; tui pid {foreign} ({hidden}) could not drain"))
+        await harness.server.start()
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
+        harness.writers.append(writer)
+        client = ServeClient(reader, writer)
+        hello = await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["upgrade_v1"]})
+        assert "result" in hello, hello
+        plan = (await client.request("plan", "upgrade_plan", {}))["result"]
+        status = (await client.request("status", "upgrade_status", {}))["result"]
+
+        shown = {host["pid"]: host["roots"] for host in plan["hosts"]}
+        assert shown[partial] == [mine] and foreign not in shown, shown
+        from zeta.upgrade.report import OUT_OF_SCOPE
+
+        attempt = status["attempt"]
+        assert [(host["pid"], host["roots"]) for host in attempt["hosts"]] == [(partial, [mine])]
+        assert attempt["parked"] == [partial] and attempt["error"] == OUT_OF_SCOPE, attempt
+        assert OUT_OF_SCOPE in plan["blockers"]
+        for text in (json.dumps(plan), json.dumps(status)):
+            assert other not in text and hidden not in text and f"pid {foreign}" not in text, text
+        assert any(mine in step for step in status["steps"]), "an in-scope root keeps its resume step"
+        # The home's owner (the CLI and TUI) still sees every host.
+        assert {host.pid for host in coordinator.plan(home, fetch=False).hosts} >= {partial, foreign}
+    finally:
+        for host in hosts:
+            host.stdin.close()
+            await await_or_fail(host.wait(), what="fake host exit")
+        await close_serve(harness.server, *harness.writers)

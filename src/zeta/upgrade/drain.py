@@ -21,12 +21,16 @@ class HostFence(Protocol):
 
     A quiet inventory must remain quiet while fenced. Return None for unknown
     owners or host-wide work that still has not joined, not an empty inventory.
-    Closing admission must still permit settlements of already-admitted work.
+    Closing admission must still permit settlements of already-admitted work;
+    new work that arrives while fenced declines the drain and reopens admission.
     """
 
     def close_admission(self) -> None: ...
 
     def reopen_admission(self) -> None: ...
+
+    def declined(self) -> str | None:
+        """Why new work declined this drain since `close_admission`, or None."""
 
     async def refresh(self) -> None:
         """Read the file-backed facts `inventory` needs (root owners) off the loop."""
@@ -89,7 +93,7 @@ async def finish_host(
     fence.close_admission()
     try:
         handoff = lifecycle.Handoff(attempt.attempt_id, surface, *lifecycle.process_identity(), uuid4().hex)
-        while (remaining := deadline - time.monotonic()) > 0:
+        while (remaining := deadline - time.monotonic()) > 0 and fence.declined() is None:
             await fence.refresh()
             roots = fence.inventory()
             if roots is not None and all(root.is_quiet() for root in roots):
@@ -97,7 +101,7 @@ async def finish_host(
                                                     roots=roots, deadline=deadline, recoverable=recoverable)
                 if proof is None:  # a declined/failed adapter is not a timed retry
                     return None
-                if fence.inventory() != roots:
+                if fence.declined() is not None or fence.inventory() != roots:
                     return None
                 if time.monotonic() >= deadline:
                     return None
@@ -105,6 +109,8 @@ async def finish_host(
                     await asyncio.to_thread(lifecycle.publish_finish, home=home, proof=proof)
                 except lifecycle.StaleProof:
                     return None
+                if fence.declined() is not None:
+                    return None  # new work won during the write: the record is inert, as below
                 # Any other failure or a cancel also reopens: a finish record that may
                 # exist is inert, since only this host's waiter can add the parked
                 # acknowledgment the coordinator needs, and this host never parks.
