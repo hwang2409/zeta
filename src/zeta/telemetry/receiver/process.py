@@ -17,6 +17,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import stat
 import sys
@@ -30,6 +31,7 @@ from typing import Any
 from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 from ..spool import CAPTURE_PROTOCOL
+from . import write_guard
 
 HEALTH_TIMEOUT_SECONDS = 1.0
 IDLE_EXIT_SECONDS = 15 * 60  # an auto-started receiver with no ingest and no /health for this long exits
@@ -75,12 +77,16 @@ def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket
     directory = home / "telemetry"
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
-        home_id = _home_id(directory)
-        lock = open_receiver_lock(directory)
+        with write_guard.open_directory(directory) as marker_dir:
+            return _run_locked(directory, marker_dir, idle_exit, listener)
     except (OSError, RuntimeError) as exc:
         print(f"zeta otel receiver: {exc}", file=sys.stderr)
         return 1
+
+
+def _run_locked(directory: Path, marker_dir: int, idle_exit: bool, listener: socket.socket | None) -> int:
+    home_id = _home_id(directory)
+    lock = open_receiver_lock(directory)
     try:
         host, port = listener.getsockname() if listener is not None else (HOST, PORT)
         try:
@@ -91,18 +97,30 @@ def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket
             else:
                 print(f"zeta otel receiver: another receiver holds {directory / 'receiver.lock'} but is not answering", file=sys.stderr)
             return 1
+        guard = write_guard.WriteGuard(marker_dir)
+        if (blocked := guard.admission_error(auto=idle_exit)) is not None:
+            print(f"zeta otel receiver: {blocked}", file=sys.stderr)
+            return write_guard.EXIT_CODE
         try:
             server_socket = nullcontext(listener) if listener is not None else socket.create_server((HOST, PORT))
         except OSError as exc:
             print(f"zeta otel receiver: cannot listen on {AUTHORITY}: {exc.strerror or exc}", file=sys.stderr)
             return 1
         with server_socket as bound:
-            return _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
+            guard.start()
+            clean = False
+            try:
+                code, clean, exit_signal = _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
+            finally:
+                guard.finish(clean=clean)
+            if exit_signal is not None:
+                signal.raise_signal(exit_signal)  # preserve the CLI signal exit status, now that the guard disarmed
+            return code
     finally:
         os.close(lock)  # closing the descriptor releases the lock
 
 
-def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> int:
+def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> tuple[int, bool, int | None]:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
@@ -118,8 +136,14 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     ))
     print(f"zeta otel receiver: http://{authority}/v1/traces", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
-    server.run(sockets=[listener])
-    return 0 if server.started else 1  # a failed migration fails the lifespan startup
+    try:
+        server.run(sockets=[listener])
+    except SystemExit as exc:
+        # Uvicorn exits on failed lifespan startup, even when its app already cleaned up.
+        code = exc.code if isinstance(exc.code, int) else 1
+    else:
+        code = 0 if server.started else 1
+    return code, app.state.write_owners_stopped, server.exit_signal
 
 
 def running_health(host: str, port: int) -> dict[str, Any] | None:
@@ -144,9 +168,14 @@ def home_health(home: Path) -> ReceiverState | None:
     try:
         home_id = _read_home_id(home / "telemetry" / "home-id")
     except (OSError, RuntimeError):
-        return None
-    payload = running_health(HOST, PORT)
-    if payload is None or payload["home_id"] != home_id:
+        payload = None
+    else:
+        payload = running_health(HOST, PORT)
+        if payload is not None and payload["home_id"] != home_id:
+            return None
+    if (blocked := write_guard.blocked_detail(home / "telemetry")) is not None:
+        return ReceiverState("error", blocked)
+    if payload is None:
         return None
     health, storage, capture = receiver_health(payload)
     version = receiver_version(payload, home)
@@ -156,7 +185,8 @@ def home_health(home: Path) -> ReceiverState | None:
 
 
 def receiver_ready(home: Path) -> bool:
-    return home_health(home) is not None
+    state = home_health(home)
+    return state is not None and state.health is not None
 
 
 def _home_id(directory: Path) -> str:
@@ -180,7 +210,7 @@ def _home_id(directory: Path) -> str:
 
 
 def _read_home_id(path: Path) -> str:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor) as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise RuntimeError(f"{path} is not a regular file")

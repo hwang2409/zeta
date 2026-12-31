@@ -101,7 +101,7 @@ class _RegistryPolicyMixin:
 
     def catalog_schemas(self) -> Iterator[tuple[ToolDefinition, ToolSchema]]:
         """Yield current requester-visible schemas, including reachable code-only tools."""
-        from ..runtime.loop.nested_tools import exposed_names
+        from ..runtime.loop.nested_tools import authority_snapshot
 
         request = _catalog_request.get()
         schemas = (
@@ -115,9 +115,9 @@ class _RegistryPolicyMixin:
             if definition is not None and not definition.code_only and name not in self._mcp_hidden:
                 yield definition, schema
         if any(self.is_code_mode_call(schema["name"]) for schema in schemas):
-            exposed = exposed_names(cast("ToolRegistry", self), schemas)
-            for name in sorted(exposed):
-                definition = self._tools[name]
+            authority = authority_snapshot(cast("ToolRegistry", self), schemas)
+            for name in sorted(authority):
+                definition = authority[name]
                 if definition.code_only and (schema := self._project_schema(name, definition)) is not None:
                     yield definition, schema
 
@@ -127,10 +127,14 @@ class _RegistryPolicyMixin:
             schema for name, definition in self._tools.items()
             if not definition.code_only and (schema := self._project_schema(name, definition)) is not None
         ]
-        if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
+        from .bash import describe_bash
 
-            schemas = describe_code(cast("ToolRegistry", self), schemas)
+        schemas = describe_bash(cast("ToolRegistry", self), schemas)
+        if self.is_code_mode_call():
+            from ..runtime.loop.nested_tools import authority_snapshot, describe_code
+
+            registry = cast("ToolRegistry", self)
+            schemas = describe_code(registry, schemas, authority_snapshot(registry, schemas))
         return schemas
 
     @property
@@ -144,7 +148,7 @@ class _RegistryPolicyMixin:
         allowed: list[ToolSchema] = []
         for schema in schemas:
             name = schema.get("name")
-            if not isinstance(name, str) or not self.tool_is_allowed(name):
+            if not isinstance(name, str) or name in self._mcp_hidden or not self.tool_is_allowed(name):
                 continue
             definition = self._tools.get(name)
             if definition is not None and definition.actions is not None:
@@ -153,4 +157,6 @@ class _RegistryPolicyMixin:
                 filtered = copy.deepcopy(schema)
             if filtered is not None and (filtered := self._filter_delivery_schema(filtered)) is not None:
                 allowed.append(filtered)
-        return allowed
+        from .bash import describe_bash
+
+        return describe_bash(cast("ToolRegistry", self), allowed)
