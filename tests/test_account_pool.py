@@ -70,6 +70,7 @@ def _mark(account: AccountId, minutes: float = 30) -> PoolFact:
     return PoolFact(str(account), "mark", Mark("rate_limit", time.time() + minutes * 60))
 
 
+@pytest.mark.platform
 def test_two_processes_choose_at_once_record_both_picks_and_spread(tmp_path: Path) -> None:
     home, _ = _home(tmp_path)
     go = tmp_path / "go"
@@ -130,6 +131,7 @@ def test_choose_completes_while_another_thread_holds_the_provider_login_lock(tmp
         holder.join(hang_guard())
 
 
+@pytest.mark.platform
 def test_a_busy_pool_lock_ranks_by_usage_only_and_records_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
