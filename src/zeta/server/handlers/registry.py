@@ -218,6 +218,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("durable_roles_v1", "role_open"): _O,
     ("durable_roles_v1", "state_roles"): _N,
     ("durable_roles_v1", "role_release"): _O,
+    ("durable_roles_v1", "state_lanes"): _N,
+    ("durable_roles_v1", "lane_mutate"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1

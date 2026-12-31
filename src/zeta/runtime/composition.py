@@ -449,6 +449,10 @@ def compose_runtime(
         loop.session_metadata = metadata
         loop.account_context = account_context
         loop._role_opened = opened if isinstance(opened, RoleOpenedSession) else None
+        if loop._role_opened is not None:
+            from ..tools.lane import register as register_lane
+
+            register_lane(loop.tool_registry, loop)
         loop._child_recovery_sources = tuple(sorted(child_recovery_sources, key=lambda ctx: ctx.source.root_id))
         if resuming:
             bootstrap_agent_children(loop, manager.observed_storage_epoch)

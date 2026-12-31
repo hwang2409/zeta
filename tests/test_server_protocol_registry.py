@@ -317,6 +317,8 @@ _OWNER_FAILURE_CASES = {
     "role_open": ("zeta.server.handlers.roles._launch_project", {"role_id": "a" * 32}),
     "state_roles": ("zeta.server.handlers.roles._hosted_roots", {}),
     "role_release": ("zeta.server.handlers.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
+    "state_lanes": ("zeta.server.handlers.roles._launch_project", {}),
+    "lane_mutate": ("zeta.server.handlers.roles._launch_project", {"action": "skip", "lane_id": "a" * 32}),
 }
 
 

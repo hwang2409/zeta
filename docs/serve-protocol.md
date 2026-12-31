@@ -636,6 +636,8 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `role_open` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `state_roles` | `1.2` | `durable_roles_v1` | `read` | no |
 | `role_release` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
+| `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4790,7 +4792,52 @@ runtime close releases the lease. A finished close returns `{"released": true}`;
 close still running returns `role_busy` with `holder: "serve pid N"` and
 `retry_after_ms`, and the requester retries its claim once after that delay. A root
 this serve does not host returns `{"released": true}` once any close of that root
-still in flight has finished.
+still in flight has finished. After a release, this serve does not re-host that root
+for 30 s, counted from when its close finished.
+
+**re-host.** `zeta serve` keeps every role with live lanes hosted. At start and every
+15 s one worker reads the roles with a live or queued lead and, for each role no
+process hosts, opens its current root headless once the root's execution lease has
+been free on 2 consecutive ticks. The open takes the role claim; a role another
+process claimed first is skipped. The re-hosted root is a resident record with no
+client; `resume` attaches to it. A root that cannot open adds `role <id> could not
+reopen: <reason>` to `hello.notices`. The upgrade fence pauses the worker; an open in
+flight when the fence closes is closed without being admitted.
+
+**lanes.** A lane is a ticket queue with one worktree, owned by a role. The host of
+the role keeps one lead child running per lane: it reserves the head ticket, starts
+a lead in the lane's worktree, starts the next ticket when the lead finishes with
+`done`, and holds the lane on `blocked`, `failed`, a lead that stopped without a
+report, or an unavailable worktree or profile. Each change adds a `lane: ...`
+harness notice to the role root's transcript.
+
+`state_lanes {}` lists the launch project's lanes:
+
+```json
+{"lanes":[{"lane_id":"0123456789abcdef0123456789abcdef","name":"durable roles","role_id":"fedcba9876543210fedcba9876543210","revision":7,"queue":["ZETA-629","ZETA-630"],"omitted_tickets":0,"current_ticket":"ZETA-629","status":"confirmed","blocker":null,"lead_run":"aaaaaaaabbbbbbbbccccccccdddddddd:3","attempt":1}]}
+```
+
+`status` is `idle` (empty queue), `ready` (queued, no lead yet), `reserved`,
+`confirmed` (a lead runs) or `held` with `blocker` (`manual`, `interrupted`,
+`ambiguous`, `worktree-unavailable`, `policy-unavailable`, `finish-blocked`,
+`finish-failed`). `queue` shows at most 24 tickets; `omitted_tickets` counts the rest.
+
+`lane_mutate {action, ...}` changes one lane and returns `{"lane": <row>}`:
+
+| `action` | params | effect |
+|---|---|---|
+| `create` | `role_id`, `name`, `worktree`, `tickets`, `profile?`, `model?` | a new lane; `worktree` is an existing `<repository>/.worktrees/<name>` with its receipt; `profile` defaults to `lead` |
+| `queue` | `lane_id`, `tickets` | replaces the queue; the occupied head stays first |
+| `hold` / `release` | `lane_id` | holds or releases the lead |
+| `retry` | `lane_id` | a new attempt of the held head ticket |
+| `skip` | `lane_id`, `ticket?` | drops the head ticket (default: the current head) and reserves the next |
+
+`retry` and `skip` of a bound lead need the lead stopped (held first, then canceled or
+finished). A `queue` that loses a concurrent change returns `-32005` `role_conflict`
+with `data.revision` and `data.queue` (the fresh queue) and is never retried; any
+other lane action that loses one retries once while the lane still has the ticket and
+lead it named. Lane digest files under `scratch/lanes/generated/` are written by the
+harness only.
 
 ### idle-time compaction (`session_compact_v1` feature)
 
@@ -6071,7 +6118,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
-| `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, and the Unix-only `role_release` takeover |
+| `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, the Unix-only `role_release` takeover, and managed lanes: `state_lanes` and `lane_mutate` |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
