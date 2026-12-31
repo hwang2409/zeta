@@ -437,6 +437,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
@@ -583,6 +584,8 @@ class EventDescriptor(StrEnum):
         ),
     )
     ERROR = "error"
+    # live only: a root turn ended or an approval waits; data is one closed kind
+    OPERATOR_NOTIFICATION = "operator_notification", _EventRoute(("operator_notification_v1",))
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"

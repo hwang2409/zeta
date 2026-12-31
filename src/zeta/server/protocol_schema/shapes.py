@@ -451,6 +451,8 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"id": STRING, "role": STRING},
     ),
     "agent_end": (_DATA, {}),
+    # live only, never in session_history; one per root turn end or new approval wait
+    "operator_notification": ({"data": _object({"kind": _enum("completion", "approval", "error")}, closed=True)}, {}),
     # the frame-size fallback drops data
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
         "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget"),

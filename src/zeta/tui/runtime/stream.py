@@ -8,6 +8,7 @@ import time
 from prompt_toolkit.application import get_app
 from rich.text import Text
 
+from ...agent.notifications import OPERATOR_NOTIFY_TEXT
 from ...protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -19,6 +20,7 @@ from .. import render, theme
 from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
 from ..transcript import stream_key
+from .terminal_signal import TerminalSignaler
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +110,27 @@ class StreamEventMixin:
             background_notice(self, notice)
 
     def _handle_background_event(self, event: StreamEvent) -> None:
+        if event.type is StreamEventType.OPERATOR_NOTIFICATION:
+            self._signal_operator(event)
+            return
         if not self._defer_startup_runtime_event(event):
             self._handle_background_event_now(event)
+
+    def _signal_operator(self, event: StreamEvent) -> None:
+        """Ring this terminal and pass the live-only signal once to this root's observer endpoint."""
+
+        kind = event.data.get("kind")
+        if kind not in OPERATOR_NOTIFY_TEXT:
+            return
+        if self.observer_host is not None:
+            self.observer_host.publish_operator_notice(kind)
+        session = self._active_session or self._session
+        if session is None:
+            return
+        signaler = getattr(self, "_terminal_signaler", None)
+        if signaler is None:
+            signaler = self._terminal_signaler = TerminalSignaler.for_output(session.app.output)
+        signaler.signal(kind)
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries.

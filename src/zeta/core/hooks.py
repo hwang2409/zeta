@@ -24,9 +24,10 @@ HookEvent = Literal[
     "pre_tool",
     "post_tool",
     "stop",
+    "notification",
 ]
 HOOK_EVENTS = frozenset(
-    {"session_start", "user_prompt_submit", "pre_tool", "post_tool", "stop"}
+    {"session_start", "user_prompt_submit", "pre_tool", "post_tool", "stop", "notification"}
 )
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_TIMEOUT_SECONDS = 60.0
@@ -217,6 +218,10 @@ class HookManager:
             return
         self._stop_emitted = True
         self.emit("stop", {})
+
+    def notification(self, kind: str) -> None:
+        """The operator is needed; ``kind`` is a closed word, never tool or provider text."""
+        self.emit("notification", {"kind": kind})
 
     def emit(self, event: HookEvent, payload: Mapping[str, Any]) -> None:
         for hook in self._matching(event, payload.get("tool")):
