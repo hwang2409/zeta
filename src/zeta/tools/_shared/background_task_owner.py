@@ -24,7 +24,7 @@ from .background_task_types import (
 
 if TYPE_CHECKING:
     from .process import BackgroundTaskRegistry
-    from .sandbox import SandboxRun
+    from .write_scope import SandboxRun
 
 logger = logging.getLogger(__name__)
 

@@ -100,7 +100,8 @@ from ._shared.process import (
     background_tasks_for_session,
     bind_background_tasks_to_session,
 )
-from ._shared.sandbox import ChildWriteScope, SandboxPolicy
+from ._shared.sandbox import SandboxPolicy
+from ._shared.write_scope import ChildWriteScope
 from ._spill import SpillByteBudget, SpillStore
 from ._validation import (
     MAX_STRUCTURED_CONTENT_DEPTH,  # noqa: F401 - preserve the registry import

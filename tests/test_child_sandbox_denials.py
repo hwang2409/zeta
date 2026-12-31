@@ -54,7 +54,7 @@ from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import TaskExitInput
 from zeta.tools._shared.process import BackgroundTaskRegistry
-from zeta.tools._shared.sandbox import ChildWriteScope
+from zeta.tools._shared.write_scope import ChildWriteScope
 from zeta.tui.cards.tool import TOOL_CARD_REGISTRY
 from zeta.tui.render import render_event
 
