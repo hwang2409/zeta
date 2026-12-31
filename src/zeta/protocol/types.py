@@ -1092,6 +1092,8 @@ class StreamEventType(StrEnum):
     SESSION_TREE_BUDGET_WINDOW_CHANGED = "session_tree_budget_window_changed"
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed"
     SESSION_TREE_BUDGET_CONFIG_CHANGED = "session_tree_budget_config_changed"
+    # Live only, never stored: a root turn ended or an approval waits for the operator.
+    OPERATOR_NOTIFICATION = "operator_notification"
     ERROR = "error"
 
 

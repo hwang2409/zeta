@@ -10,6 +10,7 @@ rather than hidden in a mixin.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +36,7 @@ class SentDelivery:
             InboxConflictError,
             InboxDeliveryPendingError,
             InboxError,
+            InboxReplyCloseError,
         )
 
         inbox = self._inbox
@@ -93,11 +95,22 @@ class SentDelivery:
                 except Exception:  # noqa: BLE001,S110
                     # The durable record stays authoritative if its wake fails.
                     pass
+            try:
+                self._close_replied_message(record, body)
+            except (InboxError, OSError, SessionError, StorageFormatError) as exc:
+                if not durable:
+                    # The send succeeded even though this home's ledger cannot
+                    # retry the close. Keep the normal sent history.
+                    try:
+                        tracker.record(message_id, target, _storage_lease=lease)
+                    except ValueError as ledger_exc:
+                        raise InboxReplyCloseError(message_id, pending=False) from ledger_exc
+                raise InboxReplyCloseError(message_id, pending=durable) from exc
             outcome = tracker.record(message_id, target, _storage_lease=lease)
         return message_id, outcome
 
     def recover_sent_intents(self, tracker: SentMessageTracker) -> list[str]:
-        """Re-publish each durable intent whose recipient publish is not durable.
+        """Finish each durable intent's delivery and any authorized reply close.
 
         Every intent is isolated: one that cannot be resolved or published (a
         missing spill, a conflict, an OSError) is reported and skipped rather
@@ -133,10 +146,104 @@ class SentDelivery:
                 ):
                     with inbox._directories(target, create=True) as dirs:
                         inbox._publish_outgoing(dirs, message_id, body, record)
+                    self._close_replied_message(record, body)
                     tracker.record(message_id, target, _storage_lease=lease)
             except (OSError, SessionError, InboxError, ValueError) as exc:
                 failures.append(f"{message_id}: {exc}")
         return failures
+
+    @staticmethod
+    def _can_close_reply(reply: dict[str, Any]) -> bool:
+        from ..project_inbox import USER_ORIGIN
+
+        return (
+            reply.get("origin") == USER_ORIGIN
+            and reply.get("kind") == "reply"
+            and reply.get("in_reply_to") is not None
+        )
+
+    def _find_reply_original(
+        self, dirs: tuple[int, int, int, int, int, int], name: str, reply: dict[str, Any],
+    ) -> tuple[int, str, dict[str, Any]] | None:
+        from ..project_inbox import RELAY_ORIGIN, InboxError
+
+        new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
+        for fd, status in ((claimed_fd, "claimed"), (new_fd, "new"), (done_fd, "done")):
+            try:
+                original = self._inbox._read_record(fd, name, bodies_fd, resolve_body=False)
+            except FileNotFoundError:
+                continue
+            except InboxError as exc:
+                self._inbox._report_invalid([], fd, status, name, exc)
+                return None
+            if (
+                original["origin"] != RELAY_ORIGIN
+                and original["to_project"] == reply["from"]["project"]
+                and original.get("to_session") in {None, reply["from"]["session"]}
+                and original["from"]["project"] == reply["to_project"]
+            ):
+                return fd, status, original
+            return None
+        return None
+
+    def _close_replied_message(self, reply: dict[str, Any], reply_body: str) -> None:
+        """Settle an exact local-user reply; the sender intent stays pending on failure."""
+        from ..project_inbox import (
+            BODY_SPILL_BYTES,
+            _InboxNotFound,
+            _now,
+            _storage_errors,
+        )
+
+        if not self._can_close_reply(reply):
+            return
+        inbox = self._inbox
+        name = f"{reply['in_reply_to']}.json"
+        reply_id = reply["id"]
+        session_id = reply["from"]["session"]
+        with _storage_errors(), inbox._lock(reply["from"]["project"], exclusive=True) as project_fd:
+            try:
+                with inbox._directory_handles(project_fd, create=False) as dirs:
+                    new_fd, claimed_fd, done_fd, bodies_fd, _wake_fd, inbox_fd = dirs
+                    found = self._find_reply_original(dirs, name, reply)
+                    if found is None:
+                        return
+                    src_fd, status, original = found
+                    # Routing is fixed at send time. Only a caller-supplied
+                    # session narrows which original sender may be answered.
+                    if reply.get("to_session") not in {None, original["from"]["session"]}:
+                        return
+                    if status == "done":
+                        if original.get("reply_id") == reply_id:
+                            # Rename may have succeeded before either directory
+                            # sync. The done row does not retain its source dir.
+                            os.fsync(done_fd)
+                            os.fsync(new_fd)
+                            os.fsync(claimed_fd)
+                        return
+                    now = _now()
+                    if status == "claimed" and original.get("claimer_session") != session_id:
+                        claimer = original.get("claimer_session")
+                        if isinstance(claimer, str) and inbox._session_alive(claimer):
+                            return
+                        claimed_at = original.get("claimed_at")
+                        original["recovery_note"] = (
+                            f"Returned from stale claim{f' made at {claimed_at}' if claimed_at else ''}."
+                        )
+                    if original.get("claimer_session") != session_id:
+                        original["claimer_session"] = session_id
+                        original["claimed_at"] = now
+                    original["outcome"] = f"answered by reply {reply_id[:8]}"
+                    original["reply"] = (
+                        reply_body if len(reply_body.encode("utf-8")) <= BODY_SPILL_BYTES else None
+                    )
+                    original["reply_id"] = reply_id
+                    original["done_at"] = now
+                    inbox.generation.advance(inbox_fd)
+                    inbox._publish_and_move(src_fd, done_fd, {name: original})
+                    inbox._prune_done(done_fd, bodies_fd, keep={name})
+            except _InboxNotFound:
+                return
 
     def tracker_for(self, session: str) -> SentMessageTracker:
         inbox = self._inbox

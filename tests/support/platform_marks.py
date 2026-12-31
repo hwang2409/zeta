@@ -94,6 +94,7 @@ _MODULES = {
     "zeta.locking": FILE_LOCKS,
     "zeta.core.session_tree_budget": FILE_LOCKS,
     "zeta.core.session_publication": FILE_LOCKS,
+    "zeta.core.store.session_scrub": FILE_LOCKS,
     "zeta.core.session_operation.transaction": FILE_LOCKS,
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
@@ -113,6 +114,7 @@ _MODULES = {
     "zeta.server.diagnostics": SOCKETS,
     "zeta.tools._atomic_replace": FILESYSTEM,
     "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tools.websearch": SOCKETS,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }
 # Product modules that use a platform primitive but whose tests need no macOS run, each

@@ -20,6 +20,7 @@ from typing import IO, Any
 
 from ..process_env import subprocess_env
 from .child_exit import observe_child_exit
+from .os_sandbox import OsSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -313,10 +314,12 @@ async def create_tool_subprocess_shell(
     env: Mapping[str, str] | None = None,
     niceness: int = 0,
     on_spawn: Callable[[int], None] | None = None,
+    sandbox: OsSandbox | None = None,
 ) -> ToolProcess:
-    """Start a shell; ``on_spawn`` gets the pid before it may run."""
+    """Start a shell; ``on_spawn`` gets the pid before it may run; ``sandbox`` bounds its writes."""
+    argv = ("/bin/sh", "sh", "-c", command)
     return await _create_tool_subprocess(
-        ("/bin/sh", "sh", "-c", command), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
+        argv if sandbox is None else sandbox.wrap(argv), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
         stdout=stdout, stderr=stderr, pass_fds=pass_fds, env=env, niceness=niceness, on_spawn=on_spawn,
     )
 
@@ -342,10 +345,13 @@ async def create_tool_subprocess_argv(
     env: Mapping[str, str],
     niceness: int,
     on_spawn: Callable[[int], None] | None,
+    sandbox: OsSandbox | None = None,
 ) -> ToolProcess:
-    """Start owned argv in a bound cwd; raise ToolExecError on OS exec failure."""
+    """Start owned argv in a bound cwd; raise ToolExecError on OS exec failure; ``sandbox`` bounds writes."""
+    command = (argv[0], *argv)
     return await _create_tool_subprocess(
-        (argv[0], *argv), cwd=None, cwd_fd=cwd_fd, env=env, pass_fds=pass_fds,
+        command if sandbox is None else sandbox.wrap(command), cwd=None, cwd_fd=cwd_fd, env=env,
+        pass_fds=pass_fds,
         stdin=asyncio.subprocess.DEVNULL, niceness=niceness, on_spawn=on_spawn,
         report_exec_error=True,
     )

@@ -400,11 +400,15 @@ async def _bash(
     effect = None
     effect_started = 0
     effect_finished = False
+    # A child agent's commands run in its OS write sandbox; roots have no scope.
+    scope = registry.write_scope
     try:
         try:
             environment = await asyncio.to_thread(
                 tool_subprocess_env, _shell_env_overrides(execution_context, start_cwd)
             )
+            if scope is not None:
+                scope.apply_env(environment)
             if (session_dir := registry.session_dir) is not None and execution_context is not None:
                 # Synchronous (about 0.1 ms), so a cancel cannot lose the returned fd and its lock.
                 record = tool_process_record.open_record(session_dir, execution_context.tool_call.id)
@@ -414,6 +418,7 @@ async def _bash(
                 "niceness": registry.command_niceness,
                 # Record the group before the command runs, so a crash at any later point leaves it findable.
                 "on_spawn": None if record is None else record.set_pgid,
+                "sandbox": scope.os_payload() if scope is not None else None,
             }
             if current_effect_link() is not None:
                 effect = begin_current_effect(ProcessEffectSpec(
@@ -526,6 +531,8 @@ async def _bash(
             time.monotonic() - started,
             timed_out,
         ) or (_TIMEOUT_HINT if timed_out else None)
+        if scope is not None and (sandbox_line := scope.model_line()) is not None:
+            hint = sandbox_line if hint is None else f"{hint}; {sandbox_line}"
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
             call_id = (
@@ -588,6 +595,8 @@ async def _bash(
         }
         if timed_out:
             structured_content.update({"timed_out": True, "timeout_seconds": float(timeout)})
+        if scope is not None:
+            structured_content["sandbox"] = scope.wire()
         if isinstance(outcome, ProcessFailed):
             # This text is safe to report outside a guest even when its payload spilled.
             if outcome.failure == "timeout":

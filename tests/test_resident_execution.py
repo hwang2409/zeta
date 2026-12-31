@@ -2300,7 +2300,9 @@ async def test_non_inbox_receipt_cannot_start_resident_dispatch(
             )
             resident.wake_inbox()
             await await_or_fail(resident.wait_until_idle(), what="older receipt selected")
-            assert staged[0] == (older.id,)
+            resident.wake_inbox()
+            await await_or_fail(resident.wait_until_idle(), what="unchanged older receipt stays idle")
+            assert staged == [(older.id,)]
             assert resident.backend_owner.dispatch_count == 0  # No assignment was in the receipt.
             # test-contract: seam count actual backend and tool calls in the staged-only turn.
             assert sum(backend.call_count for backend in backends) == tool_calls == 0
@@ -2689,7 +2691,97 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         assert aid_c in resident.loop.store.delivery_fold.completed_inbox_message_ids
         assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
         assert aid_b not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+
+        # Reauthorize the same reserved assignment, without changing model or account.
+        await resident.loop.set_relay_assignment_senders((sender_b,))
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="reauthorized aid_b settled")
+        assert aid_b in resident.loop.store.delivery_fold.completed_inbox_message_ids, (
+            "reauthorized reservation did not dispatch"
+        )
+        assert model_calls == 2
+        assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
     finally:
         release_after_a.set()
         release_lock_b.set()
         await await_or_fail(resident.close("done"), what="drain sender replacement turn")
+
+
+@pytest.mark.asyncio
+async def test_resident_inbox_failed_wake_does_not_spin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, _, sid, project, relay = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    old, new = _hex_id(101), _hex_id(102)
+    dispatched: list[tuple[str, ...]] = []
+
+    async def complete(step, messages, schemas, control):
+        del step, schemas
+        notifications = next(
+            (m.metadata["notifications"] for m in reversed(messages) if "notifications" in m.metadata), [],
+        )
+        dispatched.append(tuple(
+            mid for item in notifications if item["kind"] == "project_inbox" for mid in item["message_ids"]
+        ))
+        lease = await control.session_tree_turn.admit_attempt()
+        usage = {"input_tokens": 5, "output_tokens": 5}
+        try:
+            yield StreamEvent(StreamEventType.MESSAGE_START)
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent("handled")],
+            ), data={"usage": usage, "stop_reason": "end_turn"})
+        finally:
+            await lease.settle(usage)
+
+    resident = await ResidentSession.open(
+        home, sid, project, backend_builder=_make_backend_builder(complete, []),
+        relay_transport=wire, clock=_MutableClock(),
+    )
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial resident idle")
+        store = resident.loop.store
+        barrier = resident._execution._admit_dispatch_barrier
+        block = True
+
+        async def cancel_before_admission(prepared, flow, state):
+            if block:
+                raise asyncio.CancelledError
+            return await barrier(prepared, flow, state)
+
+        # test-contract: seam cancel the wake before the assignment is started.
+        monkeypatch.setattr(resident._execution, "_admit_dispatch_barrier", cancel_before_admission)
+
+        async def scan() -> None:
+            resident.wake_inbox()
+            await await_or_fail(resident.wait_until_idle(), what="resident inbox scan settles")
+
+        async def publish(mid: str, at: str) -> None:
+            assert await asyncio.to_thread(
+                _publish_relay_inbox_message, home, project, sid, relay,
+                message_id=mid, created_at=at,
+            ) == "imported"
+            await scan()
+
+        await publish(old, "2027-07-01T12:00:01Z")
+        await scan()
+        await scan()
+        assert sum(
+            ref.type == "warning" and store.entry(ref).data.get("kind") == "wake_start"
+            for ref in store.resident_refs()
+        ) == 1, "unchanged resident assignment retried before admission"
+        assert dispatched == []
+        assert old not in store.delivery_fold.completed_inbox_message_ids
+
+        block = False
+        await publish(new, "2027-07-01T12:00:02Z")
+        # The changed receipt can release the older reservation too. Count
+        # each actual assignment once, before checking the unchanged rescan.
+        assert sorted(dispatched) == [(old,), (new,)]
+        assert store.delivery_fold.completed_inbox_message_ids == {old, new}
+        await scan()
+        assert len(dispatched) == 2, "resident rescan dispatched another provider turn"
+    finally:
+        await resident.close("test_done")

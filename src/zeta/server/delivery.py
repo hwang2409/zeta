@@ -25,6 +25,7 @@ from ..core.store._client_delivery import (
     tag_client_delivery,
     valid_client_delivery_id,
 )
+from ..input_redaction import redact_oauth_callbacks
 from ..model_input import ModelInputEnvelope
 from ..protocol import host_context
 from ..protocol.types import (
@@ -52,6 +53,11 @@ if TYPE_CHECKING:
     from .control import ServeControl
     from .runtime import SessionState
     from .session_controllers import SessionUse
+
+
+def _redact_text(params: dict[str, Any]) -> dict[str, Any]:
+    text = params.get("text")
+    return {**params, "text": redact_oauth_callbacks(text)} if isinstance(text, str) else params
 
 
 class TurnOutcome(StrEnum):
@@ -101,17 +107,17 @@ class DeliveryRequests:
     async def send(
         self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
-        return await use.run(self._guarded(self._send, params, features))
+        return await use.run(self._guarded(self._send, _redact_text(params), features))
 
     async def send_images(
         self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
-        return await use.run(self._guarded(self._send_images, params, features))
+        return await use.run(self._guarded(self._send_images, _redact_text(params), features))
 
     async def steer(
         self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
-        return await use.run(self._steer(params, features))
+        return await use.run(self._steer(_redact_text(params), features))
 
     async def _guarded(
         self,

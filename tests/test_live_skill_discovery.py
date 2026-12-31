@@ -929,7 +929,10 @@ async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path)
         **_live_skill_kwargs(home, project),
     )
     events: list[StreamEvent] = []
-    loop.set_background_event_sink(events.append)
+    # each turn end also sends a live operator notification; this test reads the other rows
+    loop.set_background_event_sink(
+        lambda event: None if event.type is StreamEventType.OPERATOR_NOTIFICATION else events.append(event)
+    )
 
     async def turn(text: str) -> None:
         async for _ in loop.run_turn(text, origin=MessageOrigin.USER):

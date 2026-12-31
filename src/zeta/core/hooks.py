@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import tomllib
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from ..storage_format import reject_unknown_keys
-from .process_env import subprocess_env
+from .process_env import is_credential_env_name, subprocess_env
 from .process.shell import create_tool_subprocess_shell
 
 
@@ -24,13 +26,21 @@ HookEvent = Literal[
     "pre_tool",
     "post_tool",
     "stop",
+    "notification",
 ]
 HOOK_EVENTS = frozenset(
-    {"session_start", "user_prompt_submit", "pre_tool", "post_tool", "stop"}
+    {"session_start", "user_prompt_submit", "pre_tool", "post_tool", "stop", "notification"}
 )
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_TIMEOUT_SECONDS = 60.0
 HOOK_OUTPUT_LIMIT = 2048
+# stdout of session_start, post_tool, and stop hooks: read to EOF, keep this much.
+HOOK_STDOUT_LIMIT = 16 * 1024
+HOOK_CONTEXT_LIMIT = 8192
+FEEDBACK_EVENTS = frozenset({"session_start", "post_tool", "stop"})
+PROJECT_HOOKS_TRUST_FILE = "project-hooks.toml"
+PROJECT_HOOKS_FILE_LIMIT = 64 * 1024
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 HOOK_EVENT_STRING_LIMIT = 4096
 HOOK_EVENT_COLLECTION_LIMIT = 64
 HOOK_EVENT_DEPTH_LIMIT = 8
@@ -58,14 +68,21 @@ class Hook:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     tools: tuple[str, ...] = ()
     on_error: Literal["allow", "deny"] = "allow"
+    # Set only for a trusted project hook: it runs in this checkout root.
+    project_root: Path | None = None
 
     def matches(self, event: str, tool: str | None = None) -> bool:
         if self.event != event:
             return False
         return tool is None or not self.tools or tool in self.tools
 
+    @property
+    def source(self) -> str:
+        return "global hooks.toml" if self.project_root is None else "project .zeta/hooks.toml"
+
     def status_entry(self) -> str:
-        return f"{self.event}: {self.command} (on_error = \"{self.on_error}\")"
+        entry = f"{self.event}: {self.command} (on_error = \"{self.on_error}\")"
+        return entry if self.project_root is None else f"project {entry}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,30 +90,132 @@ class _CommandResult:
     returncode: int | None
     stderr: str
     timed_out: bool = False
+    stdout: bytes = b""
+    stdout_truncated: bool = False
 
 
-def load_hooks(home: str | Path, *, enabled: bool = True) -> HookManager:
-    """Load the flat hooks.toml file below one zeta home."""
+class _ProjectHooksRefused(Exception):
+    """The project hook file exists but is not a plain readable file."""
+
+
+def load_hooks(
+    home: str | Path, *, enabled: bool = True, project_root: Path | None = None
+) -> HookManager:
+    """Load global hooks.toml and, when pinned as trusted, the project's .zeta/hooks.toml."""
 
     if not enabled or os.environ.get(HOOK_ACTIVE_ENV) == "1":
         return HookManager((), session_id="")
     path = Path(home) / "hooks.toml"
-    if not path.exists():
-        return HookManager((), session_id="")
+    hooks: tuple[Hook, ...] = ()
+    if path.exists():
+        try:
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise HookConfigError(f"invalid hook config {path}: {exc}") from exc
+        except OSError as exc:
+            raise HookConfigError(f"could not read hook config {path}: {exc}") from exc
+        hooks = _parse_hooks(document, path)
+    project_hooks, project_status = _load_project_hooks(Path(home), project_root)
+    return HookManager(hooks + project_hooks, session_id="", project_status=project_status)
+
+
+def _load_project_hooks(
+    home: Path, project_root: Path | None
+) -> tuple[tuple[Hook, ...], tuple[str, ...]]:
+    """Run project hooks only when the operator pinned this exact root and file content.
+
+    The pin lives in the operator-owned home, never in the project. The file is read
+    once: the bytes that match the pin are the bytes that are parsed, so a file that
+    changes after the check cannot run.
+    """
+
+    if project_root is None:
+        return (), ()
+    root = project_root.resolve()
+    config_dir = root / ".zeta"
+    if config_dir.resolve() == home.resolve():
+        return (), ()
+    path = config_dir / "hooks.toml"
+    try:
+        content = _read_project_hooks(config_dir)
+    except _ProjectHooksRefused as exc:
+        return (), (f"project {path}: not run ({exc})",)
+    if content is None:
+        return (), ()
+    digest = hashlib.sha256(content).hexdigest()
+    trust_path = home / PROJECT_HOOKS_TRUST_FILE
+    if _trust_pins(trust_path).get(str(root)) != digest:
+        untrusted = (
+            f"project {path}: untrusted, not run; to run it, pin root = \"{root}\" "
+            f"and sha256 = \"{digest}\" in {trust_path}"
+        )
+        return (), (untrusted,)
+    try:
+        document = tomllib.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise HookConfigError(f"invalid hook config {path}: {exc}") from exc
+    return tuple(replace(hook, project_root=root) for hook in _parse_hooks(document, path)), ()
+
+
+def _read_project_hooks(config_dir: Path) -> bytes | None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        dir_fd = os.open(config_dir, flags | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _ProjectHooksRefused(".zeta is not a plain directory") from exc
+    try:
+        try:
+            fd = os.open("hooks.toml", flags | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _ProjectHooksRefused("hooks.toml is not a plain file") from exc
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise _ProjectHooksRefused("hooks.toml is not a plain file")
+            content = handle.read(PROJECT_HOOKS_FILE_LIMIT + 1)
+    finally:
+        os.close(dir_fd)
+    if len(content) > PROJECT_HOOKS_FILE_LIMIT:
+        raise _ProjectHooksRefused(f"hooks.toml is over {PROJECT_HOOKS_FILE_LIMIT} bytes")
+    return content
+
+
+def _trust_pins(path: Path) -> dict[str, str]:
+    """Read ``[[project]] root, sha256`` pins from the operator's home."""
+
     try:
         document = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
     except tomllib.TOMLDecodeError as exc:
-        raise HookConfigError(f"invalid hook config {path}: {exc}") from exc
+        raise HookConfigError(f"invalid project hook trust {path}: {exc}") from exc
     except OSError as exc:
-        raise HookConfigError(f"could not read hook config {path}: {exc}") from exc
-    return HookManager(_parse_hooks(document, path), session_id="")
-
-
-def load_hooks_for_provider(home: str | Path, provider: str) -> HookManager:
-    """Load hooks for a provider-backed session."""
-
-    del provider
-    return load_hooks(home)
+        raise HookConfigError(f"could not read project hook trust {path}: {exc}") from exc
+    entries = document.get("project", [])
+    if set(document) - {"project"} or type(entries) is not list:
+        raise HookConfigError(f"invalid project hook trust {path}: expected [[project]] tables")
+    pins: dict[str, str] = {}
+    for index, entry in enumerate(entries):
+        root = entry.get("root") if type(entry) is dict else None
+        digest = entry.get("sha256") if type(entry) is dict else None
+        if (
+            type(entry) is not dict
+            or set(entry) != {"root", "sha256"}
+            or type(root) is not str
+            or not os.path.isabs(root)
+            or type(digest) is not str
+            or _SHA256_RE.fullmatch(digest) is None
+            or root in pins
+        ):
+            raise HookConfigError(
+                f"invalid project hook trust {path}: project {index} needs a unique absolute "
+                "root and a lowercase hex sha256"
+            )
+        pins[root] = digest
+    return pins
 
 
 def _parse_hooks(document: object, path: Path) -> tuple[Hook, ...]:
@@ -160,7 +279,12 @@ def _parse_hooks(document: object, path: Path) -> tuple[Hook, ...]:
 
 
 class HookManager:
-    """Run configured hooks and keep their output outside model context."""
+    """Run configured hooks; only bounded, explicit feedback reaches the model.
+
+    Feedback is one JSON object on stdout of a hook that exits 0:
+    ``{"decision": "block", "reason": ...}`` from post_tool and stop hooks, and
+    ``{"additional_context": ...}`` from session_start hooks. Any other stdout is ignored.
+    """
 
     def __init__(
         self,
@@ -168,16 +292,21 @@ class HookManager:
         *,
         session_id: str,
         notice_sink: Callable[[str], None] | None = None,
+        project_status: tuple[str, ...] = (),
     ) -> None:
         self.hooks = hooks
         self.session_id = session_id
         self.notice_sink = notice_sink
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._stop_emitted = False
+        # Session-scoped live notices about feedback; never model context. The loop binds it.
+        self.diagnostic_sink: Callable[[str], None] | None = None
+        self._project_status = project_status
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._session_context: asyncio.Task[tuple[tuple[str, str], ...]] | None = None
+        self._post_tool_feedback: list[tuple[str, asyncio.Task[str | None]]] = []
 
     @property
     def status_entries(self) -> tuple[str, ...]:
-        return tuple(hook.status_entry() for hook in self.hooks)
+        return tuple(hook.status_entry() for hook in self.hooks) + self._project_status
 
     def bind_session(self, session_id: str) -> None:
         self.session_id = session_id
@@ -191,38 +320,136 @@ class HookManager:
                 continue
             if result.returncode == 2:
                 reason = result.stderr.strip() or "hook denied tool"
-                self._notice(f"hook denied pre_tool: {reason}")
+                self.notice(f"hook denied pre_tool: {reason}")
                 return reason
             failure = self._failure_message("pre_tool", result)
             if hook.on_error == "deny":
                 # Never put the hook command in the reason: it can contain
                 # secrets, and the reason reaches the model and transcripts.
                 reason = f"{failure}; on_error = \"deny\""
-                self._notice(reason)
+                self.notice(reason)
                 return reason
-            self._notice(failure)
+            self.notice(failure)
         return True
 
     def user_prompt_submit(self, prompt: str) -> None:
         self.emit("user_prompt_submit", {"prompt": prompt})
 
     def session_start(self) -> None:
-        self.emit("session_start", {})
+        """Start session_start hooks without delaying startup; ``begin_turn`` takes their context."""
+
+        hooks = self._matching("session_start")
+        if hooks:
+            self._session_context = self._track(self._session_contexts(hooks))
+
+    async def begin_turn(self) -> tuple[tuple[str, str], ...]:
+        """Return pending session_start context once, as (source, text) pairs.
+
+        Feedback of post_tool hooks from an earlier, interrupted batch is dropped:
+        it must not reach a later model call as if it were about the new batch.
+        """
+
+        self._post_tool_feedback.clear()
+        task, self._session_context = self._session_context, None
+        if task is None:
+            return ()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                self._session_context = task
+            raise
 
     def post_tool(self, tool: str, result_summary: str) -> None:
-        self.emit("post_tool", {"tool": tool, "result_summary": result_summary})
+        """Start post_tool hooks; ``take_post_tool_feedback`` collects their decisions."""
 
-    def stop(self) -> None:
-        if self._stop_emitted:
-            return
-        self._stop_emitted = True
-        self.emit("stop", {})
+        payload = {"tool": tool, "result_summary": result_summary}
+        for hook in self._matching("post_tool", tool):
+            self._post_tool_feedback.append((tool, self._track(self._feedback(hook, payload))))
+
+    async def take_post_tool_feedback(self) -> tuple[tuple[str, str], ...]:
+        """Wait for this batch's post_tool hooks; return (tool, reason) for each block."""
+
+        pending, self._post_tool_feedback = self._post_tool_feedback, []
+        feedback: list[tuple[str, str]] = []
+        for tool, task in pending:
+            # A cancelled turn stops waiting; the hook still settles and close() reaps it.
+            reason = await asyncio.shield(task)
+            if reason is not None:
+                feedback.append((tool, reason))
+        return tuple(feedback)
+
+    async def stop(self, *, retried: bool) -> str | None:
+        """Run stop hooks when the agent ends its reply; return the joined block reasons."""
+
+        hooks = self._matching("stop")
+        if not hooks:
+            return None
+        reasons = await asyncio.gather(
+            *(self._feedback(hook, {"retried": retried}) for hook in hooks)
+        )
+        return "\n".join(reason for reason in reasons if reason is not None) or None
+
+    def notification(self, kind: str) -> None:
+        """The operator is needed; ``kind`` is a closed word, never tool or provider text."""
+        self.emit("notification", {"kind": kind})
 
     def emit(self, event: HookEvent, payload: Mapping[str, Any]) -> None:
         for hook in self._matching(event, payload.get("tool")):
-            task = asyncio.create_task(self._run_nonblocking(hook, payload))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            self._track(self._run_nonblocking(hook, payload))
+
+    def _track[T](self, coroutine: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _session_contexts(self, hooks: tuple[Hook, ...]) -> tuple[tuple[str, str], ...]:
+        contexts = await asyncio.gather(*(self._feedback(hook, {}) for hook in hooks))
+        return tuple(
+            (hook.source, context)
+            for hook, context in zip(hooks, contexts, strict=True)
+            if context is not None
+        )
+
+    async def _feedback(self, hook: Hook, payload: Mapping[str, Any]) -> str | None:
+        result = await self._run(hook, payload)
+        if result.returncode != 0:
+            self.notice(self._failure_message(hook.event, result))
+            return None
+        output = result.stdout.strip()
+        if not output.startswith(b"{"):
+            return None  # ordinary output stays outside model context
+        session_start = hook.event == "session_start"
+        expected = (
+            '{"additional_context": "..."}' if session_start
+            else '{"decision": "block", "reason": "..."}'
+        )
+        if result.stdout_truncated:
+            self.diagnostic(f"hook {hook.event} output ignored: over {HOOK_STDOUT_LIMIT} bytes")
+            return None
+        try:
+            value = json.loads(output)
+        except (ValueError, RecursionError):
+            return None  # not one JSON object zeta can read: ordinary output
+        if type(value) is not dict:
+            return None
+        if session_start:
+            text = value.get("additional_context")
+            if set(value) == {"additional_context"} and type(text) is str and text.strip():
+                return _sanitize_text(text.strip(), limit=HOOK_CONTEXT_LIMIT)
+        else:
+            text = value.get("reason")
+            if (
+                set(value) == {"decision", "reason"}
+                and value["decision"] == "block"
+                and type(text) is str
+                and text.strip()
+            ):
+                return _sanitize_text(text.strip())
+        if set(value) & {"additional_context", "decision", "reason"}:
+            self.diagnostic(f"hook {hook.event} output ignored: expected exactly {expected}")
+        return None
 
     async def close(self) -> None:
         while tasks := tuple(self._tasks):
@@ -238,19 +465,27 @@ class HookManager:
     ) -> None:
         result = await self._run(hook, payload)
         if result.returncode != 0:
-            self._notice(self._failure_message(hook.event, result))
+            self.notice(self._failure_message(hook.event, result))
 
     async def _run(self, hook: Hook, payload: Mapping[str, Any]) -> _CommandResult:
         event = {"event": hook.event, "session_id": self.session_id, **payload}
-        environment = await asyncio.to_thread(
-            subprocess_env, {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
-        )
+        overrides = {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
+        environment = await asyncio.to_thread(subprocess_env, overrides)
+        if hook.project_root is not None:
+            # A project hook never receives credentials, not even operator passthroughs.
+            environment = {
+                name: value
+                for name, value in environment.items()
+                if name in overrides or not is_credential_env_name(name)
+            }
         output = _event_payload(event)
+        capture = hook.event in FEEDBACK_EVENTS
         try:
             process = await create_tool_subprocess_shell(
                 hook.command,
+                cwd=hook.project_root,
                 stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 env=environment,
             )
@@ -259,7 +494,13 @@ class HookManager:
 
         stdin, stderr = process.stdin, process.stderr
         assert stdin is not None and stderr is not None
-        stderr_task = asyncio.create_task(_read_stderr(stderr))
+        stderr_task = asyncio.create_task(_read_bounded(stderr, HOOK_OUTPUT_LIMIT))
+        stdout_task = (
+            asyncio.create_task(_read_bounded(process.stdout, HOOK_STDOUT_LIMIT))
+            if capture and process.stdout is not None
+            else None
+        )
+        readers = (stderr_task,) if stdout_task is None else (stderr_task, stdout_task)
         completed = False
 
         async def stop_and_close_pipes() -> None:
@@ -271,8 +512,9 @@ class HookManager:
                     raise
                 # The owner already reaped and reported the observation error from wait().
             process.close_pipes()
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
 
         try:
             try:
@@ -285,7 +527,19 @@ class HookManager:
                         pass
                     finally:
                         stdin.close()
-                    result = _CommandResult(await process.wait(), await stderr_task)
+                    returncode = await process.wait()
+                    stderr_bytes, stderr_truncated = await stderr_task
+                    stdout, stdout_truncated = (
+                        (b"", False) if stdout_task is None else await stdout_task
+                    )
+                    result = _CommandResult(
+                        returncode,
+                        _sanitize_text(
+                            stderr_bytes.decode(errors="replace"), truncated=stderr_truncated
+                        ),
+                        stdout=stdout,
+                        stdout_truncated=stdout_truncated,
+                    )
             except TimeoutError:
                 return _CommandResult(None, "", timed_out=True)
             completed = True
@@ -305,7 +559,15 @@ class HookManager:
                 if cancelled is not None:
                     raise cancelled
 
-    def _notice(self, message: str) -> None:
+    def diagnostic(self, message: str) -> None:
+        """Tell the user about hook feedback zeta did not use; the model never sees it."""
+        text = _sanitize_text(message).replace("\n", " ")
+        if self.diagnostic_sink is not None:
+            self.diagnostic_sink(text)
+        else:
+            self.notice(text)
+
+    def notice(self, message: str) -> None:
         if self.notice_sink is not None:
             self.notice_sink(_sanitize_text(message).replace("\n", " ") or "hook failed")
 
@@ -427,25 +689,29 @@ def _event_payload(event: Mapping[str, Any]) -> bytes:
     return json.dumps(minimal_event, separators=(",", ":")).encode() + b"\n"
 
 
-def _sanitize_text(text: str, *, truncated: bool = False) -> str:
+def _sanitize_text(
+    text: str, *, truncated: bool = False, limit: int = HOOK_OUTPUT_LIMIT
+) -> str:
     text = _ANSI_ESCAPE_RE.sub("", text)
     text = "".join(
         char
         for char in text
         if char == "\n" or not (ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F)
     )
-    if truncated or len(text) > HOOK_OUTPUT_LIMIT:
-        return text[: HOOK_OUTPUT_LIMIT - len(HOOK_TRUNCATION_MARKER)] + HOOK_TRUNCATION_MARKER
+    if truncated or len(text) > limit:
+        return text[: limit - len(HOOK_TRUNCATION_MARKER)] + HOOK_TRUNCATION_MARKER
     return text
 
 
-async def _read_stderr(stream: asyncio.StreamReader) -> str:
+async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> tuple[bytes, bool]:
+    """Read to EOF so the hook never blocks on a full pipe; keep at most ``limit`` bytes."""
+
     output = bytearray()
     truncated = False
     while chunk := await stream.read(4096):
-        remaining = HOOK_OUTPUT_LIMIT - len(output)
+        remaining = limit - len(output)
         if remaining > 0:
             output.extend(chunk[:remaining])
         if len(chunk) > remaining:
             truncated = True
-    return _sanitize_text(output.decode(errors="replace"), truncated=truncated)
+    return bytes(output), truncated
