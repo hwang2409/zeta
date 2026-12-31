@@ -67,6 +67,7 @@ export function inboxView(onPanelChange = null) {
   let projectLoading = false;
   let sessionProject = "";
   let lastUsedProject = "";
+  let recentSessionProject = "";
   let canAutoSelect = false;
   let expectedOpen = panel.open;
 
@@ -150,7 +151,9 @@ export function inboxView(onPanelChange = null) {
       button.disabled = hidden || current.sending || Boolean(availability(operation, current.row)) || Boolean(current.uncertain && operation !== "message");
     }
     const reasons = [availability("message", current.row), current.row && availability("reply", current.row)];
-    for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = current.sending || Boolean(current.uncertain);
+    const canCompose = !current.sending && !current.uncertain &&
+      (!availability("message", current.row) || Boolean(current.row && !availability("reply", current.row)));
+    for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = !canCompose;
     $("inbox-write-help").textContent = [...new Set(reasons.filter(Boolean))].join(" ");
     $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "Open a session you control to reply or send.";
   }
@@ -243,6 +246,7 @@ export function inboxView(onPanelChange = null) {
     $("inbox-kind").value = row ? "reply" : "info";
     $("inbox-title").value = row ? (row.title?.trim() ? `Re: ${row.title}` : "Re: attention item") : "";
     $("inbox-compose-title").textContent = row ? (row.title || "Attention item") : "Send project message";
+    $("inbox-compose-title").hidden = Boolean(row);
     const composeMeta = $("inbox-compose-meta");
     composeMeta.replaceChildren();
     if (row) {
@@ -270,7 +274,13 @@ export function inboxView(onPanelChange = null) {
     else if (form.parentElement !== panel) rows.before(form);
     form.hidden = false;
     controls();
-    (row ? body : $("inbox-title")).focus();
+    const focusTarget = row ? body : $("inbox-title");
+    if (!focusTarget.disabled) {
+      focusTarget.focus();
+    } else {
+      form.tabIndex = -1;
+      form.focus();
+    }
   }
 
   async function readBody(row, button, entry) {
@@ -294,8 +304,7 @@ export function inboxView(onPanelChange = null) {
       if (connection !== link || project !== projects.value || detailRow !== row) return;
       if (response?.message?.message_id !== row.message_id || response.message.project_id !== project) throw new Error();
       const msg = response.message;
-      const heading = text("h4", msg.summary || row.summary);
-      heading.tabIndex = -1;
+      detail.setAttribute("aria-label", msg.summary || row.summary || "Message");
       const meta = document.createElement("p");
       meta.className = "meta";
       const metaParts = [kindLabel(msg.kind ?? row.kind), senderLabel(msg.sender ?? row.sender)].filter(Boolean);
@@ -305,7 +314,7 @@ export function inboxView(onPanelChange = null) {
       const close = text("button", "Close message");
       close.type = "button";
       close.onclick = () => { hideDetail(); button.focus(); };
-      const children = [heading, meta, text("pre", response.body)];
+      const children = [meta, text("pre", response.body)];
       if (response.truncated) {
         const cut = text("p", "Message cut at 64 KiB. Open it in the zeta TUI to read the rest.");
         cut.className = "help";
@@ -313,7 +322,7 @@ export function inboxView(onPanelChange = null) {
       }
       children.push(close);
       detail.replaceChildren(...children);
-      heading.focus();
+      detail.focus();
     } catch {
       if (connection === link && detailRow === row) {
         detail.replaceChildren(text("p", "Message body unavailable. Refresh the inbox and try again."));
@@ -340,8 +349,7 @@ export function inboxView(onPanelChange = null) {
       detail.focus();
       return;
     }
-    const heading = text("h4", row.title);
-    heading.tabIndex = -1;
+    detail.setAttribute("aria-label", row.title || "Item details");
     const meta = document.createElement("p");
     meta.className = "meta";
     const metaParts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
@@ -353,8 +361,8 @@ export function inboxView(onPanelChange = null) {
     // A done item's read view shows its body only: options, recommendation, and reply stay in the TUI.
     const body = whyNodes(row);
     if (!body.length) body.push(text("p", "No details stored."));
-    detail.replaceChildren(heading, meta, ...body, close);
-    heading.focus();
+    detail.replaceChildren(meta, ...body, close);
+    detail.focus();
   }
 
   function item(row, mode) {
@@ -623,7 +631,8 @@ export function inboxView(onPanelChange = null) {
   }
 
   function maybePreselectProject() {
-    const target = sessionProject || lastUsedProject;
+    const target = sessionProject || lastUsedProject || recentSessionProject ||
+      (projects.options.length === 2 ? projects.options[1].value : "");
     if (!target || projects.value === target) return false;
     if (projects.value && !canAutoSelect) return false;
     const exists = [...projects.options].some((option) => option.value === target);
@@ -730,6 +739,7 @@ export function inboxView(onPanelChange = null) {
       projectLoading = false;
       projectCursor = undefined;
       pagesLoaded = 1;
+      recentSessionProject = "";
       canAutoSelect = Boolean(sessionProject || lastUsedProject);
       clearDraft();
       clearFeedback();
@@ -752,7 +762,10 @@ export function inboxView(onPanelChange = null) {
       const next = typeof projectId === "string" ? projectId : "";
       if (next !== sessionProject) {
         sessionProject = next;
-        if (next) canAutoSelect = true;
+        if (next) {
+          lastUsedProject = next;
+          canAutoSelect = true;
+        }
         if (panel.open && projects.options.length > 1) maybePreselectProject();
       }
     },
@@ -760,11 +773,15 @@ export function inboxView(onPanelChange = null) {
       if (!Array.isArray(list)) return;
       for (const row of list) {
         if (typeof row?.session_id !== "string" || !row.session_id) continue;
+        if (!recentSessionProject && typeof row.project_id === "string" && row.project_id) {
+          recentSessionProject = row.project_id;
+        }
         const title = sessionTitle(row);
         if (title && title !== "Untitled session" && !hexId(title)) {
           sessionNames.set(row.session_id, title);
         }
       }
+      if (panel.open && !projects.value && projects.options.length > 1) maybePreselectProject();
     },
     openPanel(opts) { return openPanel(opts); },
     closePanel(focusTrigger = false, opts) { closePanel(focusTrigger, opts); },
