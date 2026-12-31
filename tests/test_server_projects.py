@@ -954,7 +954,7 @@ async def test_project_request_error_classification(
         }
 
         # test-contract: seam an inbox that changes during every lockless read
-        monkeypatch.setattr(ProjectInbox, "state_generation", lambda *_args: object())
+        monkeypatch.setattr(ProjectInbox, "_inbox_stamp", lambda *_args: object())
         busy = await _request(
             reader, writer, 6, "project_inbox", {"project_id": project.project_id}
         )
