@@ -177,7 +177,7 @@ class CompactionSummary:
 # server-tool 5-minute writes may make the estimate slightly high.
 UNPRICED_MODEL_IDS: dict[str, frozenset[str]] = {
     "claude": frozenset(),
-    "codex": frozenset({"gpt-5.3-codex-spark", "gpt-reserve"}),
+    "codex": frozenset({"gpt-reserve"}),
     "ollama": frozenset({"qwen3:4b", "qwen3:4b-instruct"}),
 }
 
@@ -198,7 +198,6 @@ MODEL_PRICES: dict[str, dict[str, ModelPricing | None]] = {
     },
     "codex": {
         "codex-auto-review": ModelPricing(2.5, 15.0, 0.25, 0.0),
-        "gpt-5.3-codex-spark": None,
         "gpt-5.4-mini": ModelPricing(0.75, 4.5, 0.075, 0.0),
         "gpt-5.5": ModelPricing(5.0, 30.0, 0.5, 0.0),
         "gpt-5.6-sol": ModelPricing(4.0, 20.0, 0.4, 0.0),
@@ -227,7 +226,6 @@ MODEL_CONTEXT_WINDOWS: dict[str, dict[str, int | None]] = {
     },
     "codex": {
         "codex-auto-review": 1_050_000,
-        "gpt-5.3-codex-spark": None,
         "gpt-5.4-mini": 400_000,
         "gpt-5.5": 1_050_000,
         "gpt-5.6-sol": 1_050_000,

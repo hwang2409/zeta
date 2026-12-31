@@ -15,6 +15,7 @@ from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
 from ..protocol.terminal_error import (
     MODEL_NOT_FOUND,
+    catalog_error_detail,
     catalog_error_from_message,
     provider_terminal_error,
 )
@@ -176,14 +177,15 @@ def child_failure_result(
             return result
         if error.code == "empty_turn":
             return clean_no_output(text)
+        catalog_error = catalog_error_from_message(error.message) if error.code == MODEL_NOT_FOUND else None
+        if catalog_error is not None:
+            # a provider refusal, or the local admission check whose second line names
+            # the account and its models: the text keeps that line, the fact stays item 3's
+            return terminal_result(
+                state="failed", text=f"agent error: {error.message}",
+                terminal_error=catalog_error if catalog_terminal_error_enabled else None,
+            )
         if error.provider_error and not error.local_connection_failure:
-            if error.code == MODEL_NOT_FOUND:
-                catalog_error = catalog_error_from_message(error.message)
-                if catalog_error is not None:
-                    return terminal_result(
-                        state="failed", text=f"agent error: {catalog_error['message']}",
-                        terminal_error=catalog_error if catalog_terminal_error_enabled else None,
-                    )
             terminal_error = provider_terminal_error(error.code, retryable=error.retryable)
             return terminal_result(
                 state="failed", text=f"agent error: {terminal_error['message']}",
@@ -779,10 +781,14 @@ def has_agent_receipt_suffix(value: str) -> bool:
 
 
 def catalog_failure_receipt_message(value: object) -> str | None:
+    """The catalog failure a receipt reports: its account detail line when it has one."""
     if not isinstance(value, str) or not value.startswith("agent error: "):
         return None
-    error = catalog_error_from_message(_without_agent_receipt_suffix(value).removeprefix("agent error: "))
-    return error["message"] if error is not None else None
+    message = _without_agent_receipt_suffix(value).removeprefix("agent error: ")
+    error = catalog_error_from_message(message)
+    if error is None:
+        return None
+    return catalog_error_detail(message) or error["message"]
 
 
 def _without_agent_receipt_suffix(value: str) -> str:
