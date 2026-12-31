@@ -181,6 +181,11 @@ class RoleDocScan:
         changed, self._seen = seen != self._seen, seen
         return changed
 
+    @property
+    def present(self) -> bool:
+        """The document existed at the last `changed()`."""
+        return self._seen not in (None, False)
+
 
 def live_lane_roles(roles: dict[str, RoleRecord]) -> tuple[RoleRecord, ...]:
     """Roles with a live or queued lead, in role order: the ones a host must keep running."""

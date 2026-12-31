@@ -1187,6 +1187,7 @@ class ServerRuntime:
                 lambda todo: run_work_sink(session_id, EventDescriptor.TODO_UPDATED, {"todo": [dict(item) for item in todo]})
             )
         registry.set_exit_delivery_settled_sink(self._work_changed_sink)
+        state.loop.work_changed_sink = self._work_changed_sink
         sink = self._background_event_sink
         wake_sink = self._background_wake_sink
         if sink is None:

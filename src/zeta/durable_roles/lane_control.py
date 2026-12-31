@@ -14,12 +14,15 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..core.agent_state import LoadedAgentLifecycle, read_agent_lifecycle_state
 from ..core.child_runs import child_run_path
 from ..core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
+from ..core.session_files import SessionError, descend_directory, session_root
+from ..core.store._child_runs import child_run_segments
 from . import RoleConflict, RoleError, RoleRecord, mutate_lane, read_roles
 from .digest_publish import LaneDigestUnavailable, refresh_lane_digest
 from .lane_commands import (
@@ -30,7 +33,14 @@ from .lane_commands import (
     SetLeadHold,
     SkipTicket,
 )
-from .lanes import HoldReason, LaneState, LaneWorktree, project_digest
+from .lanes import (
+    HoldReason,
+    LaneState,
+    LaneWorktree,
+    LeadSlot,
+    Reservation,
+    project_digest,
+)
 
 if TYPE_CHECKING:
     from ..project_registry import ProjectRegistry
@@ -134,14 +144,64 @@ def worktree_available(worktree: LaneWorktree) -> bool:
 
 
 def lead_stopped(sessions_dir: Path, run_id: str) -> bool:
-    """The run's durable lifecycle is terminal. Reads the lifecycle file; takes no lease."""
+    """The run's durable lifecycle is terminal. Reads it with the lifecycle reader; takes no lease."""
     root = run_id.partition(":")[0]
     try:
-        raw = (child_run_path(sessions_dir / root, run_id) / "agent_lifecycle.json").read_bytes()
-        state = json.loads(raw).get("state")
-    except (OSError, ValueError, AttributeError):
+        segments = child_run_segments(root, run_id)
+        components = tuple(part for segment in segments for part in ("agents", str(segment)))
+        path = sessions_dir / root / Path(*components)
+        with session_root(sessions_dir / root) as root_fd, descend_directory(root_fd, components) as directory:
+            lifecycle = read_agent_lifecycle_state(directory, path / "agent_lifecycle.json")
+    except (OSError, SessionError, ValueError):
         return False
-    return state in _TERMINAL
+    return (
+        isinstance(lifecycle, LoadedAgentLifecycle) and lifecycle.value.get("handle") == run_id
+        and lifecycle.value.get("state") in _TERMINAL
+    )
+
+
+class LeadSpawnUnsettled(LaneCommandError):
+    """An unbound reservation's spawn is running, or its record proves neither a lead nor none."""
+
+
+def spawned_run(sessions_dir: Path, epoch: int, reservation: Reservation) -> str | None:
+    """The run an unbound reservation's spawn started, or None when its record proves no lead started.
+
+    Reads the reservation's `IdempotentSpawnSession` record under its source root
+    with the operation's own nonblocking lock, so a spawn still running is seen
+    as running. Raises `LeadSpawnUnsettled` for that and for evidence it cannot read.
+    """
+    from ..core.child_spawn_operation import (
+        ChildSpawnOperation,
+        ChildSpawnOperationError,
+        ChildSpawnOperationIdentity,
+        ParentGeneration,
+    )
+
+    unsettled = LeadSpawnUnsettled(f"the lead spawn for {reservation.ticket} has not settled; wait or cancel it")
+    digest = ChildSpawnOperationIdentity.from_wire(reservation.operation_id, {}).operation_digest
+    try:
+        generation = ParentGeneration.from_directory(
+            sessions_dir, reservation.source_root, observed_storage_epoch=epoch,
+        )
+        operation = ChildSpawnOperation.acquire(generation, digest)
+    except ChildSpawnOperationError:  # busy: the spawn is running now
+        raise unsettled from None
+    try:
+        record = operation.read_record()
+    except ChildSpawnOperationError:
+        raise unsettled from None
+    finally:
+        operation.close()
+    if record is None or record.state == "admitted":
+        return None
+    if record.state == "unavailable":
+        raise unsettled
+    if record.state == "complete" or record.run_id is None:
+        return record.run_id
+    # reserved, worktree_ready or failed: the run exists once its lifecycle does; a replay creates it otherwise.
+    lifecycle = child_run_path(sessions_dir / reservation.source_root, record.run_id) / "agent_lifecycle.json"
+    return record.run_id if lifecycle.exists() else None
 
 
 def _find(roles: dict[str, RoleRecord], lane_id: str) -> tuple[RoleRecord, LaneState]:
@@ -165,38 +225,58 @@ def _new_lane(role_id: str, args: Mapping[str, object]) -> LaneState:
     )
 
 
+def _queue(lane: LaneState, args: Mapping[str, object]) -> LaneCommand:
+    tickets = args.get("tickets")
+    if type(tickets) is not list:
+        raise LaneCommandError("queue needs a tickets list")
+    return EditQueue(tuple(tickets))
+
+
+def _skip(lane: LaneState, args: Mapping[str, object]) -> LaneCommand:
+    ticket = args.get("ticket", lane.queue[0] if lane.queue else None)
+    if type(ticket) is not str:
+        raise LaneCommandError("the lane queue is empty")
+    return SkipTicket(ticket, lane.lead.reservation if lane.lead is not None else None)
+
+
+def _release(slot: LeadSlot) -> LaneCommand:
+    if slot.hold_reason is HoldReason.AMBIGUOUS:
+        # Release would only re-arm the same unproven reservation: never a second lead on a guess.
+        raise LaneCommandError("an ambiguous lead cannot be released; retry or skip it once its run has stopped")
+    return SetLeadHold(slot.reservation, None)
+
+
+# Commands on a lane's lead slot; queue and skip also apply to a vacant lane.
+_SLOT_COMMANDS: dict[str, Callable[[LeadSlot], LaneCommand]] = {
+    "hold": lambda slot: SetLeadHold(slot.reservation, HoldReason.MANUAL),
+    "release": _release,
+    "retry": lambda slot: RetryLead(slot.reservation),
+}
+_LANE_COMMANDS: dict[str, Callable[[LaneState, Mapping[str, object]], LaneCommand]] = {"queue": _queue, "skip": _skip}
+
+
 def _command(action: str, lane: LaneState, args: Mapping[str, object]) -> LaneCommand:
-    slot = lane.lead
-    if action == "queue":
-        tickets = args.get("tickets")
-        if type(tickets) is not list:
-            raise LaneCommandError("queue needs a tickets list")
-        return EditQueue(tuple(tickets))
-    if action == "skip":
-        ticket = args.get("ticket", lane.queue[0] if lane.queue else None)
-        if type(ticket) is not str:
-            raise LaneCommandError("the lane queue is empty")
-        return SkipTicket(ticket, slot.reservation if slot is not None else None)
-    if slot is None:
+    if action in _LANE_COMMANDS:
+        return _LANE_COMMANDS[action](lane, args)
+    if lane.lead is None:
         raise LaneCommandError(f"lane {lane.name} has no lead to {action}")
-    if action == "hold":
-        return SetLeadHold(slot.reservation, HoldReason.MANUAL)
-    if action == "release":
-        return SetLeadHold(slot.reservation, None)
-    if action == "retry":
-        return RetryLead(slot.reservation)
-    raise LaneCommandError(f"unknown lane action {action!r}; use one of {', '.join(LANE_ACTIONS)}")
+    return _SLOT_COMMANDS[action](lane.lead)
 
 
-def _require_stopped(sessions_dir: Path, lane: LaneState, command: LaneCommand) -> None:
-    """Retry and skip replace a lead: a bound one must have stopped, so there is never a second lead."""
+def _require_stopped(sessions_dir: Path, epoch: int, lane: LaneState, command: LaneCommand) -> None:
+    """Retry and skip replace a lead: it must have stopped, so there is never a second lead.
+
+    An unbound reservation may still have started one (a hold between spawn and
+    ConfirmLead, or a crash): its spawn record decides, and an unsettled spawn refuses.
+    """
     slot = lane.lead
-    if not isinstance(command, (RetryLead, SkipTicket)) or slot is None or slot.run_id is None:
+    if not isinstance(command, (RetryLead, SkipTicket)) or slot is None:
         return
     if slot.hold_reason is None and slot.terminal_report is None:
-        raise LaneCommandError(f"lead {slot.run_id} is running; hold it first")
-    if slot.terminal_report is None and not lead_stopped(sessions_dir, slot.run_id):
-        raise LaneCommandError(f"lead {slot.run_id} has not stopped; cancel it first")
+        raise LaneCommandError(f"lead {slot.run_id or slot.reservation.ticket} is running; hold it first")
+    run_id = slot.run_id if slot.run_id is not None else spawned_run(sessions_dir, epoch, slot.reservation)
+    if run_id is not None and slot.terminal_report is None and not lead_stopped(sessions_dir, run_id):
+        raise LaneCommandError(f"lead {run_id} has not stopped; cancel it first")
 
 
 def _still_valid(lane: LaneState | None, command: LaneCommand) -> bool:
@@ -211,6 +291,15 @@ def _still_valid(lane: LaneState | None, command: LaneCommand) -> bool:
     return False
 
 
+def _revalidated(registry: ProjectRegistry, project_id: str, role_id: str, lane_id: str, command: LaneCommand) -> RoleRecord:
+    """The fresh role a lost targeted command retries against, or the conflict again."""
+    fresh = read_roles(registry, project_id).get(role_id)
+    lane = None if fresh is None else next((item for item in fresh.lanes if item.lane_id == lane_id), None)
+    if fresh is None or isinstance(command, (EditQueue, CreateLane)) or not _still_valid(lane, command):
+        raise RoleConflict("role CAS conflict")
+    return fresh
+
+
 def commit_lane(
     registry: ProjectRegistry, project_id: str, record: RoleRecord, lane_id: str, command: LaneCommand,
     *, retries: int,
@@ -222,23 +311,30 @@ def commit_lane(
                 registry, project_id, record.role_id, lane_id=lane_id, expected_revision=record.revision,
                 operation_id=operation_id(record), command=command, permit=lane_permit,
             )
-        except RoleConflict:
-            fresh = read_roles(registry, project_id).get(record.role_id)
-            lane = None if fresh is None else next((item for item in fresh.lanes if item.lane_id == lane_id), None)
-            if attempt == retries or isinstance(command, (EditQueue, CreateLane)) or not _still_valid(lane, command):
+            break
+        except RoleConflict as conflict:
+            if attempt == retries:
                 raise
-            assert fresh is not None
-            record = fresh
-            continue
-        after = read_roles(registry, project_id).get(record.role_id)
-        if after is None:
-            raise RoleConflict("role changed")
-        try:
-            refresh_lane_digest(registry, project_id, lane_id, permit=digest_permit)
-        except (LaneDigestUnavailable, RoleConflict):
-            pass  # the commit stands; the next refresh repairs the projection
-        return after
-    raise AssertionError("unreachable")
+            try:
+                record = _revalidated(registry, project_id, record.role_id, lane_id, command)
+            except RoleConflict:
+                raise conflict from None
+    after = read_roles(registry, project_id).get(record.role_id)
+    if after is None:
+        raise RoleConflict("role changed")
+    try:
+        refresh_lane_digest(registry, project_id, lane_id, permit=digest_permit)
+    except (LaneDigestUnavailable, RoleConflict):
+        pass  # the commit stands; the next refresh repairs the projection
+    return after
+
+
+def _create_command(roles: dict[str, RoleRecord], role_id: str | None, args: Mapping[str, object]) -> tuple[RoleRecord, LaneCommand, str]:
+    record = roles.get(role_id) if role_id is not None else None
+    if record is None:
+        raise LaneCommandError("create needs the role that owns the lane")
+    lane = _new_lane(record.role_id, args)
+    return record, CreateLane(lane), lane.lane_id
 
 
 def run_lane_command(
@@ -250,25 +346,17 @@ def run_lane_command(
     if action not in LANE_ACTIONS:
         raise LaneCommandError(f"unknown lane action {action!r}; use one of {', '.join(LANE_ACTIONS)}")
     roles = read_roles(registry, project_id)
-    if action == "create":
-        record = roles.get(role_id) if role_id is not None else None
-        if record is None:
-            raise LaneCommandError("create needs the role that owns the lane")
-        try:
-            lane = _new_lane(record.role_id, args)
-        except (TypeError, ValueError) as exc:
-            raise LaneCommandError(str(exc)) from None
-        command: LaneCommand = CreateLane(lane)
-        lane_id = lane.lane_id
-    else:
-        if lane_id is None:
+    try:
+        if action == "create":
+            record, command, lane_id = _create_command(roles, role_id, args)
+        elif lane_id is None:
             raise LaneCommandError(f"{action} needs a lane_id")
-        record, lane = _find(roles, lane_id)
-        try:
+        else:
+            record, lane = _find(roles, lane_id)
             command = _command(action, lane, args)
-        except (TypeError, ValueError) as exc:
-            raise LaneCommandError(str(exc)) from None
-        _require_stopped(sessions_dir, lane, command)
+            _require_stopped(sessions_dir, registry._storage_lease.observed_epoch, lane, command)
+    except (TypeError, ValueError) as exc:
+        raise LaneCommandError(str(exc)) from None
     after = commit_lane(registry, project_id, record, lane_id, command, retries=1)
     committed = next((item for item in after.lanes if item.lane_id == lane_id), None)
     if committed is None:
@@ -277,6 +365,7 @@ def run_lane_command(
 
 
 __all__ = [
-    "LANE_ACTIONS", "LaneCommandError", "commit_lane", "lane_line", "lane_permit", "lane_row",
-    "lane_rows", "lead_stopped", "run_lane_command", "worktree_available", "worktree_for",
+    "LANE_ACTIONS", "LaneCommandError", "LeadSpawnUnsettled", "commit_lane", "lane_line", "lane_permit",
+    "lane_row", "lane_rows", "lead_stopped", "run_lane_command", "spawned_run", "worktree_available",
+    "worktree_for",
 ]

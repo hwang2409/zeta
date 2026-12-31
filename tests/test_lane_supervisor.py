@@ -22,6 +22,7 @@ from tests.support.owned import await_or_fail, owned_app
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
 from zeta.cli.main import build_parser
+from zeta.core.child_spawn_operation import ChildSpawnOperation, ChildSpawnOperationIdentity, ParentGeneration
 from zeta.core.session import SessionManager
 from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
 from zeta.durable_roles.lane_commands import EditQueue, ReserveLead, SkipTicket
@@ -107,6 +108,8 @@ class _RootLoop:
         self._turn_active = False
         self._lane_notices = ()
         self._lane_supervisor = None
+        self._child_recovery_sources = ()
+        self.work_changed_sink = None
         self.role_host = role_host
         self.notices: list[str] = []
         self.admitted: list[dict] = []
@@ -234,7 +237,11 @@ async def test_a_lead_that_does_not_finish_done_holds_until_retry_or_skip(lanes,
                 )
             run_dir = env.sessions / env.root / "agents" / "1"
             run_dir.mkdir(parents=True)
-            (run_dir / "agent_lifecycle.json").write_text(json.dumps({"state": "canceled"}))
+            (run_dir / "agent_lifecycle.json").write_text(json.dumps({
+                "handle": f"{env.root}:1", "state": "canceled", "started_at": "2026-12-30T00:00:00+00:00",
+                "finished_at": "2026-12-30T00:01:00+00:00", "depth": 1, "current_step": "canceled",
+                "agent_type": "lead",
+            }))
         retried = await asyncio.to_thread(
             run_lane_command, env.registry, env.sessions, env.project, action="retry", lane_id=lane.lane_id,
         )
@@ -366,11 +373,23 @@ async def test_an_unavailable_worktree_or_profile_holds_the_lane(lanes, blocker,
     assert loop.notices[-1] == f"[zeta] lane: lane durable: held: {blocker}"
 
 
-async def test_an_unbound_reservation_of_an_earlier_root_holds_ambiguous(lanes):
+def _hold_spawn(env, reservation):
+    """Hold the reservation's spawn operation, as a spawn still running in another process does."""
+    generation = ParentGeneration.from_directory(
+        env.sessions, reservation.source_root, observed_storage_epoch=env.registry._storage_lease.observed_epoch,
+    )
+    digest = ChildSpawnOperationIdentity.from_wire(reservation.operation_id, {}).operation_digest
+    return ChildSpawnOperation.acquire(generation, digest)
+
+
+@pytest.mark.parametrize("spawn", ["unstarted", "in-flight"])
+async def test_an_unbound_reservation_of_an_earlier_root_is_settled_by_its_spawn_record(lanes, spawn):
     env = lanes
     await asyncio.to_thread(_create, env, ["ZETA-1"])
     record, lane = await asyncio.to_thread(_lane, env)
     await asyncio.to_thread(commit_lane, env.registry, env.project, record, lane.lane_id, ReserveLead(), retries=0)
+    _, lane = await asyncio.to_thread(_lane, env)
+    earlier = lane.lead.reservation
     opened = await asyncio.to_thread(
         env.manager.create, provider="codex", model=MODEL, cwd=env.tmp_path, project_id=env.project,
     )
@@ -382,14 +401,26 @@ async def test_an_unbound_reservation_of_an_earlier_root_holds_ambiguous(lanes):
             claim.switch(expected=claim.read(), switch_id="c" * 32, new_root=successor, refs=(), permit=host.host_permit)
 
     await asyncio.to_thread(switch)
+    held = await asyncio.to_thread(_hold_spawn, env, earlier) if spawn == "in-flight" else None
     loop = _RootLoop(env)
     loop.store.session_id = successor
-    async with AsyncExitStack() as stack:
-        await _supervise(stack, env, loop)
-    _, lane = await asyncio.to_thread(_lane, env)
-    # The earlier root may have started a lead before the switch: never a second one on a guess.
-    assert lane.lead.reservation.source_root == env.root and lane.lead.hold_reason.value == "ambiguous"
-    assert env.spawned == {}
+    try:
+        async with AsyncExitStack() as stack:
+            supervisor = await _supervise(stack, env, loop)
+            if held is None:
+                await _settle(supervisor, "the proven-unstarted reservation retries here")
+            _, lane = await asyncio.to_thread(_lane, env)
+    finally:
+        if held is not None:
+            await asyncio.to_thread(held.close)
+    if spawn == "in-flight":
+        # The earlier root may be starting a lead right now: never a second one on a guess.
+        assert lane.lead.reservation == earlier and lane.lead.hold_reason.value == "ambiguous"
+        assert env.spawned == {}
+    else:
+        # Its spawn record proves the earlier root started no lead: a new attempt here, exactly one lead.
+        assert (lane.lead.reservation.source_root, lane.lead.reservation.attempt) == (successor, 2)
+        assert list(env.spawned.values()) == [f"{successor}:1"] and lane.lead.run_id == f"{successor}:1"
 
 
 async def test_lane_tool_row_renders_its_status():

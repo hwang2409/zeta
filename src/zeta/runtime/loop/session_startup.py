@@ -80,6 +80,8 @@ class SessionStartupMixin:
     # The host's upgrade fence (`RoleHost`), set by a host that has one; lanes start nothing while it is paused.
     role_host: Any = None
     _lane_supervisor: Any = None
+    # A serve host's work-changed sink (any thread): the lane supervisor calls it when its `live` flips.
+    work_changed_sink: Callable[[], None] | None = None
     _lane_notices: tuple[str, ...] = ()
     _recovery_source: Any = None
 

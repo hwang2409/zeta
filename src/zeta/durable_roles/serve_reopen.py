@@ -118,7 +118,8 @@ class RoleReopen:
             scan = self._scans.setdefault(project_id, RoleDocScan(self._registry, project_id))
             try:
                 if scan.changed() or project_id not in self._cache:
-                    roles = read_roles(self._registry, project_id)
+                    # No role document, no roles: never take its lock (a read-only serve writes nothing).
+                    roles = read_roles(self._registry, project_id) if scan.present else {}
                     self._cache[project_id] = tuple((r.role_id, r.current_root) for r in live_lane_roles(roles))
             except (RoleError, OSError):
                 self._cache.pop(project_id, None)
@@ -128,12 +129,16 @@ class RoleReopen:
 
     async def tick(self) -> None:
         candidates = await asyncio.to_thread(self._candidates)
-        hosted = self._host.hosted_roots()
+        roles = {role_id for role_id, _ in candidates}
         roots = {root for _, root in candidates}
         self._free = {root: count for root, count in self._free.items() if root in roots}
+        self._released = {root: at for root, at in self._released.items() if root in roots}
+        self._notices = {role: text for role, text in self._notices.items() if role in roles}
         for role_id, root in candidates:
             released = self._released.get(root)
-            if root in hosted or (released is not None and self._clock() - released < ROLE_RELEASE_GRACE):
+            if root in self._host.hosted_roots() or (
+                released is not None and self._clock() - released < ROLE_RELEASE_GRACE
+            ):
                 self._free.pop(root, None)
                 continue
             if await asyncio.to_thread(root_owned, self._sessions, root):
@@ -145,7 +150,9 @@ class RoleReopen:
             if self._paused():
                 return
             self._free.pop(root, None)
-            await self._open(role_id, root)
+            # The probe ran off-loop: a client may have opened the root meanwhile.
+            if root not in self._host.hosted_roots():
+                await self._open(role_id, root)
 
     async def _open(self, role_id: str, root: str) -> None:
         # Marked on the loop before the off-loop open, so the fenced inventory reads None from here.

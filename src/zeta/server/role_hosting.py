@@ -33,9 +33,10 @@ class ServeRoleHosting:
             launch.role_host = self.host
 
     def _loops(self) -> Iterator[AgentLoop]:
-        for record in self._server.controllers.records():
+        controllers = self._server.controllers
+        for record in controllers.records():
             loop = record.runtime.loop
-            if loop is not None and not record.closing:
+            if loop is not None and not controllers.is_closing(record.control):
                 yield loop
 
     def start(self) -> None:
@@ -73,9 +74,7 @@ class ServeRoleHosting:
             # A headless open (no role target): a role held elsewhere raises role_busy, never a takeover.
             await use.runtime.resume_session(root_id)
         except BaseException:
-            closed = controllers.retire(use.record)
-            use.release()
-            await asyncio.shield(closed)
+            await self.close_unadmitted(use)
             raise
         return use
 
@@ -84,6 +83,7 @@ class ServeRoleHosting:
         opened.release()
 
     async def close_unadmitted(self, opened: SessionUse) -> None:
+        """Close a pair this worker opened and never parked: no client saw it, as a failed swap's incoming pair."""
         closed = self._server.controllers.retire(opened.record)
         opened.release()
         await asyncio.shield(closed)
