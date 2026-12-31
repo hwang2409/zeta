@@ -32,10 +32,13 @@ def build_mcp_client(
         raise MCPServerPolicyError(f"{config.name}: skipped by tool policy")
     spill_store = registry.spills if registry is not None else None
     mcp_limits = registry.mcp_limits if registry is not None else None
+    form_enabled = registry is not None and registry.mcp_forms.available
     if config.transport == "stdio":
-        return StdioMCPClient(config, spill_store=spill_store, limits=mcp_limits, capture_stderr=capture_stderr)
+        return StdioMCPClient(config, spill_store=spill_store, limits=mcp_limits, capture_stderr=capture_stderr,
+                              form_enabled=form_enabled)
     return StreamableHTTPMCPClient(
-        config, home=home, spill_store=spill_store, limits=mcp_limits
+        config, home=home, spill_store=spill_store, limits=mcp_limits,
+        form_enabled=form_enabled
     )
 
 

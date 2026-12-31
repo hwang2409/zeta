@@ -10,7 +10,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
@@ -1416,11 +1416,14 @@ class SessionTreeBudget:
         self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
     ) -> dict[str, ReplyIntent]:
         """Stage immutable terminal intents together, before any remote send."""
-        def stage(_epoch: int, _fd: int, box: _LedgerBox):
+        def stage(epoch: int, _fd: int, box: _LedgerBox):
             ledger = box.ledger
+            # A home below the reply-cause epoch keeps today's rows and request bytes.
+            with_cause = feature_enabled(epoch, StorageFeature.REPLY_CAUSE)
             return {
                 aid: apply_stage_terminal_reply(
-                    ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+                    ledger, aid, reason, envelope if with_cause else replace(envelope, cause=None),
+                    is_timestamp=_timestamp, error_factory=BudgetError,
                 )
                 for aid, envelope in envelopes.items()
             }, ledger.snapshot() if ledger is not None else None
