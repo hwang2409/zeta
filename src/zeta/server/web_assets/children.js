@@ -1,4 +1,4 @@
-import {$, phoneMedia} from "./transcript.js";
+import {$, phoneMedia, sessionTitle} from "./transcript.js";
 import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from "./child-replay.js";
 import {childTree, childName} from "./child-tree.js";
 
@@ -174,7 +174,7 @@ export function childrenView() {
     panel.dataset.narrow = "tree";
     panel.hidden = false;
     updateBackRoot();
-    note("children-root", [`Parent: ${root.name || "Untitled session"}`, root.id].filter(Boolean).join(" · "));
+    note("children-root", [`Parent: ${root.name || sessionTitle(root.row)}`, root.id].filter(Boolean).join(" · "));
     $("children-title").focus();
     void refresh();
   }

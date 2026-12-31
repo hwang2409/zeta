@@ -2,6 +2,33 @@ import {renderToolCard} from "./diff.js";
 
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
+const startDateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium"});
+
+export function cwdBasename(cwd) {
+  if (typeof cwd !== "string") return "";
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return cwd.trim() ? "/" : "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts.at(-1) || trimmed;
+}
+
+export function sessionTitle(row) {
+  if (!row) return "Untitled session";
+  const name = typeof row.name === "string" ? row.name.trim() : "";
+  if (name) return name;
+  const preview = typeof row.first_message_preview === "string"
+    ? row.first_message_preview.replace(/\s+/g, " ").trim()
+    : "";
+  if (preview) return preview;
+  const base = cwdBasename(row.cwd);
+  const stamp = row.created_at || row.updated_at;
+  const date = stamp ? new Date(stamp) : null;
+  const dateText = date && Number.isFinite(date.valueOf()) ? startDateFormat.format(date) : "";
+  if (base && dateText) return `${base} · ${dateText}`;
+  if (base) return base;
+  if (dateText) return `Session · ${dateText}`;
+  return "Untitled session";
+}
 
 function element(tag, className, text = "") {
   const node = document.createElement(tag);
@@ -125,7 +152,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
         layout.dataset.pane = "transcript";
       }
       $("session-head").hidden = false;
-      $("session-title").textContent = session.name || "Untitled session";
+      $("session-title").textContent = sessionTitle(session);
       $("session-meta").textContent = [session.session_id, [session.provider, session.model].filter(Boolean).join(" / ")].filter(Boolean).join(" · ");
     },
     catalog() {
