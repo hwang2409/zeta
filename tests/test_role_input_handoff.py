@@ -14,6 +14,7 @@ from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, owned_app
 from tests.support.replay_transport import connect_replay, negotiate
+from tests.support.role_host import bind_role
 from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import initialize_storage_home
 from tests.test_watch_authority import ATTEMPT, RUN_GRANT, Provider
@@ -23,6 +24,7 @@ from zeta.agent.pending_delivery import DeliveryPublications, StepDeliveryFlow
 from zeta.attention_records import AttentionStore
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
+from zeta.core.session_files import SessionError
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import AdmittedWatchInput
 from zeta.durable_roles import RoleBusy, RoleError, RoleRef, canonical_refs, claim_role
@@ -172,17 +174,17 @@ async def test_role_switch_validates_joined_original(tmp_path, monkeypatch, surf
         if surface == "tui":
             args = build_parser().parse_args(["--resume", binding.root_id, "--provider", "codex"])
             if refusal is not None:
-                with pytest.raises(RoleError, match=refusal):
-                    app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                with pytest.raises(SessionError, match=refusal):
+                    app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
                     await stack.enter_async_context(owned_app(app))
                 return None
-            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
             await stack.enter_async_context(owned_app(app))
             await await_or_fail(start_prompt_during_activation(app, SimpleNamespace(), None), what="activate TUI role")
             return app
         server = await asyncio.to_thread(
             ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
-            backend_factory=backend, role_resume=binding,
+            backend_factory=backend, **bind_role(monkeypatch, binding, {}),
         )
         stack.push_async_callback(server.close)
         await server.start()

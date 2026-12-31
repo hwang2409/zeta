@@ -17,6 +17,7 @@ from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate
+from tests.support.role_host import bind_role
 from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId, AccountStore
@@ -182,7 +183,7 @@ async def test_frontend_role_claim(tmp_path, monkeypatch, surface, outcome):
     async def resume(frontend, config, *, fails=False, cancelled=False):
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-            app = await asyncio.to_thread(create_app, args, role_resume=config)
+            app = await asyncio.to_thread(create_app, bind_role(monkeypatch, config, args))
             await frontend.enter_async_context(owned_app(app))
             if cancelled:
                 async with asyncio.TaskGroup() as group:
@@ -199,7 +200,7 @@ async def test_frontend_role_claim(tmp_path, monkeypatch, surface, outcome):
             return app
         server = await asyncio.to_thread(
             ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
-            backend_factory=backend, role_resume=config,
+            backend_factory=backend, **bind_role(monkeypatch, config, {}),
         )
         frontend.push_async_callback(server.close)
         await server.start()
@@ -420,7 +421,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
     try:
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
             async with owned_app(app) as owner:
                 owner.release_with(release_writer.set)
                 run_task = owner.task(asyncio.create_task(app.run()))
@@ -440,7 +441,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
         else:
             server = await asyncio.to_thread(
                 ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
-                backend_factory=backend, role_resume=binding,
+                backend_factory=backend, **bind_role(monkeypatch, binding, {}),
             )
             await server.start()
             client = await connect_replay(server, "unix")
@@ -480,7 +481,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
         async with AsyncExitStack() as frontend:
             if surface == "tui":
                 args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
                 await frontend.enter_async_context(owned_app(app))
                 activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
                 await await_or_fail(activation, what="TUI cold retry activation")
@@ -488,7 +489,7 @@ async def test_activation_offload_cancel_joins_before_claim_release(tmp_path, mo
             else:
                 server = await asyncio.to_thread(
                     ZetaServer, home=home, cwd=tmp_path, socket_path=short_socket_path(home),
-                    backend_factory=backend, role_resume=binding,
+                    backend_factory=backend, **bind_role(monkeypatch, binding, {}),
                 )
                 frontend.push_async_callback(server.close)
                 await server.start()
@@ -653,7 +654,7 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
     try:
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
             async with owned_app(app) as owner:
                 owner.release_with(release_writer.set)
                 activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
@@ -671,7 +672,7 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
                 home=home,
                 cwd=tmp_path,
                 socket_path=short_socket_path(home),
-                role_resume=binding,
+                **bind_role(monkeypatch, binding, {}),
             )
             await server.start()
             client = await connect_replay(server, "unix")
@@ -707,7 +708,7 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
         async with AsyncExitStack() as frontend:
             if surface == "tui":
                 args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
                 await frontend.enter_async_context(owned_app(app))
                 activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
                 await await_or_fail(activation, what="TUI cold reopen activation")
@@ -718,7 +719,7 @@ async def test_keyed_memory_provider_rejection_joins_before_claim_release(
                     home=home,
                     cwd=tmp_path,
                     socket_path=short_socket_path(home),
-                    role_resume=binding,
+                    **bind_role(monkeypatch, binding, {}),
                 )
                 frontend.push_async_callback(server.close)
                 await server.start()
@@ -883,7 +884,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
     try:
         if surface == "tui":
             args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-            app = await asyncio.to_thread(create_app, args, role_resume=binding)
+            app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
             async with owned_app(app) as owner:
                 owner.release_with(release_writer.set)
                 activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
@@ -907,7 +908,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
                 home=home,
                 cwd=tmp_path,
                 socket_path=short_socket_path(home),
-                role_resume=binding,
+                **bind_role(monkeypatch, binding, {}),
             )
             await server.start()
             client = await connect_replay(server, "unix")
@@ -955,7 +956,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
         async with AsyncExitStack() as frontend:
             if surface == "tui":
                 args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
-                app = await asyncio.to_thread(create_app, args, role_resume=binding)
+                app = await asyncio.to_thread(create_app, bind_role(monkeypatch, binding, args))
                 await frontend.enter_async_context(owned_app(app))
                 activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
                 await await_or_fail(activation, what="TUI cold reopen activation")
@@ -966,7 +967,7 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
                     home=home,
                     cwd=tmp_path,
                     socket_path=short_socket_path(home),
-                    role_resume=binding,
+                    **bind_role(monkeypatch, binding, {}),
                 )
                 frontend.push_async_callback(server.close)
                 await server.start()
