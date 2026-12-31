@@ -367,6 +367,7 @@ async def _fetch_codex(
         rank = priority if type(priority) is int and priority >= 0 else None
         models.setdefault(slug, ListedModel(slug, rank, entry.get("visibility") == "list"))
     listed, complete = _capped(tuple(models.values()), complete)
+    complete = complete and bool(listed)  # an empty body cannot refuse anything
     return _Fetched(listed, complete, _etag(response) if complete else None)
 
 

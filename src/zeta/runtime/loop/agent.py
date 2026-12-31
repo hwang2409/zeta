@@ -272,6 +272,7 @@ class AgentLoop(
         self._background_child_cancellers: dict[str, Callable[[], None]] = {}
         self._background_child_watchers: dict[str, asyncio.Task[Any]] = {}
         self._background_event_sink: Callable[[StreamEvent], None] | None = None
+        self._model_notices: list[StreamEvent] = []
         self._mcp_notice_sink: Callable[[str], None] | None = None
         self._mcp_prompt_refresh: Callable[[MCPMount], None] | None = None
         self._activated = False
@@ -812,6 +813,8 @@ class AgentLoop(
                 await step_delivery.admit_terminal("foreground_end")
             yield StreamEvent(StreamEventType.AGENT_END)
             return
+        while self._model_notices:
+            yield self._model_notices.pop(0)
         foreground = self.tool_registry.delivery_policy
         self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None

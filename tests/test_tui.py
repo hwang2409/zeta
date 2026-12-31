@@ -2513,6 +2513,13 @@ def test_scrollback_stream_events_render() -> None:
         StreamEventType.ACCOUNT_STATE_UNKNOWN: StreamEvent(
             StreamEventType.ACCOUNT_STATE_UNKNOWN
         ),
+        StreamEventType.MODEL_SUCCESSOR: StreamEvent(
+            StreamEventType.MODEL_SUCCESSOR,
+            data={
+                "configured_model": "gpt-5.6-sol", "successor_model": "gpt-6.2-sol", "provider": "codex",
+                "source": "settings", "account": "codex:work1",
+            },
+        ),
         StreamEventType.TOOL_EXECUTION_START: StreamEvent(
             StreamEventType.TOOL_EXECUTION_START, tool_call=call
         ),

@@ -8,20 +8,24 @@ route admits. Request paths use ``serving_refusal``, which only reads memory.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from typing import Literal
 
 from ..config.settings import OpenAIEndpoint, load_settings
 from ..models.catalog import (
     CatalogRoute,
     EndpointSource,
+    ModelSuccessor,
     ModelUnavailable,
     ModelUnavailableError,
     OpenAIModelName,
     may_refuse,
     model_refusal,
+    model_successor,
 )
 from ..protocol.terminal_error import MODEL_NOT_FOUND
-from ..protocol.types import ErrorInfo
+from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
 from .registry import AccountError, AccountId
 from .static import StaticCredentials
 from .store import AccountStore
@@ -111,3 +115,37 @@ def wake_on_provider_refusal(backend: object, error: ErrorInfo, source: object) 
     """
     if error.provider_error and error.code == MODEL_NOT_FOUND and not isinstance(source, ModelUnavailableError):
         wake_listing_refresh(backend)
+
+
+SuccessorSource = Literal["profile", "settings", "default"]
+_NOTICED: set[tuple[str, str]] = set()
+_NOTICED_LOCK = threading.Lock()
+
+
+def successor_event(successor: ModelSuccessor, source: SuccessorSource) -> StreamEvent | None:
+    """The ``model_successor`` notice, only the first time this process substitutes this pair."""
+    key = (successor.configured, successor.successor)
+    with _NOTICED_LOCK:
+        if key in _NOTICED:
+            return None
+        _NOTICED.add(key)
+    return StreamEvent(StreamEventType.MODEL_SUCCESSOR, data={
+        "configured_model": successor.configured,
+        "successor_model": successor.successor,
+        "provider": successor.provider,
+        "source": source,
+        "account": successor.account,
+    })
+
+
+def configured_model(model: str, source: SuccessorSource) -> tuple[str, StreamEvent | None]:
+    """The model a configured default runs on: itself, or its successor when no account can serve it.
+
+    Pure: reads published listings only (see ``model_successor`` for the rule). Only a
+    configured default comes here; a model a user or client named keeps its refusal.
+    The event is the notice to show, or None when nothing changed or it was shown before.
+    """
+    successor = model_successor(model)
+    if successor is None:
+        return model, None
+    return successor.successor, successor_event(successor, source)

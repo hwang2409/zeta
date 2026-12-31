@@ -9594,6 +9594,63 @@
         "type": "object"
       }
     },
+    "model_successor": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "model_successor_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "configured_model": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "source": {
+                "enum": [
+                  "profile",
+                  "settings",
+                  "default"
+                ]
+              },
+              "successor_model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "account",
+              "configured_model",
+              "provider",
+              "source",
+              "successor_model"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "model_successor"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "notification_context_associated": {
       "access": "read",
       "destination": "session",
@@ -11722,6 +11779,10 @@
       "requires": []
     },
     "model_input_ids": {
+      "implies": [],
+      "requires": []
+    },
+    "model_successor_v1": {
       "implies": [],
       "requires": []
     },

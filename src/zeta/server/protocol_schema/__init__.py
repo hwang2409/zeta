@@ -326,6 +326,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'with `-32005` `model_unavailable` and bounded typed data; see '
         '[model availability](#model-availability-model_availability_v1-feature)'
     ),
+    FeatureDescriptor.MODEL_SUCCESSOR_V1: (
+        'adds the `model_successor` event: a configured default model no account can serve runs on its '
+        'successor; see [model successor](#model-successor-model_successor_v1-feature)'
+    ),
 }
 
 

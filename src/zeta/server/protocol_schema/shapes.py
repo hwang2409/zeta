@@ -441,6 +441,10 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
     }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
+    "model_successor": ({"data": _object({
+        "configured_model": STRING, "successor_model": STRING, "provider": STRING,
+        "source": _enum("profile", "settings", "default"), "account": STRING,
+    })}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live
