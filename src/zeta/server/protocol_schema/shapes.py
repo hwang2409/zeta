@@ -373,7 +373,7 @@ NOTICES: dict[str, dict[str, object]] = {
     }),
     "task_exit_notification": _notice(
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
-        {"output_tail": STRING},
+        {"output_tail": STRING, "background_phase": STRING, "note": STRING},
     ),
     "project_inbox_notification": _notice("project_inbox", {
         "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
@@ -451,6 +451,8 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"id": STRING, "role": STRING},
     ),
     "agent_end": (_DATA, {}),
+    # live only, never in session_history; one per root turn end or new approval wait
+    "operator_notification": ({"data": _object({"kind": _enum("completion", "approval", "error")}, closed=True)}, {}),
     # the frame-size fallback drops data
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
         "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget"),

@@ -327,10 +327,11 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"list.enum": ["action", "fyi"], "offset.minimum": 0},
         ),
         "generate_image": (
-            "prompt=string quality=string size=string",
+            "image=string prompt=string quality=string size=string",
             "prompt",
             {
                 "additionalProperties": False,
+                "image.minLength": 1,
                 "prompt.minLength": 1,
                 "quality.enum": ["auto", "low", "medium", "high"],
                 "size.enum": ["auto", "1024x1024", "1536x1024", "1024x1536"],
@@ -390,9 +391,15 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             "attention_id decision",
         ),
         "run_background": (
-            "command=string cwd=unconstrained",
+            "command=string cwd=unconstrained max_output=integer timeout=number",
             "command",
-            {"command.minLength": 1},
+            {
+                "command.minLength": 1,
+                "max_output.maximum": 1048576,
+                "max_output.minimum": 4,
+                "timeout.exclusiveMinimum": 0,
+                "timeout.maximum": 3600,
+            },
         ),
         "search": (
             "context=integer max=integer paths=array paths[]=string pattern=string",

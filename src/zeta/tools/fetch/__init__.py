@@ -99,6 +99,14 @@ def _format_safety_ceiling(size: int) -> str:
     return f"{size} bytes"
 
 
+class FetchHTTPError(ValueError):
+    """A rejected HTTP response; callers can classify it without parsing text."""
+
+    def __init__(self, status_code: int, reason: str) -> None:
+        self.status_code = status_code
+        super().__init__(f"request failed: HTTP {status_code} {reason}")
+
+
 class _DecompressionFailed(Exception):
     """Raised when a compressed response body cannot be decoded."""
 
@@ -409,9 +417,7 @@ async def _request_and_decode(
                     if effect is not None:
                         effect.failure = "http_status"
                     reason = response.reason_phrase or "HTTP error"
-                    raise ValueError(
-                        f"request failed: HTTP {response.status_code} {reason}"
-                    )
+                    raise FetchHTTPError(response.status_code, reason)
                 if effect is not None:
                     effect.failure = "decode"
                 partial_notice = await _decode_body_to_file(

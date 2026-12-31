@@ -246,6 +246,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._execution: dict[str, ApprovedExecution] = {}
         self._denial_reasons: dict[ApprovalKey, str] = {}
         self.capture_recorder = None
+        # Set by the root loop: called once each time an ask starts waiting for the operator.
+        self.on_operator_wait: Callable[[], None] | None = None
     def bind_store(self, store: ConversationStore) -> None:
         self._store = store
 
@@ -1429,6 +1431,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
+            if self.on_operator_wait is not None:
+                self.on_operator_wait()
             from ._facts import observe_wait
 
             return await observe_wait(

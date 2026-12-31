@@ -9601,6 +9601,48 @@
         "type": "object"
       }
     },
+    "operator_notification": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "operator_notification_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "completion",
+                  "approval",
+                  "error"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "operator_notification"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "parked_session_changed": {
       "access": "controller_read",
       "destination": "connection",
@@ -10779,6 +10821,9 @@
               },
               {
                 "properties": {
+                  "background_phase": {
+                    "type": "string"
+                  },
                   "exit_code": {
                     "anyOf": [
                       {
@@ -10798,6 +10843,9 @@
                   },
                   "kind": {
                     "const": "task_exited"
+                  },
+                  "note": {
+                    "type": "string"
                   },
                   "origin": {
                     "const": "notification"
@@ -11043,6 +11091,9 @@
         "properties": {
           "data": {
             "properties": {
+              "background_phase": {
+                "type": "string"
+              },
               "exit_code": {
                 "anyOf": [
                   {
@@ -11062,6 +11113,9 @@
               },
               "kind": {
                 "const": "task_exited"
+              },
+              "note": {
+                "type": "string"
               },
               "origin": {
                 "const": "notification"
@@ -11603,6 +11657,12 @@
         "session_replay_seq"
       ]
     },
+    "inbox_reply_cause_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "inbox_reply_to_v1": {
       "implies": [],
       "requires": [
@@ -11684,6 +11744,10 @@
       "requires": []
     },
     "openai_model_metadata": {
+      "implies": [],
+      "requires": []
+    },
+    "operator_notification_v1": {
       "implies": [],
       "requires": []
     },
@@ -16269,6 +16333,12 @@
         "properties": {
           "data": {
             "properties": {
+              "close_status": {
+                "enum": [
+                  "pending",
+                  "failed"
+                ]
+              },
               "message_id": {
                 "type": "string"
               },

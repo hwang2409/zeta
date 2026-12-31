@@ -33,6 +33,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
+from ..input_redaction import redact_oauth_callbacks
 from . import hyperlinks
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
@@ -656,6 +657,11 @@ def build_key_bindings(
 
     def insert_newline(event: KeyPressEvent) -> None:
         event.current_buffer.insert_text("\n")
+
+    @bindings.add(Keys.BracketedPaste, filter=has_focus(DEFAULT_BUFFER) & ~panel_mode)
+    def paste_text(event: KeyPressEvent) -> None:
+        text = event.data.replace("\r\n", "\n").replace("\r", "\n")
+        event.current_buffer.insert_text(redact_oauth_callbacks(text))
 
     @bindings.add(*resolved_keys["submit"], filter=~panel_mode)
     def submit(event: KeyPressEvent) -> None:

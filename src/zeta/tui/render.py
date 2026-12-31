@@ -103,6 +103,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    mcp_discover_label,
     read_content,
     read_header,
     sandbox_status_line,
@@ -153,7 +154,7 @@ def _websearch_summary(call: ToolCall, structured: object) -> str | None:
 
 
 def _generated_image_label(structured: object) -> str | None:
-    """One line for a generate_image result: its size, format, and saved path."""
+    """One line for a generate_image result: its size, format, input if edited, and saved path."""
 
     if not isinstance(structured, dict):
         return None
@@ -161,6 +162,9 @@ def _generated_image_label(structured: object) -> str | None:
     if not all(isinstance(value, str) and value for value in fields):
         return None
     size, image_format, path = (_strip_terminal_controls(str(value)) for value in fields)
+    source = structured.get("source")
+    if isinstance(source, str) and source:
+        return f"edited {size} {image_format} {_strip_terminal_controls(source)} -> {path}"
     return f"generated {size} {image_format} -> {path}"
 
 
@@ -590,6 +594,8 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
     StreamEventType.ASSISTANT_RESET,
     StreamEventType.TURN_END,
     StreamEventType.AGENT_END,
+    # the terminal bell and OSC 9 desktop notice, never a scrollback row
+    StreamEventType.OPERATOR_NOTIFICATION,
 })
 STREAM_EVENTS_HIDDEN = frozenset()
 
@@ -687,6 +693,10 @@ def _project_notification(
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "hook_notice":
+        # a live hook diagnostic; never stored and never model context
+        text = event.data.get("text")
+        return Text(f"[zeta] {text}", style=theme.WARNING) if isinstance(text, str) else None
     if kind == "project_registry_busy":
         # the same startup notice a local session prints
         text = event.data.get("text")
@@ -717,8 +727,11 @@ def _project_notification(
         headline = event.data.get("headline", "")
         if type(task_id) is not str or type(headline) is not str:
             return Text("background task notification unavailable", style=theme.ERROR)
-        style = theme.RECEIPT if code == 0 else theme.ERROR
-        message = f"⏺ task {task_id} exited ({code}) · {headline}"
+        timed_out = event.data.get("background_phase") == "task_timeout"
+        style = theme.RECEIPT if code == 0 and not timed_out else theme.ERROR
+        status = "timed out" if timed_out else "exited"
+        outcome = f"{status} ({code})" if code is not None or not timed_out else status
+        message = f"⏺ task {task_id} {outcome} · {headline}"
         if type(note) is str and note:
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
@@ -860,6 +873,8 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"todo · {label}"
     elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
         line = f"skill {_strip_terminal_controls(skill)}"
+    elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
+        line = f"mcp_discover · {label}"
     elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
         line = label
     else:

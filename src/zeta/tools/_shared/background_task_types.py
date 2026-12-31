@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass
 from typing import Literal
 
 from ...core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ...core.process.shell import ToolProcess
 from .process_output import command_headline
+
+StopPhase = Literal["task_kill", "session_shutdown", "task_timeout"]
+UNSET_LIMIT = object()
+
+
+def validate_timeout(value: object) -> float | None:
+    if value is UNSET_LIMIT:
+        return None
+    if type(value) not in (int, float) or not 0 < value <= 3600 or not math.isfinite(value):
+        raise ValueError("timeout must be a finite number in (0, 3600]")
+    return float(value)
+
+
+def valid_max_output(value: object) -> bool:
+    return type(value) is int and 4 <= value <= 1048576
+
+
+def validate_max_output(value: object) -> int | None:
+    if value is UNSET_LIMIT:
+        return None
+    if not valid_max_output(value):
+        raise ValueError("max_output must be an integer in [4, 1048576]")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,7 +41,7 @@ class BackgroundTaskNotice:
 
     message: str
     task_id: str
-    phase: Literal["started", "stopping", "natural_exit", "task_kill", "session_shutdown"]
+    phase: Literal["started", "stopping", "natural_exit"] | StopPhase
     owner: str
 
 
@@ -60,9 +84,10 @@ class _BackgroundRecord:
     tui_presented: bool = False
     policy_bounds: tuple[PolicyRevision, ...] = ()
     owner: str = "run_background"
-    terminal_phase: Literal["natural_exit", "task_kill", "session_shutdown"] | None = (
-        None
-    )
+    terminal_phase: Literal["natural_exit"] | StopPhase | None = None
+    max_output: int | None = None
+    deadline: float | None = None
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
