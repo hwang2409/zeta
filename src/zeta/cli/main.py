@@ -1111,9 +1111,12 @@ def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str
         index += 1
     return [entrypoint, *rewritten, "--resume", session_id]
 def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
+    from ..core.session_execution import RESTARTED_SESSION_ENV
     from ..tui.stderr_capture import restore_stderr_for_cli
     restore_stderr_for_cli()
     command = _restart_argv(entrypoint, argv, session_id)
+    # The resumed root's first lease reads this and shows the resume line.
+    os.environ[RESTARTED_SESSION_ENV] = session_id
     try:
         os.execv(entrypoint, command)
     except OSError as exc:

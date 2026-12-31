@@ -707,3 +707,56 @@ async def test_watch_dispatch_blocked_authorization_overlap_and_transitions(tmp_
     finally:
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_committed_watch_input_leaves_no_wake_after_its_turn(tmp_path, monkeypatch):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.core.store._step_delivery import AdmittedWatchInput
+    from zeta.protocol.types import TextContent
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.watch.input import result_message
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    sid = opened.metadata.session_id
+    root = current_owner(home, sid)
+    assert root is not None
+    owner = WatchOwner(root)
+    with opened.store as store:
+        watch_id, evidence = _fixture_result(store, owner)
+        data = {
+            "kind": "watch_result", "origin": "notification", "result_id": watch_id,
+            "owner": {"session_id": sid, "incarnation_id": root.source_incarnation_id, "run_id": None},
+            "scope": {"principal": "fixture"}, "result": evidence,
+        }
+        await store.commit_delivery_input(AdmittedWatchInput(
+            data, result_message(watch_id, evidence), ("codex", "offline"), store.conversation_generation, nullcontext,
+        ))
+    reopened = await asyncio.to_thread(manager.open, sid)
+    store = reopened.store
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("delivered")])])
+    backend.provider, backend.model = "codex", "offline"
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    # test-contract: seam grant the owner its one fixture result, without GitHub I/O.
+    monkeypatch.setattr(WatchService, "prepare", lambda service, row: nullcontext() if row.watch_id == watch_id else None)
+    try:
+        # Real activation seeds the wake and starts the runtime watch dispatch for the committed input.
+        await await_or_fail(loop.activate(), what="activate the watch owner")
+        flow = loop.step_delivery
+        assert flow is not None and flow.watch_dispatch is not None
+        await await_or_fail(flow.watch_dispatch.reconcile(), what="admit the committed watch input")
+        # The idle-wake admission activation makes while the watch input is pending (a cold open races it).
+        assert (await flow.admit_terminal("idle_wake")).pending
+        assert flow.watch_dispatch.ready == watch_id and loop.schedule_notification_turn()
+        [event async for event in loop.run_notification_turn()]
+        assert len(backend.calls) == 1
+        # A watch-only turn clears no edge, so a wake seeded from the watch input must not outlive it:
+        # the next frontend wake check would start an empty provider turn.
+        assert loop.notification_system_message() is None, "a delivered watch input left a stale wake"
+        assert not loop.schedule_notification_turn()
+    finally:
+        await loop.close()
+        store.close()

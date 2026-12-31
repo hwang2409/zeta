@@ -21,6 +21,10 @@ from ..session_files import SessionError, SessionInUseError, open_session_file
 from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
+# A process that re-execs itself to resume a root names it here; the root's next lease consumes it.
+RESTARTED_SESSION_ENV = "ZETA_RESTARTED_SESSION"
+# What a recovery opener leaves for the next owner when it took over an unclean lease.
+_RESUME_PENDING = b'{"resume_pending":true}'
 OwnerSurface = Literal["tui", "headless", "serve", "child", "recovery"]
 
 
@@ -76,7 +80,9 @@ class _OwnedLease:
     active_runtimes: int = 0
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
-    resume_announced: bool = False
+    # The previous incarnation ended without a clean close, or this process re-exec'd to resume it.
+    resume_pending: bool = False
+    resume_decided: bool = False
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -161,6 +167,13 @@ def execution_owner_state(
         return None
     finally:
         os.close(fd)
+
+
+def _consume_restart(session_id: str) -> bool:
+    if os.environ.get(RESTARTED_SESSION_ENV) != session_id:
+        return False
+    os.environ.pop(RESTARTED_SESSION_ENV, None)
+    return True
 
 
 def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
@@ -270,6 +283,8 @@ class SessionExecutionLease:
                 raise
             epoch = uuid.uuid4().hex
             try:
+                # A clean close truncates the lease; any record left is an unclean end.
+                resume_pending = os.fstat(fd).st_size > 0 or _consume_restart(session_id)
                 _publish_owner(fd, owner, epoch)
             except BaseException:
                 os.close(fd)
@@ -284,6 +299,7 @@ class SessionExecutionLease:
                 surface=owner.surface,
                 child_source=child_source,
                 private=private or child_source,
+                resume_pending=resume_pending,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
@@ -398,14 +414,20 @@ class SessionExecutionLease:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
 
-    def claim_resume_notice(self) -> bool:
-        """True for the first caller in this lease incarnation; a retained runtime gets False."""
+    def claim_resume_notice(self, *, children: int, watches: int) -> bool:
+        """Decide the resume line once per lease incarnation; True only when it carries information.
 
-        with self._owned.mutation_lock:
-            if self._owned.resume_announced:
+        It does after a restart (an unclean end of the previous incarnation, or a re-exec that
+        named this root) or when the activation re-attached children or re-armed watches. The
+        first caller decides; a retained runtime on the same lease gets False. It may block.
+        """
+
+        owned = self._owned
+        with owned.mutation_lock:
+            if owned.resume_decided:
                 return False
-            self._owned.resume_announced = True
-            return True
+            owned.resume_decided = True
+            return owned.resume_pending or children > 0 or watches > 0
 
     @property
     def surface(self) -> OwnerSurface:
@@ -456,10 +478,15 @@ class SessionExecutionLease:
             owned.refs -= 1
             release_fd = -1
             if not owned.refs:
+                # A recovery opener does not activate the root, so it hands an unclean end on.
+                carry = owned.state == "recovery" and owned.resume_pending and not owned.resume_decided
                 owned.state = "releasing"
                 release_fd = owned.fd
                 try:
                     os.ftruncate(release_fd, 0)
+                    if carry:
+                        os.lseek(release_fd, 0, os.SEEK_SET)
+                        write_all(release_fd, _RESUME_PENDING)
                 except OSError:
                     pass
                 fcntl.flock(release_fd, fcntl.LOCK_UN)

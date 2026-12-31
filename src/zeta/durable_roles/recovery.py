@@ -20,7 +20,7 @@ from ..core.session_files import SessionError, child_directory, descend_director
 from ..core.store import ConversationIntegrityError
 from ..core.store._child_runs import child_run_segments
 from ..project_errors import ProjectRegistryError
-from ..project_registry import ProjectRegistry
+from ..runtime.project_registry_state import project_registry
 from ..session_incarnation import SessionOwner
 from ..storage_format import StorageFormatError, open_writer
 from ..watch.references import WatchOwner
@@ -114,7 +114,7 @@ def _recoverable(home: Path, session_id: str) -> bool:
         project_id = read_session_metadata(home / "sessions", session_id).project_id
         if project_id is None:
             return False
-        registry = ProjectRegistry(home / "projects", _storage_lease=lease)
+        registry = project_registry(home / "projects", _storage_lease=lease)
         with registry._project_lock(project_id, _DOMAIN, exclusive=False) as fd:
             roles = _read_document(fd, project_id)
         record = next((role for role in roles.values() if role.current_root == session_id), None)

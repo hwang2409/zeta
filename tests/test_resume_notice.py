@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
+import os
 from contextlib import AsyncExitStack, ExitStack
 from io import StringIO
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.storage_homes import initialize_storage_home
 from zeta.agent import run_consumer, runner
@@ -21,6 +23,11 @@ from zeta.agent.source_recovery import SourceRecovery
 from zeta.config.settings import ResolvedConfig
 from zeta.core.project_context import ProjectContext
 from zeta.core.session import SessionManager
+from zeta.core.session_execution import (
+    RESTARTED_SESSION_ENV,
+    OwnerHint,
+    SessionExecutionLease,
+)
 from zeta.core.session_links import ChildLineagePublisher
 from zeta.core.session_tree_budget import SessionTreeBudget
 from zeta.core.store import ConversationStore
@@ -90,13 +97,62 @@ async def _activate(manager, session_id):
     return opened, loop, [event for event in events if event.type is StreamEventType.AGENT_NOTIFICATION]
 
 
-@pytest.mark.parametrize(("sha", "label"), [(SHA, SHA[:7]), (None, "unknown")])
-async def test_resume_line_once_per_lease_incarnation(tmp_path, monkeypatch, sha, label):
+def _crash_while_owning(home, session_id):
+    """Open the root's execution lease and die without closing it, like a killed process."""
+    SessionManager(home).open(session_id)
+    os._exit(0)
+
+
+async def _crash_owner(home, session_id):
+    proc = multiprocessing.get_context("spawn").Process(target=_crash_while_owning, args=(home, session_id))
+    proc.start()
+    try:
+        await asyncio.to_thread(proc.join, hang_guard())
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            await asyncio.to_thread(proc.join, hang_guard())
+        proc.close()
+
+
+async def test_quiet_root_reopened_after_a_clean_close_gets_no_resume_line(tmp_path):
+    home = tmp_path / "home"
+    initialize_storage_home(home)
+    manager, session_id = await _root_with_history(home)
+    for _ in range(2):
+        opened, loop, events = await _activate(manager, session_id)
+        try:
+            assert events == [] and _resume_lines(opened.store) == []
+        finally:
+            await loop.close()
+            opened.store.close()
+
+
+@pytest.mark.parametrize(("sha", "label", "cause"), [
+    (SHA, SHA[:7], "crash"), (None, "unknown", "crash"), (SHA, SHA[:7], "restart"),
+])
+async def test_resume_line_once_per_restarted_incarnation(tmp_path, monkeypatch, sha, label, cause):
     home = tmp_path / "home"
     initialize_storage_home(home)
     # test-contract: seam pin the build identity the line reports.
     monkeypatch.setattr(health, "build_identity", lambda: ("0.0", sha))
     manager, session_id = await _root_with_history(home)
+    if cause == "crash":
+        await _crash_owner(home, session_id)
+        # A recovery opener between the crash and the resume hands the unclean end on.
+        def recover():
+            fd = os.open(home / "sessions" / session_id, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with SessionExecutionLease.recover(fd, session_id=session_id, owner=OwnerHint("recovery")) as lease:
+                    assert lease is not None
+            finally:
+                os.close(fd)
+
+        await asyncio.to_thread(recover)
+    else:
+        # The re-exec path names the root it resumes.
+        monkeypatch.setenv(RESTARTED_SESSION_ENV, session_id)
     expected = f"[zeta] session: resumed on {label}, 0 children re-attached, 0 watches re-armed"
 
     first, loop, events = await _activate(manager, session_id)
@@ -105,6 +161,7 @@ async def test_resume_line_once_per_lease_incarnation(tmp_path, monkeypatch, sha
         assert event.data["kind"] == "harness_notice" and event.data["text"] == expected
         assert notification_wire_event(event.data["kind"], "1.2").value == "sub_agent_receipt"
         assert expected in _rendered(event)
+        assert RESTARTED_SESSION_ENV not in os.environ
         # A second runtime on the retained lease is the same incarnation.
         second, other, again = await _activate(manager, session_id)
         try:
@@ -118,10 +175,10 @@ async def test_resume_line_once_per_lease_incarnation(tmp_path, monkeypatch, sha
         await loop.close()
         first.store.close()
 
+    # A clean close ends the restart: the next open of the quiet root is ordinary.
     reopened, loop, events = await _activate(manager, session_id)
     try:
-        assert [event.data["text"] for event in events] == [expected]
-        assert _resume_lines(reopened.store) == [expected, expected]
+        assert events == [] and _resume_lines(reopened.store) == [expected]
     finally:
         await loop.close()
         reopened.store.close()
