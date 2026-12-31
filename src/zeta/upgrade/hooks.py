@@ -2,9 +2,11 @@
 
 Keep module import a leaf: no host, runtime, lifecycle, or asyncio imports at import time.
 The gate stays open unless an upgrade drain closes it on the owning loop; while
-open, every hook is a no-op. Admission that arrives while closed is either
-refused (TUI input keeps its draft) or held and counted, so a drain inventory
-sees it as busy and never proves a host that still has queued work.
+open, every hook is a no-op. New work wins over a drain: input, a serve request,
+or a turn that arrives while a drain runs declines that drain at once, reopens
+admission, and proceeds. Only a relaunch restoring its proven roots (or a host
+whose drain already finished) refuses TUI input, keeping its draft, and holds
+other work until it reopens.
 """
 
 from __future__ import annotations
@@ -33,10 +35,12 @@ class Startup(Protocol):
 
 
 class _Gate:
-    __slots__ = ("closed", "held", "opened")
+    __slots__ = ("closed", "declined", "draining", "held", "opened")
 
     def __init__(self) -> None:
         self.closed = False
+        self.draining = False
+        self.declined: str | None = None
         self.held = 0
         self.opened: asyncio.Event | None = None
 
@@ -48,12 +52,39 @@ _startup: Startup | None = None
 
 
 def close_admission() -> None:
-    """Close new work admission on the owning loop; already admitted work settles."""
+    """Close for a drain on the owning loop; already admitted work settles, new work declines it."""
     _gate.closed = True
+    _gate.draining = True
+    _gate.declined = None
+
+
+def finish_drain() -> None:
+    """The drain proved finish: stay closed through the ordinary close, refusing and holding."""
+    _gate.draining = False
+
+
+def drain_declined() -> str | None:
+    """Why new work declined the last drain, or None."""
+    return _gate.declined
+
+
+def _close_for_reopen() -> None:
+    # A relaunch holds everything until its proven roots are back: nothing to decline.
+    _gate.closed = True
+    _gate.draining = False
+
+
+def _decline(reason: str) -> bool:
+    if not _gate.draining:
+        return False
+    _gate.declined = reason
+    reopen_admission()
+    return True
 
 
 def reopen_admission() -> None:
     _gate.closed = False
+    _gate.draining = False
     if (opened := _gate.opened) is not None:
         _gate.opened = None
         opened.set()
@@ -106,7 +137,7 @@ async def tui_startup() -> None:
 def tui_input_admission(app: object) -> bool:
     """Admit TUI input before any side effect; a refusal keeps the composer draft."""
     del app
-    return not _gate.closed
+    return not _gate.closed or _decline("new input arrived")
 
 
 async def serve_startup(home: Path, reopen_root: ReopenRoot) -> None:
@@ -121,12 +152,12 @@ async def serve_startup(home: Path, reopen_root: ReopenRoot) -> None:
 async def serve_request_admission(client: object, *, settles: bool) -> None:
     """Hold a serve request that could start work; reads and settlements pass."""
     del client
-    if _gate.closed and not settles:
+    if _gate.closed and not settles and not _decline("a client request arrived"):
         await _hold()
 
 
 async def runtime_admission(loop: object, *, notification_turn: bool) -> None:
     """Hold a new runtime turn (prompt, wake, retry, or child) while the gate is closed."""
     del loop, notification_turn
-    if _gate.closed:
+    if _gate.closed and not _decline("new work started"):
         await _hold()

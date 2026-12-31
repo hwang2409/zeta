@@ -544,6 +544,9 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
         def reopen_admission(self):
             self.closed = False
 
+        def declined(self):
+            return None
+
         async def refresh(self):
             pass
 

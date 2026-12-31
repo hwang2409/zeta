@@ -38,6 +38,8 @@ async def drain_host(
                                        deadline=drain_deadline, recoverable=recoverable)
     if finished is None:
         return False
+    # No await since the proof: from here new work waits for the relaunch instead of declining.
+    hooks.finish_drain()
     try:
         close()
     except BaseException:
@@ -75,7 +77,7 @@ def enter_handoff() -> None:
 
 def _arm_startup() -> None:
     # Input stays refused and new turns held until every proven root is restored.
-    hooks.close_admission()
+    hooks._close_for_reopen()
     hooks._startup = _Startup()
 
 

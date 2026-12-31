@@ -3,8 +3,9 @@
 Each TUI and serve host publishes one presence record (its process identity,
 pinned build, resident roots, and whether it is idle now) and polls for an
 upgrade request off the loop. A request for this home and build starts the
-host's own finish-only drain; a host that cannot drain says so at once with a
-`declined` record, so the coordinator need not wait out its deadline.
+host's own finish-only drain; a host that cannot drain, or whose user started
+new work during it, says so at once with a `declined` record (with that reason),
+so the coordinator need not wait out its deadline.
 """
 
 from __future__ import annotations
@@ -79,10 +80,10 @@ def _requests(home: Path, seen: set[str]) -> Request | None:
     return None
 
 
-def _decline(home: Path, attempt_id: str) -> None:
+def _decline(home: Path, attempt_id: str, reason: str | None) -> None:
     pid, birth = lifecycle.process_identity()
     with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
-        _receipt.publish(records, declined_name(attempt_id, pid), {"pid": pid, "birth": birth})
+        _receipt.publish(records, declined_name(attempt_id, pid), {"pid": pid, "birth": birth, "reason": reason})
 
 
 Presence = tuple[tuple[str, ...], bool]
@@ -123,7 +124,7 @@ async def watch(
                 if await drain_host(request):
                     return
                 with suppress(*lifecycle._INVALID):
-                    await asyncio.to_thread(_decline, home, request.attempt.attempt_id)
+                    await asyncio.to_thread(_decline, home, request.attempt.attempt_id, fence.declined())
                 published = None  # republish: the drain changed nothing, but say so again
             await asyncio.sleep(POLL_SECONDS)
     finally:

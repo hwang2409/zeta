@@ -521,7 +521,8 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
     while any(key not in parked for key in finished) and time.monotonic() < settle:
         time.sleep(0.2)
         finished, parked, declined = _evidence(home, attempt.attempt_id)
-    busy = [expected[key].label() + (" could not drain" if key in declined else " was still busy")
+    busy = [expected[key].label() + (" was still busy" if key not in declined else
+                                     f" declined: {declined[key]}" if declined[key] else " could not drain")
             for key in expected if key not in parked]
     raise _Abort("; ".join(busy), tuple(parked.values()))
 
@@ -555,7 +556,7 @@ def _alive(pid: int, birth: str) -> bool:
 
 
 def _evidence(home: Path, attempt_id: str):
-    finished, parked, declined = {}, {}, set()
+    finished, parked, declined = {}, {}, {}
     with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
         for name in os.listdir(records):
             if not name.startswith(attempt_id + "."):
@@ -570,7 +571,8 @@ def _evidence(home: Path, attempt_id: str):
                     handoff = lifecycle.Handoff(**raw["handoff"])
                     parked[(handoff.pid, handoff.birth)] = handoff
                 elif name.endswith(".declined.json"):
-                    declined.add((raw["pid"], raw["birth"]))
+                    reason = raw.get("reason")
+                    declined[(raw["pid"], raw["birth"])] = reason if isinstance(reason, str) else None
     return finished, parked, declined
 
 

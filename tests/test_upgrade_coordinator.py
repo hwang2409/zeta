@@ -223,9 +223,10 @@ def test_wrong_target_or_older_epoch_refuses_without_writing(world, tmp_path):
 class Host:
     """This process as one serve host: presence, request intake, finish, and parked proof."""
 
-    def __init__(self, home: Path, repo: Repo, monkeypatch, *, drains: bool = True):
+    def __init__(self, home: Path, repo: Repo, monkeypatch, *, drains: bool = True, declined: str | None = None):
         self.home = home
         self.drains = drains
+        self.declined_by = declined
         self.root = life.Root("lead", "1" * 32)
         self.old = life.Build(repo.old, str(repo.root / "src/zeta/__init__.py"), "/fixture/bin/python")
         self.handoffs: list[life.Handoff] = []
@@ -243,6 +244,9 @@ class Host:
 
     def reopen_admission(self):
         pass
+
+    def declined(self):
+        return self.declined_by
 
     def session_ids(self):
         return (self.root.session_id,)
@@ -338,14 +342,17 @@ async def test_drained_host_relaunches_its_same_root_on_the_outcome_build(world,
 
 
 @pytest.mark.asyncio
-async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world, monkeypatch):
+@pytest.mark.parametrize("declined", [None, "new input arrived"])
+async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world, monkeypatch, declined):
     home, repo = world
-    host = Host(home, repo, monkeypatch, drains=False)
+    host = Host(home, repo, monkeypatch, drains=False, declined=declined)
     install = FixtureInstall(repo.root)
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
     _, journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
                                                                      timing=slow))
-    assert journal.state == "aborted" and "could not drain" in journal.error
+    # New work that won over the drain is named, so the user sees why the upgrade stopped.
+    assert journal.state == "aborted"
+    assert ("declined: new input arrived" if declined else "could not drain") in journal.error, journal.error
     assert repo.head() == repo.old and epoch(home) == OLD_EPOCH and backups(home) == []
 
 

@@ -4,9 +4,10 @@ The drain closes TUI input admission, waits for a positive idle snapshot of the
 one visible root, and then takes the ordinary `/restart` close. The CLI's
 post-close seam parks the process instead of exec'ing the restart command.
 A hidden discussion fork, a draft, queued input, or any running or held work is
-not quiet, so the drain times out and reopens admission instead. So is a live
-owner that writes outside the gate (retention episodes, idle compaction, the
-memory worker): without a join it is unproven, not idle.
+not quiet, so the drain times out and reopens admission instead. So is an
+owner that writes outside the gate while it has work (a retention episode, an
+armed idle compaction, a queued memory extraction); one waiting with nothing
+queued is idle. New input or a new turn during the drain declines it at once.
 """
 
 from __future__ import annotations
@@ -39,6 +40,9 @@ class _TUIFence:
     def reopen_admission(self) -> None:
         hooks.reopen_admission()
 
+    def declined(self) -> str | None:
+        return hooks.drain_declined()
+
     def inventory(self) -> tuple[lifecycle.RootDrain, ...] | None:
         app = self._app
         controller = app._fork_controller
@@ -59,9 +63,9 @@ class _TUIFence:
             or not app._submissions.quiet
             or loop.notification_turn_state != "idle"
             or loop.tool_registry.background_tasks.exit_delivery_pending
-            or (retention is not None and not _joined(retention.task))
+            or (retention is not None and not retention.idle)
             or not _joined(loop.idle_compaction._task)
-            or (memory is not None and not _joined(memory._worker_task))
+            or (memory is not None and not memory.idle)
         ):
             return None
         session_id = loop.store.session_id
@@ -108,7 +112,9 @@ def start_watch(app: Any, home: Path) -> asyncio.Task[None] | None:
         drained = await drain_tui(app, home=home, attempt=request.attempt, drain_deadline=request.drain_deadline,
                                   park_deadline=request.park_deadline)
         if not drained:
-            notice("upgrade skipped: this session still had work, input, or an open fork")
+            reason = hooks.drain_declined()
+            notice("upgrade skipped: this session still had work, input, or an open fork" if reason is None
+                   else f"upgrade declined: {reason}; this session keeps running on this build")
         return drained
 
     return asyncio.create_task(
