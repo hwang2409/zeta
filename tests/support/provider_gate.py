@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -87,9 +88,25 @@ def expected_tree(value):
 class Send:
     started_ns: int
     wire_ns: int
-    body_id: int
-    size: int
-    body: bytes | None
+    body_id: int  # id() of the bytes on the wire; the observed object itself only for identity sends
+    size: int  # identity (pre-encoding) bytes: the size telemetry observes and leases
+    body: bytes | None  # bytes on the wire, as sent
+    wire_size: int
+    encoding: str | None = None
+
+    def identity_body(self) -> bytes:
+        """The serialized request before content encoding (gzip checks its CRC and length)."""
+        return gzip.decompress(self.body) if self.encoding == 'gzip' else self.body
+
+    def carries(self, offer) -> bool:
+        """The offered body is what reached the wire.
+
+        Identity sends pass the observed object itself. A gzip send carries new bytes, so it
+        matches on identity size; verify_available also compares the decoded content.
+        """
+        if self.encoding is None:
+            return offer.body_id == self.body_id
+        return offer.facts.wire_bytes == self.size
 
 
 class _WebClient:
@@ -155,7 +172,16 @@ class ProviderWorkload:
                 return httpx.Response(200, json={'access_token': codex_jwt('gate'),
                                                  'refresh_token': 'gate-rotated', 'expires_in': 3600})
             body = request.content
-            sent.append(Send(started, stamp, id(body), len(body), body if keep_body else None))
+            encoding = request.headers.get('content-encoding')
+            if encoding == 'gzip':
+                if body[:2] != b'\x1f\x8b':
+                    raise RuntimeError('content-encoding: gzip without a gzip body')
+                size = int.from_bytes(body[-4:], 'little')  # gzip ISIZE; identity_body() verifies it
+            elif encoding is None:
+                size = len(body)
+            else:
+                raise RuntimeError(f'unexpected content-encoding: {encoding}')
+            sent.append(Send(started, stamp, id(body), size, body if keep_body else None, len(body), encoding))
             if after_send is not None:
                 await after_send(len(sent))
             if len(sent) == 1 and self.case == 'ollama_reset':
@@ -264,7 +290,7 @@ def verify_available(home, sends, offers, *, timeout):
         if not (terminal.status == 'available' and terminal.attempt_id == offer.attempt
                 and offer.lease.released and offer.lease.read_passes == 1
                 and offer.lease.total_bytes_read == sent.size and offer.facts.wire_bytes == sent.size
-                and offer.facts.attempt_ordinal == ordinal and offer.body_id == sent.body_id):
+                and offer.facts.attempt_ordinal == ordinal and sent.carries(offer)):
             raise RuntimeError(f'wrong capture or lease receipt: {terminal.status}, wire_bytes={sent.size}')
         status, manifest = reader.attempt_manifest(home, offer.owner, offer.attempt)
         readback = reader.observation_content(home, offer.owner, offer.facts.group_id, 'provider_attempt', ordinal)
@@ -273,7 +299,7 @@ def verify_available(home, sends, offers, *, timeout):
                 and manifest.safe_facts == offer.facts.to_safe_dict()
                 and manifest.canonical_bytes == terminal.canonical_bytes):
             raise RuntimeError('missing or inconsistent committed attempt/readback')
-        expected = expected_tree(json.loads(sent.body))
+        expected = expected_tree(json.loads(sent.identity_body()))
         if readback.content != expected:
             raise RuntimeError('canonical readback differs from complete redacted wire tree')
         rows.append({'attempt': offer.attempt, 'status': terminal.status, 'wire_bytes': sent.size,

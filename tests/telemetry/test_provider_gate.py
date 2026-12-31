@@ -1,7 +1,6 @@
 """Deterministic adapter-gate checks. This does not qualify a host."""
 
 import asyncio
-import gzip
 import json
 
 import pytest
@@ -163,10 +162,14 @@ async def test_full_fixture_reaches_real_wire(case, scalar_key, count, size, tmp
                 for child in value:
                     yield from values(child)
 
-        body = sent[0].body
-        if body[:2] == b'\x1f\x8b':  # large Anthropic bodies go to the wire gzip-compressed
-            body = gzip.decompress(body)
+        body = sent[0].identity_body()
         assert list(values(json.loads(body))) == [size] * count
+        if case.startswith('anthropic'):  # large Anthropic bodies go to the wire gzip-compressed
+            assert sent[0].encoding == 'gzip'
+            assert sent[0].body[:2] == b'\x1f\x8b' and sent[0].wire_size == len(sent[0].body) < sent[0].size
+            assert len(body) == sent[0].size
+        else:
+            assert sent[0].encoding is None and sent[0].body == body
     elif case == 'raw_connect':
         assert all(row.size == size and row.body is workload.raw for row in sent)
         assert decode_json(sent[0].body)['model'] == 'gpt-5.4'
