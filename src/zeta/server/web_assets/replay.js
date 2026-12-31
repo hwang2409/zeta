@@ -100,6 +100,20 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
   function text(kind, value, key = ++lastKey, extra) {
     if (value) put(key, {kind, text: clipped(value), ...extra});
   }
+  function fidelityFields(call, result, previous, state, name) {
+    if (!fidelity) return {};
+    const rawArgs = call?.arguments !== undefined ? call.arguments : previous?.rawArgs;
+    const argumentsTruncated = typeof call?.arguments_truncated === "boolean" ?
+      call.arguments_truncated : Boolean(previous?.argumentsTruncated);
+    const hasResult = Boolean(result || previous?.hasResult);
+    const structuredContent = result ? (result.structured_content ?? null) : (previous?.structuredContent ?? null);
+    const isError = result ? Boolean(result.is_error) : Boolean(previous?.isError);
+    const isCanceled = result ? Boolean(result.is_canceled) : Boolean(previous?.isCanceled);
+    const diff = buildToolDiff({
+      name, args: rawArgs, structured: structuredContent, hasResult, isError, isCanceled, state, argumentsTruncated,
+    });
+    return {rawArgs, argumentsTruncated, hasResult, structuredContent, isError, isCanceled, diff};
+  }
   function tool(call, result, output, forcedState, meta) {
     const id = call?.id ?? result?.tool_call_id;
     if (!id) return;
@@ -124,22 +138,12 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
     const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
     const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
     const groupKey = previous?.groupKey !== undefined ? previous.groupKey : meta?.groupKey;
-    const rawArgs = fidelity ? (call?.arguments !== undefined ? call.arguments : previous?.rawArgs) : undefined;
-    const argumentsTruncated = fidelity ?
-      (typeof call?.arguments_truncated === "boolean" ? call.arguments_truncated : Boolean(previous?.argumentsTruncated)) : false;
-    const hasResult = fidelity ? Boolean(result || previous?.hasResult) : false;
-    const structuredContent = fidelity ? (result ? (result.structured_content ?? null) : (previous?.structuredContent ?? null)) : null;
-    const isError = fidelity ? (result ? Boolean(result.is_error) : Boolean(previous?.isError)) : false;
-    const isCanceled = fidelity ? (result ? Boolean(result.is_canceled) : Boolean(previous?.isCanceled)) : false;
-    const diff = fidelity ? buildToolDiff({
-      name, args: rawArgs, structured: structuredContent, hasResult, isError, isCanceled, state, argumentsTruncated,
-    }) : null;
     put(key, {
       kind: "tool", toolId: id, name,
       args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
-      ...(fidelity ? {rawArgs, argumentsTruncated, hasResult, structuredContent, isError, isCanceled, diff} : {}),
+      ...fidelityFields(call, result, previous, state, name),
       ...(cursor !== undefined ? {cursor} : {}),
       ...(rowId !== undefined ? {rowId} : {}),
       ...(groupKey !== undefined ? {groupKey} : {}),
@@ -262,12 +266,7 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       if (row.kind !== "tool" || (row.name && row.name !== "Tool")) continue;
       const resolved = names.get(row.toolId ?? String(key).slice(5));
       if (resolved) {
-        const diff = fidelity ? buildToolDiff({
-          name: resolved, args: row.rawArgs, structured: row.structuredContent,
-          hasResult: row.hasResult, isError: row.isError, isCanceled: row.isCanceled,
-          state: row.state, argumentsTruncated: row.argumentsTruncated,
-        }) : null;
-        entries.set(key, {...row, name: resolved, ...(fidelity ? {diff} : {})});
+        entries.set(key, {...row, name: resolved, ...fidelityFields(null, null, row, row.state, resolved)});
         changed = true;
       }
     }

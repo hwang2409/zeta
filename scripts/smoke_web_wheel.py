@@ -2439,6 +2439,75 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                     f"TUI parity mismatch on bounded_unified_diff case {index}:\nJS={js_out['bounded']!r}\nPY={py_bounded!r}"
                 )
 
+        # Full-edit +N/-M counts (not clipped by the 15-line preview window) and summary focus retention.
+        big_old = "\n".join(f"old_line_{i}" for i in range(100)) + "\n"
+        big_new = "\n".join(f"new_line_{i}" for i in range(120)) + "\n"
+        count_check = page.evaluate(
+            """async ({bigOld, bigNew}) => {
+              const mod = await import("/web/diff.js");
+              const single = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "big.py", old_string: bigOld, new_string: bigNew},
+                structured: {start_line: 10},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const multi = mod.buildToolDiff({
+                name: "edit",
+                args: {
+                  path: "big.py",
+                  edits: [
+                    {old_string: bigOld, new_string: bigNew},
+                    {old_string: "tail_old\\n", new_string: "tail_new_1\\ntail_new_2\\n"},
+                  ],
+                },
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const details = document.createElement("details");
+              document.body.append(details);
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: ""});
+              const singlePath = details.querySelector("summary .diff-path")?.textContent ?? "";
+              const singleCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
+              const summary = details.firstChild;
+              const summaryFirst = summary.firstChild;
+              summary.focus();
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: "updated output"});
+              const keptFocus = document.activeElement === summary;
+              const keptSummaryChild = summary.firstChild === summaryFirst;
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: multi, text: ""});
+              const multiCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
+              details.remove();
+              return {
+                singleLineRange: single?.lineRange ?? "",
+                singleAdded: single?.added ?? -1,
+                singleRemoved: single?.removed ?? -1,
+                singlePath,
+                singleCounts,
+                multiAdded: multi?.added ?? -1,
+                multiRemoved: multi?.removed ?? -1,
+                multiCounts,
+                keptFocus,
+                keptSummaryChild,
+              };
+            }""",
+            {"bigOld": big_old, "bigNew": big_new},
+        )
+        assert (
+            count_check["singleLineRange"] == ":10-129"
+            and count_check["singleAdded"] == 120
+            and count_check["singleRemoved"] == 100
+            and count_check["singlePath"] == "big.py:10-129"
+            and count_check["singleCounts"] == "+120/-100"
+        ), f"full-edit single diff counts mismatch: {count_check!r}"
+        assert (
+            count_check["multiAdded"] == 122
+            and count_check["multiRemoved"] == 101
+            and count_check["multiCounts"] == "+122/-101"
+        ), f"full-edit multi diff counts mismatch: {count_check!r}"
+        assert count_check["keptFocus"] and count_check["keptSummaryChild"], (
+            f"renderToolCard rebuilt unchanged summary: {count_check!r}"
+        )
+
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root_id = page.locator("#session-meta").inner_text().split(" · ")[0]

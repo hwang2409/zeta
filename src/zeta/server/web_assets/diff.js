@@ -1,9 +1,9 @@
 // Inline diff computation ported from src/zeta/tui/cards/tool.py, plus tool card DOM rendering.
 // All file contents and tool metadata are inserted strictly via textContent (never innerHTML).
 
-export const MAX_CARD_LINES = 15;
-export const MAX_CARD_COLUMNS = 240;
-export const DIFF_CONTEXT_LINES = 3;
+const MAX_CARD_LINES = 15;
+const MAX_CARD_COLUMNS = 240;
+const DIFF_CONTEXT_LINES = 3;
 
 const HUNK_RE = /^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$/;
 const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)/g;
@@ -23,7 +23,7 @@ function removeSuffix(value, suffix) {
   return value.endsWith(suffix) ? value.slice(0, -suffix.length) : value;
 }
 
-export function stripTerminalControls(value) {
+function stripTerminalControls(value) {
   if (typeof value !== "string" || !UNSAFE_CONTROL_RE.test(value)) return value;
   let text = value.replaceAll("\x9b", "\x1b[");
   text = text.replace(OSC_RE, "");
@@ -56,7 +56,7 @@ function stripDisplayControls(value) {
   return stripTerminalControls(value).replace(/\x1b\[[0-?]*[ -/]*m/g, "");
 }
 
-export function cardLineCount(value) {
+function cardLineCount(value) {
   if (!value) return 0;
   let count = 0;
   for (let i = 0; i < value.length; i++) {
@@ -65,7 +65,7 @@ export function cardLineCount(value) {
   return count + (value.endsWith("\n") ? 0 : 1);
 }
 
-export function boundedCardLines(value) {
+function boundedCardLines(value) {
   const visible = [];
   let start = 0;
   while (start < value.length && visible.length < MAX_CARD_LINES) {
@@ -155,7 +155,7 @@ function diffWindowBounds(total, changeStart, changeEnd) {
   return [start, Math.min(end, start + MAX_CARD_LINES)];
 }
 
-export function changedLineBounds(oldStr, newStr) {
+function changedLineBounds(oldStr, newStr) {
   const oldCount = cardLineCount(oldStr);
   const newCount = cardLineCount(newStr);
   const prefix = commonLinePrefix(oldStr, newStr, Math.min(oldCount, newCount));
@@ -311,7 +311,7 @@ function unifiedDiff(a, b, n = DIFF_CONTEXT_LINES) {
   return out;
 }
 
-export function offsetHunkHeader(line, oldStart, newStart) {
+function offsetHunkHeader(line, oldStart, newStart) {
   const match = HUNK_RE.exec(line);
   if (!match) return line;
   const oldLine = Number.parseInt(match[1], 10) + oldStart;
@@ -319,7 +319,7 @@ export function offsetHunkHeader(line, oldStart, newStart) {
   return `@@ -${oldLine}${match[2] ?? ""} +${newLine}${match[4] ?? ""} @@${match[5]}`;
 }
 
-export function unnumberedHunks(lines) {
+function unnumberedHunks(lines) {
   return lines.map((line) => (HUNK_RE.test(line) ? "@@" : line));
 }
 
@@ -329,16 +329,11 @@ function runLength(lines, start, prefix) {
   return end - start;
 }
 
-export function diffHead(lines, budget, {freeHunks = false} = {}) {
+function diffHead(lines, budget) {
   const preview = [];
   let index = 0;
   let remaining = budget;
   while (index < lines.length && remaining > 0) {
-    if (freeHunks && lines[index].startsWith("@@")) {
-      preview.push(lines[index]);
-      index++;
-      continue;
-    }
     const removed = runLength(lines, index, "-");
     const added = runLength(lines, index + removed, "+");
     if (removed && removed + added > remaining) {
@@ -356,20 +351,10 @@ export function diffHead(lines, budget, {freeHunks = false} = {}) {
   return preview;
 }
 
-export function capDiffLines(lines) {
-  const head = diffHead(lines, MAX_CARD_LINES, {freeHunks: false});
+function capDiffLines(lines) {
+  const head = diffHead(lines, MAX_CARD_LINES);
   const visible = head.map((line) => line.slice(0, MAX_CARD_COLUMNS));
   return [visible, Math.max(0, lines.length - visible.length)];
-}
-
-function countDiffChanges(lines) {
-  let added = 0;
-  let removed = 0;
-  for (const line of lines) {
-    if (line.startsWith("+") && !line.startsWith("+++ ")) added++;
-    else if (line.startsWith("-") && !line.startsWith("--- ")) removed++;
-  }
-  return {added, removed};
 }
 
 function boundedUnifiedDiffDetailed(oldStr, newStr) {
@@ -391,7 +376,8 @@ function boundedUnifiedDiffDetailed(oldStr, newStr) {
   lines = lines.map((line) => (line.startsWith("@@") ? offsetHunkHeader(line, oldStart, newStart) : line));
   if (oldStart || newStart) lines.splice(1, 0, OMITTED_LINE);
   if (oldEnd < oldCount || newEnd < newCount) lines.push(OMITTED_LINE);
-  const {added, removed} = countDiffChanges(lines);
+  const added = newChangeEnd - prefix;
+  const removed = oldChangeEnd - prefix;
   const [visible, omitted] = capDiffLines(lines);
   return {lines: visible, omitted, added, removed};
 }
@@ -401,7 +387,7 @@ export function boundedUnifiedDiff(oldStr, newStr) {
   return [result.lines, result.omitted];
 }
 
-export function editLineRange(args, structured) {
+function editLineRange(args, structured) {
   const start = isRecord(structured) ? structured.start_line : null;
   const oldStr = isRecord(args) ? args.old_string : null;
   const newStr = isRecord(args) ? args.new_string : null;
@@ -502,7 +488,7 @@ function diffFromStructured(structured, path) {
   return null;
 }
 
-export function cardPath(args, structured) {
+function cardPath(args, structured) {
   if (isRecord(args) && typeof args.path === "string" && args.path) {
     return stripTerminalControls(args.path);
   }
@@ -662,20 +648,25 @@ export function renderToolCard(details, row) {
     details.dataset.mode = "diff";
   }
 
-  const summaryParts = [
-    el("strong", "", row.name),
-    el("code", "diff-path", `${stripDisplayControls(diff.path)}${diff.lineRange || ""}`),
-  ];
-  const counts = el("span", "diff-counts");
-  counts.append(
-    el("span", "diff-count-add", `+${diff.added}`),
-    document.createTextNode("/"),
-    el("span", "diff-count-del", `-${diff.removed}`),
-  );
-  summaryParts.push(counts);
-  if (diff.truncated) summaryParts.push(el("span", "tag diff-truncated", "truncated"));
-  summaryParts.push(el("span", "tool-state", row.state));
-  summary.replaceChildren(...summaryParts);
+  const pathLabel = `${stripDisplayControls(diff.path)}${diff.lineRange || ""}`;
+  const summaryKey = JSON.stringify([row.name, pathLabel, diff.added, diff.removed, Boolean(diff.truncated), row.state]);
+  if (summary.dataset.summaryKey !== summaryKey) {
+    const summaryParts = [
+      el("strong", "", row.name),
+      el("code", "diff-path", pathLabel),
+    ];
+    const counts = el("span", "diff-counts");
+    counts.append(
+      el("span", "diff-count-add", `+${diff.added}`),
+      document.createTextNode("/"),
+      el("span", "diff-count-del", `-${diff.removed}`),
+    );
+    summaryParts.push(counts);
+    if (diff.truncated) summaryParts.push(el("span", "tag diff-truncated", "truncated"));
+    summaryParts.push(el("span", "tool-state", row.state));
+    summary.replaceChildren(...summaryParts);
+    summary.dataset.summaryKey = summaryKey;
+  }
 
   const view = el("div", "diff-view");
   if (diff.lines.length) {
