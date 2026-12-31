@@ -5,27 +5,57 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
+import re
 from collections.abc import Callable
 
 from ..accounts import AccountCredentialLockTimeoutError
 from ..accounts.session import ModelSwitchUnauthorized
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
-from ..models.catalog import known_model_names, provider_for_model
+from ..models.catalog import (
+    ModelUnavailable,
+    ModelUnavailableError,
+    known_model_names,
+    provider_for_model,
+)
+from ..protocol.terminal_error import MODEL_NOT_FOUND, catalog_error_from_message
 from ..protocol.types import ErrorInfo
 from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from .protocol import ErrorDescriptor, ProtocolError
 from .runtime import ServerRuntime
 
+_MODEL_NAME = re.compile(r"[A-Za-z0-9_.:@+/-]{1,256}")
+
+
+def _routable(model: str) -> bool:
+    """Memory only: a bounded name that routes to a provider; availability is checked off-loop later."""
+    if not _MODEL_NAME.fullmatch(model):
+        return False
+    if model.startswith("openai:"):
+        return model in known_model_names(include_openai=True)  # a configured endpoint profile
+    try:
+        provider_for_model(model)
+    except ValueError:
+        return False
+    return True
+
 
 def validate(model: str | None, mode: str) -> None:
-    if (
-        (model is not None and model not in known_model_names(include_openai=True))
-        or mode not in {"ask", "allow", "deny"}
-    ):
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_PARAMS, "invalid model or approval mode"
-        )
+    if (model is not None and not _routable(model)) or mode not in {"ask", "allow", "deny"}:
+        raise invalid_settings()
+
+
+def invalid_settings() -> ProtocolError:
+    return ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid model or approval mode")
+
+
+def unavailable_error(
+    refusal: ModelUnavailable, *, typed: bool, legacy: ProtocolError
+) -> ProtocolError:
+    """``model_availability_v1`` clients get the typed refusal; others keep their legacy error."""
+    if not typed:
+        return legacy
+    return ProtocolError(ErrorDescriptor.MODEL_UNAVAILABLE, refusal.message(), refusal.wire_data())
 
 
 async def apply(
@@ -138,11 +168,13 @@ async def apply(
 
 
 async def apply_rpc(
-    runtime: ServerRuntime, model: str | None, mode: str, *,
+    runtime: ServerRuntime, model: str | None, mode: str, *, typed_refusal: bool,
     authorize_commit: Callable[[], bool] | None = None,
 ) -> bool:
     try:
         return await apply(runtime, model, mode, authorize_commit=authorize_commit)
+    except ModelUnavailableError as exc:
+        raise unavailable_error(exc.refusal, typed=typed_refusal, legacy=invalid_settings()) from exc
     except ModelSwitchUnauthorized as exc:
         raise ProtocolError(
             ErrorDescriptor.NO_ACTIVE_SESSION, "session settings authority is no longer current"
@@ -175,7 +207,13 @@ ENTITLEMENT_ERROR_CODES = frozenset({"auth_error", "model_not_found", "permissio
 
 
 def entitlement_error(error: ErrorInfo) -> bool:
-    """A provider refused the model for this account; a held usage limit is not a refusal."""
+    """The model is refused for this account; a held usage limit is not a refusal.
+
+    A provider refusal, or a local refusal from the account's model listing: that
+    one is not a provider error, so it triggers no listing refresh.
+    """
+    if error.code == MODEL_NOT_FOUND and catalog_error_from_message(error.message) is not None:
+        return True
     return error.provider_error and error.code != "subscription_limit" and (
         error.status_code in {400, 401, 403, 404} or error.code in ENTITLEMENT_ERROR_CODES
     )

@@ -307,7 +307,9 @@ def test_start_with_a_loaded_registry_still_sweeps_an_orphan_directory(
     result = _headless_start(tmp_path)
 
     assert not orphan.exists(), result.stderr
-    assert _account_files(tmp_path) == kept
+    # the started session's listing refresher may record its (failed) fetch beside the login
+    after = {name: data for name, data in _account_files(tmp_path).items() if not name.endswith("/models.json")}
+    assert after == kept
 
 
 _OLD = {"access_token": "old-access", "refresh_token": "old-refresh"}
