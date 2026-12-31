@@ -149,6 +149,8 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         self._refreshes = refreshes if refreshes is not None else _RefreshTasks()
         # every session and child of a serve or TUI root shares this store, so they share it
         self.extra_usage_rejections = availability.ExtraUsageRejections()
+        # set by the root that owns this store: a saved login wakes its listing refresher
+        self.login_saved: Callable[[AccountId], None] | None = None
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -964,6 +966,8 @@ class AccountCredentials(CatalogRouteSnapshot):
             self._publish(home_fd, tokens)
             self.store._refreshes.login_published(self.store, self.account)
         self._recapture_catalog_route()
+        if self.store.login_saved is not None:
+            self.store.login_saved(self.account)
         from .usage import clear_auth_error
 
         # after the credential locks: a usage refresh takes usage.lock, then them
