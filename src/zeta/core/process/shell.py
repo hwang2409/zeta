@@ -177,7 +177,20 @@ class _SpawnedProcess:
 
     def _observed_exit(self) -> None:
         self.leader_exited.set()
+        self._finish_stop_if_group_gone()
         self._reap_if_finished()
+
+    def _finish_stop_if_group_gone(self) -> None:
+        # The stop grace exists only to SIGKILL survivors. While the leader is unreaped its pgid
+        # stays pinned, and Darwin answers signal 0 with EPERM once no live member is left, so
+        # escalate now instead of waiting out the timer. Linux counts the zombie leader as a
+        # member, so there a stop keeps the full grace as before.
+        if self._force is None or not self.group_ready or not self.leader_exited.is_set():
+            return
+        try:
+            os.killpg(self.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            self._escalate()
 
     def _reap_if_finished(self) -> None:
         # Prepared execs also retain their group after EOF, until an explicit stop.
@@ -257,6 +270,7 @@ class _SpawnedProcess:
         if self.returncode is None and self._force is None and not self._killed:
             self._signal(signal.SIGTERM)
             self._force = self._loop.call_later(grace, self._escalate)
+            self._finish_stop_if_group_gone()
         return self._exited
 
 

@@ -3287,7 +3287,7 @@ async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_sou
         try:
             await session.start(config, str(child), "session:1", "agy", commit)
             result_secret = "sk-" + "C" * 40
-            assert await session.prompt(f"inspect {secret}", lambda _: None, lambda _: None) == (
+            assert (await session.prompt(f"inspect {secret}", lambda _: None, lambda _: None)).text == (
                 "permission finished " + result_secret
             )
         finally:
@@ -3460,7 +3460,7 @@ async def test_acp_activity_terminal_matrix(tmp_path, scenario, kind, terminal, 
                     _, exit_watcher = session.tasks
                     await await_or_fail(exit_watcher, what="ACP process exit watcher")
             else:
-                assert (await await_or_fail(prompt, what="completed ACP prompt")).endswith("fixture task")
+                assert (await await_or_fail(prompt, what="completed ACP prompt")).text.endswith("fixture task")
         finally:
             await session.close()
         assert len(output_attempt_ids) == len(set(output_attempt_ids)) == 2
@@ -3515,7 +3515,7 @@ async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, r
             try:
                 await session.start(ACPAgentConfig(sys.executable, (str(fixture), "ordinary")),
                                     str(child), "session:1", "agy", commit)
-                assert (await session.prompt("fixture task", lambda _: None, lambda _: None)).endswith("fixture task")
+                assert (await session.prompt("fixture task", lambda _: None, lambda _: None)).text.endswith("fixture task")
             finally:
                 await session.close()
             attempts = output_attempt_ids[first_activity:]
