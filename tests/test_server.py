@@ -2640,7 +2640,7 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
         await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         args, kwargs = deferred_registration.pop()
         original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
@@ -2771,7 +2771,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
 
         # test-contract: seam inject the closed-store write rejection without closing the lease still owned by child cleanup
         monkeypatch.setattr(grandchild_store, "resolve_approval_async", reject_resolution)
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         frames = await _request(reader, writer, 4, "status")
         async with asyncio.timeout(TIMEOUT):
             while not any(
