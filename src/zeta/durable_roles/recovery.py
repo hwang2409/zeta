@@ -33,7 +33,7 @@ from .watch_handoff import strict_store
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
     from ..storage_format import WriterLease
-    from ..watch.runtime import RuntimeWatches
+    from .serve_reopen import RoleReopen
 
 # Children a proof walks before it gives up (negative proof, never a partial one).
 MAX_TREE_CHILDREN = 1024
@@ -200,28 +200,42 @@ class RoleHost:
 
     `pause()` is wired to the host fence's `close_admission`, `resume()` to
     `reopen_admission`. Pause stops new watch collection on every hosted role
-    root (settlements of admitted work continue); lane auto-next reads `paused`.
+    root (settlements of admitted work continue), lane supervisors start no
+    lead, and serve's re-host tick (`reopen`) opens no root. Resume restarts
+    collection, rescans every lane supervisor and wakes the same tick worker.
     """
 
     def __init__(self, roots: Callable[[], Iterable[AgentLoop]]) -> None:
         self._roots = roots
         self.paused = False
+        self.reopen: RoleReopen | None = None
 
-    def _role_watches(self) -> Iterator[RuntimeWatches]:
+    def _role_loops(self) -> Iterator[AgentLoop]:
         for loop in self._roots():
-            watches = loop._runtime_watches
-            if getattr(loop, "_role_opened", None) is not None and watches is not None:
-                yield watches
+            if getattr(loop, "_role_opened", None) is not None:
+                yield loop
 
     def pause(self) -> None:
         self.paused = True
-        for watches in self._role_watches():
-            watches.pause_collection()
+        for loop in self._role_loops():
+            if loop._runtime_watches is not None:
+                loop._runtime_watches.pause_collection()
 
     def resume(self) -> None:
         self.paused = False
-        for watches in self._role_watches():
-            watches.resume_collection()
+        for loop in self._role_loops():
+            if loop._runtime_watches is not None:
+                loop._runtime_watches.resume_collection()
+            if loop._lane_supervisor is not None:
+                loop._lane_supervisor.poke()
+        if self.reopen is not None:
+            self.reopen.wake()
+
+    def inventory(self) -> tuple[str, ...] | None:
+        """The role roots this host owns, for the drain proof; None while a re-host open is in flight."""
+        if self.reopen is not None and self.reopen.in_flight:
+            return None
+        return tuple(sorted(loop.store.session_id for loop in self._role_loops()))
 
 
 __all__ = [

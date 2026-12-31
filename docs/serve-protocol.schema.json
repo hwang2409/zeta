@@ -14140,6 +14140,141 @@
       },
       "since": "1.0"
     },
+    "lane_mutate": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "queue",
+              "hold",
+              "release",
+              "retry",
+              "skip"
+            ]
+          },
+          "lane_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "tickets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt": {
+                "type": "integer"
+              },
+              "blocker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_ticket": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lane_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "lead_run": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "omitted_tickets": {
+                "type": "integer"
+              },
+              "queue": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "role_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "idle",
+                  "ready",
+                  "reserved",
+                  "confirmed",
+                  "held"
+                ]
+              }
+            },
+            "required": [
+              "attempt",
+              "blocker",
+              "current_ticket",
+              "lane_id",
+              "lead_run",
+              "name",
+              "omitted_tickets",
+              "queue",
+              "revision",
+              "role_id",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "lane"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "list_projects": {
       "access": "controller_read",
       "control_lane": false,
@@ -18788,6 +18923,100 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "state_lanes": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lanes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "attempt": {
+                  "type": "integer"
+                },
+                "blocker": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_ticket": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lane_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "lead_run": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "omitted_tickets": {
+                  "type": "integer"
+                },
+                "queue": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "idle",
+                    "ready",
+                    "reserved",
+                    "confirmed",
+                    "held"
+                  ]
+                }
+              },
+              "required": [
+                "attempt",
+                "blocker",
+                "current_ticket",
+                "lane_id",
+                "lead_run",
+                "name",
+                "omitted_tickets",
+                "queue",
+                "revision",
+                "role_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "state_memory": {
       "access": "read",

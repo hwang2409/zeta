@@ -57,6 +57,9 @@ async def _close_role(loop, snapshots, before_store_close) -> None:
         if not activation.done():
             activation.cancel()
         await asyncio.gather(activation, return_exceptions=True)
+    from ..durable_roles.lane_supervisor import close_lane_supervisor
+
+    await lifetime.step("lane supervisor close", close_lane_supervisor(loop))
     await lifetime.step("role runtime shutdown", loop.close())
     for source in loop._child_recovery_sources:
         await lifetime.step("role source tool registry close", source.tool_registry.close())

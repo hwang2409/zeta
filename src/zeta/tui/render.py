@@ -853,11 +853,25 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"todo · {label}"
     elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
         line = f"skill {_strip_terminal_controls(skill)}"
-    elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
+    elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
+        name == "lane" and (label := _lane_label(call.arguments, result.structured_content))
+    ):
         line = label
     else:
         return _tool_receipt(event, scan)
     return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
+
+
+def _lane_label(arguments: dict, structured: object) -> str | None:
+    if not isinstance(structured, dict):
+        return None
+    if isinstance(lanes := structured.get("lanes"), list):
+        return f"lane list · {len(lanes)} lanes"
+    lane = structured.get("lane")
+    if not isinstance(lane, dict):
+        return None
+    name = _strip_terminal_controls(str(lane.get("name", "")))
+    return f"lane {arguments.get('action', '')} · {name} · {lane.get('status')}"
 
 
 def fold_tool_result(

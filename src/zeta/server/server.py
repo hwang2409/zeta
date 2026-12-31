@@ -71,6 +71,7 @@ from .protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
+from .role_hosting import ServeRoleHosting
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
@@ -270,6 +271,7 @@ class ZetaServer:
         self.controllers = SessionControllers(
             control, owns_runtime=not self._borrowed, retention_owner=self._retention_owner, drain_events=self._drain_record_events,
         )
+        self.role_hosting = ServeRoleHosting(self, runtime)
         self.account_operations = AccountOperations(
             self.controllers.records,
             lambda: self.controllers.controller_mode == "multi",
@@ -505,6 +507,7 @@ class ZetaServer:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())
         self.controllers.bind_retention_planner()
+        self.role_hosting.start()
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -546,6 +549,7 @@ class ZetaServer:
             registry.stop_admission()
         if self._tcp_discovery is not None:
             self._tcp_discovery.stop_admission()
+        await attempt(self.role_hosting.close())
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -1466,6 +1470,7 @@ class _Client:
         startup_notices = [
             *self.server._account_warnings,
             *filter(None, (missing_runtime_notice(), self.server._watch_notice)),
+            *self.server.role_hosting.notices(),
         ]
         upgrade = storage_upgrade(self.server.manager.observed_storage_epoch)
         if upgrade is not None:

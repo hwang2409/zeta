@@ -100,7 +100,7 @@ _EXPECTED_OWNERSHIP = {
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact
         watch_v1:watch
-        durable_roles_v1:role_open durable_roles_v1:role_release
+        durable_roles_v1:role_open durable_roles_v1:role_release durable_roles_v1:lane_mutate
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -134,7 +134,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
-        durable_roles_v1:state_roles
+        durable_roles_v1:state_roles durable_roles_v1:state_lanes
     """,
 }
 
@@ -317,6 +317,8 @@ _OWNER_FAILURE_CASES = {
     "role_open": ("zeta.server.handlers.roles._launch_project", {"role_id": "a" * 32}),
     "state_roles": ("zeta.server.handlers.roles._hosted_roots", {}),
     "role_release": ("zeta.server.handlers.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
+    "state_lanes": ("zeta.server.handlers.roles._launch_project", {}),
+    "lane_mutate": ("zeta.server.handlers.roles._launch_project", {"action": "skip", "lane_id": "a" * 32}),
 }
 
 

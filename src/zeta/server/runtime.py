@@ -253,6 +253,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    opening_session_id: str | None = None
 
     def __init__(
         self,
@@ -399,6 +400,7 @@ class ServerRuntime:
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
             "backend_factory", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
+            "role_host",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -863,6 +865,20 @@ class ServerRuntime:
         role_target: RoleTarget | None = None,
     ) -> SessionMetadata:
         """`role_target` (serve `role_open`) is a foreground role open: it may take the role over."""
+        # Serve's role re-host tick leaves a root alone while any pair of this serve opens it.
+        self.opening_session_id = session_id
+        try:
+            return await self._resume_session(
+                session_id, force=force, budget_limits=budget_limits, window_policy=window_policy,
+                assignment_limit=assignment_limit, role_target=role_target,
+            )
+        finally:
+            self.opening_session_id = None
+
+    async def _resume_session(
+        self, session_id: str, *, force: bool, budget_limits: BudgetLimits | None,
+        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None, role_target: RoleTarget | None,
+    ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
                 await self._session_cwd(self.metadata)
@@ -1120,6 +1136,7 @@ class ServerRuntime:
             if self._approval_control_binder is not None:
                 self._approval_control_binder(state.policy)
             self._bind_background_event_sink(state)
+            state.loop.role_host = getattr(self, "role_host", None)
             await state.loop.activate()
             if self._require_tools:
                 await state.loop.ensure_mcp_servers()
@@ -1170,6 +1187,7 @@ class ServerRuntime:
                 lambda todo: run_work_sink(session_id, EventDescriptor.TODO_UPDATED, {"todo": [dict(item) for item in todo]})
             )
         registry.set_exit_delivery_settled_sink(self._work_changed_sink)
+        state.loop.work_changed_sink = self._work_changed_sink
         sink = self._background_event_sink
         wake_sink = self._background_wake_sink
         if sink is None:

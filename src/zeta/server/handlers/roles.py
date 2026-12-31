@@ -1,4 +1,4 @@
-"""Durable roles over serve: open a role, list the project's roles, and release a hosted role root."""
+"""Durable roles over serve: open a role, list roles and lanes, change a lane, release a hosted role root."""
 
 from __future__ import annotations
 
@@ -164,6 +164,7 @@ async def role_release(client, request_id, params, controller):
     # Settlement keeps the ordinary close's bounded cancel; publishers stay unbounded. A released
     # legacy default is no longer the default, so the next legacy client gets a fresh record.
     close = controllers.retire_for_reopen(record)
+    client.server.role_hosting.released(root_id, close)
     # Never wait_for: a timed-out or disconnected requester must not cancel the close.
     done, _ = await asyncio.wait({close}, timeout=RELEASE_WAIT)
     if not done:
@@ -173,8 +174,94 @@ async def role_release(client, request_id, params, controller):
     return {"released": True}
 
 
+_LANE_ARGS = {"name": str, "worktree": str, "tickets": list, "ticket": str, "profile": str, "model": str}
+
+
+def _lane_params(params) -> dict[str, object]:
+    from ...durable_roles.lane_control import LANE_ACTIONS
+    from ..protocol import invalid_resource_params
+
+    action = params.get("action")
+    if action not in LANE_ACTIONS or not params.keys() <= {"action", "lane_id", "role_id", *_LANE_ARGS}:
+        raise invalid_resource_params()
+    for name, kind in _LANE_ARGS.items():
+        if name in params and type(params[name]) is not kind:
+            raise invalid_resource_params()
+    if "tickets" in params and any(type(ticket) is not str for ticket in params["tickets"]):
+        raise invalid_resource_params()
+    return {name: params[name] for name in _LANE_ARGS if name in params}
+
+
+def _poke_supervisor(server, role_id: str) -> None:
+    for record in server.controllers.records():
+        loop = record.runtime.loop
+        opened = getattr(loop, "_role_opened", None)
+        if opened is not None and opened.record.role_id == role_id and loop._lane_supervisor is not None:
+            loop._lane_supervisor.poke()
+
+
+async def state_lanes(client, request_id, params, controller):
+    """The launch project's managed lanes: queue, status, blocker and lead, from the role document."""
+    from ...durable_roles import RoleError
+    from ...durable_roles.lane_control import lane_rows
+
+    del request_id, controller
+    require_params(params)
+    server = client.server
+
+    def read() -> dict[str, object]:
+        project_id = _launch_project(client)
+        registry = server.manager.project_registry
+        if project_id is None or registry is None:
+            return {"lanes": []}
+        return {"lanes": lane_rows(registry, project_id)}
+
+    try:
+        return await client.connections.run_blocking(read)
+    except RoleError as exc:
+        raise role_protocol_error(exc) from None
+
+
+async def lane_mutate(client, request_id, params, controller):
+    """Apply one lane action through the same adapter as the `lane` tool and TUI `/lane`."""
+    from ...durable_roles import LaneConflict, RoleError
+    from ...durable_roles.lane_control import LaneCommandError, run_lane_command
+    from ..protocol import ErrorDescriptor, ProtocolError
+
+    del request_id, controller
+    args = _lane_params(params)
+    lane_id = _role_id(params, "lane_id") if "lane_id" in params else None
+    role_id = _role_id(params) if "role_id" in params else None
+    server = client.server
+
+    def mutate() -> dict[str, object]:
+        project_id = _launch_project(client)
+        registry = server.manager.project_registry
+        if project_id is None or registry is None:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "serve has no launch project")
+        return run_lane_command(
+            registry, server.manager.sessions_dir, project_id, action=params["action"], lane_id=lane_id,
+            role_id=role_id, args=args,
+        )
+
+    try:
+        row = await client.connections.run_blocking(mutate)
+    except LaneConflict as exc:
+        raise ProtocolError(ErrorDescriptor.ROLE_CONFLICT, str(exc), {
+            "revision": exc.revision, "queue": None if exc.queue is None else list(exc.queue),
+        }) from None
+    except LaneCommandError as exc:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+    except RoleError as exc:
+        raise role_protocol_error(exc) from None
+    _poke_supervisor(server, str(row["role_id"]))
+    return {"lane": row}
+
+
 METHODS = (
     ResourceMethod("role_open", Access.CONTROLLER_WRITE, role_open, since="1.2"),
     ResourceMethod("state_roles", Access.READ, state_roles, since="1.2"),
     ResourceMethod("role_release", Access.CONTROLLER_WRITE, role_release, since="1.2"),
+    ResourceMethod("state_lanes", Access.READ, state_lanes, since="1.2"),
+    ResourceMethod("lane_mutate", Access.CONTROLLER_WRITE, lane_mutate, since="1.2"),
 )

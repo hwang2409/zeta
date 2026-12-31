@@ -808,6 +808,10 @@ class AgentLoop(
         if system_message is None and persist_user_message:
             await self._append_turn_message(user_message)
         await self._flush_live_config_notices()
+        if self._lane_notices:
+            from ...durable_roles.lane_supervisor import flush_lane_notices
+
+            await flush_lane_notices(self)
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner

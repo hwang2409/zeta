@@ -311,6 +311,13 @@ _STATE = {
 
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+_NULLABLE_STRING = {"type": ["string", "null"]}
+_LANE_ROW = _object({
+    "lane_id": _HEX_ID, "name": STRING, "role_id": _HEX_ID, "revision": INTEGER, "queue": STRINGS,
+    "omitted_tickets": INTEGER, "current_ticket": _NULLABLE_STRING,
+    "status": _enum("idle", "ready", "reserved", "confirmed", "held"), "blocker": _NULLABLE_STRING,
+    "lead_run": _NULLABLE_STRING, "attempt": INTEGER,
+}, closed=True)
 _RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": _CURSOR}
 _PROCESS_HEALTH = _object({
     "build_sha": _nullable({"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}),
@@ -1042,6 +1049,17 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "role_release": {
         "params": _params({"role_id": _HEX_ID, "root_id": _HEX_ID}),
         "result": _object({"released": {"const": True}}, closed=True),
+    },
+    "state_lanes": {
+        "params": _params(),
+        "result": _object({"lanes": _array(_LANE_ROW)}, closed=True),
+    },
+    "lane_mutate": {
+        "params": _params({"action": _enum("create", "queue", "hold", "release", "retry", "skip")}, {
+            "lane_id": _HEX_ID, "role_id": _HEX_ID, "name": STRING, "worktree": STRING,
+            "tickets": _array(STRING), "ticket": STRING, "profile": STRING, "model": STRING,
+        }),
+        "result": _object({"lane": _LANE_ROW}, closed=True),
     },
     "resident_health": {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
