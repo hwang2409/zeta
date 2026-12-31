@@ -779,12 +779,11 @@ class ProjectInbox:
                         decorated = decorate(
                             self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
                         )
-                        if disposition(record) is not None and state == status == "new":
+                        if (retired := disposition(record)) is not None and state == status == "new":
                             continue  # an interrupted retirement is logically done
                         row = {
-                            "message_id": record["id"], "project_id": project_id,
-                            "kind": record["kind"],
-                            "status": "done" if disposition(record) is not None else state,
+                            "message_id": record["id"], "project_id": project_id, "kind": record["kind"],
+                            "status": "done" if retired is not None else state,
                             "sender": record["from"]["project"], "summary": clip(record["title"], 512)[0],
                             "created_ns": timestamp_ns(record["created_at"]),
                             "updated_ns": timestamp_ns(record.get("done_at", record.get("claimed_at", record["created_at"]))),
@@ -793,7 +792,7 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
-                        if (retired := disposition(record)) is not None:
+                        if retired is not None:
                             row.update(disposition=retired, retire_reason=clip(record["retire_reason"], 512)[0])
                         if reply_cause and REPLY_CAUSE_FIELD in record:
                             row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
