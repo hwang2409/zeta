@@ -5,12 +5,13 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..core.checkpoints import ConversationEntry, ConversationIntegrityError
 from ..core.store._rows import NotificationEvidence
 from ..protocol.types import Message, MessageRole, TextContent
+from .receipt_constructors import eviction_notice
 
 RECENT_SETTLED_LANES = 16
 LANE_RECEIPT_MAX_CHARS = 640
@@ -18,6 +19,7 @@ UNRESOLVED_RECEIPT_MAX_CHARS = 768
 NOTIFICATION_BUNDLE_VERSION = 1
 _VERSION = "zeta.notification_bundle"
 _COUNT = "zeta.notification_unresolved_count"
+_INHERITED_SOURCES = "zeta.inherited_notification_sources"
 _PREFIX = "@zeta-unresolved/1 "
 
 
@@ -82,6 +84,30 @@ class NotificationLaneCandidate:
 
 def is_notification_receipt(message: Message) -> bool:
     return message.metadata.get("eviction_receipt") == "notification"
+
+
+def is_inherited_notification_history(message: Message) -> bool:
+    return (
+        message.metadata.get("zeta_event") == "eviction_receipt"
+        and isinstance(message.metadata.get(_INHERITED_SOURCES), list)
+    )
+
+
+def inherited_notification_sources(messages: Iterable[Message]) -> set[int]:
+    """Coordinates already represented by inert history, not delivery authority."""
+    return {
+        seq for message in messages if is_inherited_notification_history(message)
+        for seq in message.metadata[_INHERITED_SOURCES] if type(seq) is int
+    }
+
+
+def inherited_notification_history(message: Message, represented_seqs: Iterable[int]) -> Message:
+    """Copy what the source model saw, without a rebuild contract."""
+    text, = (block.text for block in message.content if isinstance(block, TextContent))
+    notice = eviction_notice(text)
+    return Message(notice.role, notice.content, metadata={
+        **notice.metadata, "context_evicted": True, _INHERITED_SOURCES: list(represented_seqs),
+    })
 
 
 def _parse_line(line: str) -> UnresolvedToken:
@@ -198,13 +224,15 @@ def notification_lane_candidate(
     inbox_done: frozenset[tuple[str, str]],
 ) -> NotificationLaneCandidate:
     """Rebuild from delivery rows, using complete compact evidence only for lifecycle."""
-    selected = [source for source in sources if allows(source.source_seq)]
-    prior = [(seq, message) for seq, message in records if is_notification_receipt(message)]
+    represented = inherited_notification_sources(message for _, message in records)
+    selected = [source for source in sources if source.source_seq not in represented and allows(source.source_seq)]
+    replaced = {source.source_seq for source in selected}
+    prior = [seq for seq, message in records if is_notification_receipt(message)]
     if not selected:
         if prior:
             raise ConversationIntegrityError("no active raw source for notification receipt")
         return NotificationLaneCandidate(tuple(records))
-    if any(seq not in {source.source_seq for source in selected} for seq, _ in prior):
+    if any(seq not in replaced for seq in prior):
         raise ConversationIntegrityError("notification receipt anchor has no raw source")
     evidence = {item.child_instance_id: item.notification_id for item in latest}
     lanes: dict[str, list[ConversationEntry]] = {}
@@ -248,8 +276,13 @@ def notification_lane_candidate(
             _COUNT: len(unresolved),
         },
     )
-    replaced = {source.source_seq for source in selected}
-    retained = [(seq, message) for seq, message in records if seq not in replaced and not is_notification_receipt(message)]
+    # A coordinate is not an ownership claim. Replace only live raw receipts
+    # and the prior pack that represents them, never inherited notices.
+    retained = [
+        (seq, message) for seq, message in records
+        if not is_notification_receipt(message)
+        and (seq not in replaced or message.metadata.get("zeta_event") != "agent_notifications")
+    ]
     retained.append((anchor, packed))
     retained.sort(key=lambda pair: pair[0])
     return NotificationLaneCandidate(tuple(retained), sum(len(line) + 1 for line in settled), len(selected), len(seen), True)

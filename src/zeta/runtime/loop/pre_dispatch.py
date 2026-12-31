@@ -84,6 +84,7 @@ class DeliveryPreparation:
     include_update_digest: bool
     retrying_context: bool
     overflow_context_tokens: int | None
+    fleet_only: bool = False
 
 
 async def prepare_delivery(
@@ -102,7 +103,7 @@ async def prepare_delivery(
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
-                include_update_digest=options.include_update_digest),
+                include_update_digest=options.include_update_digest, fleet_only=options.fleet_only),
     )
     if (event := flow.announce_notification_context(claim)) is not None:
         yield event

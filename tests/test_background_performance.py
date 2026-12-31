@@ -135,7 +135,7 @@ def test_nested_recovery_uses_indexed_tool_result_lookup() -> None:
             self.finished.append(marker_key)
 
     store = Store()
-    loop = SimpleNamespace(store=store, _background_owner=SimpleNamespace(notification_store=store))
+    loop = SimpleNamespace(store=store, _background_owner=SimpleNamespace(notification_store=store, show_recovered_receipt=lambda _entry: None))
     for marker_key, marker in store.agent_children().items():
         _decide_recovered_child(loop, store, marker_key, marker, {}, WRITER_EPOCH, set(), set())  # type: ignore[arg-type]
 

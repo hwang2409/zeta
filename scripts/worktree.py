@@ -164,6 +164,7 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
             raise Refused(f"`{sync}` cannot run: uv is not on PATH; {orphan}") from None
         if not ok:
             raise Refused(f"`{sync}` failed (is uv.lock out of date with pyproject.toml?); {orphan}")
+        core.exclude_from_spotlight(path / ".venv")
         python = path / ".venv" / "bin" / "python"
         probe = subprocess.run(
             [str(python), "-I", "-B", "-c", "import zeta; print(zeta.__file__)"],

@@ -14,7 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...core.agent_progress import live_agent_lifecycle, read_agent_lifecycle
+from ...core.agent_progress import (
+    live_agent_lifecycle,
+    overlay_agent_progress,
+    read_agent_lifecycle,
+)
 from ...core.agent_state import LoadedAgentLifecycle
 from ...core.checkpoints import (
     ConversationEntry,
@@ -40,6 +44,11 @@ from ...core.store import (
 )
 from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
+from ..agent_view_state import (
+    _TERMINAL_AGENT_STATES,
+    AgentEntry,
+    _durable_agent_metadata,
+)
 from ..todo import TodoSnapshot
 from .agent_shutdown import SHUTDOWN_BUDGET_SECONDS, finish_cleanup_or_handoff
 
@@ -157,6 +166,62 @@ def agent_tree_signature(
         live = live_agent_lifecycle(marker)
         lifecycles.append((child, path_signature(marker), live.get("state") if live else None))
     return path, selected_index, registration, tuple(lifecycles)
+
+
+AgentMetadataCache = dict[Path, tuple[tuple[object, ...], dict[str, Any]]]
+
+
+def agent_child_entries(
+    path: Path,
+    fallback: dict[Path, dict[str, Any]],
+    candidates: set[Path] | None,
+    cache: AgentMetadataCache,
+    root_path: Path,
+) -> tuple[list[AgentEntry], AgentMetadataCache]:
+    """Live child entries under ``path`` and the cache pruned to them."""
+
+    children = agent_child_paths(path, candidates)
+    entries: list[AgentEntry] = []
+    for child in children:
+        metadata = cached_agent_metadata(cache, child, fallback.get(child))
+        entries.append(
+            AgentEntry(
+                child,
+                str(metadata.get("description") or f"child {child.name}"),
+                str(metadata.get("agent_type") or "child"),
+                str(metadata.get("state") or "running"),
+            )
+        )
+    candidate_set = set(children)
+    cache = {
+        child: cached
+        for child, cached in cache.items()
+        if child == root_path or child in candidate_set
+    }
+    return [
+        entry for entry in entries if entry.state not in _TERMINAL_AGENT_STATES
+    ], cache
+
+
+def cached_agent_metadata(
+    cache: AgentMetadataCache, path: Path, fallback: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    lifecycle_path = path / "agent_lifecycle.json"
+    try:
+        stat = lifecycle_path.stat()
+        key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except OSError:
+        # No lifecycle yet: the parent's marker, written later, supplies the label.
+        try:
+            stat = (path / "session_state.json").stat()
+            key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
+        except OSError:
+            key = (0, 0, 0, 0, fallback)
+    cached = cache.get(path)
+    if cached is None or cached[0] != key:
+        cached = (key, _durable_agent_metadata(path, fallback))
+        cache[path] = cached
+    return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
 
 
 def _has_owner(path: Path) -> bool:

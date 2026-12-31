@@ -188,13 +188,16 @@ async def test_child_terminal_error_preserves_codex_catalog_refusal(
         store = controller.runtime.opened.store
         loop = controller.runtime.loop
         await wait_background_owner(loop)
-        notice, = store.agent_notifications()
+        # The drain does not fence the parent's wake: its delivery turn can ack
+        # the receipt before a pending-only read, so read after that turn.
+        await await_or_fail(frames_until_event(reader, "agent_end"), what="parent receipt delivery turn")
+        notice, = store.agent_notifications(pending_only=False)
+        assert not store.is_agent_notification_active(notice.id)
         assert notice.data["text"].startswith(f"agent error: {diagnostic}")
         frames = await await_or_fail(
             frames_until_event(observer_reader, "sub_agent_receipt"), what="live child receipt",
         )
         live = frames[-1]["params"]["data"]
-        await await_or_fail(frames_until_event(reader, "agent_end"), what="parent receipt delivery turn")
         delivery, = [
             payload for message in parent.calls[-1][0]
             for payload in message.metadata.get("notifications", [])
