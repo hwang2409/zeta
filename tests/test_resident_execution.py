@@ -222,7 +222,7 @@ def _read_inbox_snapshot(home: Path, project_id: str) -> dict[str, list[dict[str
     registry = ProjectRegistry(home / "projects")
     try:
         inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-        return inbox.read(project_id)
+        return inbox.snapshot(project_id)
     finally:
         registry._storage_lease.close()
 
