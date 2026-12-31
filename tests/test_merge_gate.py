@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import importlib.util
 import inspect
@@ -3243,3 +3244,31 @@ def test_a_train_member_past_its_queue_bound_keeps_its_admission_while_its_train
         assert record["state"] == "active", f"#12 abandoned an admission its running train still tests: {record}"
     finally:
         driver.release()
+
+
+def test_ci_facts_is_stdlib_only_and_loads_by_path_isolated(tmp_path: Path) -> None:
+    facts = Path(__file__).parents[1] / "src/zeta/fleet_board/_ci_facts.py"
+    tree = ast.parse(facts.read_text(), filename=str(facts))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"_ci_facts.py uses relative import at line {node.lineno}"
+            assert node.module is not None
+            root = node.module.split(".", 1)[0]
+            assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {node.module!r}"
+    loader = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('_ci_facts_isolated', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert mod.check_outcome({'status': 'completed', 'conclusion': 'success'}) == 'success'\n"
+        "assert not any(m == 'zeta' or m.startswith('zeta.') for m in sys.modules)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", loader, str(facts)],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

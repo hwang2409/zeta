@@ -1,4 +1,7 @@
-"""Pure GitHub facts used for the main merge gate's required-check preflight."""
+"""Pure GitHub facts shared by the fleet watcher and the main merge gate.
+
+Standard library only: scripts/merge_gate.py loads this file by path from its own checkout.
+"""
 
 REQUIRED_CHECKS_PATH = "branches/main/protection/required_status_checks"
 MACOS_CHECK = "pytest (macos-latest)"
