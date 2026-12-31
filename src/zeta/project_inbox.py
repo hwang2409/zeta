@@ -662,7 +662,9 @@ class ProjectInbox:
                     for record in result[status]
                     if record.get("to_session") in {None, session_id}
                 ]
-        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        # Deterministic order per status so tool pages are stable between calls.
+        for status, key in (("new", "created_at"), ("claimed", "claimed_at"), ("done", "done_at")):
+            result[status].sort(key=lambda item, key=key: (item.get(key, ""), item.get("id", "")), reverse=status == "done")
         delegations = self._delegations(target.project_id)
         for status in ("new", "claimed", "done"):
             result[status] = [
