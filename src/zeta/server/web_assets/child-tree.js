@@ -93,16 +93,16 @@ export function childTree(select) {
         li.append(group);
         for (const child of children) branch(child, group, depth + 1);
       }
-      line.append(selectRun, status);
+      const tags = document.createElement("div");
+      tags.className = "child-row-tags";
+      tags.append(status);
       if (!children.length && hints?.has(row.run_id)) {
-        const noteRow = document.createElement("div");
-        noteRow.className = "child-row-note";
         const hint = document.createElement("span");
         hint.className = "tag child-hint";
         hint.textContent = "has children";
-        noteRow.append(hint);
-        line.append(noteRow);
+        tags.append(hint);
       }
+      line.append(selectRun, tags);
       buttons.set(row.run_id, {selectRun, toggle});
       parent.append(li);
     }

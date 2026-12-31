@@ -50,6 +50,39 @@ export function approvalView(reconcile) {
   let notice = null;
   let pendingDecision = null;
   let panelOpen = false;
+  let panelOnScreen = false;
+
+  function syncJumpVisibility() {
+    if (!jump) return;
+    const hideJump = !cards.size || panelOnScreen;
+    if (hideJump && document.activeElement === jump) {
+      (firstEnabledButton() ?? $("approval-panel"))?.focus();
+    }
+    jump.hidden = hideJump;
+    if (cards.size) {
+      jump.textContent = cards.size === 1 ? "Jump to pending approval" : `Jump to pending approvals (${cards.size})`;
+    }
+  }
+
+  function refreshPanelOnScreen() {
+    if (!panel || panel.hidden) {
+      panelOnScreen = false;
+      syncJumpVisibility();
+      return;
+    }
+    const r = panel.getBoundingClientRect();
+    panelOnScreen = r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+    syncJumpVisibility();
+  }
+
+  if (panel && typeof IntersectionObserver !== "undefined") {
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      panelOnScreen = Boolean(entry && entry.isIntersecting && !panel.hidden);
+      syncJumpVisibility();
+    }, {threshold: 0.1});
+    observer.observe(panel);
+  }
 
   function firstEnabledButton() {
     return [...cards.values()]
@@ -274,18 +307,14 @@ export function approvalView(reconcile) {
       trigger.textContent = cards.size ? `Approvals (${cards.size})` : "Approvals";
       trigger.dataset.pending = cards.size ? "true" : "false";
     }
-    if (jump) {
-      jump.hidden = !cards.size;
-      if (cards.size) {
-        jump.textContent = cards.size === 1 ? "Jump to pending approval" : `Jump to pending approvals (${cards.size})`;
-      }
-    }
     status.textContent = notice?.text ?? "";
     if (emptyNote) emptyNote.hidden = cards.size > 0 || Boolean(next.truncated);
     $("approval-panel").hidden = !cards.size && !next.truncated && !panelOpen;
+    refreshPanelOnScreen();
     $("approval-help").textContent = [
       cards.size && !writable ? (
         next.disconnected ? "Connection lost. You can decide after the session reconnects." :
+        next.observer ? "Read-only observer. A controller must decide." :
         next.readOnly ? "Read-only. Join live work or resume this session to decide." : "Updating live state…"
       ) : "",
       next.truncated ? "Serve limited this list. Reload the transcript to check for more requests." : "",
