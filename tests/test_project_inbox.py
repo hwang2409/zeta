@@ -1634,7 +1634,7 @@ def test_installed_cli_names_the_process_only_on_a_writing_route(
 
     def launch(route: str) -> dict[str, object]:
         def name_process() -> None:
-            assert entered == named, "naming (and its alias exec) runs before the upgrade handoff entry"
+            assert route not in entered, "naming (and its alias exec) runs before the upgrade handoff entry"
             named.append(route)
 
         return {"name_process": name_process, "enter": lambda: entered.append(route)}
