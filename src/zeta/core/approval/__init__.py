@@ -1243,8 +1243,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         request_id = tool_call.id
         state = store.approval_state_now(request_id)
         if state is None and persist_request:
-            state = await store.approval_state(request_id)
-            state = store.approval_state_now(request_id) or state
+            state = await store.approval_state_fresh(request_id)
         if (check is not None and not check()) or (force_ask and state is not None):
             return ApprovalDecision.DENY
         # Already-settled unbound calls use the store's execution owner, not the
@@ -1398,7 +1397,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             ephemeral = self._ephemeral.get(request_id) if not delegated else None
             if ephemeral is not None and ephemeral[1] is not None:
                 return True, current_decision(ephemeral[1])
-            state = await store.approval_state(request_id)
+            state = await store.approval_state_fresh(request_id)
             if state is not None and state[1] is not None:
                 return True, current_decision(state[1])
             return store.closed, None
