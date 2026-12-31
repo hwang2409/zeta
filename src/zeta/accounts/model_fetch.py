@@ -140,15 +140,25 @@ async def refresh_advisory_listings(
 ) -> None:
     """Publish the ollama and openai-compatible names as advisory listings: they add names, never refuse.
 
-    No credential is sent: ollama is local, and openai-compatible model lists are
-    public and keep their own per-endpoint cache. A failed read keeps what was published.
+    Only a home that uses them is asked: ollama when its URL is configured or it is
+    the default provider, openai-compatible endpoints when any is configured. No
+    credential is sent: ollama is local, and openai-compatible model lists are public
+    and keep their own per-endpoint cache. A failed read keeps what was published.
     """
     from ..config.settings import load_settings
     from ..providers.ollama import ollama_endpoint
     from ..providers.openai_catalog import refresh_openai_catalog
 
     settings = (await asyncio.to_thread(load_settings, home=store.home)).settings
-    base = os.environ.get("ZETA_OLLAMA_BASE_URL") or ollama_endpoint(settings.ollama_base_url)
+    configured = os.environ.get("ZETA_OLLAMA_BASE_URL") or settings.ollama_base_url or os.environ.get("OLLAMA_HOST")
+    if configured or settings.provider == "ollama":  # a home that never uses ollama sends nothing
+        await _refresh_ollama_listing(os.environ.get("ZETA_OLLAMA_BASE_URL") or ollama_endpoint(settings.ollama_base_url), transport)
+    if settings.openai_endpoints:
+        names = await asyncio.to_thread(refresh_openai_catalog, store.home, settings.openai_endpoints)
+        publish_listing(ModelListing("openai", frozenset(names)))
+
+
+async def _refresh_ollama_listing(base: str, transport: httpx.AsyncBaseTransport | None) -> None:
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(OLLAMA_TIMEOUT_SECONDS), transport=transport, trust_env=False, follow_redirects=False,
     ) as client:
@@ -157,13 +167,10 @@ async def refresh_advisory_listings(
             entries = _json(response.content).get("models") if response.status_code == 200 else None
         except (httpx.HTTPError, _Failed) as exc:
             logger.debug("ollama model list skipped: %s", type(exc).__name__)
-            entries = None
+            return
     if type(entries) is list:
         names = {entry.get("name") for entry in entries if type(entry) is dict}
         publish_listing(ModelListing("ollama", frozenset(name for name in names if _valid_id(name))))
-    if settings.openai_endpoints:
-        names = await asyncio.to_thread(refresh_openai_catalog, store.home, settings.openai_endpoints)
-        publish_listing(ModelListing("openai", frozenset(names)))
 
 
 async def refresh_listing(
