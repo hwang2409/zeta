@@ -21514,8 +21514,9 @@ async def test_question_close_keeps_recipient_targets_stable_during_cleanup(
         release_first.set()
         assert await await_or_fail(closing, what="questions close") == 2
         await await_or_fail(cleanup, what="recipient cleanup completes")
+        # the root withdrawal is board-only (closed on arrival), so read every row
         for holder in (parent, second_child):
-            assert holder.agent_notifications()[-1].data["kind"] == (
+            assert holder.agent_notifications(pending_only=False)[-1].data["kind"] == (
                 "child_question_withdrawn"
             )
     finally:
