@@ -50,6 +50,7 @@ from .envelope import (
     MCPWireLimitError,
     _format_wire_limit,
 )
+from .forms import FORM_OPERATION, FormConnection
 from .pagination import drain_pages
 from .stderr_log import RotatingStderrLog
 
@@ -241,9 +242,12 @@ class StdioMCPClient(MCPClient):
         spill_store: SpillStore | None = None,
         limits: MCPCallLimits | None = None,
         capture_stderr: bool = True,
+        form_enabled: bool = False,
     ) -> None:
         self.config = config
-        self._capture_stderr = capture_stderr
+        self._capture_stderr = capture_stderr and not form_enabled
+        self._form_enabled = form_enabled
+        self._forms = FormConnection(False, self._retire_form_generation)
         self.protocol_version: str | None = None
         self.capabilities: dict[str, object] | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -305,13 +309,14 @@ class StdioMCPClient(MCPClient):
             if stderr_log is not None:
                 await stderr_log.close()
         try:
-            result = await self._request("initialize", initialize_params())
+            result = await self._request("initialize", initialize_params(elicitation=self._form_enabled))
             protocol_version = result.get("protocolVersion")
             if type(protocol_version) is not str or not protocol_version:
                 raise MCPProtocolError(
                     "MCP initialize response omitted protocolVersion"
                 )
             self.protocol_version = protocol_version
+            self._forms.enabled = self._form_enabled and protocol_version == "2025-06-18"
             capabilities = result.get("capabilities")
             self.capabilities = (
                 dict(capabilities) if type(capabilities) is dict else None
@@ -326,6 +331,7 @@ class StdioMCPClient(MCPClient):
     ) -> None:
         """Spawn with no executor work: close waits for this under the spawn lock."""
         self._reader_error = None
+        self._forms = FormConnection(False, self._retire_form_generation)
         try:
             process, exited = await _create_process(
                 self.config.command,
@@ -432,6 +438,9 @@ class StdioMCPClient(MCPClient):
         except Exception as exc:  # noqa: BLE001 - remote failures become tool results
             self._report_failure(exc)
             return make_error_result(str(exc))
+        operation = FORM_OPERATION.get()
+        if operation is not None and operation.delivery_unknown:
+            return make_error_result("MCP form answer delivery is unknown; it was not retried")
         return translate_call_result(result)
 
     def _limit_result(self, tool_name: str) -> StructuredToolResult:
@@ -501,19 +510,27 @@ class StdioMCPClient(MCPClient):
             "method": method,
             "params": traced_params(method, params, request_id, self.protocol_version),
         }
+        forms = self._forms
+        operation = FORM_OPERATION.get() if method == "tools/call" else None
+        delivered_result = False
         try:
-            await self._write_request(process, request)
+            await self._write_request(
+                process, request, on_write=lambda: forms.sent(request_id, operation),
+            )
             if abort_signal is None:
                 raw_response = await asyncio.shield(response)
             else:
                 raw_response = await self._wait_for_response(
                     response, abort_signal, request_id
                 )
-            return parse_rpc_response(raw_response, request_id)
+            delivered_result = True
+            return parse_rpc_response(raw_response, request_id,
+                                      private=operation is not None and operation.contaminated)
         except asyncio.CancelledError:
             self._cancel_call(request_id)
             raise
         finally:
+            forms.ended(request_id, delivered_result=delivered_result)
             pending.pop(request_id, None)
             if response.done():
                 _observe_failure(response)
@@ -560,6 +577,8 @@ class StdioMCPClient(MCPClient):
         self,
         process: asyncio.subprocess.Process,
         request: Mapping[str, object],
+        *,
+        on_write: Callable[[], None] | None = None,
     ) -> None:
         try:
             async with self._write_lock:
@@ -568,6 +587,8 @@ class StdioMCPClient(MCPClient):
                 process.stdin.write(
                     (json.dumps(request, separators=(",", ":")) + "\n").encode()
                 )
+                if on_write is not None:
+                    on_write()
                 await process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             if process is self._process:
@@ -580,6 +601,9 @@ class StdioMCPClient(MCPClient):
         message = {"jsonrpc": "2.0", "method": method, "params": dict(params)}
         await self._write_request(process, message)
 
+    def _retire_form_generation(self) -> None:
+        self._retire_generation(MCPTransportError("MCP form request lane exceeded its limits or lost delivery"))
+
     def _retire_generation(
         self,
         reason: MCPTransportError,
@@ -591,6 +615,7 @@ class StdioMCPClient(MCPClient):
     ) -> asyncio.Task[None]:
         retired = self._invalidation
         if retired is None:
+            self._forms.close()
             retired = _Invalidation(
                 self._generation, self._process, self._reader_task, self._stderr_task,
                 self._active_accumulator, self._pending,
@@ -804,8 +829,8 @@ class StdioMCPClient(MCPClient):
     ) -> object:
         try:
             return await envelope.finish_json(run_blocking)
-        except json.JSONDecodeError as exc:
-            return _MalformedMessage(MCPProtocolError(f"invalid MCP JSON: {exc.msg}"))
+        except (ValueError, RecursionError):
+            return _MalformedMessage(MCPProtocolError("invalid MCP JSON"))
 
     def _finish_read_frame(self, frame: _Frame, pending: dict[int, _PendingCall]) -> bool:
         overflow = self._charge_frame(frame, pending)
@@ -842,7 +867,11 @@ class StdioMCPClient(MCPClient):
             async with aclosing(self._read_messages(process.stdout, generation, exited)) as frames:
                 async for frame in frames:
                     if generation == self._generation:
-                        self._publish_frame(frame, self._pending)
+                        if not self._forms.dispatch(
+                            frame.value, partial(self._write_request, process),
+                            parent=self._forms.stdio_owner(), wire_bytes=frame.total_bytes,
+                        ):
+                            self._publish_frame(frame, self._pending)
                     else:
                         retired = self._invalidation
                         if retired is not None and retired.generation == generation:
@@ -884,20 +913,20 @@ class StdioMCPClient(MCPClient):
             self._fail_pending(MCPProtocolError("MCP message must be an object"), pending, eligible)
         else:
             key = value.get("id")
-            if type(key) is int and key in pending and (eligible is None or key in eligible):
+            if "method" not in value and type(key) is int and key in pending and (eligible is None or key in eligible):
                 future = pending[key].future
                 if not future.done():
+                    self._forms.ended(key, delivered_result=True)
                     future.set_result(value)
-            elif eligible is None and type(value.get("method")) is str:
+            elif eligible is None and "id" not in value and type(value.get("method")) is str:
                 method = value["method"]
-                logger.debug("MCP %s notification: %s", self.config.name, method)
                 if self._notification_sink is not None:
                     self._notification_sink(method)
 
     def _charge_frame(self, frame: _Frame, pending_calls: dict[int, _PendingCall]) -> set[int]:
         value = frame.value
         owner = value.get("id") if type(value) is dict else None
-        if type(owner) is int and owner in pending_calls:
+        if type(frame.value) is dict and "method" not in frame.value and type(owner) is int and owner in pending_calls:
             pending = pending_calls[owner]
             pending.wire_bytes += frame.bytes_by_pending_id.get(owner, 0)
             return (

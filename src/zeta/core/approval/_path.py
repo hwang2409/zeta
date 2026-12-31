@@ -16,6 +16,7 @@ class ApprovedPathExecution:
     target: str
     root: str
     root_identity: tuple[int, int]
+    target_identity: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +27,14 @@ class ApprovedCwdExecution:
     identity: tuple[int, int]
 
 
-ApprovedExecution = ApprovedPathExecution | ApprovedCwdExecution
+@dataclass(frozen=True, slots=True)
+class ApprovedPathsExecution:
+    """Path bindings indexed by the original arguments, in request order."""
+
+    paths: tuple[tuple[str, ApprovedPathExecution], ...]
+
+
+ApprovedExecution = ApprovedPathExecution | ApprovedPathsExecution | ApprovedCwdExecution
 
 def _canonical_path(value: str, cwd: str | None) -> str:
     """Resolve a file-tool path, allowing only genuinely absent components."""
@@ -107,7 +115,30 @@ def _matches_restrictive_path(value: str, pattern: str) -> bool:
     )
 
 
-def _bind_approved_path(target: str) -> ApprovedPathExecution | None:
+def restrictive_search_overlap(pattern: str, target: str, rule_cwd: str | None) -> bool:
+    """Conservatively identify rules that may apply inside a recursive root."""
+    # Preserve literal prefixes; once a glob starts, any directory under the
+    # prefix may match. False refusals are preferable to searching through a veto.
+    magic = min((pattern.find(c) for c in "*?[" if c in pattern), default=len(pattern))
+    if magic == len(pattern):
+        candidate = pattern
+    else:
+        candidate = pattern[:pattern.rfind(os.sep, 0, magic) + 1] or "."
+    try:
+        canonical = _canonical_path(candidate, rule_cwd)
+        lexical = os.path.abspath(os.path.join(rule_cwd or os.getcwd(), os.path.expanduser(candidate)))
+    except (OSError, ValueError, RecursionError):
+        return True
+    target = target.casefold()
+    for candidate in (canonical, lexical):
+        prefix = candidate.casefold()
+        if (target == prefix or prefix.startswith(target.rstrip(os.sep) + os.sep)
+                or (magic < len(pattern) and target.startswith(prefix.rstrip(os.sep) + os.sep))):
+            return True
+    return False
+
+
+def _bind_approved_path(target: str, *, pin_target: bool = False) -> ApprovedPathExecution | None:
     """Capture from the canonical spelling without following a swapped component."""
     parent, leaf = os.path.split(target)
     if not leaf:
@@ -130,7 +161,15 @@ def _bind_approved_path(target: str) -> ApprovedPathExecution | None:
             fd = child
             root = os.path.join(root, component)
         root_stat = os.fstat(fd)
-        return ApprovedPathExecution(target, root, (root_stat.st_dev, root_stat.st_ino))
+        identity = None
+        if pin_target:
+            if root != parent:
+                return None
+            target_stat = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            if not (stat.S_ISREG(target_stat.st_mode) or stat.S_ISDIR(target_stat.st_mode)):
+                return None
+            identity = target_stat.st_dev, target_stat.st_ino
+        return ApprovedPathExecution(target, root, (root_stat.st_dev, root_stat.st_ino), identity)
     except OSError:
         return None
     finally:

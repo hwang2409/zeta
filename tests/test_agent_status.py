@@ -214,9 +214,12 @@ async def test_agent_status_reports_child_while_finish_is_being_published(
     original_accept_finish = ChildRunTransitionOwner.accept_finish
 
     async def accept_finish_and_hold(
-        owner: ChildRunTransitionOwner, report: dict[str, object]
+        owner: ChildRunTransitionOwner, report: dict[str, object], *,
+        return_unread_follow_ups: bool = False,
     ) -> str | None:
-        reason = await original_accept_finish(owner, report)
+        reason = await original_accept_finish(
+            owner, report, return_unread_follow_ups=return_unread_follow_ups,
+        )
         if reason is None:
             finish_accepted.set()
             await asyncio.wait_for(release_finish.wait(), timeout=10)

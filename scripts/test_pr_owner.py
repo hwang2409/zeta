@@ -427,7 +427,18 @@ def relay(entry, argv, *, pool=None):
     return rc
 
 
+def _plan_only_exit(argv):
+    if "--plan" not in argv:
+        return None
+    import test_pr
+
+    return test_pr.main_plan_if_selected(argv)
+
+
 def main(argv):
+    plan_rc = _plan_only_exit(argv)
+    if plan_rc is not None:
+        return plan_rc
     local = os.environ.get("GITHUB_ACTIONS") != "true"
     try:
         return relay(

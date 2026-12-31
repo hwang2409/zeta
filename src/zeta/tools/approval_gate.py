@@ -82,13 +82,14 @@ class ApprovalGate:
         persist_request: bool = True,
         execution_token: str | None = None,
         capability: ApprovalCapability,
+        warning: str | None = None,
         span: SpanHandle | None = None,
         floor: str = "allow", check: Callable[[], bool] | None = None,
     ) -> ApprovalGateResult:
         outcome = await self.authorize(
             tool_call, signal, advance_generation, lifecycle,
             skip_approval=skip_approval, persist_request=persist_request,
-            execution_token=execution_token, capability=capability, span=span, floor=floor, check=check,
+            execution_token=execution_token, capability=capability, warning=warning, span=span, floor=floor, check=check,
         )
         if outcome.result is not None:
             return outcome
@@ -108,6 +109,7 @@ class ApprovalGate:
         persist_request: bool = True,
         execution_token: str | None = None,
         capability: ApprovalCapability,
+        warning: str | None = None,
         span: SpanHandle | None = None,
         floor: str = "allow", check: Callable[[], bool] | None = None,
     ) -> ApprovalGateResult:
@@ -138,6 +140,7 @@ class ApprovalGate:
                     tool_call, signal, persist_request=persist_request,
                     execution_token=execution_token, capability=capability,
                     on_pending=publication.pending, on_resolved=mark_resolved,
+                    **({"warning": warning} if warning is not None else {}),
                     **({"force_ask": floor == "ask", "check": check} if check is not None else {}),
                 )
                 if publication.asked_at is not None:
