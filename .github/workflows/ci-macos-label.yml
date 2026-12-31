@@ -15,44 +15,10 @@ permissions:
   pull-requests: read
 
 jobs:
-  # A head that is a macOS-green head plus main merges touching no PR file and no macOS test-environment
-  # file skips the shards (ZETA-389). The merge gate applies the same rule (scripts/merge_gate.py
-  # macos_cover) and never trusts this skip. Any error or doubt runs macOS: only exit 0 skips.
-  plan:
-    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
-    name: macOS cover
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      checks: read
-      contents: read
-    outputs:
-      covered: ${{ steps.cover.outputs.covered }}
-      why: ${{ steps.cover.outputs.why }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: cover
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if out=$(python3 scripts/merge_gate.py macos-cover "$PR" "$HEAD_SHA"); then
-            printf '%s\n' "$out"
-            echo "covered=true" >> "$GITHUB_OUTPUT"
-            echo "why=$(printf '%s\n' "$out" | tail -n 1)" >> "$GITHUB_OUTPUT"
-          else
-            printf '%s\n' "$out"
-            echo "covered=false" >> "$GITHUB_OUTPUT"
-          fi
-
+  # Advisory (ZETA-639): the merge gate never waits for this run. It reads the aggregate check only to let a PR that
+  # changes a test file red main macOS fails pass the red-main hold, with one read and no wait.
   macos-shards:
-    needs: plan
-    if: ${{ github.event.action != 'closed' && !cancelled() && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && needs.plan.outputs.covered != 'true' }}
+    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
     # While the repository variable MACOS_RUNNER is `self-hosted` (scripts/ci_runner/supervise.sh sets
     # it from cron while the ghrunner runner is idle), both shards of a PR from a branch of this
@@ -109,17 +75,10 @@ jobs:
 
   macos:
     name: pytest (macos-latest)
-    needs: [plan, macos-shards]
+    needs: macos-shards
     if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - if: ${{ needs.plan.outputs.covered == 'true' }}
-        env:
-          WHY: ${{ needs.plan.outputs.why }}
-        run: |
-          echo "::notice title=macOS covered::$WHY"
-          echo "$WHY" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ needs.plan.outputs.covered != 'true' }}
-        env:
+      - env:
           SHARD_RESULT: ${{ needs.macos-shards.result }}
         run: test "$SHARD_RESULT" = success

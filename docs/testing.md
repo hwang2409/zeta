@@ -13,6 +13,14 @@ not a supported user configuration surface.
 
 Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --until <iso-time>` once a week. Add `--json` for machine-readable output; the script reads sessions only and makes no model calls.
 
+## macOS on PRs
+
+macOS is optimistic (ZETA-639): `scripts/merge_gate.py run` merges on the required checks and `merge resolution`
+and never waits for PR macOS, whatever the PR's labels. The `macos` label runs the platform subset plus the PR's
+changed test files on macOS (`ci-macos-label.yml`) as advisory signal. Main runs the full macOS suite after each
+merge; a red main macOS names the PRs in its range and holds PRs that change a failing test file until main is
+green again, unless the PR head's own labeled macOS check is green at that moment.
+
 ## self-hosted macOS runner
 
 Both shards of each macOS run can run sequentially on a self-hosted runner (ZETA-583, ZETA-639): one runner, `neenmachine-mini`,
@@ -89,7 +97,7 @@ on its branch or a closed PR is only cancelled): if no job has failed or timed o
 `failure` or `timed_out` conclusion, it reruns only the cancelled queued shard job
 (`actions/jobs/{id}/rerun`, never `rerun-failed-jobs`), so the red shard keeps its result and the
 aggregate check reruns red. Stranded cancelled runs are repaired the same way.
-The merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
+Main verification in the merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
 can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, root-owned
