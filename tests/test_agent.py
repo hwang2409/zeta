@@ -10439,8 +10439,8 @@ async def test_agent_model_override_with_custom_profile(
     from zeta.models import catalog
 
     # test-contract: seam isolate published live models from other tests
-    monkeypatch.setattr(catalog, "_LIVE_MODELS", {})
-    catalog.update_live_catalog("codex", frozenset({"live-review"}))
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
+    catalog.publish_listing(catalog.ModelListing("codex", frozenset({"live-review"})))
     preset = replace(GENERAL_PRESET, model="gpt-5.4", source="user")
     call = _agent_call()
     call.arguments["background"] = False
@@ -10468,8 +10468,9 @@ async def test_agent_model_override_with_custom_profile(
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
             description = schema["description"]
             assert "Any provider model may be passed" in description
-            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4." in description
-            if model is not None:
+            # the configured, inherited, and profile models, then the parent provider's live listing
+            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4, live-review." in description
+            if model is not None and model != "live-review":
                 assert model not in description
         finally:
             await loop.close()
@@ -14664,7 +14665,10 @@ async def test_nudge_notification_provider_shape(provider: str, tmp_path: Path) 
         payload = build_messages_payload(
             request_messages, [], model="claude-test", max_tokens=16384
         )
-        roles = [message["role"] for message in payload["messages"]]
+        # the working-directory notice leads as its own user turn; the
+        # nudge and notification after it still alternate
+        assert "working directory: " in json.dumps(payload["messages"][0]["content"])
+        roles = [message["role"] for message in payload["messages"][1:]]
         assert all(left != right for left, right in pairwise(roles))
     else:
         from zeta.providers.codex import build_responses_payload
@@ -23752,6 +23756,66 @@ async def test_pending_task_or_child_notification_rejects_finish(
 
 
 @pytest.mark.asyncio
+async def test_lead_finishes_past_worker_routine_note_and_note_reaches_root(
+    tmp_path: Path,
+) -> None:
+    lead, worker = "root:1", "root:1:1"
+    root_store = ConversationStore(tmp_path / "root")
+    worker_store = ConversationStore(tmp_path / "worker")
+    owner = BackgroundAgentOwner(root_store)
+    lead_store = ConversationStore(tmp_path / "lead")
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.bind_session_store(lead_store)
+    loop = _ExplicitFinishLoop(registry, owner)
+    from zeta.tools.finish import register as register_finish
+
+    register_finish(registry, child_loop=loop)
+    try:
+        channel = owner.conversation_channel
+        channel.register_delivery_flow(None, pending_delivery_module.StepDeliveryFlow(root_store))
+        flow = await loop._ensure_step_delivery()
+        watcher = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(watcher, what="fixture watcher")
+        owner.register(lead, lambda: None, watcher, parent_store=root_store, parent_instance_id=None)
+        owner.register(worker, lambda: None, watcher, parent_store=lead_store, parent_instance_id=lead)
+        channel.register_loop(lead)
+        bind_notice_owner(owner, worker_store, worker)
+
+        await channel.publish_note(
+            child_instance_id=worker,
+            child_session_path=str(worker_store.session_dir),
+            note="tests green on branch",
+            note_kind="note",
+        )
+        note, = lead_store.delivery_fold.active_notifications.values()
+        assert "tests green on branch" in note.data["text"]
+        assert not flow.has_pending_edge
+
+        # The lead hands its still-running worker off to root, then finishes.
+        owner.adopt(worker, root_store, None)
+        finished = await registry.execute(
+            ToolCall("finish-1", "finish", {"status": "done", "summary": "done"})
+        )
+        assert finished["isError"] is False, finished
+        await channel.drain_terminal(lead_store)
+
+        # The routine note is not lost: it moves to the live ancestor's history,
+        # still as an ordinary update that wakes nobody.
+        assert note.id not in lead_store.delivery_fold.active_notifications
+        rerouted = [
+            entry for entry in root_store.delivery_fold.active_notifications.values()
+            if "tests green on branch" in str(entry.data.get("text"))
+        ]
+        assert len(rerouted) == 1, root_store.delivery_fold.active_notifications
+        assert rerouted[0].data.get("display_only") is True
+    finally:
+        await registry.close()
+        lead_store.close()
+        worker_store.close()
+        root_store.close()
+
+
+@pytest.mark.asyncio
 async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
     tmp_path: Path, request: pytest.FixtureRequest,
 ) -> None:
@@ -24722,7 +24786,9 @@ async def test_session_host_commands_provider_retry_keeps_turn_snapshot(
             )
             for request in backend.calls[:3]
             for message in request
+            # the working-directory notice is harness data, not the turn snapshot
             if message.role is MessageRole.SYSTEM
+            and message.metadata.get("zeta_event") != "session_cwd"
         )
 
         await _collect(

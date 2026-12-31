@@ -36,6 +36,7 @@ from .project_inbox_provenance import (
     is_trusted,
     read_delegations,
 )
+from .project_inbox_retirement import disposition, logical_buckets, retired_label
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
 from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
@@ -101,6 +102,15 @@ class InboxInvalidError(InboxError):
 
 class InboxDeliveryPendingError(InboxError):
     """The message is saved as a durable intent and is re-published later; do not resend."""
+
+
+class InboxDeliveryRetiredError(InboxError):
+    """The id names a row the operator retired; this send was not delivered."""
+
+    def __init__(self, message_id: str, disposition: str) -> None:
+        self.message_id = message_id
+        self.disposition = disposition
+        super().__init__(f"not delivered: inbox delivery was {retired_label(disposition)}")
 
 
 class InboxReplyCloseError(InboxError):
@@ -216,9 +226,16 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
     _text(value.get("created_at"), "created_at")
     if "claimer_session" in value:
         _id(value["claimer_session"], "claimer session")
-    for field in ("claimed_at", "recovery_note", "outcome", "done_at"):
+    for field in ("claimed_at", "recovery_note", "outcome", "done_at", "retire_reason"):
         if field in value:
             _text(value[field], field)
+    if "disposition" in value:
+        try:
+            require_closed_variant("inbox.disposition", value["disposition"])
+        except ValueError as exc:
+            raise InboxError("invalid inbox disposition") from exc
+        if "done_at" not in value or "retire_reason" not in value or "claimer_session" in value:
+            raise InboxError("invalid retired inbox record")
     if "reply" in value and value["reply"] is not None:
         _text(value["reply"], "reply", empty=True)
     if "reply_id" in value and value["reply_id"] is not None:
@@ -343,7 +360,9 @@ class ProjectInbox:
         else:
             parts = shlex.split(args)
         if not parts:
-            return json.dumps(self.list(project), indent=2, sort_keys=True)
+            with _storage_errors():
+                project_id = self.registry.select_project_read_only(project).project_id
+            return json.dumps(self.snapshot(project_id), indent=2, sort_keys=True)
         if parts[0] == "send":
             in_reply_to = None
             if parts[1:2] == ["--in-reply-to"] and len(parts) > 2:
@@ -570,7 +589,7 @@ class ProjectInbox:
         *,
         recipient_project: str,
         recipient_session: str,
-    ) -> Literal["imported", "duplicate"]:
+    ) -> Literal["imported", "duplicate", "retired"]:
         """Validate and import one relay message for the locally joined session."""
         recipient_session = _id(recipient_session, "target session")
         with _storage_errors(), reference_publication(
@@ -592,8 +611,12 @@ class ProjectInbox:
         message_id: str,
         body: str,
         record: dict[str, Any],
-    ) -> Literal["imported", "duplicate"]:
-        """Publish one message; the caller already holds the target inbox authority."""
+    ) -> Literal["imported", "duplicate", "retired"]:
+        """Publish one message; the caller already holds the target inbox authority.
+
+        ``retired`` means the operator retired this exact message: it is not delivered
+        again, and the caller must not wake anyone for it.
+        """
         new_fd, claimed_fd, done_fd, bodies_fd, _wake_fd, inbox_fd = dirs
         name = f"{message_id}.json"
         states = (new_fd, claimed_fd, done_fd)
@@ -609,7 +632,7 @@ class ProjectInbox:
             sources = tuple(fd for fd in states if fd != directory_fd)
             for fd in (bodies_fd, directory_fd, *sources, inbox_fd):
                 os.fsync(fd)
-            return "duplicate"
+            return "retired" if disposition(existing) is not None else "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
             body_name = f"{message_id}.txt"
@@ -654,6 +677,7 @@ class ProjectInbox:
                 ),
                 "invalid": invalid,
             }
+        logical_buckets(result)
         if session_id is not None:
             session_id = _id(session_id, "session id")
             for status in ("new", "claimed", "done"):
@@ -708,35 +732,13 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def read(self, project: str) -> dict[str, list[dict[str, Any]]]:
-        """Read inbox state without creating storage or recovering claims."""
-        target = self._resolve_project(project)
+    def snapshot(
+        self, project_id: str, *, bodies: bool = True
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read ``list()``'s view of one canonical project without creating storage."""
+        from .project_inbox_view import snapshot
 
-        def read(project_fd: int) -> dict[str, list[dict[str, Any]]]:
-            try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    invalid: list[dict[str, str]] = []
-                    result = {
-                        "new": self._read_directory(
-                            dirs[0], dirs[3], status="new", invalid=invalid
-                        ),
-                        "claimed": self._read_directory(
-                            dirs[1], dirs[3], status="claimed", invalid=invalid
-                        ),
-                        "done": self._read_directory(
-                            dirs[2], dirs[3], status="done", invalid=invalid
-                        ),
-                        "invalid": invalid,
-                    }
-            except _InboxNotFound:
-                return {"new": [], "claimed": [], "done": [], "invalid": []}
-            result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-            return result
-
-        with _storage_errors(), self._lock(target.project_id, exclusive=False) as project_fd:
-            return read(project_fd)
+        return snapshot(self, project_id, bodies=bodies)
 
     def state_generation(self, project_id: str) -> object:
         from .state_snapshot import stamps
@@ -776,10 +778,15 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
+                        decorated = decorate(
+                            self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
+                        )
+                        if disposition(record) is not None and state == status == "new":
+                            continue  # an interrupted retirement is logically done
                         row = {
                             "message_id": record["id"], "project_id": project_id,
-                            "kind": record["kind"], "status": state,
+                            "kind": record["kind"],
+                            "status": "done" if disposition(record) is not None else state,
                             "sender": record["from"]["project"], "summary": clip(record["title"], 512)[0],
                             "created_ns": timestamp_ns(record["created_at"]),
                             "updated_ns": timestamp_ns(record.get("done_at", record.get("claimed_at", record["created_at"]))),
@@ -827,7 +834,9 @@ class ProjectInbox:
                                 )
                             except FileNotFoundError:
                                 continue
-                            found[message_id] = (status, record)
+                            found[message_id] = (
+                                "done" if disposition(record) is not None else status, record
+                            )
                             break
             except _InboxNotFound:
                 pass
@@ -909,6 +918,8 @@ class ProjectInbox:
             except InboxError as exc:
                 self._report_invalid([], new_fd, "new", name, exc)
                 return None
+            if disposition(record) is not None:
+                return None  # retired; its move to done was interrupted
             # claiming only acknowledges a message; the result keeps its
             # authority, so claimed information is still never an assignment.
             target_session = record.get("to_session")
@@ -942,7 +953,7 @@ class ProjectInbox:
                 )
                 sender = record["from"]
                 assert isinstance(sender, dict)
-                if (
+                if disposition(record) is None and (
                     sender["session"] in remove_ids
                     or record.get("to_session") in remove_ids
                     or record.get("claimer_session") in remove_ids
@@ -1234,7 +1245,8 @@ class ProjectInbox:
                     for name in ("new", "claimed", "done", "bodies", "wake")
                 )
             except FileNotFoundError as exc:
-                if create or set(os.listdir(inbox_fd)) != {".lock"}:
+                # A lock or delegations written before the first message hold no rows.
+                if create or not set(os.listdir(inbox_fd)) <= {".lock", "delegations.json"}:
                     raise
                 raise _InboxNotFound from exc
             yield (*fds, inbox_fd)  # type: ignore[misc]
@@ -1470,11 +1482,12 @@ class ProjectInbox:
             if not name.endswith(".json"):
                 continue
             try:
-                self._read_record(done_fd, name, bodies_fd, resolve_body=False)
+                record = self._read_record(done_fd, name, bodies_fd, resolve_body=False)
             except InboxError as exc:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
-            valid_names.append(name)
+            if disposition(record) is None:  # a retired row is a fence, never history
+                valid_names.append(name)
         names = sorted(
             valid_names,
             key=lambda name: (

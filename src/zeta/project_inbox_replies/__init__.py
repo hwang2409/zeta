@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..project_inbox import RELAY_ORIGIN, InboxError, _id
 from ..project_inbox_provenance import decorate
+from ..project_inbox_retirement import disposition
 from ..relay.message import is_timestamp
 from ..state_snapshot import timestamp_ns
 
@@ -67,9 +68,13 @@ def poll_snapshot(
         inbox._recover_stale(
             *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
         )
-        records = inbox._read_directory(
-            dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
-        )
+        records = [
+            record
+            for record in inbox._read_directory(
+                dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
+            )
+            if disposition(record) is None  # retired: never delivered or routed
+        ]
         delegations = functools.cache(lambda: inbox._delegations(target.project_id))
         candidates = [
             _reply_candidate(inbox, target.project_id, "new", record, delegations)
@@ -135,8 +140,9 @@ def _reply_candidate(
     delegations: Callable[[], set[tuple[str, str]]],
 ) -> ReplyCandidate | None:
     in_reply_to = record.get("in_reply_to")
-    # Without a valid time the reply has no place in arrival order.
-    if in_reply_to is None or not is_timestamp(record["created_at"]):
+    # Without a valid time the reply has no place in arrival order. A retired reply
+    # was never delivered, so it closes nothing.
+    if in_reply_to is None or disposition(record) is not None or not is_timestamp(record["created_at"]):
         return None
     decorated = decorate(inbox.registry, project_id, record, delegations(), inbox.sessions_root)
     return ReplyCandidate(

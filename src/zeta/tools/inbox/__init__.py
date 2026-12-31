@@ -11,6 +11,7 @@ from ...project_errors import ProjectRegistryBusyError
 from ...project_inbox import (
     KINDS,
     InboxBusyError,
+    InboxDeliveryRetiredError,
     InboxError,
     ProjectInbox,
 )
@@ -156,11 +157,13 @@ def _result(
     )
 
 
-def _error(message: str, *, kind: str = "project_inbox") -> StructuredToolResult:
+def _error(
+    message: str, *, kind: str = "project_inbox", detail: Mapping[str, object] | None = None,
+) -> StructuredToolResult:
     return {
         "content": [text_block(message)],
         "isError": True,
-        "structuredContent": {"error": {"kind": kind, "message": message}},
+        "structuredContent": {"error": {"kind": kind, "message": message, **(detail or {})}},
     }
 
 
@@ -318,6 +321,13 @@ async def _inbox(
         return await asyncio.to_thread(_run_inbox, registry, arguments)
     except (InboxBusyError, ProjectRegistryBusyError) as exc:
         return _error(str(exc), kind="inbox_busy")
+    except InboxDeliveryRetiredError as exc:
+        # The operator retired this message id; a resend under it is never delivered.
+        return _error(
+            f"{exc}. The message {exc.message_id} was not delivered and will not be.",
+            kind="delivery_retired",
+            detail={"id": exc.message_id, "disposition": exc.disposition},
+        )
     except (
         ProjectRegistryError,
         OSError,

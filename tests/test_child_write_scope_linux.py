@@ -15,7 +15,7 @@ import pytest
 from tests.support.child_sandbox import Layout, git, make_checkout, make_layout
 from zeta.config.settings import Settings
 from zeta.core.process import os_sandbox
-from zeta.tools._shared.sandbox import ChildWriteScope, child_write_scope
+from zeta.tools._shared.write_scope import ChildWriteScope, child_write_scope
 
 REFER, TRUNCATE, IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15
 
