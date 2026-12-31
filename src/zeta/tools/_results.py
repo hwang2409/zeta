@@ -104,18 +104,23 @@ def _error_result(
     *,
     kind: str = "error",
     hint: str = "",
+    diagnostic: str | None = None,
 ) -> StructuredToolResult:
+    """Build an error; its diagnostic must be safe apart from any retry payload."""
     return {
         "content": [text_block(message)],
         "isError": True,
         "structuredContent": {
-            "error": {"kind": kind, "hint": hint, "message": message},
+            "error": {"kind": kind, "hint": hint, "message": message if diagnostic is None else diagnostic},
         },
     }
 
 
 _ERROR_HINTS: dict[str, str] = {
     "timeout": "increase the timeout or use run_background for long-running work",
+    "signal": "the process was terminated by a signal",
+    "output_pipe": "the process output could not be captured",
+    "launch": "check that Bash is installed and executable on PATH",
     "exit_nonzero": "check stderr; the process ran but exited nonzero",
     "unknown_tool": "call one of the registered tools listed in the schemas",
     "code_only_tool": "call this tool inside `code` (await tools.<name>(...)), not as a top-level tool call",
@@ -173,7 +178,7 @@ def _infer_error_kind(
 
 
 def _apply_error_governance(
-    result: StructuredToolResult, tool_name: str
+    result: StructuredToolResult, tool_name: str, *, copy_message: bool = True,
 ) -> StructuredToolResult:
     """Ensure every tool error carries structuredContent.error = {tool, kind, hint}.
 
@@ -210,7 +215,9 @@ def _apply_error_governance(
         error["tool"] = tool_name
     error["kind"] = kind
     error["hint"] = hint
-    if "message" not in error:
+    # Code rejections reserve error.message for producer-authored diagnostics.
+    # In particular, a retry payload in the text block is not a diagnostic.
+    if copy_message and "message" not in error:
         message = _extract_error_message(result)
         if message:
             error["message"] = message
