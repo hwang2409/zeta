@@ -698,7 +698,7 @@ class StepDeliveryFlow:
         ids += tuple(
             entry_id
             for entry_id, entry in self.store.delivery_fold.active_notifications.items()
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         )
         return tuple(item_id for item_id in ids if item_id not in self._suppressed_ids)
 

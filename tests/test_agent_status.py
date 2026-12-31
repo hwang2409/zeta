@@ -505,10 +505,11 @@ async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path) -> No
                 with pytest.raises(TypeError):
                     snapshot[handle] = "mutation"
                 flow = StepDeliveryFlow(store)
-                # An old ordinary note stays model-visible, even beside a new display-only row.
-                assert (await flow.prepare_request("idle_start", [])).notification_ids == (old.id,)
-                await flow.acknowledge_active()
+                # A routine note without display_only is an ordinary update too:
+                # an idle start stages nothing and nothing is pending.
+                assert (await flow.prepare_request("idle_start", [])).notification_ids == ()
                 assert not flow.pending_ids()
+                assert old.id in store.delivery_fold.active_notifications
                 result = await _status(loop, handle)
                 assert result["structuredContent"]["children"][0]["latest_update"] == newest.data["text"]
                 assert result["content"][0]["text"].endswith(f"Ordinary child updates:\n{handle} · worker: latest update")
