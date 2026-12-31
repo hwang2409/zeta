@@ -1158,6 +1158,11 @@ def check_children(
         expect(owner.locator("#child-entries details.tool summary span").last).to_have_text(
             "Waiting for approval", timeout=15000
         )
+        # m3: delegated approval cues on child row and Parent transcript button.
+        expect(owner.locator("#child-tree .child-row", has=outer).locator(".tag").first).to_have_text(
+            "waiting for approval", timeout=15000
+        )
+        expect(owner.locator("#child-back-root")).to_contain_text("Approvals (1)", timeout=15000)
         # M2: follow-up text appears live in #child-entries as a Child prompt, exactly once.
         expect(
             owner.locator("#child-entries li[data-kind='user'] .entry-text", has_text="Synthetic follow-up")
@@ -1176,6 +1181,7 @@ def check_children(
         expect(cards).to_have_count(0, timeout=15000)
         expect(owner.locator("#entries details.tool summary strong", has_text="bash")).to_have_count(0)
         open_children.click()
+        expect(owner.locator("#child-back-root")).to_have_text("Parent transcript", timeout=15000)
         expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
         expect(owner.locator("#child-entries")).to_contain_text("Child follow-up done", timeout=15000)
         assert len(child_sends) == 1, f"child follow-up must be sent once, got {child_sends!r}"
@@ -1325,6 +1331,864 @@ def check_children(
     print("children smoke: nested tree, keyboard navigation, root isolation, single follow-up, delegated approval and narrow dark passed")
 
 
+def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        ToolCall,
+        ToolResult,
+        ToolUseContent,
+        with_message_origin,
+    )
+
+    manager = SessionManager(zeta_home, user_home=user_home)
+    followup_project = manager.project_registry.create_project(
+        "Followup project", "Preselect inbox project fixture",
+    )
+
+    # B2: partial group right at the 256-entry eviction boundary.
+    partial = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Partial group fixture",
+    )
+    for i in range(10):
+        partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"pg user {i:03d}")]), MessageOrigin.USER))
+        partial.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"pg assistant {i:03d}")]))
+    partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 010")]), MessageOrigin.USER))
+    partial.store.append_message(Message(MessageRole.ASSISTANT, [
+        TextContent("partial group part A"),
+        TextContent("partial group part B"),
+    ]))
+    for i in range(11, 138):
+        partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"pg user {i:03d}")]), MessageOrigin.USER))
+        partial.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"pg assistant {i:03d}")]))
+    partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 138")]), MessageOrigin.USER))
+    partial.store.close()
+
+    # B3 (M4/M5): tool_use on earlier stored page, tool_result on newest stored page (limit=48).
+    split = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Split tool fixture",
+    )
+    split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run split bash")]), MessageOrigin.USER))
+    split.store.append_message(Message(MessageRole.ASSISTANT, [
+        ToolUseContent(ToolCall(id="split_call_1", name="bash", arguments={"command": "echo split"})),
+    ]))
+    split.store.append_message(Message(
+        MessageRole.TOOL_RESULT, [], tool_result=ToolResult(tool_call_id="split_call_1", content="split output", is_error=False),
+    ))
+    split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after split tool")]))
+    for i in range(23):
+        split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"split u {i:02d}")]), MessageOrigin.USER))
+        split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"split a {i:02d}")]))
+    split.store.close()
+
+    # M4/M5 live boundary: real 1 MiB session_history page split so tool_use is just before next_before
+    # and tool_result is the first row of the newest live page.
+    live_split = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Live split tool fixture",
+    )
+    live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run live split bash")]), MessageOrigin.USER))
+    live_split.store.append_message(Message(MessageRole.ASSISTANT, [
+        TextContent("call prefix A " + ("x" * 7900)),
+        TextContent("call prefix B " + ("x" * 7900)),
+        TextContent("call prefix C " + ("x" * 7900)),
+        ToolUseContent(ToolCall(id="live_split_1", name="bash", arguments={"command": "echo live-split"})),
+    ]))
+    live_split.store.append_message(Message(
+        MessageRole.TOOL_RESULT, [], tool_result=ToolResult(tool_call_id="live_split_1", content="live split output", is_error=False),
+    ))
+    live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after live split tool")]))
+    pad = "p" * 7900
+    for i in range(64):
+        live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"ls u {i:02d} {pad}")]), MessageOrigin.USER))
+        live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"ls a {i:02d} {pad}")]))
+    live_split.store.close()
+
+    in_use_running = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="In-use running tool fixture",
+    )
+    in_use_running.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run in-use bash")]), MessageOrigin.USER))
+    in_use_running.store.append_message(Message(MessageRole.ASSISTANT, [
+        ToolUseContent(ToolCall(id="in_use_call_1", name="bash", arguments={"command": "echo still-running"})),
+    ]))
+    in_use_running.store.close()
+
+    decoy = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False,
+        project_id=followup_project.project_id, name="Followup decoy",
+    )
+    decoy.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("decoy msg")]), MessageOrigin.USER))
+    decoy.store.close()
+    return followup_project.project_id
+
+
+def check_followups(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    from playwright.sync_api import expect
+
+    release.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        followup_project_id = pool.submit(_seed_followup_sessions, home / "zeta", home).result(timeout=15)
+
+    top_entry_js = """() => {
+      const sc = document.getElementById('transcript-scroll');
+      const sr = sc.getBoundingClientRect();
+      for (const li of document.querySelectorAll('#entries > li')) {
+        if (li.getBoundingClientRect().bottom > sr.top + 2) return li.querySelector('.entry-text')?.textContent ?? '';
+      }
+      return '';
+    }"""
+
+    def expect_top(page, target, message, timeout=15000):
+        # Bounded wait on the restored anchor; the failure names the entry that is at the top instead.
+        try:
+            page.wait_for_function(f"(t) => ({top_entry_js})() === t", arg=target, timeout=timeout)
+        except PlaywrightTimeoutError:
+            raise AssertionError(f"{message}: expected {target!r}, got {page.evaluate(top_entry_js)!r}") from None
+
+    def connect(ctx):
+        page = ctx.new_page()
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        return page
+
+    # --- Part A: 390x844 phone layout, M1, M2, m1, m2, m4, m5, n6 ---
+    with browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # n-D: new empty live session with no older/newer pages says "No messages yet."
+        expect(page.locator("#transcript-empty")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-empty")).to_have_text("No messages yet.", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Phone layout check")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "A: horizontal overflow at 390x844"
+
+        scroll_box = page.locator("#transcript-scroll").bounding_box()
+        composer_box = page.locator("#composer").bounding_box()
+        assert scroll_box and scroll_box["height"] >= 844 * 0.55, (
+            f"A: transcript scroll area must be >= 55% of 844px, got {scroll_box!r}"
+        )
+        assert composer_box and composer_box["y"] >= 0 and composer_box["y"] + composer_box["height"] <= 844.5, (
+            f"A: composer must stay in view at 390x844, got {composer_box!r}"
+        )
+        draft_font = page.locator("#draft").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+        assert draft_font >= 16.0, f"A: #draft font size must be >= 16px, got {draft_font}"
+        for sel in ("#back-sessions", "#head-toggle", "#open-approvals", "#open-inbox", "#open-children", "#send"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["width"] >= 44 and box["height"] >= 44, f"A: {sel} target < 44x44: {box!r}"
+
+        # m5: phone draft auto-grows up to its max-height and shrinks back when cleared.
+        empty_draft_h = page.locator("#draft").bounding_box()["height"]
+        draft.fill("\n".join(f"draft line {i}" for i in range(10)))
+        grown_draft_h = page.locator("#draft").bounding_box()["height"]
+        assert grown_draft_h > empty_draft_h + 20 and grown_draft_h <= 844 * 0.18 + 4, (
+            f"m5: expected #draft to auto-grow up to 18dvh, empty={empty_draft_h}, grown={grown_draft_h}"
+        )
+        draft.fill("")
+        shrunk_draft_h = page.locator("#draft").bounding_box()["height"]
+        assert shrunk_draft_h <= empty_draft_h + 2, f"m5: #draft did not shrink back: {shrunk_draft_h} vs {empty_draft_h}"
+
+        # m2: narrow approval status names the Approvals button, not "Pending approvals above".
+        draft.fill("Fixture approval")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#open-approvals")).to_have_text("Approvals (1)", timeout=15000)
+        expect(page.locator("#session-status")).to_contain_text("tap Approvals to review", timeout=15000)
+        expect(page.locator("#session-status")).not_to_contain_text("Pending approvals above")
+        # n-A: Child agents "Parent transcript · Approvals (1)" opens approvals panel directly with focus inside.
+        page.locator("#open-children").click()
+        expect(page.locator("#children")).to_be_visible(timeout=15000)
+        child_back = page.locator("#child-back-root")
+        expect(child_back).to_have_text("Parent transcript · Approvals (1)", timeout=15000)
+        expect(child_back).to_have_attribute("data-pending", "true")
+        child_back.click()
+        expect(page.locator("#children")).to_be_hidden(timeout=15000)
+        expect(page.locator("#approval-panel")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-scroll")).to_be_hidden(timeout=15000)
+        expect(page.locator("#approval-cards").get_by_role("button", name="Approve once")).to_be_focused(timeout=15000)
+        page.locator("#close-approvals").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible(timeout=15000)
+        expect(page.locator("#open-approvals")).to_be_focused(timeout=15000)
+        page.locator("#open-approvals").click()
+        expect(page.locator("#approval-panel")).to_be_visible()
+        page.get_by_role("button", name="Deny", exact=True).click()
+        expect(page.locator("#transcript-scroll")).to_be_visible(timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+        # Approvals panel opens as a dedicated panel and returns focus to #open-approvals.
+        open_approvals = page.locator("#open-approvals")
+        open_approvals.click()
+        expect(page.locator("#approval-panel")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        page.locator("#close-approvals").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(open_approvals).to_be_focused()
+
+        # Inbox panel opens as a dedicated panel and returns focus to #open-inbox.
+        open_inbox = page.locator("#open-inbox")
+        open_inbox.click()
+        expect(page.locator("#project-inbox")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        page.locator("#close-inbox").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(open_inbox).to_be_focused()
+
+        # Child agents panel opens as a dedicated panel and returns focus to #open-children.
+        open_children = page.locator("#open-children")
+        open_children.click()
+        expect(page.locator("#children")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        expect(page.locator("#child-back-root")).to_have_text("Parent transcript")
+        expect(page.locator("#child-back-root")).to_have_attribute("data-pending", "false")
+        page.locator("#child-back-root").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(page.locator("#approval-panel")).to_be_hidden()
+        expect(open_children).to_be_focused()
+
+        # Collapsible header details reveal session-meta and transcript-nav on demand, with no overflow (m1).
+        expect(page.locator("#session-meta")).to_be_hidden()
+        page.locator("#head-toggle").click()
+        expect(page.locator("#session-meta")).to_be_visible()
+        expect(page.locator("#transcript-nav")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "m1: horizontal overflow with More open at 390"
+        children_clip = page.locator("#open-children").evaluate(
+            "el => ({sw: el.scrollWidth, cw: el.clientWidth, right: el.getBoundingClientRect().right})"
+        )
+        assert children_clip["sw"] <= children_clip["cw"] + 1 and children_clip["right"] <= 390.5, (
+            f"m1: Child agents clipped with More open at 390: {children_clip!r}"
+        )
+        page.screenshot(path=artifacts / "10b-phone-390-more-open-dark.png")
+        page.locator("#head-toggle").click()
+        expect(page.locator("#session-meta")).to_be_hidden()
+        page.screenshot(path=artifacts / "10-phone-390-dark.png")
+
+        # M2 + m1 on stored long transcript: Earlier messages visible at top without opening More, no overflow, pages Older.
+        page.locator("#back-sessions").click()
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "m1: horizontal overflow on stored session at 390"
+        stored_clip = page.locator("#open-children").evaluate(
+            "el => ({sw: el.scrollWidth, cw: el.clientWidth, right: el.getBoundingClientRect().right})"
+        )
+        assert stored_clip["sw"] <= stored_clip["cw"] + 1 and stored_clip["right"] <= 390.5, (
+            f"m1: Child agents clipped on stored session at 390: {stored_clip!r}"
+        )
+        expect(page.locator("#session-meta")).to_be_hidden()
+        page.evaluate("document.getElementById('transcript-scroll').scrollTop = 0")
+        page.wait_for_function("() => document.getElementById('transcript-scroll').scrollTop === 0", timeout=5000)
+        earlier_btn = page.get_by_role("button", name="Earlier messages")
+        expect(earlier_btn).to_be_visible(timeout=5000)
+        earlier_box = earlier_btn.bounding_box()
+        assert earlier_box and earlier_box["y"] >= 0 and earlier_box["height"] >= 44, (
+            f"M2: Earlier messages control missing or <44px at top of long transcript: {earlier_box!r}"
+        )
+        page.screenshot(path=artifacts / "10c-phone-390-long-top-dark.png")
+        # n-B: activating Earlier messages moves focus to #transcript-scroll (not left on off-screen button).
+        earlier_btn.focus()
+        earlier_btn.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(earlier_btn).to_be_visible(timeout=5000)
+        expect(page.locator("#transcript-scroll")).to_be_focused(timeout=5000)
+        page.locator("#latest").click()
+        expect(page.locator("#history-position")).to_have_text("Newest page", timeout=15000)
+
+        # M1: phone reading position saved across <- Sessions -> another session -> back.
+        phone_target = "pg user 125"
+        expect(page.get_by_text(phone_target, exact=True)).to_be_visible(timeout=15000)
+        page.evaluate("""(txt) => {
+          const sc = document.getElementById('transcript-scroll');
+          const el = [...document.querySelectorAll('#entries > li')].find(li => li.innerText.includes(txt));
+          sc.scrollTop = el.offsetTop - sc.offsetTop;
+        }""", phone_target)
+        page.wait_for_function(f"(t) => ({top_entry_js})() === t", arg=phone_target, timeout=5000)
+        page.locator("#back-sessions").click()
+        page.get_by_role("button", name="Followup decoy").click()
+        expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
+        # m4: opening Inbox from a session in a project preselects that project.
+        page.locator("#open-inbox").click()
+        expect(page.locator("#inbox-project")).to_have_value(followup_project_id, timeout=15000)
+        page.locator("#close-inbox").click()
+        page.locator("#back-sessions").click()
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        expect_top(page, phone_target, "M1: phone reading position not restored across session switch")
+
+        # n6: Disconnect and reconnect keeps reading position for the same session.
+        page.locator("#back-sessions").click()
+        page.get_by_role("button", name="Disconnect").click()
+        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        expect_top(page, phone_target, "n6: reading position not kept after Disconnect/reconnect")
+
+        # BLOCKER (item 1): hiding Earlier messages at the start of history moves focus to #transcript-scroll, never BODY.
+        page.locator("#back-sessions").click()
+        page.get_by_role("button", name="Split tool fixture", exact=True).click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.evaluate("document.getElementById('transcript-scroll').scrollTop = 0")
+        page.wait_for_function("() => document.getElementById('transcript-scroll').scrollTop === 0", timeout=5000)
+        earlier_btn = page.get_by_role("button", name="Earlier messages")
+        expect(earlier_btn).to_be_visible(timeout=5000)
+        earlier_btn.focus()
+        earlier_btn.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(earlier_btn).to_be_hidden(timeout=5000)
+        active_info = page.evaluate("() => ({id: document.activeElement?.id ?? '', tag: document.activeElement?.tagName ?? ''})")
+        assert active_info["id"] == "transcript-scroll" and active_info["tag"] != "BODY", (
+            f"item 1: activeElement after last Earlier page must be #transcript-scroll, not BODY: {active_info!r}"
+        )
+        expect(page.locator("#transcript-scroll")).to_be_focused(timeout=5000)
+
+    # --- M3: landscape phone 844x390 with touch emulation + 844x200 keyboard ---
+    with browser.new_context(
+        viewport={"width": 844, "height": 390}, has_touch=True, is_mobile=True, color_scheme="dark",
+    ) as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # n-D: new empty live session with no older/newer pages says "No messages yet."
+        expect(page.locator("#transcript-empty")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-empty")).to_have_text("No messages yet.", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Landscape phone layout check")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "M3: horizontal overflow at 844x390"
+        land_scroll = page.locator("#transcript-scroll").bounding_box()
+        land_composer = page.locator("#composer").bounding_box()
+        land_send = page.locator("#send").bounding_box()
+        assert land_scroll and land_scroll["height"] >= 390 * 0.50, (
+            f"M3: landscape transcript must be >= 50% of 390px, got {land_scroll!r}"
+        )
+        assert land_composer and land_composer["y"] >= 0 and land_composer["y"] + land_composer["height"] <= 390.5, (
+            f"M3: landscape composer off screen at 844x390: {land_composer!r}"
+        )
+        assert land_send and land_send["y"] >= 0 and land_send["y"] + land_send["height"] <= 390.5, (
+            f"M3: landscape Send off screen at 844x390: {land_send!r}"
+        )
+        # n-C: More aligns with Approvals/Inbox/Child agents, and draft focus ring fits inside 390px height.
+        more_box = page.locator("#head-toggle").bounding_box()
+        assert more_box is not None, "n-C: #head-toggle missing bounding box at 844x390"
+        for sel in ("#open-approvals", "#open-inbox", "#open-children"):
+            btn_box = page.locator(sel).bounding_box()
+            assert btn_box is not None and abs(more_box["y"] - btn_box["y"]) <= 0.5, (
+                f"n-C: #head-toggle top {more_box['y']} misaligned with {sel} top {btn_box['y'] if btn_box else None}"
+            )
+        draft_box = page.locator("#draft").bounding_box()
+        assert draft_box and draft_box["y"] + draft_box["height"] + 5.0 <= 390.0, (
+            f"n-C: #draft focus ring clipped at 844x390: {draft_box!r}"
+        )
+        page.screenshot(path=artifacts / "11-landscape-844x390-dark.png")
+
+        # Simulate on-screen keyboard in landscape (844x200) with focused draft.
+        draft.focus()
+        draft.fill("Typed with landscape keyboard")
+        page.set_viewport_size({"width": 844, "height": 200})
+        page.wait_for_function("() => innerHeight === 200", timeout=5000)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "M3: horizontal overflow at 844x200"
+        kbd_composer = page.locator("#composer").bounding_box()
+        kbd_send = page.locator("#send").bounding_box()
+        assert kbd_composer and kbd_composer["y"] >= 0 and kbd_composer["y"] + kbd_composer["height"] <= 200.5, (
+            f"M3: composer off screen at 844x200: {kbd_composer!r}"
+        )
+        assert kbd_send and kbd_send["y"] >= 0 and kbd_send["y"] + kbd_send["height"] <= 200.5, (
+            f"M3: Send off screen at 844x200: {kbd_send!r}"
+        )
+        page.screenshot(path=artifacts / "12-landscape-kbd-844x200-dark.png")
+
+    # --- m-A: short desktop/fine-pointer window (844x390 without touch emulation) pins composer in view ---
+    with browser.new_context(viewport={"width": 844, "height": 390}, color_scheme="dark") as ctx:
+        page = connect(ctx)
+        assert not page.evaluate("matchMedia('(pointer: coarse)').matches"), "m-A: expected fine pointer context"
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "m-A: horizontal overflow at 844x390 fine"
+        fine_send = page.locator("#send").bounding_box()
+        assert fine_send and fine_send["y"] >= 0 and fine_send["y"] + fine_send["height"] <= 390.5, (
+            f"m-A: #send must be inside 844x390 viewport without touch emulation, got {fine_send!r}"
+        )
+        fine_composer = page.locator("#composer").bounding_box()
+        assert fine_composer and fine_composer["y"] >= 0 and fine_composer["y"] + fine_composer["height"] <= 390.5, (
+            f"m-A: #composer must be inside 844x390 viewport without touch emulation, got {fine_composer!r}"
+        )
+        fine_more = page.locator("#head-toggle").bounding_box()
+        assert fine_more is not None, "m-A/n-C: #head-toggle missing at 844x390 fine"
+        for sel in ("#open-approvals", "#open-inbox", "#open-children"):
+            btn_box = page.locator(sel).bounding_box()
+            assert btn_box is not None and abs(fine_more["y"] - btn_box["y"]) <= 0.5, (
+                f"m-A/n-C: #head-toggle top {fine_more['y']} misaligned with {sel} top {btn_box['y'] if btn_box else None}"
+            )
+        fine_draft = page.locator("#draft").bounding_box()
+        assert fine_draft and fine_draft["y"] + fine_draft["height"] + 5.0 <= 390.0, (
+            f"m-A/n-C: #draft focus ring clipped at 844x390 fine: {fine_draft!r}"
+        )
+
+    # --- B1: settledWithoutResult cleared after turn end / eviction (bounded cap, no fixed sleeps) ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        b1_state = {"record": False, "turn2_started": False, "extra_history": []}
+
+        def route_b1(client):
+            upstream = client.connect_to_server()
+            h_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                method = frame.get("method")
+                if method == "send" and "Turn after stop" in str(frame.get("params", {}).get("text", "")):
+                    b1_state["turn2_started"] = True
+                if method == "session_history":
+                    if b1_state["record"]:
+                        b1_state["extra_history"].append(frame["params"])
+                    h_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if (
+                    b1_state["turn2_started"]
+                    and not b1_state["record"]
+                    and frame.get("method") == "event"
+                    and frame.get("params", {}).get("event") == "assistant_message"
+                ):
+                    b1_state["record"] = True
+                if frame.get("id") in h_ids and "result" in frame:
+                    h_ids.discard(frame["id"])
+                    frame["result"]["messages"] = [m for m in frame["result"].get("messages", []) if not m.get("tool_result")]
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b1)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # n-D: new empty live session with no older/newer pages says "No messages yet."
+        expect(page.locator("#transcript-empty")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-empty")).to_have_text("No messages yet.", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("TOOLCALL stop b1")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#session-status")).to_have_text("Tool running", timeout=15000)
+        page.locator("#stop").click()
+        expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+        draft.fill("Turn after stop")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1, timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        # Flush the session WebSocket with a follow-up turn so any session_history sent on turn 2 end arrives before asserting.
+        draft.fill("Turn 3 flush")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(2, timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        assert b1_state["record"], "B1: turn 2 assistant_message signal was never observed"
+        assert len(b1_state["extra_history"]) == 0, (
+            f"B1: extra session_history reads after stop turn end: {b1_state['extra_history']!r}"
+        )
+        # Verify settledWithoutResult stays at or under its 256-entry cap.
+        cap_check = page.evaluate("""async () => {
+          const {projection} = await import("/web/replay.js");
+          const p = projection();
+          for (let i = 0; i < 320; i++) {
+            p.event({event: "tool_start", tool_call: {id: `cap_${i}`, name: "bash", arguments: {}}});
+            p.event({event: "turn_aborted"});
+          }
+          const ids = p.unreconciledToolIds();
+          const entriesSize = p.entries.size;
+          p.reconcileTools([], {clearIds: ids});
+          return {
+            idsLen: ids.length,
+            entriesSize,
+            hasOldest: ids.includes("cap_0"),
+            hasNewest: ids.includes("cap_319"),
+            afterClear: p.unreconciledToolIds().length,
+          };
+        }""")
+        assert cap_check["idsLen"] <= 256 and cap_check["entriesSize"] <= 256, f"B1 cap exceeded: {cap_check!r}"
+        assert not cap_check["hasOldest"] and cap_check["hasNewest"] and cap_check["afterClear"] == 0, (
+            f"B1 cap eviction/clear failed: {cap_check!r}"
+        )
+
+    # --- B2: first live Older page with partial group at 256-entry boundary (no gap, no duplicate) ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        newest_texts = page.locator("#entries > li .entry-text").all_text_contents()
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(page.get_by_text("partial group part A", exact=True)).to_be_visible(timeout=15000)
+        older_texts = page.locator("#entries > li .entry-text").all_text_contents()
+        combined = older_texts + newest_texts
+        assert "partial group part A" in combined, f"B2: partial group part A skipped (older tail={older_texts[-3:]!r})"
+        assert combined.count("partial group part B") == 1, f"B2: partial group part B duplicated: {combined.count('partial group part B')}"
+        # Also verify first live Older still works after a live turn advances history_validator.end.
+        page.locator("#latest").click()
+        expect(page.locator("#history-position")).not_to_contain_text("History ·", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Live turn before Older")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+
+    # --- B3 (M4/M5): split tool resolves name on FIRST OPEN with real serve rows; older page never says Running ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        stored_reads = []
+        mark_in_use = {"on": False}
+
+        def route_b3(client):
+            upstream = client.connect_to_server()
+            list_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_read":
+                    stored_reads.append(frame.get("params", {}))
+                if frame.get("method") == "list_sessions":
+                    list_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in list_ids and "result" in frame:
+                    list_ids.discard(frame["id"])
+                    if mark_in_use["on"]:
+                        for row in frame["result"].get("sessions", []):
+                            if row.get("name") == "In-use running tool fixture":
+                                row["in_use"] = True
+                                row["owner_pid"] = 99999
+                                row["resident"] = False
+                        client.send(json.dumps(frame))
+                        return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b3)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+        # 7b: stored page with next_cursor != null and no leading unnamed tool makes no name read (workspace.js:371).
+        reads_before = len(stored_reads)
+        page.get_by_role("button", name="Live split tool fixture", exact=True).click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        expect(page.locator("#older")).to_be_enabled(timeout=15000)
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        plain_reads = stored_reads[reads_before:]
+        assert len(plain_reads) == 1, (
+            f"7b: stored page with no leading unnamed tool must make 1 page read and no name read, got {plain_reads!r}"
+        )
+
+        reads_before = len(stored_reads)
+        page.get_by_role("button", name="Split tool fixture", exact=True).click()
+        expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
+        # M4: real serve stored rows carry no tool_name; first open still resolves "bash".
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Done")
+        # The name costs one bounded read before the page start, once per page load and never per paint.
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        split_reads = stored_reads[reads_before:]
+        assert len(split_reads) == 2 and split_reads[1].get("limit", 0) <= 48, (
+            f"M4: expected the page read plus one bounded name read, got {split_reads!r}"
+        )
+        # M5: stored older page shows "Result on newer page", never "Running".
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        assert len(stored_reads) - reads_before == 3, (
+            f"M4: Older page with no orphan result must not read again: {stored_reads[reads_before:]!r}"
+        )
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Result on newer page")
+        page.locator("#newer").click()
+        expect(page.locator("#history-position")).to_have_text("Newest page", timeout=15000)
+        expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
+
+        # 7a: stored snapshot of an in-use session (other process) keeps running tool card "Running", not "Done".
+        mark_in_use["on"] = True
+        page.get_by_role("button", name="Refresh").click()
+        in_use_row = page.locator("#rows .session", has_text="In-use running tool fixture")
+        expect(in_use_row).to_contain_text("Other process", timeout=15000)
+        page.get_by_role("button", name="In-use running tool fixture", exact=True).click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#session-status")).to_contain_text("Owned by another process", timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Running", timeout=15000)
+        mark_in_use["on"] = False
+        page.get_by_role("button", name="Refresh").click()
+        expect(in_use_row).to_contain_text("Stored", timeout=15000)
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Done", timeout=15000)
+
+    # M4/M5 on a live session (real 1 MiB session_history boundary, fresh context with empty toolNames cache).
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="Live split tool fixture", exact=True).click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="Live split tool fixture", exact=True).click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Done")
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
+        expect(page.locator("#entries details.tool summary span").first).to_have_text("Result on newer page")
+
+    # --- B4: stable reading anchor key + drop saved position on close/catalog deletion ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        shift_live = {"on": False}
+        drop_from_catalog = {"name": None}
+
+        def route_b4(client):
+            upstream = client.connect_to_server()
+            join_ids = set()
+            list_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_and_subscribe":
+                    join_ids.add(frame["id"])
+                if frame.get("method") == "list_sessions" and drop_from_catalog["name"]:
+                    list_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                fid = frame.get("id")
+                if fid in join_ids and "result" in frame and shift_live["on"]:
+                    join_ids.discard(fid)
+                    frame["result"]["messages"] = frame["result"]["messages"][4:]
+                    client.send(json.dumps(frame))
+                    return
+                if fid in list_ids and "result" in frame and drop_from_catalog["name"]:
+                    list_ids.discard(fid)
+                    frame["result"]["sessions"] = [
+                        row for row in frame["result"].get("sessions", [])
+                        if row.get("name") != drop_from_catalog["name"]
+                    ]
+                    frame["result"]["next_offset"] = None
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b4)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        if page.locator("#access").inner_text() == "Stored · read-only":
+            page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        target_text = "pg user 050"
+        page.evaluate("""(txt) => {
+          const sc = document.getElementById('transcript-scroll');
+          const el = [...document.querySelectorAll('#entries > li')].find(li => li.innerText.includes(txt));
+          sc.scrollTop = el.offsetTop - sc.offsetTop;
+        }""", target_text)
+        page.wait_for_function(f"(target) => ({top_entry_js})() === target", arg=target_text, timeout=5000)
+        page.get_by_role("button", name="Followup decoy").click()
+        expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
+        shift_live["on"] = True
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        if page.locator("#access").inner_text() == "Stored · read-only":
+            page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
+        expect_top(page, target_text, "B4: stable anchor not kept after shifted rejoin")
+
+        # Drop saved position when a session disappears from the complete catalog.
+        shift_live["on"] = False
+        page.get_by_role("button", name="Split tool fixture", exact=True).click()
+        expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#older")).to_be_enabled(timeout=15000)
+        page.evaluate("document.getElementById('transcript-scroll').scrollTop = 0")
+        page.wait_for_function("() => document.getElementById('transcript-scroll').scrollTop === 0", timeout=5000)
+        page.get_by_role("button", name="Followup decoy").click()
+        expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
+        expect(page.get_by_text("decoy msg", exact=True)).to_be_visible(timeout=15000)
+        drop_from_catalog["name"] = "Split tool fixture"
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(0)
+        drop_from_catalog["name"] = None
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(1, timeout=15000)
+        page.get_by_role("button", name="Split tool fixture", exact=True).click()
+        expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#older")).to_be_enabled(timeout=15000)
+        page.wait_for_function("""() => {
+          const sc = document.getElementById('transcript-scroll');
+          return sc.scrollHeight > sc.clientHeight && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32;
+        }""", timeout=5000)
+
+    # --- B5: dropped steer without delivery_id shows notice without marking any row ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        inject_drop = {"on": False}
+
+        def route_b5(client):
+            upstream = client.connect_to_server()
+            join_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_and_subscribe":
+                    join_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in join_ids and "result" in frame and inject_drop["on"]:
+                    join_ids.discard(frame["id"])
+                    frame["result"]["messages"].append({
+                        "event": "delivery_status", "status": "dropped", "reason": "abort",
+                        "content": [{"type": "text", "text": "Same steer text"}],
+                    })
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b5)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # n-D: new empty live session with no older/newer pages says "No messages yet."
+        expect(page.locator("#transcript-empty")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-empty")).to_have_text("No messages yet.", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Same steer text")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        inject_drop["on"] = True
+        page.get_by_role("button", name="Reload transcript").click()
+        expect(page.locator("#entries")).to_contain_text("Steering dropped · abort", timeout=15000)
+        expect(page.locator('#entries li[data-dropped="true"]')).to_have_count(0)
+
+    # --- B6: refused Send and Steer return focus to #draft and never drop to <body> ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        refuse_next = {"method": "send"}
+
+        def route_b6(client):
+            upstream = client.connect_to_server()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == refuse_next["method"]:
+                    refuse_next["method"] = None
+                    time.sleep(0.1)
+                    client.send(json.dumps({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "error": {"code": -32004, "message": "busy"},
+                    }))
+                    return
+                upstream.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", route_b6)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        # n-D: new empty live session with no older/newer pages says "No messages yet."
+        expect(page.locator("#transcript-empty")).to_be_visible(timeout=15000)
+        expect(page.locator("#transcript-empty")).to_have_text("No messages yet.", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Refused send text")
+        send_btn = page.locator("#send")
+        send_btn.focus()
+        page.evaluate("""() => {
+          window.__sawBody = false;
+          window.__timer = setInterval(() => { if (document.activeElement === document.body) window.__sawBody = true; }, 5);
+        }""")
+        send_btn.press("Enter")
+        expect(page.locator("#delivery-status")).to_have_text("Turn state changed. Draft kept.", timeout=15000)
+        saw_body_send = page.evaluate("() => { clearInterval(window.__timer); return window.__sawBody; }")
+        expect(draft).to_be_focused(timeout=15000)
+        assert not saw_body_send, "B6: refused Send dropped focus to <body>"
+
+        # Now test refused Steer while a turn is running.
+        release.clear()
+        draft.fill("Base turn for refused steer")
+        send_btn.click()
+        expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible(timeout=15000)
+        refuse_next["method"] = "steer"
+        draft.fill("Refused steer text")
+        steer_btn = page.locator("#steer")
+        steer_btn.focus()
+        page.evaluate("""() => {
+          window.__sawBody = false;
+          window.__timer = setInterval(() => { if (document.activeElement === document.body) window.__sawBody = true; }, 5);
+        }""")
+        steer_btn.press("Enter")
+        expect(page.locator("#delivery-status")).to_have_text("Turn state changed. Draft kept.", timeout=15000)
+        saw_body_steer = page.evaluate("() => { clearInterval(window.__timer); return window.__sawBody; }")
+        expect(draft).to_be_focused(timeout=15000)
+        assert not saw_body_steer, "B6: refused Steer dropped focus to <body>"
+        release.set()
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+    print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -1447,6 +2311,7 @@ def check_browser(
             browser, base, tokens, release, child_release, nested_release,
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
+        check_followups(browser, base, tokens, home, release, artifacts)
 
 
 def main(artifacts: Path) -> None:

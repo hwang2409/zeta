@@ -1,5 +1,5 @@
-import {projection, replay} from "./replay.js";
-import {$, transcriptView} from "./transcript.js";
+import {projection, rememberToolName, replay} from "./replay.js";
+import {$, phoneMedia, transcriptView} from "./transcript.js";
 import {deliveries} from "./delivery.js";
 import {approvalView} from "./approvals.js";
 
@@ -35,11 +35,44 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged) {
-  const view = transcriptView();
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged) {
+  const view = transcriptView(() => saveReading(selected));
   const delivery = deliveries(paint);
   const readingPositions = new Map();
+  const sessionToolNames = new Map();
   const maxSavedPositions = 32;
+  const phoneQuery = window.matchMedia?.(phoneMedia);
+  const isPhoneLayout = () => Boolean(phoneQuery?.matches);
+  const supportsFieldSizing = typeof CSS !== "undefined" && CSS.supports?.("field-sizing", "content");
+  function syncDraftHeight() {
+    const el = $("draft");
+    if (!el) return;
+    if (!isPhoneLayout() || supportsFieldSizing) {
+      el.style.height = "";
+      return;
+    }
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight + (el.offsetHeight - el.clientHeight)}px`;
+  }
+  phoneQuery?.addEventListener("change", () => { syncDraftHeight(); paint(); });
+  for (const id of ["open-approvals", "open-inbox", "open-children"]) {
+    $(id)?.addEventListener("click", () => saveReading(selected), true);
+  }
+  function getToolNames(id) {
+    if (!id) return null;
+    if (!sessionToolNames.has(id)) {
+      sessionToolNames.set(id, new Map());
+      while (sessionToolNames.size > maxSavedPositions) {
+        sessionToolNames.delete(sessionToolNames.keys().next().value);
+      }
+    }
+    return sessionToolNames.get(id);
+  }
+  function dropSavedSession(id) {
+    if (!id) return;
+    readingPositions.delete(id);
+    sessionToolNames.delete(id);
+  }
   let catalog;
   let selected;
   let link;
@@ -91,7 +124,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       el.removeAttribute("tabindex");
     }
   }
-  for (const id of ["new-session", "acquire", "reload-history", "older", "newer", "latest", "stop"]) {
+  for (const id of ["new-session", "acquire", "reload-history", "load-earlier", "older", "newer", "latest", "stop", "send", "steer"]) {
     $(id).addEventListener("blur", (event) => {
       const el = event.currentTarget;
       if (el.getAttribute("aria-disabled") === "true") {
@@ -102,6 +135,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }
   function saveReading(s) {
     if (!s?.session_id || !s.transcript) return;
+    if (s.mode === "live" && !s.live) return;
     const captured = view.captureAnchor();
     if (!captured) return;
     readingPositions.delete(s.session_id);
@@ -147,11 +181,14 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       return;
     }
     const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
-    if (s.backgroundWork !== count) {
-      s.backgroundWork = count;
+    const inboxOpen = Boolean($("project-inbox")?.open);
+    const capped = count > 0 && inboxOpen && bgPolls >= bgMaxPolls;
+    const nextCount = capped ? 0 : count;
+    if (s.backgroundWork !== nextCount) {
+      s.backgroundWork = nextCount;
       paint();
     }
-    if (count > 0 && $("project-inbox")?.open && bgPolls < bgMaxPolls) {
+    if (count > 0 && inboxOpen && !capped) {
       bgPolls++;
       bgTimer = setTimeout(() => {
         bgTimer = undefined;
@@ -185,16 +222,25 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       id: s.session_id, name: s.name || "", project: s.project_id, link,
       idle: s.turn === "idle", backgroundWork: s.backgroundWork ?? 0,
       syncBackground: (open) => {
-        if (!open) cancelBackgroundCheck();
-        else if (active(s) && link && s.live && s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, link);
+        if (!open) {
+          cancelBackgroundCheck();
+          if (active(s) && s.backgroundWork > 0) {
+            s.backgroundWork = 0;
+            paint();
+          }
+        } else if (active(s) && link && s.live && s.authority === "owner" && s.turn === "idle") {
+          void checkBackgroundWork(s, link);
+        }
       },
     } : null);
+    const showPending = Boolean(s?.live || s?.interrupted);
+    projectChanged?.(s?.project_id ?? "");
     childrenChanged?.(s ? {
       id: s.session_id, name: s.name, row: s.row, live: s.live,
       authority: s.authority, catalog, instance: catalog?.instance,
       owner: actionable && s.authority === "owner" ? link : null,
+      pendingApprovals: showPending ? s.pendingApprovals : null,
     } : null);
-    const showPending = Boolean(s?.live || s?.interrupted);
     approvals({
       root: s,
       link,
@@ -221,8 +267,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       s.transcript?.trimmed ? (firstCursor == null || firstCursor > 0) :
       s.next != null
     );
-    const canOlder = Boolean(!busy && s.cursors.length < 128 &&
+    const hasOlder = Boolean(s.transcript && s.cursors.length < 128 &&
       (s.mode === "live" ? canLiveOlder : s.next != null));
+    const canOlder = Boolean(!busy && hasOlder);
     const canNewer = Boolean(!busy && s.older);
     const canStop = Boolean(write && running && has(link, "abort") && !s.stopping);
     $("access").textContent = s.reclaimable && resident(s) && !s.authority && !s.interrupted ? "Owner disconnected" :
@@ -237,22 +284,34 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     setActionDisabled($("reload-history"), busy);
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · review in Pending approvals above` : ""}` : "");
+    const approvalHint = isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · ${approvalHint}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
+    if (s.older) $("transcript").dataset.browsingHistory = "true";
+    else delete $("transcript").dataset.browsingHistory;
+    const loadEarlier = $("load-earlier");
+    if (!hasOlder && document.activeElement === loadEarlier) {
+      $("transcript-scroll").focus({preventScroll: true});
+    }
+    loadEarlier.hidden = !hasOlder;
+    setActionDisabled(loadEarlier, !canOlder);
     $("transcript-nav").hidden = !s.transcript;
     setActionDisabled($("older"), !canOlder);
     setActionDisabled($("newer"), !canNewer);
     setActionDisabled($("latest"), busy || !s.transcript);
     $("composer").hidden = !value || !(s.authority || s.interrupted || value.text || value.pending);
     if (value && $("draft").value !== value.text) $("draft").value = value.text;
-    $("send").disabled = !canSubmit || running;
-    $("steer").disabled = !canSubmit || !running || !has(link, "steer");
+    syncDraftHeight();
+    setActionDisabled($("send"), !canSubmit || running);
+    setActionDisabled($("steer"), !canSubmit || !running || !has(link, "steer"));
     setActionDisabled($("stop"), !canStop);
     $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
       value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
-    view.update(s.older ?? s.transcript, s.transcript ? "No messages on this page." : s.note || "No transcript loaded.", reset, anchor);
+    const emptyText = !s.transcript ? (s.note || "No transcript loaded.") :
+      (hasOlder || s.older || s.transcript.trimmed) ? "No messages on this page." : "No messages yet.";
+    view.update(s.older ?? s.transcript, emptyText, reset, anchor);
   }
   function initialize(row, note, {focus = true, reclaiming = false} = {}) {
     saveReading(selected);
@@ -289,9 +348,55 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     lockDone = run;
     return run;
   }
-  function setPage(s, response, mode, pageEnd = response?.history_validator?.end) {
+  function hasLeadingUnnamedTool(transcript) {
+    if (!transcript?.entries?.size) return false;
+    for (const row of transcript.entries.values()) {
+      if (row.kind !== "tool") return false;
+      if (row.name === "Tool") return true;
+    }
+    return false;
+  }
+  function collectToolNames(names, messages) {
+    if (!names || !Array.isArray(messages)) return;
+    for (const row of messages) {
+      if (Array.isArray(row?.content)) {
+        for (const block of row.content) {
+          if (block?.type === "tool_use" && block.tool_call?.id && typeof block.tool_call.name === "string" && block.tool_call.name) {
+            rememberToolName(names, block.tool_call.id, block.tool_call.name);
+          }
+        }
+      }
+      const res = row?.tool_result;
+      if (res?.tool_call_id) {
+        const name = (typeof res.tool_name === "string" && res.tool_name) || (typeof res.name === "string" && res.name) || "";
+        if (name) rememberToolName(names, res.tool_call_id, name);
+      }
+    }
+  }
+  async function resolveLeadingToolNames(s, pageTranscript, {mode, cursor, validator, target, connection}) {
+    if (!pageTranscript || cursor == null || !hasLeadingUnnamedTool(pageTranscript)) return;
+    const names = s?.session_id ? (s.toolNames ??= getToolNames(s.session_id)) : null;
+    if (!names) return;
+    if (mode === "live" && (!s.live || !target || link !== target || !validator || !has(target, "session_history"))) return;
+    if (mode === "stored" && (!connection || catalog !== connection || !has(connection, "session_history_read", "session_history_read_v1"))) return;
+    const epoch = generation;
+    try {
+      const prev = mode === "stored" ?
+        await readStored(s, cursor, 12) :
+        await target.rpc.call("session_history", {session_id: s.session_id, before: cursor, history_validator: validator});
+      if (epoch !== generation || !active(s)) return;
+      if (mode === "live" && (!s.live || link !== target)) return;
+      if (mode === "stored" && catalog !== connection) return;
+      if (!Array.isArray(prev?.messages)) return;
+      collectToolNames(names, prev.messages);
+      pageTranscript.resolveToolNames(names);
+      if (s.transcript && s.transcript !== pageTranscript) s.transcript.resolveToolNames(names);
+    } catch { /* Best-effort bounded name lookup; keep fallback when history changed or unavailable. */ }
+  }
+  function setPage(s, response, mode, pageEnd = response?.history_validator?.end, {hasNewer = false} = {}) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
-    const transcript = projection();
+    const names = s?.session_id ? (s.toolNames ??= getToolNames(s.session_id)) : null;
+    const transcript = projection(names);
     if (mode === "live") {
       const base = response.next_before ?? 0;
       let groupCount = 0;
@@ -302,21 +407,46 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         const meta = {
           ...(typeof row?.id === "string" ? {rowId: row.id} : {}),
           ...(exact ? {cursor: group} : {}),
+          groupKey: group,
         };
         transcript.message(row, undefined, meta);
+        if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
+        else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
         if (endsHistoryGroup(row)) group++;
+      }
+      if (hasNewer) {
+        const keepIds = new Set();
+        if (s?.live && ["running", "tool"].includes(s.turn)) {
+          for (const entry of s.transcript?.entries.values() ?? []) {
+            if (entry.kind === "tool" && entry.state === "Running" && entry.toolId) keepIds.add(entry.toolId);
+          }
+        }
+        transcript.settleStaticTools("Result on newer page", {keepIds});
       }
       const next = transcript.trimmed && Number.isSafeInteger(transcript.firstCursor) ?
         (transcript.firstCursor > 0 ? transcript.firstCursor : null) : response.next_before;
       return {transcript, next, validator: response.history_validator};
     }
-    for (const row of response.messages) transcript.message(row);
+    let storedGroup = 0;
+    for (const row of response.messages) {
+      const meta = {
+        ...(typeof row?.id === "string" ? {rowId: row.id} : {}),
+        groupKey: storedGroup,
+      };
+      transcript.message(row, undefined, meta);
+      if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
+      else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
+      if (endsHistoryGroup(row)) storedGroup++;
+    }
+    // A snapshot of a session another process still runs may show a tool that is really running.
+    if (hasNewer) transcript.settleStaticTools("Result on newer page");
+    else if (s?.row?.in_use !== true) transcript.settleStaticTools("Done");
     return {transcript, next: response.next_cursor, validator: response.history_validator};
   }
-  async function readStored(s, cursor) {
+  async function readStored(s, cursor, limit = 48) {
     const connection = catalog;
     const response = await connection.rpc.call("session_history_read", {session_id: s.session_id,
-      limit: 48, max_bytes: 524288, ...(cursor != null && {cursor})});
+      limit, max_bytes: 524288, ...(cursor != null && {cursor})});
     if (catalog !== connection) throw new Error("Catalog changed");
     return response;
   }
@@ -353,8 +483,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         "History is unavailable with this connection. Check the session’s scope or refresh the list.";
       return;
     }
+    const connection = catalog;
     const response = await readStored(s);
-    if (!active(s)) return;
+    if (!active(s) || catalog !== connection) return;
     Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
       note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
         action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
@@ -364,8 +495,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (saved.cursors.length) {
         try {
           const olderResp = await readStored(s, saved.cursors.at(-1));
-          if (!active(s)) return;
-          const olderPage = setPage(s, olderResp, "stored");
+          if (!active(s) || catalog !== connection) return;
+          const olderPage = setPage(s, olderResp, "stored", undefined, {hasNewer: true});
           s.cursors = [...saved.cursors];
           s.older = olderPage.transcript;
           s.next = olderPage.next;
@@ -375,15 +506,20 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         anchor = saved.anchor;
       }
     }
+    await resolveLeadingToolNames(s, s.older ?? s.transcript, {
+      mode: "stored", cursor: s.next, connection,
+    });
+    if (!active(s) || catalog !== connection) return;
     paint(true, anchor);
   }
-  async function reconcileSettledTools(s, target) {
+  async function reconcileSettledTools(s, target, {final = false} = {}) {
     if (!s?.transcript?.hasUnreconciledTools || !s.live || !target || link !== target || !has(target, "session_history")) return;
     const epoch = generation;
+    const clearIds = final ? s.transcript.unreconciledToolIds() : null;
     try {
       const page = await target.rpc.call("session_history", {session_id: s.session_id, before: null});
       if (epoch === generation && active(s) && link === target && s.live && Array.isArray(page?.messages)) {
-        if (s.transcript.reconcileTools(page.messages)) paint();
+        if (s.transcript.reconcileTools(page.messages, {clearIds})) paint();
       }
     } catch { /* Keep the local Stopped state when history read is unavailable. */ }
   }
@@ -456,6 +592,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
     if (!s.older) {
       const livePage = setPage(s, page, "live");
+      livePage.transcript.settleStaticTools("Done");
       Object.assign(s, livePage, {newest: livePage.next});
       paint();
     }
@@ -479,7 +616,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         }
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) {
           s.turn = "idle";
-          if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target);
+          if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target, {final: true});
           if (installed && s.authority === "owner") void checkBackgroundWork(s, target);
         }
         if (frame.event === "tool_start") {
@@ -509,6 +646,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     catch (error) {
       if (receiver === feed.receive) receiver = undefined;
       if (retry && error.code === -32009 && active(s) && link === target) return join(s, target, kind, false, {restore});
+      if (error.code === -32003 || error.code === -32602) dropSavedSession(id);
       throw error;
     }
     if (!active(s) || link !== target) {
@@ -536,6 +674,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     s.approvals = s.pendingApprovals.size;
     s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
+    if (s.turn === "idle") s.transcript.settleStaticTools("Done");
     if (!active(s) || link !== target) return;
     let anchor = null;
     const saved = restore ? readingPositions.get(id) : null;
@@ -547,7 +686,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             session_id: id, before: savedBefore, history_validator: saved.validator,
           });
           if (active(s) && link === target && s.live) {
-            const olderPage = setPage(s, olderResp, "live", savedBefore);
+            const olderPage = setPage(s, olderResp, "live", savedBefore, {hasNewer: true});
             s.cursors = [...saved.cursors];
             s.older = olderPage.transcript;
             s.next = olderPage.next;
@@ -559,6 +698,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         anchor = saved.anchor;
       }
     }
+    await resolveLeadingToolNames(s, s.older ?? s.transcript, {
+      mode: "live", cursor: s.next, validator: s.validator, target,
+    });
+    if (!active(s) || link !== target || !s.live) return;
     paint(true, anchor);
     if (s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, target);
     const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
@@ -586,6 +729,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     void lock(s, async () => {
       try { await join(s, target, kind); }
       catch (error) {
+        if (reason === "session_replaced" || reason === "session_closed" || error.code === -32003) dropSavedSession(s.session_id);
         s.note = reason === "session_replaced" ? "The live session changed. Refresh the list to see its current owner." : failed(error);
         if (kind !== "owner") s.authority = null;
       }
@@ -643,6 +787,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             scheduleReclaim(s, instance, attempt + 1);
           } else {
             s.reclaiming = false;
+            dropSavedSession(s.session_id);
             s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
           }
         }
@@ -750,7 +895,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
     return {cursor: fallback, validator};
   }
-  async function older(s) {
+  async function older(s, {focusScroll = false} = {}) {
     if (s.mode === "live" && (!s.live || !has(link, "session_history"))) return;
     const target = link;
     let cursor = s.next;
@@ -771,23 +916,60 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
     }
     if (cursor == null) return;
-    const response = s.mode === "stored" ? await readStored(s, cursor) : await target.rpc.call("session_history", {
-      session_id: s.session_id, before: cursor, history_validator: s.validator,
-    });
+    let response;
+    if (s.mode === "stored") {
+      response = await readStored(s, cursor);
+    } else {
+      try {
+        response = await target.rpc.call("session_history", {
+          session_id: s.session_id, before: cursor, history_validator: s.validator,
+        });
+      } catch (error) {
+        if (error?.code !== -32009 || s.older || !active(s) || !s.live || link !== target) throw error;
+        const located = await locateWindowAnchor(s, target);
+        if (!active(s) || !s.live || link !== target) return;
+        if (located?.cursor == null || located.cursor <= 0) {
+          s.newest = s.next = null;
+          return;
+        }
+        s.newest = cursor = located.cursor;
+        s.validator = located.validator;
+        response = await target.rpc.call("session_history", {
+          session_id: s.session_id, before: cursor, history_validator: s.validator,
+        });
+      }
+    }
     if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
-    const page = setPage(s, response, s.mode, cursor);
+    const connection = catalog;
+    const page = setPage(s, response, s.mode, cursor, {hasNewer: true});
+    if (s.toolNames?.size) s.transcript?.resolveToolNames(s.toolNames);
     s.cursors.push(cursor); // Keep cursors, not previous pages.
     s.older = page.transcript;
     s.next = page.next;
+    await resolveLeadingToolNames(s, page.transcript, {
+      mode: s.mode, cursor: page.next, validator: s.validator, target, connection,
+    });
+    if (!active(s) || (s.mode === "live" ? (!s.live || link !== target) : catalog !== connection)) return;
     if (s.mode === "live" && s.authority !== "owner" && s.draft?.pending?.state === "uncertain") {
       delivery.reconcile(s.session_id, response.messages, {checkPending: true, idle: false});
     }
     paint(true);
+    if (focusScroll && $("transcript-scroll").offsetHeight &&
+        (document.activeElement === $("load-earlier") || document.activeElement === document.body)) {
+      $("transcript-scroll").focus({preventScroll: true});
+    }
   }
+  const triggerOlder = (focusScroll = false) => {
+    const s = selected;
+    void lock(s, () => older(s, {focusScroll}));
+  };
+  $("load-earlier").onclick = () => {
+    if ($("load-earlier").getAttribute("aria-disabled") === "true") return;
+    triggerOlder(true);
+  };
   $("older").onclick = () => {
     if ($("older").getAttribute("aria-disabled") === "true") return;
-    const s = selected;
-    void lock(s, () => older(s));
+    triggerOlder(false);
   };
   $("newer").onclick = () => {
     if ($("newer").getAttribute("aria-disabled") === "true") return;
@@ -814,7 +996,18 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const s = selected;
     void lock(s, () => s.authority && link ? join(s, link, s.authority, true, {restore: false}) : read(s, {restore: false}));
   };
-  $("back-sessions").onclick = () => view.catalog();
+  $("back-sessions").onclick = () => {
+    saveReading(selected);
+    approvals.closePanel?.(null);
+    view.catalog();
+  };
+  $("head-toggle")?.addEventListener("click", () => {
+    const transcript = $("transcript");
+    const nextOpen = transcript.dataset.headOpen !== "true";
+    if (nextOpen) transcript.dataset.headOpen = "true";
+    else delete transcript.dataset.headOpen;
+    $("head-toggle").setAttribute("aria-expanded", String(nextOpen));
+  });
   $("new-session").onclick = () => {
     if ($("new-session").getAttribute("aria-disabled") === "true" || busy || !catalog) return;
     acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session");
@@ -836,15 +1029,22 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (!value) return;
     value.text = $("draft").value;
     value.revision++;
+    syncDraftHeight();
     paint();
   };
   function submit(method) {
-    if ($(method).disabled || $("composer").hidden) return;
+    if ($(method).disabled || $(method).getAttribute("aria-disabled") === "true" || $("composer").hidden) return;
     const s = selected;
     s.note = "";
+    const priorTurn = s.turn;
+    const startRevision = s.eventRevision;
     if (method === "send") { s.turn = "running"; s.backgroundWork = 0; cancelBackgroundCheck(); }
     const source = link;
-    void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
+    void delivery.submit(targetDelivery(), s.draft, method).then(async (accepted) => {
+      if (!accepted && active(s) && s.eventRevision === startRevision && method === "send" && !s.draft?.pending) {
+        s.turn = priorTurn;
+        paint();
+      }
       if (active(s) && !$("composer").hidden && !$("draft").disabled) {
         $("draft").focus();
       }
@@ -857,7 +1057,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (s.turn === "idle") {
             s.transcript?.settleTools();
             delivery.turnEnded(s.session_id);
-            void reconcileSettledTools(s, source);
+            void reconcileSettledTools(s, source, {final: true});
             if (s.authority === "owner") void checkBackgroundWork(s, source);
           }
           paint();
@@ -911,12 +1111,14 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     get busy() { return busy; },
     attach(state) { catalog = state; paint(); },
     offline() {
+      saveReading(selected);
       catalog = undefined;
       cancelReclaim();
       generation++;
       busy = false;
       lockDone = undefined;
       close();
+      sessionToolNames.clear();
       if (selected) {
         selected.interrupted ||= selected.authority === "owner";
         selected.reclaiming = false;
@@ -926,11 +1128,24 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
       paint();
     },
-    syncRows(rows) {
+    syncRows(rows, {presentIds = null} = {}) {
       if (!catalog || busy || !Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (row?.session_id && row.resident !== true && readingPositions.get(row.session_id)?.mode === "live") {
+          readingPositions.delete(row.session_id);
+        }
+      }
+      if (presentIds) {
+        for (const id of [...readingPositions.keys()]) {
+          if (!presentIds.has(id)) dropSavedSession(id);
+        }
+      }
       if (!selected?.session_id) return;
       const fresh = rows.find((row) => row.session_id === selected.session_id);
-      if (!fresh) return;
+      if (!fresh) {
+        if (presentIds && !presentIds.has(selected.session_id)) dropSavedSession(selected.session_id);
+        return;
+      }
       const changed = fresh.resident !== selected.row.resident ||
         fresh.in_use !== selected.row.in_use ||
         fresh.in_scope !== selected.row.in_scope;
@@ -960,13 +1175,15 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     select(row) {
       if (!catalog || busy) return;
       if (row.session_id === selected?.session_id && selected.authority && selected.live && row.resident === true) {
+        const wasHidden = !$("transcript-scroll").offsetHeight;
         selected.row = row;
         selected.name = row.name;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
         if (row.project_id !== undefined) selected.project_id = row.project_id;
-        view.show(selected);
-        paint();
+        view.show(selected, {reveal: true});
+        const saved = wasHidden ? readingPositions.get(selected.session_id) : null;
+        paint(false, saved && !saved.follow ? saved.anchor : null);
         $("session-title").focus();
         return;
       }

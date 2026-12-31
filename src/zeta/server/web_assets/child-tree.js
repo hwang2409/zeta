@@ -1,4 +1,5 @@
 import {$} from "./transcript.js";
+import {isTerminal} from "./child-replay.js";
 
 export const childName = (row) => row.description || row.agent_type || row.run_id;
 
@@ -27,12 +28,13 @@ export function childTree(select) {
     discovered = nested;
     selected = id;
     lastMeta = meta;
-    const {stale, hints} = meta;
+    const {stale, hints, approvals} = meta;
     const rows = listed && new Map([...discovered, ...listed]);
     const values = [...(rows?.values() ?? [])].sort(compareSiblings);
     const key = JSON.stringify([id, [...collapsed].sort(), values.map((r) => [
       r.run_id, r.parent_run_id, childName(r), r.status,
       Boolean(stale?.has(r.run_id)), Boolean(hints?.has(r.run_id)),
+      Boolean(approvals?.has(r.run_id) && !isTerminal(r.status)),
     ])]);
     if (key === signature) return;
     signature = key;
@@ -61,8 +63,10 @@ export function childTree(select) {
       selectRun.setAttribute("aria-current", String(row.run_id === id));
       selectRun.onclick = () => select(row.run_id);
       const status = document.createElement("span");
-      status.className = row.status === "failed" ? "tag child-failed" : "tag";
-      status.textContent = isStale ? `last known · ${row.status ?? "Unknown"}` : (row.status ?? "Unknown");
+      const waitingApproval = Boolean(approvals?.has(row.run_id) && !isTerminal(row.status));
+      status.className = waitingApproval ? "tag child-approval" : row.status === "failed" ? "tag child-failed" : "tag";
+      status.textContent = waitingApproval ? "waiting for approval" :
+        isStale ? `last known · ${row.status ?? "Unknown"}` : (row.status ?? "Unknown");
       status.id = `child-row-status-${visited.size}`;
       selectRun.setAttribute("aria-describedby", status.id);
       const children = byParent.get(row.run_id) ?? [];

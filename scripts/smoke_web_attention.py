@@ -539,6 +539,69 @@ def check_background_work(browser):
                     page.get_by_label("Message body").fill("bg child finished")
                     page.get_by_role("button", name="Reply and close").click()
                     expect(page.locator("#inbox-feedback")).to_have_text("Replied to Background decision")
+                    page.close()
+
+                    # Part C: closing inbox while backgroundWork > 0 fails open, and background work ending
+                    # without a parent wake turn re-enables the gate through the poll.
+                    poll_page = ctx.new_page()
+                    poll_state = {"fake_running": True, "agent_polls": 0, "wake_events": []}
+
+                    def route_bg_poll(client):
+                        upstream = client.connect_to_server()
+                        agent_ids = set()
+
+                        def req(raw):
+                            frame = json.loads(raw)
+                            if frame.get("method") == "state_agents":
+                                agent_ids.add(frame["id"])
+                            upstream.send(raw)
+
+                        def resp(raw):
+                            frame = json.loads(raw)
+                            if frame.get("method") == "event":
+                                ev = frame.get("params", {}).get("event")
+                                if ev in {"agent_start", "turn_start", "served_turn_end"}:
+                                    poll_state["wake_events"].append(ev)
+                            if frame.get("id") in agent_ids and "result" in frame:
+                                agent_ids.discard(frame["id"])
+                                poll_state["agent_polls"] += 1
+                                if poll_state["fake_running"]:
+                                    frame["result"]["items"] = [{"run_id": "synthetic-bg-1", "status": "running"}]
+                                client.send(json.dumps(frame))
+                                return
+                            client.send(raw)
+
+                        client.on_message(req)
+                        upstream.on_message(resp)
+
+                    poll_page.route_web_socket("**/web/socket", route_bg_poll)
+                    login(poll_page, base, tokens)
+                    poll_page.get_by_role("button", name="Background owner", exact=True).click()
+                    expect(poll_page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+                    expect(poll_page.locator("#session-status")).to_have_text(
+                        "Ready · 1 background task running", timeout=10000
+                    )
+                    inbox(poll_page, project, "fyi")
+                    poll_page.get_by_role("button", name="Review actions: Background FYI").click()
+                    expect(poll_page.get_by_role("button", name="Reply and close")).to_be_disabled()
+                    # Closing the inbox while backgroundWork > 0 fails open and drops the status count.
+                    poll_page.locator("#project-inbox summary").click()
+                    expect(poll_page.locator("#session-status")).to_have_text("Ready", timeout=5000)
+                    # Reopening re-queries live state, disables the gate, then poll re-enables with no wake turn.
+                    poll_page.locator("#project-inbox summary").click()
+                    expect(poll_page.locator("#session-status")).to_have_text(
+                        "Ready · 1 background task running", timeout=10000
+                    )
+                    expect(poll_page.get_by_role("button", name="Reply and close")).to_be_disabled()
+                    polls_before = poll_state["agent_polls"]
+                    poll_state["wake_events"].clear()
+                    poll_state["fake_running"] = False
+                    expect(poll_page.locator("#session-status")).to_have_text("Ready", timeout=20000)
+                    expect(poll_page.get_by_role("button", name="Reply and close")).to_be_enabled(timeout=20000)
+                    expect(poll_page.locator("#inbox-write-help")).to_have_text("", timeout=10000)
+                    assert poll_state["agent_polls"] > polls_before, "C: expected background poll to run"
+                    assert not poll_state["wake_events"], f"C: unexpected parent wake turn: {poll_state['wake_events']!r}"
+                    poll_page.close()
 
                     # Fallback when state_agents/state_background_tasks are unavailable:
                     # keep existing behavior + -32004 refusal text, and keep focus on the clicked button (m5).

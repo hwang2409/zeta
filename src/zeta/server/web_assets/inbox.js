@@ -1,4 +1,4 @@
-import {$} from "./transcript.js";
+import {$, phoneMedia} from "./transcript.js";
 
 export const inboxFeatures = ["state_read_v1", "state_attention_detail_v1", "project_writes_v1", "inbox_reply_to_v1"];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
@@ -51,6 +51,9 @@ const timeNode = (ns, {full = false} = {}) => {
 
 export function inboxView() {
   const panel = $("project-inbox");
+  const layout = document.querySelector(".layout");
+  const openBtn = $("open-inbox");
+  const closeBtn = $("close-inbox");
   const projects = $("inbox-project");
   const filter = $("inbox-filter");
   const rows = $("inbox-rows");
@@ -68,6 +71,8 @@ export function inboxView() {
   let pagesLoaded = 1;
   let listEpoch = 0;
   let projectLoading = false;
+  let preferredProject = "";
+  let canAutoSelect = false;
 
   function senderLabel(sender) {
     if (typeof sender !== "string" || !sender) return "";
@@ -442,6 +447,7 @@ export function inboxView() {
       projectCursor = page.next_cursor;
       button.hidden = !projectCursor;
       if (projects.options.length === 1) notice.textContent = "No projects available.";
+      else if (panel.open) maybePreselectProject();
     } catch {
       if (connection === link) {
         notice.textContent = "Could not load projects. Use More projects to retry.";
@@ -545,15 +551,81 @@ export function inboxView() {
     (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
   }
 
+  function closePanel(focusTrigger = false) {
+    const wasPanel = layout?.dataset.panel === "inbox";
+    if (wasPanel) delete layout.dataset.panel;
+    openBtn?.setAttribute("aria-expanded", "false");
+    if (wasPanel && panel.open) {
+      panel.open = false;
+      owner?.syncBackground?.(false);
+    }
+    if (focusTrigger && openBtn && openBtn.offsetParent !== null) {
+      openBtn.focus();
+    }
+  }
+
+  function maybePreselectProject() {
+    if (!preferredProject || projects.value === preferredProject) return false;
+    if (projects.value && !canAutoSelect) return false;
+    const exists = [...projects.options].some((option) => option.value === preferredProject);
+    if (!exists) return false;
+    projects.value = preferredProject;
+    canAutoSelect = false;
+    clearDraft();
+    $("inbox-feedback").textContent = "";
+    void load();
+    return true;
+  }
+
+  function openPanel() {
+    if (!layout || panel.hidden) return;
+    layout.dataset.panel = "inbox";
+    openBtn?.setAttribute("aria-expanded", "true");
+    if (!panel.open) panel.open = true;
+    if (projects.options.length === 1) void loadProjects();
+    else maybePreselectProject();
+    owner?.syncBackground?.(true);
+    (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+  }
+
+  if (openBtn) {
+    openBtn.onclick = () => {
+      if (layout?.dataset.panel === "inbox") closePanel(true);
+      else openPanel();
+    };
+  }
+  if (closeBtn) closeBtn.onclick = () => closePanel(true);
+  panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || layout?.dataset.panel !== "inbox") return;
+    if (!form.hidden) return;
+    event.preventDefault();
+    closePanel(true);
+  });
+  if (window.matchMedia) {
+    window.matchMedia(phoneMedia).addEventListener("change", (ev) => {
+      if (!ev.matches && layout?.dataset.panel === "inbox") {
+        delete layout.dataset.panel;
+        openBtn?.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
   panel.ontoggle = () => {
-    if (panel.open && projects.options.length === 1) void loadProjects();
+    if (panel.open) {
+      if (projects.options.length === 1) void loadProjects();
+      else maybePreselectProject();
+    }
     owner?.syncBackground?.(panel.open);
   };
   $("inbox-project-more").onclick = () => void loadProjects();
   $("inbox-refresh").onclick = () => { if (!projects.value) void loadProjects(); else void load(); };
   $("inbox-more").onclick = () => void load({append: true});
   $("inbox-compose-toggle").onclick = () => compose();
-  for (const select of [projects, filter]) select.onchange = () => {
+  projects.onchange = () => {
+    canAutoSelect = false;
+    clearDraft(); $("inbox-feedback").textContent = ""; void load();
+  };
+  filter.onchange = () => {
     clearDraft(); $("inbox-feedback").textContent = ""; void load();
   };
   $("inbox-cancel").onclick = cancelDraft;
@@ -568,7 +640,10 @@ export function inboxView() {
   return {
     attach(state) {
       connection = state;
-      panel.hidden = !has(state, "state_projects", "state_read_v1");
+      const hidden = !has(state, "state_projects", "state_read_v1");
+      panel.hidden = hidden;
+      if (openBtn) openBtn.hidden = hidden;
+      if (hidden) closePanel(false);
       projects.replaceChildren(new Option("Choose project", ""));
       projectNames.clear();
       sessionNames.clear();
@@ -576,6 +651,7 @@ export function inboxView() {
       projectLoading = false;
       projectCursor = undefined;
       pagesLoaded = 1;
+      canAutoSelect = Boolean(preferredProject);
       clearDraft();
       $("inbox-feedback").textContent = "";
       void load();
@@ -593,5 +669,13 @@ export function inboxView() {
       }
       controls();
     },
+    setProject(projectId) {
+      const next = typeof projectId === "string" ? projectId : "";
+      if (next !== preferredProject) {
+        preferredProject = next;
+        canAutoSelect = Boolean(next);
+      }
+    },
+    closePanel(focusTrigger = false) { closePanel(focusTrigger); },
   };
 }

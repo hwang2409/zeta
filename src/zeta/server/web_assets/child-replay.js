@@ -44,12 +44,18 @@ function markLastAssistantMidStream(model) {
   }
 }
 
-export function childPage(page, runId) {
+export function childPage(page, runId, {hasNewer = false, terminal = false} = {}) {
   if (!Array.isArray(page?.messages)) throw new Error("Invalid child history");
   const model = projection();
   for (const row of page.messages) {
-    if (own(row, runId)) model.message({...row, agent_instance_id: undefined});
+    if (own(row, runId)) {
+      model.message({...row, agent_instance_id: undefined});
+      if (row?.event === "served_turn_end") model.settleStaticTools("Done");
+      else if (row?.event === "turn_aborted") model.settleStaticTools("Stopped");
+    }
   }
+  if (hasNewer) model.settleStaticTools("Result on newer page");
+  else if (terminal) model.settleStaticTools("Done");
   return {model, before: page.next_before, validator: page.history_validator};
 }
 
