@@ -260,12 +260,14 @@ def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, capl
         raise OSError(errno.ENOSPC, "no space")
 
     with monkeypatch.context() as patch:
+        # test-contract: seam a failed file publish is the ENOSPC path
         patch.setattr(web_devices, "_publish", no_space)
         assert store.authenticate(token, now=later) == device_id
     lock_fd = os.open(home / "run" / "web-devices.lock", os.O_RDWR)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)  # another writer holds the lock past the timeout
         with monkeypatch.context() as patch:
+            # test-contract: seam the lock timeout, shortened so a held lock times out at once
             patch.setattr(web_devices, "_LOCK_TIMEOUT", 0.0)
             assert store.authenticate(token, now=later) == device_id
     finally:
