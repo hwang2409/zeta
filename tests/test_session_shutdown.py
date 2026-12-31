@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import threading
-import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -17,7 +16,6 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 
-from tests.support.fake_backend import FakeBackend
 from zeta.cli.main import build_parser, main
 from zeta.core.checkpoints.workspace import (
     WorkspaceSnapshotError,
