@@ -136,6 +136,8 @@ def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: 
             if not locked:
                 stack.enter_context(listing_lock(store, account))
             home_fd = stack.enter_context(store._home())
+            # logout removes the directory under this guard: check and publish as one step
+            stack.enter_context(store._registry_guard(home_fd))
             if store._catalog_home(home_fd) != route.home or (
                 store._read_registry(home_fd)["catalog_login_ids"].get(str(account)) != route.login_id
             ):
