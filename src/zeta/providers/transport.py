@@ -526,36 +526,69 @@ def request_error[ErrorT: RuntimeError](
 async def _close_response(
     close: Awaitable[object],
     response: object,
+    client: object,
     aborted: bool,
     report_failure: Callable[[BaseException], None],
 ) -> object:
-    """Close a response; an aborted or cut close also drops its connection.
+    """Close a response; an aborted or cut close also releases its connection.
 
-    An abort cancels the stream again while httpx closes it, and the cut
-    httpx close still marks the response closed: its socket stays open, and
-    the provider keeps generating, until the client closes. An aborted
-    response therefore never keeps its connection.
+    An abort cancels the stream again while httpcore closes it, and that cut
+    close can leave the response's pooled connection ACTIVE with nobody
+    using it: its socket stays open (the provider keeps generating) and the
+    pool keeps the slot until the client closes. A close that ends while its
+    connection is still ACTIVE therefore closes that connection; the pool
+    then removes it at its next request.
     """
+    cut = True
     try:
-        if aborted:
-            _drop_connection(response, report_failure)
-        return await close
-    except asyncio.CancelledError:
-        _drop_connection(response, report_failure)
-        raise
+        result = await close
+        cut = False
+        return result
+    finally:
+        if aborted or cut:
+            _release_connection(client, response, report_failure)
 
 
-def _drop_connection(
-    response: object, report_failure: Callable[[BaseException], None]
+def _release_connection(
+    client: object, response: object, report_failure: Callable[[BaseException], None]
 ) -> None:
-    """Close the response's socket without a graceful wait; nobody waits for it."""
-    extensions = getattr(response, "extensions", None)
-    stream = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
-    if stream is not None:
+    """Close an ACTIVE connection the response left behind; nobody waits for it.
+
+    Only an aborted or cut close calls this, and such a close never makes the
+    connection idle, so an ACTIVE connection here is still this response's
+    own: no other request can hold it.
+    """
+    connection = _pooled_connection(client, response)
+    if connection is not None and not (connection.is_idle() or connection.is_closed()):
         _retain_background_closes(
-            (asyncio.ensure_future(stream.aclose()),),
+            (asyncio.ensure_future(connection.aclose()),),
             lambda _index, error: report_failure(error),
         )
+
+
+def _pooled_connection(client: object, response: object) -> Any:
+    """Return the httpcore pool connection that carries ``response``, if any.
+
+    httpx exposes no public path from a response to its pool connection. This
+    reads httpx's ``_transport_for_url`` and ``AsyncHTTPTransport._pool`` and
+    httpcore's ``AsyncHTTPConnection._connection._network_stream`` (pinned in
+    pyproject.toml; tests/test_ollama.py fails if they move), then uses only
+    the public connection interface. An HTTP/2 connection carries other
+    streams too, so only an HTTP/1.1 connection qualifies.
+    """
+    if getattr(response, "http_version", None) != "HTTP/1.1":
+        return None
+    extensions = getattr(response, "extensions", None)
+    network = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
+    transport_for_url = getattr(client, "_transport_for_url", None)
+    if network is None or transport_for_url is None:
+        return None
+    pool = getattr(transport_for_url(response.request.url), "_pool", None)  # type: ignore[attr-defined]
+    for connection in getattr(pool, "connections", ()):
+        carried = getattr(getattr(connection, "_connection", None), "_network_stream", None)
+        if carried is network:
+            return connection
+    return None
 
 
 async def cleanup_transport[ErrorT: RuntimeError](
@@ -584,6 +617,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
                     primary_exception.__traceback__ if primary_exception else None,
                 ),
                 response,
+                client,
                 primary_exception is not None and is_control_exception(primary_exception),
                 lambda error: schedule_failure(0, error),
             )

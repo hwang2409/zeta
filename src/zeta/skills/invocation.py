@@ -43,12 +43,25 @@ def dollar_skill_mentions(
     return tuple(mentions)
 
 
+def _cursor_line_start(value: str) -> int:
+    # `$` matches at EOF or before one trailing `\n`; `_COMPLETION_TOKEN_RE`
+    # only matches `$` plus `[A-Za-z0-9_-]*`, so any match starts on that line.
+    end = len(value) - 1 if value.endswith("\n") else len(value)
+    return value.rfind("\n", 0, end) + 1
+
+
+def _search_completion_token(value_before_cursor: str) -> re.Match[str] | None:
+    return _COMPLETION_TOKEN_RE.search(
+        value_before_cursor, _cursor_line_start(value_before_cursor)
+    )
+
+
 def dollar_completion_prefix(value_before_cursor: str) -> str | None:
     """Return the active dollar-skill prefix, or ``None`` outside that mode."""
 
     if _is_shell_mode(value_before_cursor):
         return None
-    match = _COMPLETION_TOKEN_RE.search(value_before_cursor)
+    match = _search_completion_token(value_before_cursor)
     if match is None or _in_ranges(match.start(), _backtick_ranges(value_before_cursor)):
         return None
     return match.group(1)
