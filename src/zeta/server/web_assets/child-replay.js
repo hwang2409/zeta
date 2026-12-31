@@ -2,6 +2,7 @@ import {projection} from "./replay.js";
 import {$} from "./transcript.js";
 
 export const childFeatures = ["child_runs", "child_run_events", "child_run_history", "child_recovery"];
+export const isTerminal = (status) => status === "completed" || status === "failed" || status === "canceled";
 
 function own(row, runId) {
   return row && !row.delegated && (row.agent_instance_id == null || row.agent_instance_id === runId);
@@ -9,6 +10,38 @@ function own(row, runId) {
 
 function frameAgent(frame) {
   return frame?.agent_instance_id ?? frame?.data?.agent_instance_id ?? null;
+}
+
+function unscoped(frame) {
+  const data = frame.data && typeof frame.data === "object" && "agent_instance_id" in frame.data ?
+    {...frame.data, agent_instance_id: undefined} : frame.data;
+  const message = frame.message && {...frame.message, agent_instance_id: undefined, delegated: undefined};
+  return {
+    ...frame,
+    agent_instance_id: undefined,
+    delegated: undefined,
+    ...(data !== undefined ? {data} : {}),
+    ...(message !== undefined ? {message} : {}),
+  };
+}
+
+function assistantSignature(message) {
+  if (!message || message.role !== "assistant" || !Array.isArray(message.content)) return "";
+  const texts = [];
+  const tools = [];
+  for (const block of message.content) {
+    if (block?.type === "text" && typeof block.text === "string" && block.text) texts.push(block.text);
+    else if (block?.type === "tool_use" && block.tool_call?.id) tools.push(block.tool_call.id);
+  }
+  return JSON.stringify([texts, tools]);
+}
+
+function markLastAssistantMidStream(model) {
+  let lastKey, lastRow;
+  for (const [key, row] of model.entries) { lastKey = key; lastRow = row; }
+  if (lastRow?.kind === "assistant" && !lastRow.midStream) {
+    model.entries.set(lastKey, {...lastRow, midStream: true});
+  }
 }
 
 export function childPage(page, runId) {
@@ -22,12 +55,17 @@ export function childPage(page, runId) {
 
 // Each sequenced frame advances the cursor, including ignored descendant events.
 // Only this child's tool cards reflect pending approvals; the root panel owns decisions.
-export function childReplay(sessionId, runId, changed, invalidated, lifecycle) {
+export function childReplay(sessionId, runId, changed, invalidated, lifecycle, onActivity) {
   let stream, seq, model;
   let queued = [];
   let bytes = 0;
   let invalid = false;
-  const pendingApprovals = new Set();
+  let joinedWhileRunning = false;
+  let partialActive = false;
+  let partialText = "";
+  let partialMidStream = false;
+  let lastLiveAssistant = null;
+  const pendingApprovals = new Map();
   function receive(frame) {
     if (invalid || frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
     if (!stream) {
@@ -51,8 +89,10 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle) {
     const agent = frameAgent(frame);
     if (frame.event === "approval_request") {
       if (agent !== runId || !frame.tool_call?.id) return;
-      if (typeof frame.request_id === "string" && frame.request_id) pendingApprovals.add(frame.request_id);
-      model.event({...frame, delegated: undefined, agent_instance_id: undefined});
+      if (typeof frame.request_id === "string" && frame.request_id) pendingApprovals.set(frame.request_id, frame);
+      joinedWhileRunning = false;
+      model.event(unscoped(frame));
+      onActivity?.({event: frame.event, frame});
       changed();
       return;
     }
@@ -61,28 +101,114 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle) {
         (agent == null && typeof frame.request_id === "string" && pendingApprovals.has(frame.request_id));
       if (!matched) return;
       if (typeof frame.request_id === "string") pendingApprovals.delete(frame.request_id);
-      model.event({...frame, delegated: undefined, agent_instance_id: undefined});
+      model.event(unscoped(frame));
+      onActivity?.({event: frame.event, frame});
       changed();
       return;
     }
-    if (agent !== runId || frame.delegated) return;
-    if (!["user_message", "assistant_delta", "assistant_reset", "assistant_message", "tool_start", "tool_output", "tool_end"].includes(frame.event)) return;
+    if (agent !== runId) return;
+    if (frame.event === "user_message") {
+      if (frame.message && !own(frame.message, runId)) return;
+      joinedWhileRunning = false;
+      lastLiveAssistant = null;
+      if (typeof frame.text === "string" && frame.text) {
+        model.event(unscoped(frame));
+        onActivity?.({event: frame.event, frame});
+        changed();
+      } else if (frame.message) {
+        model.message({...frame.message, agent_instance_id: undefined, delegated: undefined});
+        onActivity?.({event: frame.event, frame});
+        changed();
+      }
+      return;
+    }
+    if (frame.delegated) return;
+    if (!["assistant_delta", "assistant_reset", "assistant_message", "tool_start", "tool_output", "tool_end"].includes(frame.event)) return;
     if (frame.message && !own(frame.message, runId)) return;
-    model.event({...frame, agent_instance_id: undefined, delegated: undefined,
-      message: frame.message && {...frame.message, agent_instance_id: undefined, delegated: undefined}});
+    let firstDelta = false;
+    if (frame.event === "assistant_delta" && frame.kind === "assistant" && typeof frame.delta === "string") {
+      if (!partialActive) {
+        partialActive = true;
+        partialText = "";
+        partialMidStream = joinedWhileRunning;
+        lastLiveAssistant = null;
+        firstDelta = true;
+      }
+      partialText += frame.delta;
+    } else if (frame.event === "assistant_reset") {
+      partialActive = false;
+      partialText = "";
+      partialMidStream = false;
+      joinedWhileRunning = false;
+    } else if (frame.event === "assistant_message") {
+      partialActive = false;
+      partialText = "";
+      partialMidStream = false;
+      joinedWhileRunning = false;
+      const sig = assistantSignature(frame.message);
+      lastLiveAssistant = sig ? {frame, sig} : null;
+    } else if (frame.event === "tool_end") {
+      joinedWhileRunning = false;
+    }
+    model.event(unscoped(frame));
+    if (frame.event === "assistant_delta" && partialMidStream) markLastAssistantMidStream(model);
+    onActivity?.({event: frame.event, frame, firstDelta});
     changed();
   }
   return {
     receive,
     hasPendingApprovals() { return pendingApprovals.size > 0; },
+    hasUncommittedAssistant() { return Boolean(lastLiveAssistant); },
+    syncHistory(page) {
+      const fresh = childPage(page, runId);
+      const liveTools = [];
+      for (const row of model?.entries.values() ?? []) {
+        if (row.kind === "tool" && (row.state === "Running" || row.state === "Waiting for approval")) liveTools.push(row);
+      }
+      for (const req of pendingApprovals.values()) {
+        fresh.model.event({event: "approval_request", ...req, delegated: undefined, agent_instance_id: undefined});
+      }
+      for (const live of liveTools) {
+        const key = `tool:${live.toolId}`;
+        const existing = fresh.model.entries.get(key);
+        if (!existing || !["Done", "Error", "Stopped", "Denied"].includes(existing.state)) {
+          fresh.model.entries.set(key, {
+            ...live,
+            args: existing?.args || live.args,
+            text: (live.text?.length ?? 0) >= (existing?.text?.length ?? 0) ? live.text : existing.text,
+            state: existing?.state === "Waiting for approval" ? "Waiting for approval" : live.state,
+          });
+        }
+      }
+      if (lastLiveAssistant && !partialActive) {
+        let lastOwn = null;
+        for (const row of page.messages) {
+          if (own(row, runId) && (row.role === "assistant" || row.role === "user")) lastOwn = row;
+        }
+        if (lastOwn?.role === "assistant" && assistantSignature(lastOwn) === lastLiveAssistant.sig) {
+          lastLiveAssistant = null;
+        } else {
+          const f = lastLiveAssistant.frame;
+          fresh.model.event({...f, agent_instance_id: undefined, delegated: undefined,
+            message: f.message && {...f.message, agent_instance_id: undefined, delegated: undefined}});
+        }
+      }
+      if (partialActive && partialText) {
+        fresh.model.event({event: "assistant_delta", kind: "assistant", delta: partialText});
+        if (partialMidStream) markLastAssistantMidStream(fresh.model);
+      }
+      model = fresh.model;
+      return fresh;
+    },
     install(response, proj) {
       if (invalid || typeof response.replay?.stream_id !== "string" ||
           !Number.isSafeInteger(response.replay.history_seq)) throw new Error("Invalid child replay");
       ({stream_id: stream, history_seq: seq} = response.replay);
       model = proj;
+      joinedWhileRunning = Boolean(response.child && !isTerminal(response.child.status) && response.child.current_step !== "starting");
       for (const request of response.status?.pending_approvals ?? []) {
         if (request?.agent_instance_id === runId && request.tool_call?.id) {
-          if (typeof request.request_id === "string" && request.request_id) pendingApprovals.add(request.request_id);
+          if (typeof request.request_id === "string" && request.request_id) pendingApprovals.set(request.request_id, request);
           model.event({event: "approval_request", ...request, delegated: undefined, agent_instance_id: undefined});
         }
       }
@@ -148,7 +274,10 @@ export function childTranscript() {
         body.children[1].textContent = row.args || "Not available";
         body.children[3].textContent = row.text || "No output";
       } else {
-        if (!prior) li.append(element("p", "entry-label", row.kind === "assistant" ? "Child assistant" : row.kind === "user" ? "Child prompt" : "Child event"), element("p", "entry-text"));
+        if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
+        li.firstChild.textContent = row.kind === "assistant" ?
+          (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
+          row.kind === "user" ? "Child prompt" : "Child event";
         li.lastChild.textContent = row.text;
       }
       if (!prior) list.append(li);

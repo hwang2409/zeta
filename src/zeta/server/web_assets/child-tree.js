@@ -2,20 +2,46 @@ import {$} from "./transcript.js";
 
 export const childName = (row) => row.description || row.agent_type || row.run_id;
 
+function runNumber(runId) {
+  if (typeof runId !== "string") return Number.POSITIVE_INFINITY;
+  const tail = runId.slice(runId.lastIndexOf(":") + 1);
+  const parsed = Number.parseInt(tail, 10);
+  return Number.isSafeInteger(parsed) && String(parsed) === tail ? parsed : Number.POSITIVE_INFINITY;
+}
+
+function startedTime(value) {
+  if (typeof value !== "string" || !value) return Number.POSITIVE_INFINITY;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+}
+
+export function compareSiblings(a, b) {
+  const ta = startedTime(a.started_at), tb = startedTime(b.started_at);
+  if (ta !== tb) return ta - tb;
+  const na = runNumber(a.run_id), nb = runNumber(b.run_id);
+  if (na !== nb) return na - nb;
+  return String(a.run_id ?? "").localeCompare(String(b.run_id ?? ""));
+}
+
 // Native nested lists and disclosure buttons: Tab moves through visible runs,
 // Enter/Space selects or expands. No synthetic ARIA tree focus model.
 export function childTree(select) {
   const list = $("child-tree");
   const collapsed = new Set();
   let signature, buttons = new Map();
-  let listed, discovered, selected;
-  function update(next, nested, id) {
+  let listed, discovered, selected, lastMeta;
+  function update(next, nested, id, meta = {}) {
     listed = next;
     discovered = nested;
     selected = id;
+    lastMeta = meta;
+    const {stale, hints} = meta;
     const rows = listed && new Map([...discovered, ...listed]);
-    const values = [...(rows?.values() ?? [])];
-    const key = JSON.stringify([id, [...collapsed], values.map((r) => [r.run_id, r.parent_run_id, childName(r), r.status])]);
+    const values = [...(rows?.values() ?? [])].sort(compareSiblings);
+    const key = JSON.stringify([id, [...collapsed].sort(), values.map((r) => [
+      r.run_id, r.parent_run_id, childName(r), r.status, r.started_at ?? null,
+      Boolean(stale?.has(r.run_id)), Boolean(hints?.has(r.run_id)),
+    ])]);
     if (key === signature) return;
     signature = key;
     const active = list.contains(document.activeElement) ? document.activeElement : null;
@@ -32,15 +58,19 @@ export function childTree(select) {
       visited.add(row.run_id);
       const li = document.createElement("li"), line = document.createElement("div");
       line.className = "child-row";
+      const isStale = Boolean(stale?.has(row.run_id));
+      if (isStale) line.dataset.stale = "true";
       const selectRun = document.createElement("button");
       selectRun.type = "button";
-      selectRun.textContent = childName(row);
+      const label = document.createElement("bdi");
+      label.textContent = childName(row);
+      selectRun.append(label);
       selectRun.dataset.run = row.run_id;
       selectRun.setAttribute("aria-current", String(row.run_id === id));
       selectRun.onclick = () => select(row.run_id);
       const status = document.createElement("span");
       status.className = "tag";
-      status.textContent = row.status ?? "Unknown";
+      status.textContent = isStale ? `last known · ${row.status ?? "Unknown"}` : (row.status ?? "Unknown");
       status.id = `child-row-status-${visited.size}`;
       selectRun.setAttribute("aria-describedby", status.id);
       const children = byParent.get(row.run_id) ?? [];
@@ -61,13 +91,19 @@ export function childTree(select) {
         toggle.onclick = () => {
           if (collapsed.has(row.run_id)) collapsed.delete(row.run_id);
           else collapsed.add(row.run_id);
-          update(listed, discovered, selected);
+          update(listed, discovered, selected, lastMeta);
         };
         line.append(toggle);
         li.append(group);
         for (const child of children) branch(child, group, depth + 1);
       }
       line.append(selectRun, status);
+      if (!children.length && hints?.has(row.run_id)) {
+        const hint = document.createElement("span");
+        hint.className = "tag child-hint";
+        hint.textContent = "has children";
+        line.append(hint);
+      }
       buttons.set(row.run_id, {selectRun, toggle});
       parent.append(li);
     }
@@ -90,8 +126,13 @@ export function childTree(select) {
       if (document.activeElement === document.body) $("child-refresh").focus({preventScroll: true});
     }
   }
-  return {update, reset() { collapsed.clear(); }, focus(id) {
-    const button = buttons.get(id)?.selectRun;
-    (button?.offsetHeight ? button : $("child-refresh")).focus();
-  }};
+  return {
+    update,
+    isCollapsed(id) { return collapsed.has(id); },
+    reset() { collapsed.clear(); },
+    focus(id) {
+      const button = buttons.get(id)?.selectRun;
+      (button?.offsetHeight ? button : $("child-refresh")).focus();
+    },
+  };
 }

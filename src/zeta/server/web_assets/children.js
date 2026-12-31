@@ -1,10 +1,12 @@
 import {$} from "./transcript.js";
-import {childFeatures, childPage, childReplay, childTranscript} from "./child-replay.js";
+import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from "./child-replay.js";
 import {childTree, childName} from "./child-tree.js";
 
 const has = (link, method, feature) => link?.requests.includes(method) && link.features.includes(feature);
 const note = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -32008, -32012, -32014]);
+const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
+const maxNestedRefresh = 8;
 const readError = (error) => ({
   [-32001]: "No observer slot for this root. Close another view and refresh.",
   [-32003]: "This observer connection cannot access the selected root on this serve.",
@@ -13,6 +15,60 @@ const readError = (error) => ({
   [-32014]: "The parent is changing owners. Refresh child agents to retry.",
   [-32601]: "This server does not support child reads for this role.",
 }[error?.code] ?? "Could not read child agents. Refresh child agents to retry.");
+
+function formatFinished(iso) {
+  if (typeof iso !== "string" || !iso) return "";
+  const parsed = new Date(iso);
+  return Number.isFinite(parsed.valueOf()) ? `Finished ${dateFormat.format(parsed)}` : `Finished ${iso}`;
+}
+
+function formatStep(step) {
+  if (typeof step !== "string" || !step) return "";
+  const match = step.match(/^((?:turn \d+:\s*)?tool:\s*([^\s{]+))(?:\s+([\s\S]+))?$/);
+  if (!match) return step;
+  const [, prefix, , rest] = match;
+  if (!rest) return prefix;
+  const trimmed = rest.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const desc = typeof parsed.description === "string" && parsed.description.trim();
+        return desc ? `${prefix} · ${desc}` : prefix;
+      }
+    } catch {
+      const descMatch = trimmed.match(/"description"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      if (descMatch) {
+        try {
+          const desc = JSON.parse(`"${descMatch[1]}"`).trim();
+          if (desc) return `${prefix} · ${desc}`;
+        } catch { /* fall through */ }
+      }
+      return prefix;
+    }
+    return prefix;
+  }
+  return step;
+}
+
+function formatToolCallStep(toolCall) {
+  const name = typeof toolCall?.name === "string" && toolCall.name ? toolCall.name : "tool";
+  const args = toolCall?.arguments;
+  const desc = args && typeof args === "object" && typeof args.description === "string" ? args.description.trim() : "";
+  return desc ? `tool: ${name} · ${desc}` : `tool: ${name}`;
+}
+
+function showsNestedHint(row) {
+  return Boolean(row && (
+    /\btool:\s*agent\b/i.test(row.current_step ?? "") ||
+    row.has_children === true ||
+    (Number.isInteger(row.child_count) && row.child_count > 0)
+  ));
+}
+
+function validatorKey(validator) {
+  return validator ? JSON.stringify([validator.end ?? null, validator.entry_id ?? null, validator.repair_generation ?? null]) : "";
+}
 
 function setActionDisabled(el, disabled) {
   if (!disabled) {
@@ -37,8 +93,11 @@ export function childrenView() {
   const tree = childTree(select);
   let root, scope, selection;
   let savedRootScroll = null;
+  let fastRefreshTimer;
   const drafts = new Map();
   const nested = new Map();
+  const staleNested = new Set();
+  const childHints = new Set();
   const paneOpen = () => !panel.hidden;
   const params = (s) => ({session_id: root.id, run_id: s.id});
   const unsupported = () => !root?.catalog?.connected ? "Offline. Connect to read child agents." :
@@ -59,8 +118,18 @@ export function childrenView() {
     const prior = scope;
     scope = undefined;
     clearTimeout(prior?.timer);
+    clearTimeout(fastRefreshTimer);
+    fastRefreshTimer = undefined;
     prior?.link.rpc.close();
-    if (selection) { selection.receiver = null; selection.stream = null; selection.live = false; selection.joining = false; selection.paging = false; }
+    if (selection) {
+      selection.receiver = null;
+      selection.stream = null;
+      selection.live = false;
+      selection.joining = false;
+      selection.paging = false;
+      selection.syncing = false;
+      selection.syncAgain = false;
+    }
   }
   function close(focus = false) {
     if (!paneOpen()) return;
@@ -90,15 +159,51 @@ export function childrenView() {
         frame.session_id !== root.id || row?.session_id !== root.id || row.parent_run_id !== s.id ||
         row.run_id !== frame.run_id || typeof row.run_id !== "string" || !row.run_id.startsWith(`${s.id}:`) ||
         row.run_id.slice(s.id.length + 1).includes(":")) continue;
-      if (older && nested.has(row.run_id) || nested.size >= 1000 && !nested.has(row.run_id)) continue;
+      const existing = nested.get(row.run_id);
+      if ((older && existing) || (nested.size >= 1000 && !existing)) continue;
+      if (frame.event === "child_started" && existing) continue;
+      if (frame.event === "child_progress" && existing && isTerminal(existing.status)) continue;
       const {accepts_send: _ignored, ...fact} = row;
       nested.set(row.run_id, fact); // Lifecycle rows are never write authority.
+      if (isTerminal(fact.status) || frame.event !== "child_started") staleNested.delete(row.run_id);
+      if (showsNestedHint(fact)) childHints.add(row.run_id);
+    }
+  }
+  function scheduleFastRefresh() {
+    if (!scope || fastRefreshTimer || !paneOpen()) return;
+    fastRefreshTimer = setTimeout(() => {
+      fastRefreshTimer = undefined;
+      if (paneOpen() && scope) void refresh(false);
+    }, 250);
+  }
+  async function syncSelectedHistory(s, reader = scope) {
+    if (!s || !reader || scope !== reader || selection !== s || !s.live || !s.stream ||
+        !has(reader.link, "child_run_history", "child_run_history")) return;
+    if (s.syncing) { s.syncAgain = true; return; }
+    s.syncing = true;
+    try {
+      const page = await reader.link.rpc.call("child_run_history", params(s));
+      if (scope !== reader || selection !== s || !s.live || !s.stream) return;
+      const nextKey = validatorKey(page.history_validator);
+      if (nextKey !== s.lastValidatorKey || s.stream.hasUncommittedAssistant()) {
+        discover(s, page.messages);
+        s.newest = s.stream.syncHistory(page);
+        s.lastValidatorKey = nextKey;
+        paint();
+      }
+    } catch { /* Keep the active live stream if a history reconciliation read fails. */ }
+    finally {
+      s.syncing = false;
+      if (s.syncAgain) {
+        s.syncAgain = false;
+        if (scope === reader && selection === s && s.live) void syncSelectedHistory(s, reader);
+      }
     }
   }
   function select(id) {
     if (!scope?.rows || !known(id)) return;
     if (selection?.id !== id) {
-      if (!drafts.has(id)) drafts.set(id, {text: "", revision: 0, notice: "", pending: false, uncertain: false});
+      if (!drafts.has(id)) drafts.set(id, {text: "", revision: 0, notice: "", pending: false, uncertain: false, queued: false});
       selection = {id, draft: drafts.get(id)};
       panel.dataset.narrow = "detail";
       paint(true);
@@ -108,39 +213,62 @@ export function childrenView() {
     }
     $("child-title").focus();
   }
-  function writeScope(s) {
+  function writeScope(s, row) {
     if (!scope?.rows || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
     if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
     if (!has(root.owner, "child_run_send", "child_runs")) return "Only the live parent owner can send follow-ups.";
+    if (isTerminal(row?.status) && s.draft.notice === "Delivered · child finished") return "";
     if (scope.rows.get(s.id)?.accepts_send !== true) return "This child is not accepting follow-ups now.";
     return "Queues at the child’s next safe point.";
   }
   function paint(reset = false) {
     if (!paneOpen()) return;
     setActionDisabled($("child-refresh"), Boolean(scope?.manualListing));
-    const s = selection, row = scope?.rows?.get(s?.id) ?? s?.baseline ?? nested.get(s?.id);
-    tree.update(scope?.rows, nested, s?.id);
+    const s = selection;
+    const listedRow = scope?.rows?.get(s?.id);
+    const row = listedRow ?? nested.get(s?.id) ?? s?.baseline;
+    tree.update(scope?.rows, nested, s?.id, {stale: staleNested, hints: childHints});
     detail.hidden = !s;
     if (!s) return;
+    const terminal = isTerminal(row?.status);
+    const stale = !listedRow && !terminal && staleNested.has(s.id);
     note("child-title", row ? childName(row) : s.id);
     note("child-meta", [s.id, row?.agent_type, row?.model, row?.harness].filter(Boolean).join(" · "));
-    note("child-state", row ? [scope?.rows?.has(s.id) ? row.status : `Last known: ${row.status}`,
-      row.current_step, Number.isInteger(row.turns_used) && `${row.turns_used} turns`,
-      Number.isInteger(row.tool_count) && `${row.tool_count} tools`].filter(Boolean).join(" · ") : "Child status unavailable");
-    const waitingApproval = Boolean(s.live && s.stream?.hasPendingApprovals());
-    note("child-replay-status", s.notice ?? (s.live ?
-      (waitingApproval ? "Live child transcript · approval waiting in Parent transcript" : "Live child transcript") :
-      "Child transcript not connected."));
+    const step = terminal ? "" : formatStep(s.liveStep ?? row?.current_step);
+    note("child-state", row ? [
+      stale ? `last known · ${row.status}` : row.status,
+      step,
+      Number.isInteger(row.turns_used) && `${row.turns_used} turns`,
+      Number.isInteger(row.tool_count) && `${row.tool_count} tools`,
+      terminal && row.finished_at && formatFinished(row.finished_at),
+    ].filter(Boolean).join(" · ") : "Child status unavailable");
+    const errMsg = typeof row?.terminal_error?.message === "string" ? row.terminal_error.message.trim() : "";
+    $("child-error").hidden = !errMsg;
+    note("child-error", errMsg ? `Error: ${errMsg}` : "");
+    const finalResult = terminal && typeof row?.final_result === "string" ? row.final_result.trim() : "";
+    const showResult = Boolean(finalResult && finalResult !== errMsg);
+    $("child-result").hidden = !showResult;
+    note("child-result", showResult ? finalResult : "");
+    const waitingApproval = Boolean(!terminal && s.live && s.stream?.hasPendingApprovals());
+    note("child-replay-status", s.notice ?? (terminal && (s.live || s.newest) ?
+      "Child finished · transcript complete" :
+      s.live ?
+        (waitingApproval ? "Live child transcript · approval waiting in Parent transcript" : "Live child transcript") :
+        "Child transcript not connected."));
     const page = s.older ?? s.newest;
     note("child-position", s.older ? "Earlier child history" : page?.model.trimmed ? "Recent child history · preview limited" : page ? "Newest child history" : "");
     setActionDisabled($("child-older"), !(s.live || s.historyOnly && scope?.rows) || s.paging || page?.before == null);
     setActionDisabled($("child-latest"), !s.newest || s.paging);
     transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset);
-    const why = writeScope(s);
+    if (terminal && s.draft.queued && !s.draft.pending && !s.draft.uncertain) {
+      s.draft.queued = false;
+      s.draft.notice = "Delivered · child finished";
+    }
+    const why = writeScope(s, row);
     const canWrite = scope?.rows && s.live && root.catalog?.connected && root.catalog.role === "controller" &&
       has(root.owner, "child_run_send", "child_runs") && scope.rows.get(s.id)?.accepts_send === true;
-    $("child-compose").hidden = !canWrite && !s.draft.text && !s.draft.notice;
+    $("child-compose").hidden = !canWrite && !s.draft.text && !s.draft.uncertain;
     draft.readOnly = !canWrite || Boolean(s.draft.pending || s.draft.uncertain);
     if (draft.value !== s.draft.text) draft.value = s.draft.text;
     $("child-send").disabled = draft.readOnly || !draft.value.trim();
@@ -150,10 +278,48 @@ export function childrenView() {
   }
   function lost(reader, message) {
     if (scope !== reader) return;
-    if (selection?.id) selection.baseline = reader.rows?.get(selection.id) ?? selection.baseline;
+    if (selection?.id) selection.baseline = reader.rows?.get(selection.id) ?? nested.get(selection.id) ?? selection.baseline;
     stopReader();
     note("child-list-status", message);
     paint();
+  }
+  async function refreshNested(reader) {
+    const parents = new Map();
+    for (const row of nested.values()) {
+      if (isTerminal(row.status)) { staleNested.delete(row.run_id); continue; }
+      if (!row.parent_run_id) continue;
+      if (selection?.live && selection.id === row.parent_run_id) { staleNested.delete(row.run_id); continue; }
+      const group = parents.get(row.parent_run_id) ?? [];
+      group.push(row.run_id);
+      parents.set(row.parent_run_id, group);
+    }
+    if (!parents.size) return;
+    const canReadHistory = has(reader.link, "child_run_history", "child_run_history");
+    if (!canReadHistory) {
+      for (const ids of parents.values()) for (const id of ids) staleNested.add(id);
+      return;
+    }
+    const ordered = [...parents.entries()].sort(([a], [b]) => Number(tree.isCollapsed(a)) - Number(tree.isCollapsed(b)));
+    let checked = 0;
+    for (const [parentId, childIds] of ordered) {
+      if (scope !== reader) return;
+      if (checked >= maxNestedRefresh) {
+        for (const id of childIds) staleNested.add(id);
+        continue;
+      }
+      checked++;
+      try {
+        const page = await reader.link.rpc.call("child_run_history", {session_id: root.id, run_id: parentId});
+        if (scope !== reader) return;
+        discover({id: parentId}, page.messages);
+        for (const id of childIds) staleNested.delete(id);
+      } catch {
+        for (const id of childIds) {
+          const row = nested.get(id);
+          if (row && !isTerminal(row.status)) staleNested.add(id);
+        }
+      }
+    }
   }
   async function refresh(manual = true) {
     const reason = unsupported();
@@ -199,10 +365,23 @@ export function childrenView() {
         for (const row of page.runs) {
           if (row.session_id !== root.id || typeof row.run_id !== "string" || !row.run_id) throw new Error("Invalid child scope");
           rows.set(row.run_id, row);
+          if (showsNestedHint(row)) childHints.add(row.run_id);
         }
         offset = page.next_offset;
       } while (offset != null && offset < 1000);
       reader.rows = rows;
+      await refreshNested(reader);
+      if (scope !== reader) return;
+      if (selection) {
+        const latestRow = rows.get(selection.id) ?? nested.get(selection.id);
+        if (latestRow) {
+          const marker = `${latestRow.status}|${latestRow.last_progress_at ?? ""}|${latestRow.current_step ?? ""}`;
+          if (isTerminal(latestRow.status) || marker !== selection.lastRowMarker) {
+            selection.liveStep = null;
+            selection.lastRowMarker = marker;
+          }
+        }
+      }
       note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
         "Open a run to discover its nested children.") : "No child runs under this parent.");
       if (selection && !known(selection.id)) {
@@ -211,6 +390,7 @@ export function childrenView() {
         selection.stream = null;
         selection.notice = "This child is not in the current run list.";
       } else if (manual && selection) void join();
+      else if (selection?.live) void syncSelectedHistory(selection, reader);
       paint();
       reader.timer = setTimeout(() => void refresh(false), 5000);
     } catch (error) {
@@ -244,6 +424,28 @@ export function childrenView() {
       if (!current()) return;
       discover(s, [frame]);
       if (!s.joining) paint();
+    }, (info) => {
+      if (!current() || s.joining) return;
+      const {event, frame, firstDelta} = info;
+      if (event === "approval_request") {
+        s.liveStep = `approval pending: ${frame.tool_call?.name ?? "tool"}`;
+        void syncSelectedHistory(s, reader);
+      } else if (event === "approval_end") {
+        s.liveStep = frame.data?.decision === "deny" ? "thinking" : "running tool";
+        scheduleFastRefresh();
+      } else if (event === "tool_start") {
+        s.liveStep = formatToolCallStep(frame.tool_call);
+        void syncSelectedHistory(s, reader);
+      } else if (event === "tool_end") {
+        s.liveStep = "thinking";
+      } else if (event === "assistant_delta") {
+        s.liveStep = "streaming";
+        if (firstDelta) void syncSelectedHistory(s, reader);
+      } else if (event === "assistant_message") {
+        s.liveStep = null;
+        void syncSelectedHistory(s, reader);
+        scheduleFastRefresh();
+      }
     });
     s.stream = stream;
     s.receiver = stream.receive;
@@ -267,7 +469,21 @@ export function childrenView() {
       discover(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
-      Object.assign(s, {newest, older: null, baseline: page.child, notice: null, live: true, historyOnly: false});
+      if (page.child && !scope?.rows?.has(s.id)) {
+        const existing = nested.get(s.id);
+        if (!existing || !isTerminal(existing.status) || isTerminal(page.child.status)) {
+          const {accepts_send: _ignored, ...fact} = page.child;
+          nested.set(s.id, existing ? {...existing, ...fact} : fact);
+          if (isTerminal(fact.status)) staleNested.delete(s.id);
+        }
+      }
+      const row = scope?.rows?.get(s.id) ?? nested.get(s.id) ?? page.child;
+      const lastRowMarker = row ? `${row.status}|${row.last_progress_at ?? ""}|${row.current_step ?? ""}` : "";
+      Object.assign(s, {
+        newest, older: null, baseline: page.child, lastRowMarker,
+        lastValidatorKey: validatorKey(page.history_validator),
+        liveStep: null, notice: null, live: true, historyOnly: false,
+      });
     } catch (error) {
       if (!current()) return;
       s.receiver = null;
@@ -310,6 +526,7 @@ export function childrenView() {
       const result = await owner.rpc.call("child_run_send", query);
       if (result?.accepted !== true || result.run_id !== s.id) throw new Error("Unconfirmed send");
       if (value.revision === revision) value.text = "";
+      value.queued = true;
       value.notice = "Follow-up queued for this child.";
     } catch (error) {
       // Only errors known to precede delivery release the submission lock.
@@ -334,6 +551,12 @@ export function childrenView() {
     void refresh();
   };
   $("skip").addEventListener("click", () => close());
+  panel.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (ev.target === draft && draft.value) return;
+    ev.preventDefault();
+    close(true);
+  });
   $("child-older").onclick = older;
   $("child-latest").onclick = () => {
     if ($("child-latest").getAttribute("aria-disabled") === "true" || !selection || selection.paging) return;
@@ -344,6 +567,7 @@ export function childrenView() {
     if (!selection) return;
     selection.draft.text = draft.value;
     selection.draft.revision++;
+    selection.draft.queued = false;
     paint();
   };
   $("child-compose").onsubmit = (ev) => { ev.preventDefault(); void send(); };
@@ -355,7 +579,7 @@ export function childrenView() {
   };
   $("child-clear-uncertain").onclick = () => {
     if (!selection) return;
-    Object.assign(selection.draft, {uncertain: false, notice: "Draft unlocked. Sending again could duplicate a follow-up."});
+    Object.assign(selection.draft, {uncertain: false, queued: false, notice: "Draft unlocked. Sending again could duplicate a follow-up."});
     paint();
     if (!$("child-compose").hidden && !draft.disabled && !draft.readOnly) draft.focus();
   };
@@ -367,6 +591,8 @@ export function childrenView() {
         selection = undefined;
         drafts.clear();
         nested.clear();
+        staleNested.clear();
+        childHints.clear();
         tree.reset();
         panel.dataset.narrow = "tree";
       }

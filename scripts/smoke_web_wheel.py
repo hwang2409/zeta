@@ -31,6 +31,10 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
 def offline_model():
     release = Event()
     child_release = Event()
+    nested_release = Event()
+    outer_resume_release = Event()
+    gamma_release = Event()
+    beta_release = Event()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -69,10 +73,18 @@ def offline_model():
                     newest_inputs.append(item.get("content") or "")
             child_prompt = next((marker for marker in (
                 "Start child fixture", "First child fixture", "Nested child fixture",
+                "SPAWN2 nested refresh", "ALPHA_GRANDCHILD_WORK", "GAMMA_GRANDCHILD_WAIT",
+                "BETA_KEEP_RUNNING", "SPAWNFAIL terminal error", "CHILD_FAILHARD please",
+                "CHILD_FINISH_OK please",
             ) if any(marker in text.splitlines() for text in newest_inputs)), None)
             child_followup = any("Synthetic follow-up" in text for text in newest_inputs)
+            live_followup = any("FOLLOWUP live prompt check" in text for text in newest_inputs)
             ran_nested = any(
                 call["function"]["arguments"].get("description") == "Nested child fixture"
+                for message in msgs for call in message.get("tool_calls", [])
+            )
+            ran_gamma = any(
+                call["function"]["arguments"].get("description") == "Gamma grandchild"
                 for message in msgs for call in message.get("tool_calls", [])
             )
             ran_child_bash = any(
@@ -80,10 +92,68 @@ def offline_model():
                 and "child-ok" in str(call["function"]["arguments"].get("command", ""))
                 for message in msgs for call in message.get("tool_calls", [])
             )
+            ran_nested_bash = any(
+                call["function"]["name"] == "bash"
+                and "echo line1" in str(call["function"]["arguments"].get("command", ""))
+                for message in msgs for call in message.get("tool_calls", [])
+            ) and any(
+                "Nested child fixture" in (m.get("content") or "")
+                for m in msgs if m.get("role") == "user"
+            )
+            if child_prompt == "CHILD_FAILHARD please":
+                body = b'{"error":"synthetic model failure"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
             try:
+                if child_prompt == "SPAWN2 nested refresh":
+                    self.frame({"tool_calls": [
+                        {"function": {"name": "agent", "arguments": {
+                            "prompt": "ALPHA_GRANDCHILD_WORK", "description": "Alpha worker", "background": True,
+                        }}},
+                        {"function": {"name": "agent", "arguments": {
+                            "prompt": "BETA_KEEP_RUNNING", "description": "Beta worker", "background": True,
+                        }}},
+                    ]}, True)
+                    return
+                if child_prompt == "ALPHA_GRANDCHILD_WORK":
+                    self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
+                        "prompt": "GAMMA_GRANDCHILD_WAIT", "description": "Gamma grandchild", "background": False,
+                    }}}]}, True)
+                    return
+                if child_prompt == "GAMMA_GRANDCHILD_WAIT":
+                    gamma_release.wait(40)
+                    self.frame({"content": "Gamma grandchild done"}, True)
+                    return
+                if child_prompt == "BETA_KEEP_RUNNING":
+                    self.frame({"content": "Beta worker streaming"}, False)
+                    beta_release.wait(40)
+                    self.frame({"content": " done"}, True)
+                    return
+                if live_followup:
+                    self.frame({"content": "Follow-up received: FOLLOWUP live prompt check"}, True)
+                    return
+                if child_prompt == "SPAWNFAIL terminal error":
+                    self.frame({"tool_calls": [
+                        {"function": {"name": "agent", "arguments": {
+                            "prompt": "CHILD_FAILHARD please", "description": "Failing child", "background": True,
+                        }}},
+                        {"function": {"name": "agent", "arguments": {
+                            "prompt": "CHILD_FINISH_OK please", "description": "Finishing child", "background": True,
+                        }}},
+                    ]}, True)
+                    return
+                if child_prompt == "CHILD_FINISH_OK please":
+                    self.frame({"content": "Finishing child done"}, True)
+                    return
+                if ran_gamma:
+                    self.frame({"content": "Alpha worker done"}, True)
+                    return
                 if child_prompt in {"Start child fixture", "First child fixture"}:
                     task = "First child fixture" if child_prompt == "Start child fixture" else "Nested child fixture"
                     self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
@@ -91,6 +161,12 @@ def offline_model():
                     }}}]}, True)
                     return
                 if child_prompt == "Nested child fixture":
+                    nested_release.wait(40)
+                    self.frame({"tool_calls": [{"function": {"name": "bash", "arguments": {
+                        "command": "echo line1",
+                    }}}]}, True)
+                    return
+                if ran_nested_bash:
                     self.frame({"content": "Nested child transcript fixture"}, True)
                     return
                 if child_followup:
@@ -102,6 +178,7 @@ def offline_model():
                     self.frame({"content": "Child follow-up done"}, True)
                     return
                 if ran_nested:
+                    outer_resume_release.wait(40)
                     self.frame({"content": "First child transcript fixture"}, False)
                     child_release.wait(40)
                     self.frame({"content": " done"}, True)
@@ -139,10 +216,17 @@ def offline_model():
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", release, child_release
+            yield (
+                f"http://127.0.0.1:{server.server_port}",
+                release, child_release, nested_release, outer_resume_release, gamma_release, beta_release,
+            )
         finally:
             release.set()
             child_release.set()
+            nested_release.set()
+            outer_resume_release.set()
+            gamma_release.set()
+            beta_release.set()
             server.shutdown()
             thread.join(timeout=5)
 
@@ -773,7 +857,10 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
 
 
-def check_children(browser, base, tokens, release, child_release, artifacts):
+def check_children(
+    browser, base, tokens, release, child_release, nested_release,
+    outer_resume_release, gamma_release, beta_release, artifacts,
+):
     from playwright.sync_api import expect
 
     release.set()
@@ -866,6 +953,33 @@ def check_children(browser, base, tokens, release, child_release, artifacts):
             expect(nested).to_be_visible(timeout=15000)
         except AssertionError as error:
             raise AssertionError(owner.locator("#child-entries").text_content()) from error
+        # m3: detail state line must not leak raw JSON tool arguments.
+        expect(owner.locator("#child-state")).not_to_contain_text('{"')
+        # Code review 4(b): release nested child's own bash tool while outer child is live,
+        # wait for nested child to finish before outer resumes, and verify no nested bash card leaked.
+        owner.evaluate("""() => {
+          window.__outerSeenTools = [];
+          const el = document.getElementById("child-entries");
+          const record = () => {
+            for (const node of el.querySelectorAll("details.tool summary strong")) {
+              window.__outerSeenTools.push(node.textContent);
+            }
+          };
+          record();
+          const obs = new MutationObserver(record);
+          obs.observe(el, {childList: true, subtree: true, characterData: true});
+          window.__stopOuterToolObserver = () => { record(); obs.disconnect(); return window.__outerSeenTools; };
+        }""")
+        nested_status = owner.locator("#child-tree .child-row", has=nested).locator(".tag").first
+        nested_release.set()
+        expect(nested_status).to_have_text("completed", timeout=15000)
+        owner.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        seen_outer_tools = owner.evaluate("window.__stopOuterToolObserver()")
+        assert "bash" not in seen_outer_tools, f"4(b): nested-child bash tool leaked into outer #child-entries: {seen_outer_tools!r}"
+        expect(owner.locator("#child-entries details.tool summary strong", has_text="bash")).to_have_count(0)
+        outer_resume_release.set()
+        expect(owner.locator("#child-entries")).to_contain_text("First child transcript fixture", timeout=15000)
+        assert owner.locator("#child-tree .child-row button bdi").count() >= 2
         toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
         assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), owner.locator("#child-tree").inner_text()
         tab_to(owner, toggle, backward=True)
@@ -935,15 +1049,22 @@ def check_children(browser, base, tokens, release, child_release, artifacts):
         expect(owner.locator("#child-entries details.tool summary span").last).to_have_text(
             "Waiting for approval", timeout=15000
         )
+        # M2: follow-up text appears live in #child-entries as a Child prompt, exactly once.
+        expect(
+            owner.locator("#child-entries li[data-kind='user'] .entry-text", has_text="Synthetic follow-up")
+        ).to_have_count(1, timeout=15000)
         expect(owner.locator("#children").get_by_role("button", name="Approve once")).to_have_count(0)
         expect(owner.locator("#children").get_by_role("button", name="Deny")).to_have_count(0)
         owner.get_by_role("button", name="Parent transcript").click()
         cards = owner.locator("#approval-cards > li")
         expect(cards).to_have_count(1, timeout=15000)
         expect(cards.locator(".meta")).to_contain_text("Delegated · ")
+        # Code review 4(a): root transcript #entries must not show the child's delegated bash tool card.
+        expect(owner.locator("#entries details.tool summary strong", has_text="bash")).to_have_count(0)
         cards.get_by_role("button", name="Approve once").click()
         expect(owner.locator("#approval-status")).to_have_text("Approval recorded.", timeout=15000)
         expect(cards).to_have_count(0, timeout=15000)
+        expect(owner.locator("#entries details.tool summary strong", has_text="bash")).to_have_count(0)
         open_children.click()
         expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
         expect(owner.locator("#child-entries")).to_contain_text("Child follow-up done", timeout=15000)
@@ -956,6 +1077,92 @@ def check_children(browser, base, tokens, release, child_release, artifacts):
         owner.get_by_role("button", name="Child tree", exact=True).press("Enter")
         expect(outer).to_be_focused()
         expect(owner.locator("#child-detail")).to_be_hidden()
+
+        # M1 + M2 (live text follow-up without leaving child view): grandchild finishes while another child is selected.
+        owner.set_viewport_size({"width": 1160, "height": 760})
+        owner.emulate_media(color_scheme="light")
+        owner.get_by_role("button", name="Parent transcript").click()
+        owner.get_by_role("button", name="New session").click()
+        expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root_draft = owner.get_by_role("textbox", name="Message")
+        root_draft.fill("SPAWN2 nested refresh")
+        owner.get_by_role("button", name="Send", exact=True).click()
+        expect(owner.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1, timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        open_children.click()
+        alpha = owner.get_by_role("button", name="Alpha worker", exact=True)
+        beta = owner.get_by_role("button", name="Beta worker", exact=True)
+        expect(alpha).to_be_visible(timeout=15000)
+        expect(beta).to_be_visible(timeout=15000)
+        # m4: parent running a nested agent shows a "has children" hint before it is opened.
+        expect(owner.locator("#child-tree .child-row", has=alpha)).to_contain_text("has children", timeout=15000)
+        # m6: direct siblings are sorted by started_at then run number (Alpha :1 before Beta :2).
+        top_names = owner.locator("#child-tree > li > .child-row button:not([aria-expanded])").all_text_contents()
+        assert top_names == ["Alpha worker", "Beta worker"], f"m6: expected spawn order, got {top_names!r}"
+        alpha.click()
+        gamma = owner.get_by_role("button", name="Gamma grandchild", exact=True)
+        expect(gamma).to_be_visible(timeout=15000)
+        gamma_status = owner.locator("#child-tree .child-row", has=gamma).locator(".tag").first
+        expect(gamma_status).to_have_text("running", timeout=15000)
+        beta.click()
+        expect(owner.locator("#child-title")).to_have_text("Beta worker", timeout=15000)
+        gamma_release.set()
+        expect(gamma_status).to_have_text("completed", timeout=15000)
+        gamma.click()
+        expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-state")).to_contain_text("Finished", timeout=15000)
+        expect(owner.locator("#child-state")).not_to_contain_text("thinking")
+        expect(owner.locator("#child-result")).to_contain_text("Gamma grandchild done", timeout=15000)
+        expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
+        beta.click()
+        expect(owner.locator("#child-title")).to_have_text("Beta worker", timeout=15000)
+
+        # M2 (pure live follow-up without leaving child view) + m5 (finished notice & hidden composer).
+        beta_draft = owner.get_by_role("textbox", name="Follow-up to this child")
+        beta_draft.fill("FOLLOWUP live prompt check")
+        owner.get_by_role("button", name="Send follow-up").click()
+        expect(owner.locator("#child-send-status")).to_have_text("Follow-up queued for this child.", timeout=15000)
+        beta_release.set()
+        expect(owner.locator("#child-entries")).to_contain_text(
+            "Follow-up received: FOLLOWUP live prompt check", timeout=15000
+        )
+        expect(
+            owner.locator("#child-entries li[data-kind='user'] .entry-text", has_text="FOLLOWUP live prompt check")
+        ).to_have_count(1, timeout=15000)
+        expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-send-status")).to_have_text("Delivered · child finished", timeout=15000)
+        expect(owner.locator("#child-send-scope")).to_have_text("", timeout=15000)
+        expect(owner.locator("#child-compose")).to_be_hidden(timeout=15000)
+        expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
+
+        # M3: failed child displays terminal_error.message and drops current_step for terminal runs.
+        owner.get_by_role("button", name="Parent transcript").click()
+        owner.get_by_role("button", name="New session").click()
+        expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root_draft = owner.get_by_role("textbox", name="Message")
+        root_draft.fill("SPAWNFAIL terminal error")
+        owner.get_by_role("button", name="Send", exact=True).click()
+        expect(owner.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        open_children.click()
+        failing = owner.get_by_role("button", name="Failing child", exact=True)
+        expect(failing).to_be_visible(timeout=15000)
+        failing_tag = owner.locator("#child-tree .child-row", has=failing).locator(".tag").first
+        expect(failing_tag).to_have_text("failed", timeout=15000)
+        failing.click()
+        expect(owner.locator("#child-detail header")).to_contain_text("backend_error", timeout=15000)
+        expect(owner.locator("#child-error")).to_be_visible()
+        expect(owner.locator("#child-state")).not_to_contain_text("thinking")
+        expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
+        finishing = owner.get_by_role("button", name="Finishing child", exact=True)
+        expect(finishing).to_be_visible(timeout=15000)
+        finishing.click()
+        expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-state")).to_contain_text("Finished", timeout=15000)
+        expect(owner.locator("#child-state")).not_to_contain_text("thinking")
+        expect(owner.locator("#child-entries")).to_contain_text("Finishing child done", timeout=15000)
+        expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
+
         assert not page_errors, f"unexpected pageerror in children view: {page_errors!r}"
     print("children smoke: nested tree, keyboard navigation, root isolation, single follow-up, delegated approval and narrow dark passed")
 
@@ -1002,7 +1209,11 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         pool.submit(_seed_sessions, zeta_home, user_home).result()
 
 
-def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event, child_release: Event) -> None:
+def check_browser(
+    base: str, tokens: dict, home: Path, artifacts: Path,
+    release: Event, child_release: Event, nested_release: Event,
+    outer_resume_release: Event, gamma_release: Event, beta_release: Event,
+) -> None:
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
@@ -1074,7 +1285,10 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         check_approval_reclaim_and_rejoin(browser, base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
-        check_children(browser, base, tokens, release, child_release, artifacts)
+        check_children(
+            browser, base, tokens, release, child_release, nested_release,
+            outer_resume_release, gamma_release, beta_release, artifacts,
+        )
 
 
 def main(artifacts: Path) -> None:
@@ -1082,7 +1296,9 @@ def main(artifacts: Path) -> None:
 
     assert Path(sys.prefix) in Path(zeta.__file__).resolve().parents, "zeta must come from the installed wheel"
     artifacts.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release, child_release):
+    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (
+        endpoint, release, child_release, nested_release, outer_resume_release, gamma_release, beta_release,
+    ):
         home = Path(raw_home)
         zeta_home = home / "zeta"
         zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1103,7 +1319,10 @@ def main(artifacts: Path) -> None:
         ) as server:
             try:
                 tokens = discovery(home / "zeta/run/serve.ws.json", server)
-                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release, child_release)
+                check_browser(
+                    f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts,
+                    release, child_release, nested_release, outer_resume_release, gamma_release, beta_release,
+                )
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("serve printed a credential")

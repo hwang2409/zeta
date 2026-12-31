@@ -5,6 +5,7 @@
 }
 .children-head { padding: .75rem 1rem; border-bottom: 1px solid var(--line); }
 .children-head h2, .child-detail h3 { font-size: 1.1rem; margin: .3rem 0 0; overflow-wrap: anywhere; }
+#child-title { unicode-bidi: isolate; }
 .children-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
 .child-tree-pane { overflow: auto; padding: .75rem; min-width: 0; border-inline-end: 1px solid var(--line); }
 #child-list-status { margin-block: .55rem; }
@@ -15,13 +16,16 @@
 }
 #child-tree ul ul ul ul { margin-inline-start: 0; padding-inline-start: .18rem; }
 .child-row { display: flex; flex-wrap: wrap; gap: .25rem; align-items: baseline; margin-block: .2rem; }
+.child-row[data-stale="true"] { opacity: .65; }
 .child-row button { text-align: start; overflow-wrap: anywhere; }
-.child-row button:not([aria-expanded]) { flex: 1 1 8rem; }
+.child-row button:not([aria-expanded]) { flex: 1 1 8rem; unicode-bidi: isolate; }
 .child-row button[aria-current="true"] { color: var(--accent); background: var(--tint); border-color: var(--accent); }
 .child-row .tag { overflow-wrap: anywhere; max-width: 100%; }
 .child-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .child-detail > :not(.transcript-scroll) { padding-inline: .75rem; }
 .child-detail header, #child-compose { padding-block: .55rem; }
+#child-error { margin-top: .25rem; overflow-wrap: anywhere; }
+.child-result { margin-top: .25rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
 #child-scroll { padding-inline: .75rem; border-block-start: 1px solid var(--line); }
 #child-back-tree { display: none; }
 #child-draft {
