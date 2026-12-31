@@ -677,7 +677,7 @@ class AgentLoop(
                 )
 
         try:
-            await self._ensure_mcp_servers()
+            await self.ensure_mcp_servers()
             state = await self.store.approval_state(tool_call.id)
             if state is None or state[1] is None:
                 return None

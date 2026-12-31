@@ -3259,7 +3259,7 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
             text="second",
         )
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await _collect(loop.run_notification_turn())
 
     notification_events_seen = [
@@ -3312,7 +3312,7 @@ async def test_background_completion_during_setup_is_drained_at_turn_start(
         backend.release_child.set()
         await await_or_fail(committed.wait(), what="failed child completion")
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await await_or_fail(
         _collect(loop.run_turn("follow up", origin=MessageOrigin.USER)), what="follow-up turn"
     )
@@ -6765,9 +6765,10 @@ async def test_restricted_child_cannot_use_mounted_mcp_write_tool(
     mount_calls = 0
 
     async def mount_write_tool(
-        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None
+        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None,
+        wait_seconds=None,
     ) -> MCPMount:
-        del config, notice_sink, home, telemetry
+        del config, notice_sink, home, telemetry, wait_seconds
         nonlocal mount_calls
         mount_calls += 1
 
@@ -21466,9 +21467,11 @@ async def test_question_close_keeps_recipient_targets_stable_during_cleanup(
     parent = ConversationStore(tmp_path / "parent")
     first_child = ConversationStore(tmp_path / "first-child")
     second_child = ConversationStore(tmp_path / "second-child")
-    seed_child_question(second_child,
-        child_instance_id="root:2", question_id="question", question="done?"
-    )
+    # both recipients hold the open card, so the close writes to both
+    for holder in (parent, second_child):
+        seed_child_question(holder,
+            child_instance_id="root:2", question_id="question", question="done?"
+        )
     owner = BackgroundAgentOwner(parent)
     owner.track_store(second_child)
     channel = owner.conversation_channel
@@ -21508,11 +21511,13 @@ async def test_question_close_keeps_recipient_targets_stable_during_cleanup(
     try:
         assert not cleanup_finished.is_set()
         release_first.set()
-        assert await await_or_fail(closing, what="questions close") == 1
+        assert await await_or_fail(closing, what="questions close") == 2
         await await_or_fail(cleanup, what="recipient cleanup completes")
-        assert second_child.agent_notifications()[-1].data["kind"] == (
-            "child_question_withdrawn"
-        )
+        # the root withdrawal is board-only (closed on arrival), so read every row
+        for holder in (parent, second_child):
+            assert holder.agent_notifications(pending_only=False)[-1].data["kind"] == (
+                "child_question_withdrawn"
+            )
     finally:
         release_first.set()
         await await_or_fail(
