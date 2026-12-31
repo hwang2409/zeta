@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import io
 import math
 import os
 import re
@@ -11,14 +12,22 @@ import shlex
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...core.delivery_tool_policy import current_policy_bounds
-from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
-from ...protocol.types import StructuredToolResult
+from ...core.process.shell import (
+    ToolExecError,
+    ToolProcess,
+    create_tool_subprocess_argv,
+    create_tool_subprocess_shell,
+)
+from ...core.thread_call import run_must_complete_thread_call, run_owned_thread_call
+from ...protocol.types import StructuredToolResult, ToolSchema
 from ...telemetry.effects import (
     ProcessCancelled,
     ProcessEffectSpec,
@@ -41,6 +50,7 @@ from .._shared.shell_cwd import bind_shell_cwd_async
 from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
+    ToolOrigin,
     ToolRegistry,
     ToolStream,
     ToolStreamPublisher,
@@ -53,6 +63,8 @@ MAX_TIMEOUT_SECONDS = 3600.0
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 _INNER_TIMEOUT_MARGIN_SECONDS = 5.0
 MAX_OUTPUT_BYTES = 1_048_576
+_IN_MEMORY_SPILL_BYTES = 64 * 1024
+_SPILL_WRITE_BATCH_BYTES = 512 * 1024
 
 
 class BashArguments(TypedDict, total=False):
@@ -70,7 +82,11 @@ class _OutputCapture:
         self.save_limit = save_limit
         self._data = bytearray()
         self._tail = bytearray()
-        self._full = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()
+        self._memory = io.BytesIO()
+        self._pending = bytearray()
+        self._file: BinaryIO | None = None
+        self._needs_flush = False
+        self._spill_disabled = False
         self.full_size = 0
         self.saved_size = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -82,7 +98,7 @@ class _OutputCapture:
 
     @property
     def full_output(self) -> BinaryIO:
-        return self._full
+        return self._file if self._file is not None else self._memory
 
     @property
     def unsaved_note(self) -> bytes:
@@ -93,23 +109,122 @@ class _OutputCapture:
     def tail_text(self) -> str:
         return self._tail.decode("utf-8", errors="replace")
 
-    def append(self, chunk: bytes) -> None:
+    def _record_chunk(self, chunk: bytes) -> bytes:
         self.full_size += len(chunk)
-        if self.saved_size < self.save_limit:
-            kept = chunk[: self.save_limit - self.saved_size]
-            self._full.write(kept)
-            self.saved_size += len(kept)
+        if self._spill_disabled:
+            kept = b""
+        else:
+            accounted = self.saved_size + len(self._pending)
+            kept = (
+                chunk[: self.save_limit - accounted]
+                if accounted < self.save_limit
+                else b""
+            )
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
         self._append_text(self._decoder.decode(chunk, final=False))
+        return kept
 
-    def finish(self) -> None:
+    @staticmethod
+    def _open_spill_file(buffered: bytes, kept: bytes) -> BinaryIO:
+        handle = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()/aclose()
+        try:
+            if buffered:
+                handle.write(buffered)
+            if kept:
+                handle.write(kept)
+        except BaseException:
+            handle.close()
+            raise
+        return handle
+
+    async def _flush_pending(self, *, flush_handle: bool = False) -> None:
+        handle = self._file
+        if handle is None:
+            if flush_handle:
+                self._memory.flush()
+            return
+        payload = bytes(self._pending)
+        self._pending.clear()
+        if not payload and (not flush_handle or not self._needs_flush):
+            return
+
+        def _write_and_flush() -> None:
+            pos = handle.tell()
+            try:
+                if payload:
+                    handle.write(payload)
+                if flush_handle:
+                    handle.flush()
+            except OSError:
+                if payload:
+                    with suppress(OSError):
+                        handle.seek(pos)
+                        handle.truncate(pos)
+                raise
+            if payload:
+                self.saved_size += len(payload)
+            self._needs_flush = not flush_handle
+
+        try:
+            await run_must_complete_thread_call(_write_and_flush)
+        except OSError:
+            self._spill_disabled = True
+            self._needs_flush = False
+
+    async def append_async(self, chunk: bytes) -> None:
+        kept = self._record_chunk(chunk)
+        if not kept:
+            return
+        if self._file is None and self.saved_size + len(kept) <= _IN_MEMORY_SPILL_BYTES:
+            self._memory.write(kept)
+            self.saved_size += len(kept)
+            return
+        if self._file is None:
+            buffered = self._memory.getvalue()
+            try:
+                handle = await run_owned_thread_call(
+                    lambda: self._open_spill_file(buffered, kept),
+                    lambda file: file.close(),
+                    close_is_thread_safe=True,
+                )
+            except OSError:
+                self._spill_disabled = True
+                return
+            self._file = handle
+            self._memory.close()
+            self.saved_size += len(kept)
+            self._needs_flush = True
+            return
+        self._pending.extend(kept)
+        if (
+            len(self._pending) >= _SPILL_WRITE_BATCH_BYTES
+            or self.saved_size + len(self._pending) >= self.save_limit
+        ):
+            await self._flush_pending()
+
+    async def flush_async(self) -> None:
+        await self._flush_pending(flush_handle=True)
+
+    async def finish_async(self) -> None:
         self._append_text(self._decoder.decode(b"", final=True))
-        self._full.flush()
+        await self.flush_async()
 
     def close(self) -> None:
-        self._full.close()
+        self._pending.clear()
+        if self._file is not None and not self._file.closed:
+            self._file.close()
+        if not self._memory.closed:
+            self._memory.close()
+
+    async def aclose(self) -> None:
+        self._pending.clear()
+        if self._file is not None and not self._file.closed:
+            handle = self._file
+            await run_must_complete_thread_call(handle.close)
+        if not self._memory.closed:
+            self._memory.close()
 
     def _append_text(self, text: str) -> None:
         remaining = self.limit - len(self._data)
@@ -250,7 +365,7 @@ async def _read_pipe(
 ) -> None:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     while chunk := await pipe.read(65_536):
-        capture.append(chunk)
+        await capture.append_async(chunk)
         if log_handle is not None:
             log_handle.write(chunk)
             log_handle.flush()
@@ -261,7 +376,7 @@ async def _read_pipe(
     text = decoder.decode(b"", final=True)
     if stream_publisher is not None and not abort_signal.is_set() and text:
         stream_publisher.publish(text, stream)
-    capture.finish()
+    await capture.finish_async()
 
 
 def _read_cwd_channel(read_fd: int, nonce: str) -> str:
@@ -372,9 +487,8 @@ async def _bash(
         f'printf "%s\\t%s\\n" "{nonce}" "$PWD" >&3; '
         'exit "$status"'
     )
-    command = shlex.join(
-        ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
-    )
+    argv = ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
+    code_frame = execution_context is not None and execution_context.code_frame
     process: ToolProcess | None = None
     # Each stream saves at most a quarter of the spill size target, so one result
     # cannot fill the session spill budget or evict every older artifact.
@@ -394,32 +508,26 @@ async def _bash(
     effect = None
     effect_started = 0
     effect_finished = False
+    # A child agent's commands run in its OS write sandbox; roots have no scope.
+    scope = registry.write_scope
     try:
         try:
             environment = await asyncio.to_thread(
                 tool_subprocess_env, _shell_env_overrides(execution_context, start_cwd)
             )
+            if scope is not None:
+                scope.apply_env(environment)
             if (session_dir := registry.session_dir) is not None and execution_context is not None:
                 # Synchronous (about 0.1 ms), so a cancel cannot lose the returned fd and its lock.
                 record = tool_process_record.open_record(session_dir, execution_context.tool_call.id)
             spawn_kwargs = {
-                "stdin": asyncio.subprocess.DEVNULL,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
                 "pass_fds": (write_fd,) if record is None else (write_fd, record.fd),
                 "env": environment,
                 "niceness": registry.command_niceness,
                 # Record the group before the command runs, so a crash at any later point leaves it findable.
                 "on_spawn": None if record is None else record.set_pgid,
+                "sandbox": scope.os_payload() if scope is not None else None,
             }
-            if approved_cwd is not None:
-                spawn = create_subprocess_shell_in_fd(
-                    command, cwd_fd, **spawn_kwargs
-                )
-            else:
-                spawn = create_tool_subprocess_shell(
-                    command, cwd_fd=cwd_fd, **spawn_kwargs
-                )
             if current_effect_link() is not None:
                 effect = begin_current_effect(ProcessEffectSpec(
                     "process", "execute", "shell",
@@ -427,12 +535,22 @@ async def _bash(
                     tuple(sorted(environment)), False,
                 ))
                 effect_started = time.monotonic_ns()
-            process = await spawn_background(
-                spawn,
-                require_open=lambda: None,
-                term_grace=0.1,
-                cleanup_timeout=1.0,
-            )
+            if code_frame:
+                # The owned argv launcher reaps on failure or startup cancellation.
+                process = await create_tool_subprocess_argv(argv, cwd_fd=cwd_fd, **spawn_kwargs)
+            else:
+                # Replace sh so wait reports Bash's signal, not sh's synthetic 128+n exit.
+                command = "exec " + shlex.join(argv)
+                if approved_cwd is not None:
+                    spawn = create_subprocess_shell_in_fd(command, cwd_fd, **spawn_kwargs)
+                else:
+                    spawn = create_tool_subprocess_shell(command, cwd_fd=cwd_fd, **spawn_kwargs)
+                process = await spawn_background(
+                    spawn,
+                    require_open=lambda: None,
+                    term_grace=0.1,
+                    cleanup_timeout=1.0,
+                )
             if effect is not None:
                 effect.observe(ProcessStarted(process.pid))
         finally:
@@ -457,33 +575,42 @@ async def _bash(
         pending: set[asyncio.Task[Any]] = set(process_tasks) | {abort_wait, timeout_wait}
         while True:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            aborted = abort_wait in done and abort_signal.is_set()
-            if not aborted and all(task.done() for task in process_tasks):
-                process_wait.result()
+            aborted = abort_signal.is_set()
+            reader_failed = any(
+                reader.done() and (reader.cancelled() or reader.exception() is not None)
+                for reader in (stdout_reader, stderr_reader)
+            )
+            complete = all(task.done() for task in process_tasks)
+            if not aborted and complete:
+                if not reader_failed:
+                    process_wait.result()
                 break
-            if aborted or timeout_wait in done:
-                timed_out = not aborted
+            if aborted or reader_failed or timeout_wait in done:
+                # A dead reader can keep the process blocked on a full pipe.
+                timed_out = not aborted and not reader_failed
                 reaping = True
                 await _kill_and_reap(process, process_tasks)
                 reaping = False
-                if aborted:
+                if aborted or abort_signal.is_set():
                     if effect is not None:
                         code, signal = _process_exit_facts(process.returncode)
                         effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
                     return _error_result("tool execution canceled")
                 break
 
+        code, signal = _process_exit_facts(process.returncode)
+        duration = time.monotonic_ns() - effect_started
+        outcome: ProcessFailed | ProcessSuccess
+        if timed_out:
+            outcome = ProcessFailed("failed", "timeout", code, signal, True, duration)
+        elif reader_failed:
+            outcome = ProcessFailed("failed", "output_pipe", code, signal, False, duration)
+        elif code == 0:
+            outcome = ProcessSuccess("success", 0, duration)
+        else:
+            outcome = ProcessFailed("failed", "exit", code, signal, False, duration)
         if effect is not None:
-            duration = time.monotonic_ns() - effect_started
-            code, signal = _process_exit_facts(process.returncode)
-            if timed_out:
-                effect.finish(ProcessFailed("failed", "timeout", code, signal, True, duration))
-            elif any(reader.cancelled() or reader.exception() is not None for reader in (stdout_reader, stderr_reader)):
-                effect.finish(ProcessFailed("failed", "output_pipe", code, signal, False, duration))
-            elif code == 0:
-                effect.finish(ProcessSuccess("success", 0, duration))
-            else:
-                effect.finish(ProcessFailed("failed", "exit", code, signal, False, duration))
+            effect.finish(outcome)
             effect_finished = True
         reported_cwd = _read_cwd_channel(read_fd, nonce)
         stdout = stdout_capture.data.decode(errors="replace")
@@ -512,8 +639,12 @@ async def _bash(
             time.monotonic() - started,
             timed_out,
         ) or (_TIMEOUT_HINT if timed_out else None)
+        if scope is not None and (sandbox_line := scope.model_line()) is not None:
+            hint = sandbox_line if hint is None else f"{hint}; {sandbox_line}"
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
+            await stdout_capture.flush_async()
+            await stderr_capture.flush_async()
             call_id = (
                 execution_context.tool_call.id
                 if execution_context is not None
@@ -574,9 +705,24 @@ async def _bash(
         }
         if timed_out:
             structured_content.update({"timed_out": True, "timeout_seconds": float(timeout)})
+        if scope is not None:
+            structured_content["sandbox"] = scope.wire()
+        if isinstance(outcome, ProcessFailed):
+            # This text is safe to report outside a guest even when its payload spilled.
+            if outcome.failure == "timeout":
+                kind, message = "timeout", f"{marker}\nhint: {_TIMEOUT_HINT}"
+            elif outcome.failure == "output_pipe":
+                kind, message = "output_pipe", "could not capture command output"
+            elif outcome.signal is not None:
+                kind, message = "signal", f"process terminated by signal {outcome.signal}"
+            elif outcome.exit_code is not None and outcome.exit_code > 0:
+                kind, message = "exit_nonzero", f"process exited with status {outcome.exit_code}"
+            else:
+                kind, message = "error", "process did not report an exit status"
+            structured_content["error"] = {"kind": kind, "message": message}
         return {
             "content": [content],
-            "isError": timed_out or exit_code != 0,
+            "isError": isinstance(outcome, ProcessFailed),
             "structuredContent": structured_content,
         }
     except asyncio.CancelledError:
@@ -600,6 +746,23 @@ async def _bash(
             code, signal = _process_exit_facts(process.returncode if process is not None else None)
             effect.finish(ProcessCancelled("cancelled", code, signal, time.monotonic_ns() - effect_started))
         raise
+    except ToolExecError as exc:
+        duration = time.monotonic_ns() - effect_started
+        if abort_signal.is_set():
+            if effect is not None:
+                effect.finish(ProcessCancelled("cancelled", None, None, duration))
+            return _error_result("tool execution canceled")
+        if effect is not None:
+            effect.finish(ProcessFailed("failed", "spawn", None, None, False, duration))
+        message = f"could not launch Bash: {exc}"
+        return {
+            "content": [text_block(message)],
+            "isError": True,
+            "structuredContent": {
+                "exit_code": exc.exit_code,
+                "error": {"kind": "launch", "message": message},
+            },
+        }
     except BaseException as exc:
         if effect is not None and not effect_finished:
             code, signal = _process_exit_facts(process.returncode if process is not None else None)
@@ -611,28 +774,98 @@ async def _bash(
             raise ValueError(f"could not execute command: {exc}") from exc  # noqa: TRY004 - retain product error
         raise
     finally:
-        for waiter in (abort_wait, timeout_wait):
-            if waiter is not None and not waiter.done():
-                waiter.cancel()
-        await asyncio.gather(*(waiter for waiter in (abort_wait, timeout_wait) if waiter is not None), return_exceptions=True)
-        if log_handle is not None:
-            log_handle.close()
-        stdout_capture.close()
-        stderr_capture.close()
-        if cwd_fd >= 0:
-            os.close(cwd_fd)
-        if write_fd >= 0:
-            os.close(write_fd)
-        os.close(read_fd)
-        if record is not None:
-            if process is None or process.returncode is not None:
-                record.remove()
-            else:
-                record.close_parent_fd()
+        try:
+            for waiter in (abort_wait, timeout_wait):
+                if waiter is not None and not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(
+                *(waiter for waiter in (abort_wait, timeout_wait) if waiter is not None),
+                return_exceptions=True,
+            )
+            await stdout_capture.aclose()
+            await stderr_capture.aclose()
+        finally:
+            if log_handle is not None:
+                log_handle.close()
+            stdout_capture.close()
+            stderr_capture.close()
+            if cwd_fd >= 0:
+                os.close(cwd_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+            os.close(read_fd)
+            if record is not None:
+                if process is None or process.returncode is not None:
+                    record.remove()
+                else:
+                    record.close_parent_fd()
 
 
 def _process_exit_facts(returncode: int | None) -> tuple[int | None, int | None]:
     return (None, -returncode) if returncode is not None and returncode < 0 else (returncode, None)
+
+
+_BASE_DESCRIPTION = (
+    "Run a shell command. Session cwd persists after cd. "
+    "Paths outside the session cwd are allowed. "
+    "Timeouts are in seconds, up to 3600 seconds. Commands that create "
+    "their own session can outlive the timeout."
+)
+
+_NATIVE_FILE_OPTIONS = (
+    ("read", "read for known files/ranges"),
+    ("search", "search for workspace content"),
+    ("edit", "edit for targeted replacements"),
+    ("write", "write for file creates/overwrites"),
+)
+
+
+def _join_options(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+
+def describe_bash(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema]
+) -> list[ToolSchema]:
+    """Return schemas with the built-in `bash` description naming only available native tools."""
+    bash_def = registry.definition_reference("bash")
+    if bash_def is None or bash_def.origin is not ToolOrigin.PACKAGED_BUILTIN:
+        return list(schemas)
+    if not any(schema.get("name") == "bash" for schema in schemas):
+        return list(schemas)
+
+    available = frozenset(
+        name
+        for schema in schemas
+        if isinstance(name := schema.get("name"), str)
+        and (definition := registry.definition_reference(name)) is not None
+        and definition.origin is ToolOrigin.PACKAGED_BUILTIN
+    )
+    parts = [_BASE_DESCRIPTION]
+    file_options = [label for name, label in _NATIVE_FILE_OPTIONS if name in available]
+    if file_options:
+        pronoun = "it fits" if len(file_options) == 1 else "they fit"
+        parts.append(f"Prefer {_join_options(file_options)} when {pronoun}.")
+    if "run_background" in available:
+        parts.append("For a long-running command, use run_background instead.")
+    wait_targets = [
+        label
+        for name, label in (("run_background", "background tasks"), ("agent", "child agents"))
+        if name in available
+    ]
+    if wait_targets:
+        parts.append(
+            f"Do not use sleep to wait for {' or '.join(wait_targets)}; their completion wakes you."
+        )
+    description = " ".join(parts)
+    return [
+        {**schema, "description": description} if schema.get("name") == "bash" else schema
+        for schema in schemas
+    ]
 
 
 def register(registry: ToolRegistry) -> None:
@@ -641,14 +874,7 @@ def register(registry: ToolRegistry) -> None:
         _bash,
         binding="shared",
         approval_subject="command",
-        description=(
-            "Run a shell command. Session cwd persists after cd. "
-            "Paths outside the session cwd are allowed. "
-            "Timeouts are in seconds, up to 3600 seconds. Commands that create "
-            "their own session can outlive the timeout. For a long-running "
-            "command, use run_background instead. Do not use sleep to wait for "
-            "background tasks or child agents; their completion wakes you."
-        ),
+        description=_BASE_DESCRIPTION,
         parameters={
             "type": "object",
             "properties": {

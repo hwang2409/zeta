@@ -357,11 +357,13 @@ def build_parser() -> argparse.ArgumentParser:
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
+    from .usage import add_subcommand as _add_usage_subcommand
 
     _add_session_subcommand(commands)
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_usage_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -1016,11 +1018,12 @@ def _run_tui_lifecycle_captured(
     restart_session_id: str | None = None
     exit_status = 0
     app: object | None = None
+    next_app: object | None = None  # a first-screen pick, opened before its source exited
     retention_owner: object | None = None
     try:
         while True:
             try:
-                app = _create_tui_app(args)
+                app, next_app = next_app or _create_tui_app(args), None
             except SetupRequired as exc:
                 exit_status = report_setup(exc)
                 break
@@ -1053,12 +1056,13 @@ def _run_tui_lifecycle_captured(
                 restart_requested, restart_cancels_work = run_tui_session(
                     run_app, args, _run_tui, retention_owner
                 )
-                new_session_requested = run_app.new_session_requested
+                next_app = run_app.resume_choices.take_opened()
+                new_session_requested = run_app.new_session_requested or next_app is not None
                 if new_session_requested:
                     _retain_active_draft(app, retained_drafts)
                     app = None
                     args.continue_session = False
-                    args.resume = None
+                    args.resume = next_app.loop.store.session_id if next_app is not None else None
             except terminal_render_error as exc:
                 _tui_print(f"zeta: {exc}")
                 _print_exit_hint(app)
@@ -1085,6 +1089,8 @@ def _run_tui_lifecycle_captured(
             _print_exit_hint(app)
             break
     finally:
+        if next_app is not None:  # opened, then the loop ended before running it
+            asyncio.run(next_app.close())
         if retention_owner is not None:
             asyncio.run(retention_owner.stop())
         _retain_active_draft(app, retained_drafts)
@@ -1155,6 +1161,18 @@ def _run_tui_command(
     return exit_status
 
 
+def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
+    """Open a first-screen pick through the ``--resume`` bootstrap, off the event loop."""
+    from ..tui.bootstrap import create_app
+
+    def open_session(session_id: str) -> object:
+        resume_args = copy.copy(args)
+        resume_args.resume, resume_args.continue_session = session_id, False
+        return create_app(resume_args)
+
+    return open_session
+
+
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     """Run the main TUI, keeping it live while discussion forks are shown.
 
@@ -1177,6 +1195,8 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
 
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
+
+    app.resume_choices.opener = _resume_opener(args)
 
     return await run_fork_stack(app, build_fork)
 
@@ -1340,6 +1360,10 @@ def _main(argv: list[str] | None = None) -> int:
         from .session import run as _run_session
 
         return _run_session(args)
+    if args.command == "usage":
+        from .usage import run as _run_usage
+
+        return _run_usage(args)
     if args.command == "project":
         from .project import run as _run_project
 

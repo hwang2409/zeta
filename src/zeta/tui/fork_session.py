@@ -83,6 +83,7 @@ class ForkRuntimeMixin:
         self._approval_units: dict[str, tuple[object, bool]] = {}
         self._approval_handles_seen: frozenset[str] = frozenset()
         self._approval_labels: dict[str, str] = {}
+        self._approval_warnings: dict[str, str | None] = {}
         self._approval_label_tasks: set[asyncio.Task[None]] = set()
         self._run_result = RuntimeResult.EXIT
 
@@ -156,13 +157,14 @@ class ForkRuntimeMixin:
 
     def sync_visible_approvals(self, approvals: tuple[OwnedApproval, ...]) -> None:
         current = {
-            item.handle or str(item.request.key): index == 0
+            item.handle or str(item.request.key): (index == 0, item.request.warning)
             for index, item in enumerate(approvals)
         }
         for handle, (unit, shortcut) in tuple(self._approval_units.items()):
-            if current.get(handle) == shortcut:
+            if current.get(handle) == (shortcut, self._approval_warnings.get(handle)):
                 continue
             self._approval_units.pop(handle)
+            self._approval_warnings.pop(handle, None)
             self._transcript.remove(unit, leading_blank=True)
         arrived = False
         for index, item in enumerate(approvals):
@@ -176,6 +178,7 @@ class ForkRuntimeMixin:
             )
             if unit is not None:
                 self._approval_units[handle] = (unit, shortcut)
+                self._approval_warnings[handle] = request.warning
                 arrived = arrived or handle not in self._approval_handles_seen
                 if request.label is None and self._approval_policy is not None:
                     task = asyncio.create_task(
@@ -248,6 +251,7 @@ def _approval_card(
             trusted_display=trusted_macro_display(request.tool_call.id),
             can_remember=request.capability_resolved,
             remember_subject=request.subject,
+            warning=request.warning,
             execution_display=(request.effective_cwd, request.resolved_path),
             session_cwd=session_cwd,
         )

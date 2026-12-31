@@ -111,6 +111,19 @@ def _card_data(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, 
     ).fetchall())
 
 
+def ack_targets_pending(connection: sqlite3.Connection, ids: Sequence[str]) -> bool:
+    """A new ack needs an active card and no earlier active ack (presentation is OK)."""
+    return (
+        len(_card_data(connection, ids)) == len(ids)
+        and not connection.execute(
+            f"SELECT 1 FROM entries INDEXED BY entries_notification_marker "
+            f"WHERE {_MARKER_ROWS} AND +type='notification_ack' "
+            f"AND {_MARKER_KEY} IN ({','.join('?' for _ in ids)}) LIMIT 1",
+            tuple(ids),
+        ).fetchone()
+    )
+
+
 def settle_notifications(
     connection: sqlite3.Connection, groups: tuple[tuple[ConversationEntry, ...], ...]
 ) -> tuple[tuple[ConversationEntry, ...], ...]:

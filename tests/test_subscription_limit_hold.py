@@ -386,6 +386,29 @@ async def test_account_switch_during_hold_records_the_old_account(
         assert messages.index(failed[0]) < len(messages) - 1, "the record comes before the reply"
 
 
+@pytest.mark.asyncio
+async def test_switch_at_the_hold_event_sends_the_next_request_without_a_poll_wait(tmp_path: Path) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    waits_before_second: list[float] | None = None
+
+    async def record_wait(delay: float) -> None:
+        held.waits.append(delay)
+
+    held.on_wait(record_wait)
+    try:
+        async for event in held.loop.run_turn("hello", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold":
+                # a child channel switches inline while the producer waits at this yield
+                await held.switch_to_second()
+            if waits_before_second is None and len(held.requests) >= 2:
+                waits_before_second = list(held.waits)
+    finally:
+        await held.close()
+
+    assert held.tokens() == [f"Bearer {_codex_token('first')}", f"Bearer {_codex_token('second')}"]
+    assert waits_before_second == [], "a switch made at the hold event must not wait a poll step first"
+
+
 PROBE_SECONDS = 0.02
 SETTLE_SECONDS = 5 * PROBE_SECONDS
 

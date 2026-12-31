@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from ..accounts import AccountCredentialLockTimeoutError
+from ..config.settings import Settings, SettingsError, load_settings
 from ..core.delivery_tool_policy import EXTERNAL_HARNESS_CODE, EXTERNAL_HARNESS_MESSAGE
 from ..core.project_context import (
     ProjectContext,
@@ -47,6 +48,11 @@ from ..runtime.prompt import (
     replace_owned_fragment,
 )
 from ..tools import ToolRegistry
+from ..tools._shared.sandbox import (
+    ChildWriteScope,
+    child_write_scope,
+    production_temp_roots,
+)
 from ..tools.agent import ChildApprovalPolicy
 from ..tools.ask_parent import register_ask_parent
 from ..tools.finish import bind_finish_checks
@@ -105,6 +111,9 @@ def resolve_child_backend(
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        account = account_kwargs.get("account")
+        if account is not None and (refusal := context.model_refusal(provider, model, account)) is not None:
+            return None, ChildControlError("model_unavailable", detail=refusal.message(), refusal=refusal)
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
@@ -210,7 +219,7 @@ def _load_child_project_context(
         )
         return load_project_context(
             cwd=child_cwd,
-            repo_root=discovery.primary_root or discovery.cwd,
+            project_discovery=discovery,
             zeta_home=zeta_home,
             catalog=(
                 child_registry.skill_catalog
@@ -405,6 +414,25 @@ def _compose_child_system_prompt(
     return composed + body
 
 
+def _build_write_scope(cwd: Path, child_key: str) -> ChildWriteScope:
+    """The child's OS write scope from current global settings (blocking: git, mkdir)."""
+
+    import zeta
+
+    home = env_home()
+    try:
+        settings = load_settings(home=home).settings
+    except SettingsError:
+        settings = Settings()  # a broken settings edit keeps the default: sandboxed
+    try:
+        return child_write_scope(
+            cwd, Path.home(), home, settings, zeta.__file__, production_temp_roots(), child_key
+        )
+    except OSError as error:
+        # Fail open and show it: a scope that cannot be built must not stop the child.
+        return ChildWriteScope("unavailable", f"scope build failed: {error.strerror or error}")
+
+
 class ChildRecoveryPolicyError(ValueError):
     """A policy conflict with a safe, user-facing recovery reason."""
 
@@ -479,6 +507,10 @@ async def _build_child_loop(
             if isinstance(child_provider, str)
             else loop.tool_registry.image_policy
         )
+        # External harness children run no zeta tools, so they get no scope.
+        write_scope = None if preset.harness is not None else await asyncio.to_thread(
+            _build_write_scope, cwd_override or loop.tool_registry.cwd, child_store.session_id
+        )
         child_registry = loop.tool_registry.clone_for_session(
             child_store,
             exclude_names=excluded_names,
@@ -486,10 +518,11 @@ async def _build_child_loop(
             profile_tool_allow=profile_tool_allow,
             cwd=cwd_override,
             image_policy=child_image_policy,
+            write_scope=write_scope,
         )
         if child_account_context is not None:
             child_registry.account_context = child_account_context
-        loop._background_owner.store_leases.callback(
+        loop._background_owner.leases(child_store).callback(
             child_registry.background_tasks.release_directory
         )
         if follow_up_loop and preset.harness is None:

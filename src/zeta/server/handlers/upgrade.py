@@ -4,13 +4,13 @@ Apply starts a detached coordinator, which drains this server like every other
 host; the reply returns before that. Git, disk, and record reads run off the loop.
 """
 
-from ...resource_protocol import Access, ResourceMethod, require_params
+from ..resource_protocol import Access, ResourceMethod, require_params
 
 FEATURE = "upgrade_v1"
 
 
 async def upgrade_plan(client, request_id, params, controller):
-    from ....upgrade import coordinator
+    from ...upgrade import coordinator
 
     require_params(params)
     # The fetch uses the user's Git credentials and network: only a controller may start one.
@@ -20,16 +20,16 @@ async def upgrade_plan(client, request_id, params, controller):
 
 
 async def upgrade_status(client, request_id, params, controller):
-    from ....upgrade import coordinator
+    from ...upgrade import coordinator
 
     require_params(params)
     return await client.connections.run_blocking(lambda: coordinator.status(client.server.home))
 
 
 async def upgrade_apply(client, request_id, params, controller):
-    from ....upgrade import coordinator
-    from ....upgrade._install import is_sha
-    from ...protocol import invalid_resource_params
+    from ...upgrade import coordinator
+    from ...upgrade._install import is_sha
+    from ..protocol import invalid_resource_params
 
     require_params(params, "target")
     target = params["target"]

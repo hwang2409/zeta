@@ -151,7 +151,7 @@ def test_concurrent_starters_produce_one_receiver(tmp_path: Path, builtin_port: 
         launches.close()
 
 
-def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_crashed_receiver_pauses_autostart(tmp_path: Path, builtin_port: None, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
     (home / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
@@ -169,13 +169,30 @@ def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: Non
         first.wait(timeout=10)
         assert (home / "telemetry" / "receiver.lock").exists()
 
-        checks.until(lambda: len(launches.alive()) == 1 and supervisor.snapshot().state == "ready", "a new receiver takes the stale lock")
-        assert receiver_ready(home)
-        assert len(launches.children) == 2
-        assert launches.alive()[0].pid != first.pid
+        def decided() -> bool:
+            snapshot = supervisor.snapshot()
+            return "unclean_receiver_stop" in (snapshot.error or "") or (
+                len(launches.children) == 2 and snapshot.state == "ready" and bool(launches.alive())
+            )
+
+        checks.until(decided, "stale lock was inspected")
+        assert "unclean_receiver_stop" in (supervisor.snapshot().error or ""), "a crash must pause auto-start, not start another writer"
+        assert not receiver_ready(home)
+        probe, _ = launches.children[1]
+        probe.wait(timeout=hang_guard())  # cooldown can be visible before the rejecting process exits
+        assert not launches.alive()
+        assert len(launches.children) == 2  # just one launch to inspect the stale arm under the lock
+        marker = home / "telemetry" / "receiver-write-stop.json"
+        assert json.loads(marker.read_bytes())["reason"] == "unclean_receiver_stop"
+        command = launches.options[0]["command"]
+        options = {key: value for key, value in launches.options[0].items() if key != "command"}
+        manual = launches(command[:-1], **options)  # no --idle-exit: the foreground CLI may recover
+        checks.until(lambda: supervisor.snapshot().state == "ready", "manual recovery over cooldown")
+        assert manual.poll() is None
     finally:
         supervisor.stop()
         launches.close()
+    assert not marker.exists(), "a clean SIGTERM must disarm before the receiver releases ownership"
 
 
 def test_a_receiver_that_starts_slower_than_the_startup_deadline_is_not_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

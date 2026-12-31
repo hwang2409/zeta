@@ -215,6 +215,7 @@ async def test_private_format_two_fixture_reaches_dormant_updater(
                     "message": {
                         "role": "user",
                         "content": [{"type": "text", "text": "remember this"}],
+                        "metadata": {"zeta.origin": "user"},
                     }
                 },
             }
@@ -340,7 +341,11 @@ def _format_one_project(tmp_path: Path) -> tuple[Path, ProjectRegistry, str]:
                 "id": "m1",
                 "parent_id": None,
                 "type": "message",
-                "data": {"message": {"role": "user", "content": [{"type": "text", "text": "remember this"}]}},
+                "data": {"message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "remember this"}],
+                    "metadata": {"zeta.origin": "user"},
+                }},
             }
         )
         + "\n"

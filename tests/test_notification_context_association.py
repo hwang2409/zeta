@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +25,11 @@ from tests.test_notification_context_registry import (
     _rows,
     _task_catalog,
 )
+from zeta.core import history_status
 from zeta.core.store import ConversationStore
+from zeta.core.store._history_index import HistoryIndex
+from zeta.core.store._history_rebuild import join_history_index
+from zeta.core.store._rows import ResidentRows
 from zeta.core.store._step_delivery import NotificationInput
 from zeta.core.store.notification_context import (
     NotificationContextRegistry,
@@ -31,7 +38,14 @@ from zeta.core.store.notification_context import (
     _Registration,
     claimed_event,
 )
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
+)
 from zeta.server.handlers.history import history
 from zeta.server.protocol import ErrorDescriptor, ProtocolError
 from zeta.storage_format import StorageFormatError, advance, open_writer
@@ -104,6 +118,238 @@ async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, f
         assert len(_rows(store)) == 1
     finally:
         await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("route", ["ack", "ordinary-append", "legacy-sidecar"])
+async def test_off_loop_append_rebuilds_after_transcript_replacement(tmp_path, route):
+    home = tmp_path / "live"
+    store = await _new_store(home, epoch=17)
+    try:
+        source = await _notice(store)
+        prefix = store.path.read_bytes()
+        replacement = await _new_store(tmp_path / "replacement", epoch=17)
+        try:
+            replacement.path.write_bytes(prefix)
+            _task_catalog(replacement, [TASK])
+            receipt = await _register(replacement, terminal_association=True)
+            assert receipt["status"] == "registered"
+            replacement_log = replacement.path.read_bytes()
+        finally:
+            await asyncio.to_thread(replacement.close)
+
+        await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("unrelated")], metadata={"zeta.origin": "user"},
+        ))
+        assert replacement_log.count(b"\n") == store.path.read_bytes().count(b"\n")
+        assert not _associations(await asyncio.to_thread(_read, store, before=None))
+        index_path = store.session_dir / "history-index.sqlite3"
+        with closing(sqlite3.connect(index_path)) as db:
+            assert db.execute("SELECT 1 FROM entries WHERE type = 'notification_context_registered'").fetchone() is None
+            old_facts = json.loads(db.execute("SELECT value FROM meta WHERE key = 'facts'").fetchone()[0])
+        assert old_facts["prefix_digest"] == store._history_index_facts()["prefix_digest"]
+
+        swapped = store.path.with_suffix(".replacement")
+        swapped.write_bytes(replacement_log)
+        swapped.replace(store.path)
+        if route == "ordinary-append":
+            await store.append_message_async(Message(
+                MessageRole.USER, [TextContent("after replacement")], metadata={"zeta.origin": "user"},
+            ))
+            # Inspect before a history read can repair a stale direct apply.
+            rows = map(json.loads, store.path.read_bytes().splitlines()[1:])
+            expected = [(row["seq"], row["id"], row["type"]) for row in rows]
+            with closing(sqlite3.connect(index_path)) as db:
+                assert db.execute("SELECT seq, id, type FROM entries ORDER BY seq").fetchall() == expected
+            return
+        if route == "legacy-sidecar":
+            # Simulate an old writer stamping the replacement's facts over the
+            # previous index rows. Reopen as an upgrade would.
+            await asyncio.to_thread(store._sync_log_without_waiting)
+            replacement_facts = store._history_index_facts()
+            assert replacement_facts["prefix_digest"] != old_facts["prefix_digest"]
+            session_id = store.session_id
+            await asyncio.to_thread(store.close)
+            with closing(sqlite3.connect(index_path)) as db, db:
+                db.execute("UPDATE meta SET value = ? WHERE key = 'facts'", (
+                    json.dumps({**old_facts, **replacement_facts, "schema_version": 15}),
+                ))
+
+            def reopen():
+                with open_writer(home) as lease:
+                    return ConversationStore(home / "sessions", session_id=session_id, _storage_lease=lease)
+
+            store = await asyncio.to_thread(reopen)
+        await asyncio.to_thread(store._acknowledge_staged_delivery, None, (source.id,))
+        ack = store.branch_refs()[-1]
+        assert ack.type == "notification_ack"
+        owners = _associations(await asyncio.to_thread(_read, store, before=None))
+        assert [owner["id"] for owner in owners] == [f"{ack.id}:{EVENT}"]
+        assert owners[0]["data"]["items"][0]["source"] == {"notification_id": source.id}
+        with closing(sqlite3.connect(index_path)) as db:
+            assert db.execute("SELECT seq FROM entries WHERE type = 'notification_context_registered'").fetchone() == (ack.seq - 1,)
+            facts = json.loads(db.execute("SELECT value FROM meta WHERE key = 'facts'").fetchone()[0])
+        assert all(facts[key] == value for key, value in store._history_index_facts().items())
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+def _indexed_projection(store):
+    with closing(sqlite3.connect(store.session_dir / "history-index.sqlite3")) as db:
+        return (
+            db.execute("SELECT * FROM entries ORDER BY seq").fetchall(),
+            db.execute("SELECT * FROM association_owners ORDER BY owner_row_id").fetchall(),
+        )
+
+
+def _open_existing(home, session_id):
+    with open_writer(home) as lease:
+        return ConversationStore(home / "sessions", session_id=session_id, _storage_lease=lease)
+
+
+@pytest.mark.parametrize("damage", ["missing-predecessor", "tip-id", "inactive-card"])
+async def test_ack_rebuilds_sidecar_with_matching_facts_but_wrong_rows(tmp_path, damage):
+    store = await _new_store(tmp_path, epoch=17)
+    try:
+        card = await _notice(store)
+        predecessor = await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("earlier")], metadata={"zeta.origin": "user"},
+        ))
+        tip = await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("tip")], metadata={"zeta.origin": "user"},
+        ))
+        assert store._history_index.available
+        statements = {
+            "missing-predecessor": ("DELETE FROM entries WHERE id=?", predecessor.id),
+            "tip-id": ("UPDATE entries SET id='wrong-tip' WHERE id=?", tip.id),
+            "inactive-card": ("UPDATE entries SET history_group=NULL WHERE id=?", card.id),
+        }
+        sql, row_id = statements[damage]
+        with closing(sqlite3.connect(store._history_index.path)) as db, db:
+            assert db.execute(sql, (row_id,)).rowcount == 1
+        await asyncio.to_thread(store._acknowledge_staged_delivery, None, (card.id,))
+        # Inspect the sidecar before any history request can repair it.
+        assert store._history_index.available
+        (rows, owners) = _indexed_projection(store)
+        assert [row[1] for row in rows] == [ref.id for ref in store.branch_refs()]
+        assert next(row for row in rows if row[1] == card.id)[6] is not None
+        assert rows[-1][4] == "notification_ack"
+        assert owners == []
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("seed", [2618, 17016, 44006])
+async def test_seeded_live_history_matches_full_rebuild(tmp_path, seed):
+    rng = random.Random(seed)
+    live_home, oracle_home = tmp_path / "live", tmp_path / "oracle"
+    live = await _new_store(live_home, epoch=17)
+    try:
+        oracle = await _new_store(oracle_home, epoch=17)
+        try:
+            oracle_log = oracle.path
+            oracle_index = oracle._history_index.path
+        finally:
+            await asyncio.to_thread(oracle.close)
+
+        async def compare(step, ack_id=None, owns=False):
+            # Reopen a separate store with no sidecar: the old full projection
+            # folds the authoritative physical rows, including inactive branches.
+            oracle_log.write_bytes(live.path.read_bytes())
+            oracle_index.unlink(missing_ok=True)
+            rebuilt = await asyncio.to_thread(_open_existing, oracle_home, live.session_id)
+            try:
+                # Check SQL before public history can mask an invalid index with
+                # its resident fallback. A deliberately unavailable cache may rebuild.
+                assert await asyncio.to_thread(join_history_index, live), (seed, step)
+                assert _indexed_projection(live) == _indexed_projection(rebuilt), (seed, step)
+                actual = await asyncio.to_thread(_read, live, before=None)
+                expected = await asyncio.to_thread(_read, rebuilt, before=None)
+                assert actual == expected, (seed, step)
+                if ack_id is not None:
+                    assert any(row["id"] == f"{ack_id}:{EVENT}" for row in _associations(actual)) is owns
+            finally:
+                await asyncio.to_thread(rebuilt.close)
+
+        async def message(text):
+            return await asyncio.to_thread(live.append_message, Message(
+                MessageRole.USER, [TextContent(text)], metadata={"zeta.origin": "user"},
+            ))
+
+        async def ack(card):
+            await asyncio.to_thread(live._acknowledge_staged_delivery, None, (card.id,))
+            ref = live.branch_refs()[-1]
+            assert ref.type == "notification_ack"
+            return ref.id
+
+        async def resume():
+            await asyncio.to_thread(live.close)
+            return await asyncio.to_thread(_open_existing, live_home, live.session_id)
+
+        anchor = await message("anchor")
+        await compare("anchor")
+        # Cover both forms of live log replacement before the first registration;
+        # the old sidecar is still open with the same length and seq boundary.
+        edits = ["replace", "rewrite", "truncate"]
+        rng.shuffle(edits)
+        for step in edits:
+            card = await _notice(live, task=f"task-{rng.randrange(10**12):012d}")
+            marker = f"EDIT-{rng.randrange(10**8):08d}"
+            await message(marker)
+            if step == "truncate":
+                before = live.path.read_bytes()
+                boundary = before.rfind(b"\n", 0, -1) + 1
+                with live.path.open("r+b") as log:
+                    log.truncate(boundary)
+            else:
+                before = live.path.read_bytes()
+                after = before.replace(marker.encode(), marker.lower().encode())
+                assert before != after and len(before) == len(after)
+                if step == "replace":
+                    replacement = live.path.with_suffix(".replacement")
+                    replacement.write_bytes(after)
+                    replacement.replace(live.path)
+                else:
+                    with live.path.open("r+b") as log:
+                        log.write(after)
+            await compare(step, await ack(card))
+            if rng.choice([False, True]):
+                live = await resume()
+                await compare(f"resume after {step}")
+
+        # Every seed exercises both ownership routes, in random order, with
+        # variation in the number of interleaved messages and resume points.
+        routes = ["ack", "stage"]
+        rng.shuffle(routes)
+        for offset, route in enumerate(routes):
+            task = f"task-{100 + offset:012d}"
+            _task_catalog(live, [task])
+            receipt = await _register(live, terminal_association=True, work={"kind": "background_task", "id": task})
+            assert receipt["status"] == "registered"
+            for i in range(rng.randrange(1, 4)):
+                await message(f"{route} {i}")
+            card = await _notice(live, task=task)
+            if route == "stage":
+                staged = await _stage(live)
+                assert claimed_event(staged.notification_message) is not None
+                assert _associations(await asyncio.to_thread(_read, live, before=None))
+                await compare("staged owner")
+            if rng.choice([False, True]):
+                live = await resume()
+            await compare(route, await ack(card), owns=route == "ack")
+
+        original = live.branch_refs()[-1].id
+        await live.append_message_fork_async(anchor.id)
+        await compare("fork")
+        card = await _notice(live, task=f"task-{rng.randrange(10**12):012d}")
+        await compare("sibling ack", await ack(card))
+        await asyncio.to_thread(live.append_compaction_marker, "summary", anchor.seq, anchor.seq)
+        await compare("compaction")
+        live = await resume()
+        await compare("resume compacted fork")
+        await live.switch_to_branch_async(original)
+        await compare("switch back")
+    finally:
+        await asyncio.to_thread(live.close)
 
 
 async def test_inactive_pre_registration_source_does_not_retire_work(tmp_path):
@@ -442,3 +688,178 @@ async def test_capacity_and_wire_batch_limit_are_independent_of_staging_budget(t
         assert flow.announce_notification_context(claim) is None
     finally:
         await asyncio.to_thread(store.close)
+
+
+def _index_tables(store):
+    # Every derived table a delta writes, plus the facts that are not file identity.
+    with closing(sqlite3.connect(store.session_dir / "history-index.sqlite3")) as db:
+        facts = json.loads(db.execute("SELECT value FROM meta WHERE key='facts'").fetchone()[0])
+        status = db.execute("SELECT value FROM meta WHERE key='slash_status'").fetchone()
+        return {
+            "facts": {k: v for k, v in facts.items() if k not in {"st_dev", "st_ino", "mtime_ns", "ctime_ns"}},
+            "slash_status": status,
+            **{
+                table: db.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                for table in ("entries", "warm_rows", "message_tool_calls", "approval_calls",
+                              "accepted_messages", "association_owners")
+            },
+        }
+
+
+class _FailOnce:
+    """Raise at one publish step of the next delta write, then behave normally."""
+
+    def __init__(self, monkeypatch, step):
+        self.fired = False
+        if step == "entries":
+            # Fail inside the entries insert, after its first row.
+            original = HistoryIndex._project_entries
+
+            def project(index, *args):
+                projected, total, tui_total = original(index, *args)
+                return self._rows(projected), total, tui_total
+
+            target, name, value = HistoryIndex, "_project_entries", project
+        else:
+            target, name = {
+                "warm-rows": (history_status, "warm_facts"),
+                "correlations": (HistoryIndex, "_write_correlations"),
+                "meta": (HistoryIndex, "_set_meta"),
+                "status": (history_status, "update"),
+            }[step]
+            original = getattr(target, name)
+
+            def value(*args, **kwargs):
+                if not self.fired:
+                    self.fired = True
+                    raise sqlite3.OperationalError(f"injected {step} failure")
+                return original(*args, **kwargs)
+
+        # test-contract: seam inject a SQLite failure at one sidecar publish step
+        monkeypatch.setattr(target, name, value)
+
+    def _rows(self, projected):
+        yield projected[0]
+        if not self.fired:
+            self.fired = True
+            raise sqlite3.OperationalError("injected entries failure")
+        yield from projected[1:]
+
+
+# ingested: rows appended in this process; warm: reopened from the sidecar;
+# lazy: reopened by full validation, payloads left on disk; durable: warm plus
+# the persistent durable writer that the first async append reloads.
+_LOADS = ("ingested", "warm", "lazy", "durable")
+_STEPS = ("user", "assistant-tool", "notification", "ack", "compaction", "duplicate-ack",
+          "restart", "registration", "fail-entries", "fail-warm-rows", "fail-correlations",
+          "fail-meta", "fail-status")
+
+
+@pytest.mark.parametrize("step", _STEPS)
+@pytest.mark.parametrize("load", _LOADS)
+async def test_history_index_extension_matches_full_rebuild(tmp_path, monkeypatch, load, step):
+    """One table for the extension gate: every route extends or falls back to a rebuild."""
+    live_home, oracle_home = tmp_path / "live", tmp_path / "oracle"
+    oracle = await _new_store(oracle_home, epoch=17)
+    oracle_log, oracle_index = oracle.path, oracle._history_index.path
+    await asyncio.to_thread(oracle.close)
+
+    async def message(store, text, role=MessageRole.USER):
+        metadata = {"zeta.origin": "user"} if role is MessageRole.USER else {}
+        return await store.append_message_async(Message(role, [TextContent(text)], metadata=metadata))
+
+    live = await _new_store(live_home, epoch=17)
+    try:
+        for i in range(6):
+            await message(live, f"m{i}", MessageRole.USER if i % 2 == 0 else MessageRole.ASSISTANT)
+        if load == "lazy":
+            await _notice(live, task="task-000000000099")  # a non-message row forces full validation
+        if load != "ingested":
+            warm_loads = []
+            original_warm = ResidentRows.warm.__func__
+
+            def warm(cls, *args):
+                warm_loads.append(cls)
+                return original_warm(cls, *args)
+
+            # test-contract: seam prove which load path installed the physical rows
+            monkeypatch.setattr(ResidentRows, "warm", classmethod(warm))
+            for _ in range(2):  # the second reopen finds a current sidecar
+                session_id = live.session_id
+                assert await asyncio.to_thread(join_history_index, live)
+                await asyncio.to_thread(live.close)
+                warm_loads.clear()
+                live = await asyncio.to_thread(_open_existing, live_home, session_id)
+            assert bool(warm_loads) is (load != "lazy"), load
+        if load == "durable":
+            await message(live, "first write creates the durable writer")
+        cards = [await _notice(live, task=f"task-{k:012d}") for k in range(3)]
+        assert await asyncio.to_thread(join_history_index, live)
+
+        rebuilds = []
+        original = HistoryIndex._rebuild
+
+        def count_rebuild(index, *args):
+            rebuilds.append(step)
+            original(index, *args)
+
+        # test-contract: seam count whole index passes on the append under test
+        monkeypatch.setattr(HistoryIndex, "_rebuild", count_rebuild)
+        failure = _FailOnce(monkeypatch, step.removeprefix("fail-")) if step.startswith("fail-") else None
+
+        async def ack(*targets):
+            await asyncio.to_thread(live._acknowledge_staged_delivery, None, tuple(c.id for c in targets))
+
+        if step == "user":
+            await message(live, "user row")
+        elif step == "assistant-tool":
+            call = ToolCall("call-1", "read", {"path": "f"})
+            await live.append_message_async(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            await live.append_message_async(
+                Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(call.id, "body"))
+            )
+        elif step == "notification":
+            await _notice(live, task="task-000000000077")
+        elif step == "ack" or failure is not None:
+            await ack(*cards)
+            await message(live, "reply", MessageRole.ASSISTANT)
+        elif step == "compaction":
+            first = live.branch_refs()[0]
+            await asyncio.to_thread(live.append_compaction_marker, "summary", first.seq, first.seq)
+        elif step == "duplicate-ack":
+            await ack(cards[0])
+            await ack(cards[0], cards[1])
+        elif step == "restart":
+            await ack(cards[0])
+            session_id = live.session_id
+            await asyncio.to_thread(live.close)
+            live = await asyncio.to_thread(_open_existing, live_home, session_id)
+            await ack(cards[1])
+            await message(live, "after restart")
+        else:  # a real registration: its ack must rebuild or extend correctly
+            _task_catalog(live, ["task-000000000050"])
+            receipt = await _register(
+                live, terminal_association=True, work={"kind": "background_task", "id": "task-000000000050"},
+            )
+            assert receipt["status"] == "registered"
+            card = await _notice(live, task="task-000000000050")
+            await ack(card)
+
+        if failure is not None:
+            assert failure.fired, step
+            assert rebuilds, f"{load}/{step}: a failed delta write must fall back to a rebuild"
+        elif step not in {"registration", "restart"}:
+            # Inspect the sidecar before a read could repair it.
+            assert rebuilds == [], f"{load}/{step} must extend the history index"
+            assert live._history_index.available
+        assert await asyncio.to_thread(join_history_index, live)
+        oracle_log.write_bytes(live.path.read_bytes())
+        oracle_index.unlink(missing_ok=True)
+        rebuilt = await asyncio.to_thread(_open_existing, oracle_home, live.session_id)
+        try:
+            assert await asyncio.to_thread(join_history_index, rebuilt)
+            assert _index_tables(live) == _index_tables(rebuilt), (load, step)
+        finally:
+            await asyncio.to_thread(rebuilt.close)
+    finally:
+        await asyncio.to_thread(live.close)
