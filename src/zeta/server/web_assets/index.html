@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Sessions · zeta</title>
   <link rel="stylesheet" href="/web/style.css">
+  <link rel="stylesheet" href="/web/children.css">
   <script type="module" src="/web/app.js"></script>
 </head>
 <body>
@@ -117,6 +118,7 @@
         <div class="actions session-actions">
           <button type="button" id="acquire" hidden></button>
           <button type="button" id="reload-history" hidden>Reload transcript</button>
+          <button type="button" id="open-children">Child agents</button>
         </div>
       </div>
       <section id="approval-panel" aria-labelledby="approval-title" tabindex="-1" hidden>
@@ -151,6 +153,48 @@
         </div>
         <button type="button" id="check-delivery" hidden>Check delivery</button>
       </form>
+    </section>
+    <section id="children" aria-labelledby="children-title" hidden>
+      <header class="children-head">
+        <button type="button" id="child-back-root">Parent transcript</button>
+        <h2 id="children-title" tabindex="-1">Child agents</h2>
+        <p class="meta" id="children-root"></p>
+      </header>
+      <div class="children-layout">
+        <section class="child-tree-pane" aria-label="Child agent tree">
+          <button type="button" id="child-refresh">Refresh child agents</button>
+          <p id="child-list-status" class="help" role="status"></p>
+          <ul id="child-tree" aria-label="Child runs"></ul>
+        </section>
+        <section class="child-detail" id="child-detail" aria-labelledby="child-title" hidden>
+          <header>
+            <button type="button" id="child-back-tree">Child tree</button>
+            <h3 id="child-title" tabindex="-1"></h3>
+            <p class="meta" id="child-meta"></p>
+            <p class="help" id="child-state"></p>
+            <p class="error" id="child-error" hidden></p>
+            <p class="help child-result" id="child-result" hidden></p>
+          </header>
+          <div id="child-scroll" class="transcript-scroll" role="region" aria-label="Child transcript history" tabindex="0">
+            <p id="child-empty" class="help"></p>
+            <ol id="child-entries" class="entries" aria-label="Child transcript entries"></ol>
+          </div>
+          <div class="transcript-nav">
+            <button type="button" id="child-older">Older child history</button>
+            <button type="button" id="child-latest">Latest</button>
+            <p id="child-position"></p>
+          </div>
+          <p id="child-replay-status" class="help" role="status"></p>
+          <form id="child-compose" aria-describedby="child-send-scope">
+            <label for="child-draft">Follow-up to this child</label>
+            <textarea id="child-draft" rows="2" maxlength="16000"></textarea>
+            <button type="submit" id="child-send" class="primary">Send follow-up</button>
+            <button type="button" id="child-clear-uncertain" hidden>Unlock draft</button>
+          </form>
+          <p id="child-send-scope" class="help"></p>
+          <p id="child-send-status" class="help" role="status"></p>
+        </section>
+      </div>
     </section>
   </main>
 </body>

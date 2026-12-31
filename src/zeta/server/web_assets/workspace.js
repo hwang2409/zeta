@@ -35,7 +35,7 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged) {
   const view = transcriptView();
   const delivery = deliveries(paint);
   const readingPositions = new Map();
@@ -188,6 +188,11 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
         if (!open) cancelBackgroundCheck();
         else if (active(s) && link && s.live && s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, link);
       },
+    } : null);
+    childrenChanged?.(s ? {
+      id: s.session_id, name: s.name, row: s.row, live: s.live,
+      authority: s.authority, catalog, instance: catalog?.instance,
+      owner: actionable && s.authority === "owner" ? link : null,
     } : null);
     const showPending = Boolean(s?.live || s?.interrupted);
     approvals({
@@ -468,7 +473,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
     }, (frame) => {
       if (s.pendingApprovals === feed.pendingApprovals) s.approvals = feed.pendingApprovals.size;
       s.eventRevision = (s.eventRevision ?? 0) + 1;
-      if (!frame.agent_instance_id && !frame.delegated) {
+      if (!frame.agent_instance_id && !frame.data?.agent_instance_id && !frame.delegated) {
         if (["agent_start", "turn_start"].includes(frame.event)) {
           s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }

@@ -160,7 +160,7 @@ export function projection() {
     return changed;
   }
   function event(frame) {
-    if (frame.agent_instance_id || frame.delegated) return;
+    if (frame.agent_instance_id || frame.data?.agent_instance_id || frame.delegated) return;
     switch (frame.event) {
       case "user_message":
         text("user", frame.text, undefined, typeof frame.delivery_id === "string" ? {deliveryId: frame.delivery_id} : undefined);
