@@ -1,4 +1,5 @@
 export const $ = (id) => document.getElementById(id);
+export const phoneMedia = "(max-width: 44rem), (max-height: 30rem) and (pointer: coarse)";
 
 function element(tag, className, text = "") {
   const node = document.createElement(tag);
@@ -43,10 +44,13 @@ function render(li, row) {
   }
 }
 
-export function transcriptView() {
+export function transcriptView(onBeforeHide) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
-  $("skip").addEventListener("click", () => { layout.dataset.pane = "catalog"; });
+  $("skip").addEventListener("click", () => {
+    onBeforeHide?.();
+    layout.dataset.pane = "catalog";
+  });
   const list = $("entries");
   const nodes = new Map();
   let visible;
@@ -104,7 +108,7 @@ export function transcriptView() {
     } else if (follow) bottom();
   }
   return {
-    show(session) {
+    show(session, {reveal = false} = {}) {
       layout.classList.toggle("in-session", Boolean(session));
       if (!session) { shownSession = null; return; }
       if (shownSession !== session) {
@@ -115,6 +119,9 @@ export function transcriptView() {
         $("head-toggle")?.setAttribute("aria-expanded", "false");
         $("open-approvals")?.setAttribute("aria-expanded", "false");
         $("open-inbox")?.setAttribute("aria-expanded", "false");
+      } else if (reveal) {
+        delete layout.dataset.panel;
+        layout.dataset.pane = "transcript";
       }
       $("session-head").hidden = false;
       $("session-title").textContent = session.name || "Untitled session";

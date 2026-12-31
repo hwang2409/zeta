@@ -1,4 +1,4 @@
-import {$} from "./transcript.js";
+import {$, phoneMedia} from "./transcript.js";
 import {formatArguments} from "./replay.js";
 
 const methods = ["approve", "deny"];
@@ -97,7 +97,7 @@ export function approvalView(reconcile) {
     });
   }
   if (window.matchMedia) {
-    window.matchMedia("(max-width: 44rem)").addEventListener("change", (ev) => {
+    window.matchMedia(phoneMedia).addEventListener("change", (ev) => {
       if (!ev.matches && panelOpen) closePanel(null);
     });
   }

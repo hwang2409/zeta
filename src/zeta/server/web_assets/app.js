@@ -18,7 +18,7 @@ const work = workspace((reload) => {
 }, (reclaiming) => {
   if (!current?.connected) return;
   setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
-}, inbox.access, children.update);
+}, inbox.access, children.update, inbox.setProject);
 
 function node(tag, content, className) {
   const element = document.createElement(tag);

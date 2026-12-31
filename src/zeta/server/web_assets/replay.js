@@ -30,7 +30,7 @@ const isDenied = (result) => {
 };
 
 const maxToolNames = 512;
-function rememberToolName(toolNames, id, name) {
+export function rememberToolName(toolNames, id, name) {
   if (!toolNames || !id || typeof name !== "string" || !name || name === "Tool") return;
   toolNames.delete(id);
   toolNames.set(id, name);
@@ -205,6 +205,17 @@ export function projection(toolNames = null) {
     }
     return changed;
   }
+  function settleStaticTools(fallbackState = "Done", {keepIds = null} = {}) {
+    let changed = false;
+    for (const [key, row] of entries) {
+      if (row.kind !== "tool" || row.state !== "Running") continue;
+      const toolId = row.toolId ?? String(key).slice(5);
+      if (keepIds?.has(toolId)) continue;
+      entries.set(key, {...row, state: fallbackState});
+      changed = true;
+    }
+    return changed;
+  }
   function settleTurn(stopped = false) {
     const partialChanged = settlePartial(stopped);
     const toolsChanged = settleTools();
@@ -301,7 +312,7 @@ export function projection(toolNames = null) {
     }
   }
   return {
-    entries, message, event, settleTurn, settleTools, reconcileTools, resolveToolNames,
+    entries, message, event, settleTurn, settleTools, settleStaticTools, reconcileTools, resolveToolNames,
     unreconciledToolIds() { return [...settledWithoutResult]; },
     get hasUnreconciledTools() { return settledWithoutResult.size > 0; },
     get trimmed() { return trimmed; },

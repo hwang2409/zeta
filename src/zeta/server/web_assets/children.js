@@ -143,6 +143,21 @@ export function childrenView() {
     stopReader();
     if (focus) $("open-children").focus();
   }
+  function updateBackRoot() {
+    const back = $("child-back-root");
+    const count = root?.pendingApprovals?.size ?? 0;
+    back.textContent = count ? `Parent transcript · Approvals (${count})` : "Parent transcript";
+    back.dataset.pending = count ? "true" : "false";
+  }
+  function approvalRunIds() {
+    const runs = new Set();
+    for (const req of root?.pendingApprovals?.values() ?? []) {
+      const runId = req?.agent_instance_id ?? req?.data?.agent_instance_id;
+      if (typeof runId === "string" && runId) runs.add(runId);
+    }
+    if (selection?.live && selection.stream?.hasPendingApprovals()) runs.add(selection.id);
+    return runs;
+  }
   function open() {
     if (!root) return;
     const layout = document.querySelector(".layout");
@@ -155,6 +170,7 @@ export function childrenView() {
     $("transcript").classList.add("child-view-open");
     panel.dataset.narrow = "tree";
     panel.hidden = false;
+    updateBackRoot();
     note("children-root", [`Parent: ${root.name || "Untitled session"}`, root.id].filter(Boolean).join(" · "));
     $("children-title").focus();
     void refresh();
@@ -235,11 +251,12 @@ export function childrenView() {
   }
   function paint(reset = false) {
     if (!paneOpen()) return;
+    updateBackRoot();
     setActionDisabled($("child-refresh"), Boolean(scope?.manualListing));
     const s = selection;
     const listedRow = scope?.rows?.get(s?.id);
     const row = listedRow ?? nested.get(s?.id) ?? s?.baseline;
-    tree.update(scope?.rows, nested, s?.id, {stale: staleNested, hints: childHints});
+    tree.update(scope?.rows, nested, s?.id, {stale: staleNested, hints: childHints, approvals: approvalRunIds()});
     detail.hidden = !s;
     if (!s) return;
     const terminal = isTerminal(row?.status);
@@ -468,7 +485,7 @@ export function childrenView() {
         if (!has(reader.link, "child_run_history", "child_run_history")) throw {code: -32601};
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
-        s.newest = childPage(page, s.id);
+        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status)});
         discover(s, page.messages);
         s.older = null;
         s.historyOnly = true;
@@ -478,7 +495,7 @@ export function childrenView() {
       const page = await reader.link.rpc.call("child_run_events", query);
       if (!current()) return;
       if (page.child?.run_id !== s.id || page.child.session_id !== query.session_id) throw new Error("Invalid child target");
-      const newest = childPage(page, s.id);
+      const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status)});
       discover(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
@@ -517,7 +534,7 @@ export function childrenView() {
     try {
       const response = await reader.link.rpc.call("child_run_history", {...params(s), before: page.before, history_validator: page.validator});
       if (scope === reader && selection === s && (s.live || s.historyOnly)) {
-        s.older = childPage(response, s.id);
+        s.older = childPage(response, s.id, {hasNewer: true});
         discover(s, response.messages, true);
       }
     } catch (error) {
