@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -66,13 +67,20 @@ class RootFailover:
         self, loop: AgentLoop, *, build_backend: RootBackendBuilder, approval_default: Callable[[], str],
         model_class: str | None, model_classes: Mapping[str, tuple[str, ...]],
     ) -> None:
-        self._loop = loop
+        # weak: the loop owns this; a strong back reference would keep a closed session alive until gc
+        self._loop_ref = weakref.ref(loop)
         self._build_backend = build_backend
         self._approval_default = approval_default
         self._class = model_class
         self._classes = model_classes
         # accounts this session left, with when: the flap guard
         self._left: dict[AccountId, float] = {}
+
+    @property
+    def _loop(self) -> AgentLoop:
+        loop = self._loop_ref()
+        assert loop is not None, "root failover outlived its session loop"
+        return loop
 
     @property
     def _context(self) -> SessionAccountContext | None:
@@ -91,6 +99,18 @@ class RootFailover:
         context = self._context
         assert context is not None
         await wait_for_pool(context.store.home, deadline, stamp)
+
+    def can_wait(self) -> bool:
+        """A login can bring the refused account back: it is a pool account, and no model fallback is pending.
+
+        A pending ``model_fallback`` (a model just chosen in serve) owns its refusal: the error restores the model.
+        """
+        context = self._context
+        provider = _failover_provider(str(getattr(self._loop.backend, "model", "") or ""))
+        return (
+            context is not None and provider is not None and context.snapshot().get(provider) is not None
+            and context.metadata.model_fallback is None
+        )
 
     async def on_hold(self, account: object) -> StreamEvent | None:
         """Deciding for a new subscription hold on ``account``, or a pool wake in one; the switch event, if any."""
@@ -120,6 +140,8 @@ class RootFailover:
                 dict(self._left), preferred,
             )
             if isinstance(step, Exhausted):
+                if not failed:
+                    await self._class_exhausted(class_name, step.models)
                 return RootOutcome("switch_failed" if failed else "exhausted")
             if step.account == held and step.model == from_model:
                 return RootOutcome("resumed")
@@ -137,6 +159,12 @@ class RootFailover:
                 "to_account": str(step.account), "from_model": from_model, "to_model": step.model,
             }))
         return RootOutcome("switch_failed")
+
+    async def _class_exhausted(self, class_name: str | None, models: tuple[str, ...]) -> None:
+        """The one root hook for S6: no account has room for any model of the walk.
+
+        S6 (#2826) calls ``pool_alert.class_exhausted(store, session_dir, class_name, models)`` here, off the loop.
+        """
 
     def _walk(self, from_model: str) -> tuple[str | None, tuple[str, ...]]:
         """The class name and the models to try; with no ``model_class`` only the session's model."""

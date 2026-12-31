@@ -511,8 +511,8 @@ def _create_app_with_root(
         openai_metadata = None
         previous_model = metadata.model
         previous_metadata = loop.openai_metadata
-        # /model stays on the TUI's provider, which a root failover to another provider moves
-        session_provider = app.provider
+        # /model stays on the session's provider, which a root failover to another provider moves
+        session_provider = context.metadata.provider
 
         def prepare(current: SessionMetadata) -> SessionMetadata:
             nonlocal openai_metadata

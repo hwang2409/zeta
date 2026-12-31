@@ -6,7 +6,7 @@ unavailable model; a commit redispatches through the new backend. With no
 target, a background child wakes its parent once and waits (Waiting): it decides
 again when the pool wakes or the earliest pool mark ends, and never retries the
 refused account before Deciding. A root session with failover (``root``) runs the
-same Deciding on its own account context; with no target its user turn waits for
+same Deciding on its own account context; with no target a logged-out user turn waits for
 the pool the same way. Otherwise a retryable failure suspends the child for
 provider recovery, as before.
 """
@@ -80,12 +80,16 @@ async def provider_recovery(
 
 
 async def _root_recovery(root: RootFailover, budget: CompletionRetryBudget | None, cause: Cause) -> Recovery | None:
-    """A root's refusal: Deciding commits a target, or a user turn (one that holds) waits for the pool."""
+    """A root's refusal: Deciding commits a target, or a logged-out user turn (one that holds) waits for the pool."""
     stamp = root.wake_stamp()
     outcome = await root.attempt(cause)
     if outcome is not None and outcome.state in ("moved", "switched"):
         return Recovery(partial(_announce, outcome.event), "account")
-    if outcome is not None and outcome.state == "exhausted" and budget is not None and budget.hold_rate_limit:
+    # only a login can bring a refused account back: other refusals keep their error path (serve's model fallback)
+    if (
+        outcome is not None and outcome.state == "exhausted" and cause == "login_required"
+        and budget is not None and budget.hold_rate_limit and root.can_wait()
+    ):
         return Recovery(partial(_root_wait, root, cause, stamp), "account")
     return None
 

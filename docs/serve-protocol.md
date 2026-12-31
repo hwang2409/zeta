@@ -4014,10 +4014,11 @@ root) with one model; `from_account` is `null` when unknown. Accounts are `provi
 labels, never identities or tokens. A switch wakes no agent; the child's row
 `provider_switch` shows the last one. Only a child with no target left wakes its
 parent, with `child_hold`. A root session with no target keeps its subscription
-hold; a user turn refused for a login or a model sends a `retry` event with
+hold; a user turn refused for a login sends a `retry` event with
 `data.kind` `account_wait`, `reason` (the cause), `until` (seconds since the
 epoch, the next check), and `text`, and waits until the pool has an account for
-it. A notification turn does not wait: it ends as before.
+it. A notification turn does not wait, and any other refusal with no target ends
+with its error as before.
 
 ### home settings (`home_settings_v1` feature)
 
