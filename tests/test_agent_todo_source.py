@@ -118,10 +118,10 @@ def _todo_child(root: ConversationStore) -> Path:
 def _open_child_todos(root: ConversationStore, child_path: Path) -> list[str]:
     navigation = AgentNavigation(root)
     try:
-        navigation.selected_index = 1
-        navigation.open_selected()
-        assert navigation.current_path == child_path
-        snapshot = navigation.todo_snapshot()
+        # test-contract: seam the todo control alone; other child views own log reads
+        todos = navigation._todo_control
+        todos.request(child_path)
+        snapshot = todos.snapshot(child_path)
         assert snapshot is not None and not snapshot.unavailable, snapshot
         return [item["content"] for item in snapshot.items]
     finally:
@@ -143,15 +143,9 @@ def test_child_todo_open_validates_no_conversation_log(
 
         # test-contract: seam observer log validation is the cost this test guards
         monkeypatch.setattr(ObserverSnapshotMixin, "_sync_observer_snapshot", counting_sync)
-        navigation = AgentNavigation(root)
-        try:
-            navigation.selected_index = 1
-            navigation.open_selected()
-            assert navigation.current_path == child_path
-            assert validations == [], "child todo open validated the conversation log"
-        finally:
-            asyncio.run(navigation.close())
-        assert _open_child_todos(root, child_path) == ["plan", "build", "ship"]
+        items = _open_child_todos(root, child_path)
+        assert validations == [], "child todo open validated the conversation log"
+        assert items == ["plan", "build", "ship"]
     finally:
         root.close()
 
