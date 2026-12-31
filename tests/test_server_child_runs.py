@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import threading
 from pathlib import Path
 
@@ -743,7 +742,7 @@ async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_
     from zeta import storage_format
 
     repo = tmp_path / "repo"
-    _init_repo(repo, remote=tmp_path / "remote.git")
+    base_sha = _init_repo(repo, remote=tmp_path / "remote.git")
     home = tmp_path / "home"
     # epoch 31 records the cancel reason and the kept worktree's HEAD
     storage_format.advance(home, expected_epoch=0, target_epoch=31)
@@ -780,11 +779,9 @@ async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_
         worktree = repo / ".worktrees/w1"
         assert row["status"] == "canceled" and row["cancel_reason"] == "user_cancelled", row
         assert worktree.is_dir(), "a canceled child's worktree is kept"
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=worktree, check=True, timeout=30, capture_output=True, text=True,
-        ).stdout.strip()
+        # the child made no commit, so its kept HEAD is the base it started from
         assert (row["worktree"]["head"], row["worktree"]["dirty"], row["worktree"]["state"]) == (
-            head, False, "kept: canceled",
+            base_sha, False, "kept: canceled",
         ), row
     finally:
         backend.release.set()
