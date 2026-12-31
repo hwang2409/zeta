@@ -271,6 +271,38 @@ def run():
         while receive() is not None:
             pass
         return
+    if SCENARIO in {"active-prompt", "idle-prompt"}:
+        for index in range(10):
+            if SCENARIO == "active-prompt" or index == 0:
+                update(text="working\n")
+            else:
+                update("future_update", oversized="unused")
+            # test-contract: latency a real ACP subprocess stays open between activity updates
+            time.sleep(0.10)
+        update(text="done")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
+    if SCENARIO == "long-report":
+        update(text="Retained opening.\n" + "é" * 25_000)
+        update(text="\n```zeta-report\nstatus: failed\nsummary: Closing report after long output.\n```\n")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
+    if SCENARIO == "partial-frame-failure":
+        Path("inspection.txt").write_text("fixture artifact")
+        update("tool_call", content=[], toolCallId="inspect", title="Inspect artifact", status="completed")
+        update(text="Inspection reached the artifact.\n")
+        update(text="Login at http://localhost:1455/auth/callback?code=oauthcallbackcanary5678&state=s\n")
+        update(text="Authorization: Bearer ")
+        update(text="fixturecredentialcanary1234\n" + "é" * 900 + "\n")
+        update(text="reply-tail-canary\n" + "x" * 12_000)
+        raw(b"raw-wire-canary " + b"x" * (1 << 20) + b"\n")
+        while receive() is not None:
+            pass
+        return
     if SCENARIO == "text-stream":
         wait_release("release-text")
         update(text="live ")

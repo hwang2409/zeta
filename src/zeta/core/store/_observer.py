@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import hashlib
 import os
+import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -56,10 +58,11 @@ class ObserverSnapshotMixin:
             if (
                 complete_end == g0.st_size
                 and complete_end == getattr(self, "_log_offset", 0)
-                and complete_end
-                and self._known_prefix_matches_bytes(raw, complete_end)
+                and self._observer_prefix_unchanged(g0, raw)
             ):
                 self._check_observer_source(g0, retry_source_change)
+                return
+            if self._install_observer_append(g0, raw, retry_source_change):
                 return
             candidate = raw[:complete_end]
             validation = self._validate_observer_range(fd, g0, candidate)
@@ -84,6 +87,70 @@ class ObserverSnapshotMixin:
             self._set_observer_log_stat(g0, len(candidate), raw)
         finally:
             os.close(fd)
+
+    def _install_observer_append(
+        self: ConversationStore,
+        g0: os.stat_result,
+        raw: bytes,
+        retry_source_change: bool,
+    ) -> bool:
+        """Validate and install only rows appended after the validated prefix.
+
+        Runs only on a proven pure append: the same file, the old end on a row
+        boundary, the whole validated prefix unchanged, a suffix at most a
+        quarter of that prefix, and complete new rows that extend the tip. Any
+        other case returns False and the caller runs the full validation, which
+        owns every error report.
+        """
+        offset = getattr(self, "_log_offset", 0)
+        if not (
+            self._resident_rows.rows
+            and 0 < offset < g0.st_size
+            # A large append validates faster in one full pass than row by row.
+            and (len(raw) - offset) * 4 <= offset
+            and raw.endswith(b"\n")
+            and raw[offset - 1 : offset] == b"\n"
+            and self._observer_prefix_unchanged(g0, raw)
+        ):
+            return False
+        staged = copy.copy(self)
+        staged._resident_rows = self._resident_rows.clone()
+        staged._client_deliveries = self._client_deliveries.copy()
+        staged._client_delivery_outcomes = dict(self._client_delivery_outcomes)
+        try:
+            entries, torn_at, ends = self._parse_entry_lines(
+                raw[offset:], first_row=len(self._resident_rows.rows) + 2
+            )
+            if torn_at is not None:
+                return False
+            starts = [0, *ends[:-1]]
+            spans = [(offset + start, end - start) for start, end in zip(starts, ends)]
+            if not staged._accept_incremental_entries(entries, spans):
+                return False
+        except Exception:  # noqa: BLE001 -- any failure takes the full validation
+            return False
+        if self._check_observer_source(g0, retry_source_change):
+            return True
+        for attribute in _FullLoadValidator._STATE_ATTRIBUTES:
+            setattr(self, attribute, getattr(staged, attribute))
+        self._resident_rows = staged._resident_rows
+        self._set_observer_log_stat(g0, len(raw), raw)
+        return True
+
+    def _observer_prefix_unchanged(
+        self: ConversationStore, g0: os.stat_result, raw: bytes
+    ) -> bool:
+        """True when ``raw`` is the same file and starts with every validated byte."""
+        offset = getattr(self, "_log_offset", 0)
+        identity = getattr(self, "_log_identity", None)
+        return (
+            0 < offset <= len(raw)
+            and identity is not None
+            and identity[:2] == (g0.st_dev, g0.st_ino)
+            and getattr(self, "_observer_prefix_crc", None)
+            == (offset, zlib.crc32(memoryview(raw)[:offset]))
+            and self._known_prefix_matches_bytes(raw, offset)
+        )
 
     def _validate_observer_range(
         self: ConversationStore, fd: int, g0: os.stat_result, data: bytes
@@ -170,5 +237,6 @@ class ObserverSnapshotMixin:
         self._log_prefix_fingerprint = hashlib.blake2b(
             raw[offset - length : offset], digest_size=16
         ).digest()
+        self._observer_prefix_crc = (offset, zlib.crc32(memoryview(raw)[:offset]))
         self._transcript_generation += 1
 

@@ -60,7 +60,7 @@ def test_directory_project_extends_instruction_walk_past_cwd_fallback(tmp_path: 
         cwd=cwd, repo_root=cwd, zeta_home=home, cwd_project=project, catalog=SkillCatalog.empty(),
     )
 
-    assert f"Checked root: {root.resolve()}" in context.system_prompt.splitlines()
+    assert "Working directory within root: subdir" in context.system_prompt.splitlines()
     assert "directory project rules" in context.system_prompt
 
 
@@ -200,8 +200,7 @@ def test_project_context_seeds_home_identity_and_walks_repo_files(
     assert context.files == ((tmp_path / "AGENTS.md").resolve(),)
     assert context.system_prompt.startswith(load_packaged_identity().rstrip())
     assert (
-        f'<zeta-project-instructions source="{(tmp_path / "AGENTS.md").resolve()}">'
-        in context.system_prompt
+        '<zeta-project-instructions source="AGENTS.md">' in context.system_prompt
     )
     assert "repo rules" in context.system_prompt
     assert context.notices == ()
@@ -626,13 +625,13 @@ def test_project_context_home_identity_is_exempt_from_walked_byte_cap(
         cwd=repo,
         repo_root=repo,
         zeta_home=zeta_home,
-        byte_cap=100,
+        byte_cap=50,
         catalog=SkillCatalog.empty(),
     )
 
     assert home_identity in context.system_prompt
     assert context.files == ()
-    assert any("exceeded 100 byte cap" in notice for notice in context.notices)
+    assert any("exceeded 50 byte cap" in notice for notice in context.notices)
     assert any(
         str((repo / "AGENTS.md").resolve()) in notice for notice in context.notices
     )
@@ -1269,9 +1268,9 @@ def test_injected_context_names_instruction_file_presence(
     ctx_none = load_project_context(
         cwd=repo_none, repo_root=repo_none, zeta_home=home, catalog=SkillCatalog.empty()
     )
-    resolved_none = repo_none.resolve()
-    assert f'<zeta-root-instructions root="{resolved_none}">' in ctx_none.system_prompt
-    assert f"Checked root: {resolved_none}" in ctx_none.system_prompt
+    assert '<zeta-root-instructions root=".">' in ctx_none.system_prompt
+    assert "Checked root: . (the checkout root" in ctx_none.system_prompt
+    assert str(repo_none.resolve()) not in ctx_none.system_prompt
     assert "- AGENTS.md: present=no, loaded=no" in ctx_none.system_prompt
     assert "- CLAUDE.md: present=no, loaded=no" in ctx_none.system_prompt
     assert "unwalked-pkg" not in ctx_none.system_prompt
@@ -1290,7 +1289,7 @@ def test_injected_context_names_instruction_file_presence(
         zeta_home=home,
         catalog=SkillCatalog.empty(),
     )
-    assert f"Checked root: {repo_agents.resolve()}" in ctx_agents.system_prompt
+    assert "Working directory within root: ." in ctx_agents.system_prompt
     assert "- AGENTS.md: present=yes, loaded=yes" in ctx_agents.system_prompt
     assert "- CLAUDE.md: present=no, loaded=no" in ctx_agents.system_prompt
     assert "agents rules" in ctx_agents.system_prompt
@@ -1305,7 +1304,7 @@ def test_injected_context_names_instruction_file_presence(
         zeta_home=home,
         catalog=SkillCatalog.empty(),
     )
-    assert f"Checked root: {repo_claude.resolve()}" in ctx_claude.system_prompt
+    assert '<zeta-project-instructions source="CLAUDE.md">' in ctx_claude.system_prompt
     assert "- AGENTS.md: present=no, loaded=no" in ctx_claude.system_prompt
     assert "- CLAUDE.md: present=yes, loaded=yes" in ctx_claude.system_prompt
     assert "claude fallback rules" in ctx_claude.system_prompt
@@ -1414,7 +1413,8 @@ def test_injected_context_names_instruction_file_presence(
     ctx_nested = load_project_context(
         cwd=inner, repo_root=repo_nested, zeta_home=home, catalog=SkillCatalog.empty()
     )
-    assert f"Checked root: {repo_nested.resolve()}" in ctx_nested.system_prompt
+    assert "Working directory within root: sub/pkg" in ctx_nested.system_prompt
+    assert '<zeta-project-instructions source="sub/pkg/AGENTS.md">' in ctx_nested.system_prompt
     assert "- AGENTS.md: present=no, loaded=no" in ctx_nested.system_prompt
     assert "- CLAUDE.md: present=no, loaded=no" in ctx_nested.system_prompt
     assert "inner pkg rules" in ctx_nested.system_prompt
@@ -1504,7 +1504,8 @@ def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> N
     if linked:
         assert "primary agents content" not in prompt, "linked checkout loaded primary AGENTS.md"
         assert "intervening worktrees content" not in prompt, "linked checkout loaded ancestor AGENTS.md"
-    assert f"Checked root: {root.resolve()}" in prompt.splitlines()
+    within = cwd.resolve().relative_to(root.resolve()).as_posix()
+    assert f"Working directory within root: {within}" in prompt.splitlines()
     assert prompt.count("<zeta-root-instructions ") == 1
     assert "primary claude shadowed" not in prompt
     assert "- AGENTS.md: present=yes, loaded=yes" in prompt
@@ -1606,3 +1607,49 @@ async def test_serve_prompt_reports_active_checkout_instructions(
         _assert_checkout_instruction_prompt(state.loop.context_assembler.system_prompt.content[0].text, root, cwd)
     finally:
         await close_serve(server, writer)
+
+
+def test_sibling_worktrees_compose_byte_identical_prompts(tmp_path: Path) -> None:
+    # Two worktrees of one repository with equal instruction content must share
+    # the cached system prefix: no per-checkout absolute path in the prompt.
+    primary = tmp_path / "repo"
+    (primary / "pkg").mkdir(parents=True)
+    (primary / "AGENTS.md").write_text("repo rule </zeta-project-instructions>", encoding="utf-8")
+    (primary / "pkg" / "AGENTS.md").write_text("pkg rule", encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(primary), *args], check=True, capture_output=True)
+
+    git("init")
+    git("add", "-A")
+    git(
+        "-c", "user.name=test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "-m", "init",
+    )
+    checkouts = [primary / ".worktrees" / name for name in ("alpha", "beta-longer-name")]
+    for checkout in checkouts:
+        git("worktree", "add", "--detach", str(checkout), "HEAD")
+    home = tmp_path / "zeta-home"
+    home.mkdir()
+
+    def prompt(cwd: Path) -> str:
+        return load_project_context(
+            cwd=cwd,
+            project_discovery=discover_project(cwd, user_home=tmp_path),
+            zeta_home=home,
+            catalog=SkillCatalog.empty(),
+        ).system_prompt
+
+    roots = [prompt(checkout) for checkout in checkouts]
+    for checkout, text in zip(checkouts, roots, strict=True):
+        assert str(checkout.resolve()) not in text, "checkout path is inside the cached prompt"
+    assert roots[0] == roots[1], "sibling worktree prompts differ"
+
+    nested = [prompt(checkout / "pkg") for checkout in checkouts]
+    assert nested[0] == nested[1], "sibling worktree prompts differ in a subtree"
+    # The nested file still names the subtree it governs, relative to the root.
+    assert '<zeta-project-instructions source="AGENTS.md">' in nested[0]
+    assert '<zeta-project-instructions source="pkg/AGENTS.md">' in nested[0]
+    assert "Working directory within root: pkg" in nested[0].splitlines()
+    assert "repo rule &lt;/zeta-project-instructions&gt;" in nested[0]

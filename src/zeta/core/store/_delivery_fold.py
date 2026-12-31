@@ -28,13 +28,30 @@ from ...protocol.types import Message, MessageOrigin, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import PolicyError, PolicyRevision
-from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
+from ._validation import (
+    AGENT_COMPLETION_NOTIFICATION_KIND,
+    CHILD_IDLE_NOTIFICATION_KIND,
+)
 
 if TYPE_CHECKING:
     from ._incremental_validation import _ApprovalValidationOverlay
 
 
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+
+
+def is_waking_notification(data: Mapping[str, object]) -> bool:
+    """The one rule for whether a notification is pending input that wakes its owner.
+
+    Producers mark every non-waking row ``display_only`` (routine child notes,
+    recovery notices, root display mirrors); everything else must be read.
+    """
+    return data.get("display_only") is not True
+
+
+def is_ordinary_child_update(data: Mapping[str, object]) -> bool:
+    """An idle notice that belongs in the ordinary-update digest, not the wake batch."""
+    return data.get("kind") == CHILD_IDLE_NOTIFICATION_KIND and not is_waking_notification(data)
 
 
 def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
@@ -430,7 +447,7 @@ class DeliveryFold:
             self.report_status_by_child[handle] = report_status
         if kind == "child_idle" and type(handle) is str:
             self.latest_update_by_child[handle] = entry.data["text"]
-            if entry.data.get("display_only") is True:
+            if is_ordinary_child_update(entry.data):
                 self.active_ordinary_updates[entry.id] = entry
 
     @staticmethod
