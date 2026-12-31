@@ -1005,8 +1005,8 @@ def _protect(path: str, *, literal: bool = False, label: str = "") -> _Entry:
     return _Entry(os.path.realpath(path), False, literal=literal, rank=1, label=label)
 
 
-def _allow(path: str, *, literal: bool = False, rank: int = 0) -> _Entry:
-    return _Entry(os.path.realpath(path), True, literal=literal, rank=rank)
+def _allow(path: str, *, literal: bool = False, rank: int = 0, label: str = "") -> _Entry:
+    return _Entry(os.path.realpath(path), True, literal=literal, rank=rank, label=label)
 
 
 def _fixed_entries(
@@ -1078,7 +1078,7 @@ def _extra_entries(raw_extras: Sequence[str], home: str, zeta_home: str) -> tupl
         if (refusal := _refused_extra(extra, home, zeta_home)) is not None:
             reasons.append(f"write extra {raw} refused: {refusal}")
         else:
-            entries.append(_allow(extra, rank=2))
+            entries.append(_allow(extra, rank=2, label="write extra"))
     return entries, reasons
 
 
@@ -1194,7 +1194,10 @@ def _create_owned_roots(layout: tuple[str, str, str]) -> None:
 
 
 def _landlock_grants(entries: Sequence[_Entry]) -> tuple[tuple[str, ...], list[str]] | None:
-    """(grants, reasons for missing roots), or ``None`` above the rule cap."""
+    """(grants, reasons for missing `write` extras), or ``None`` above the rule cap.
+
+    A missing built-in root (no scratch dir, no /dev/shm) is skipped silently.
+    """
 
     protected = {
         entry.path for entry in entries
@@ -1206,7 +1209,8 @@ def _landlock_grants(entries: Sequence[_Entry]) -> tuple[tuple[str, ...], list[s
         if not root.allow or root.literal or not _governing(root.path, entries).allow:
             continue
         if not os.path.exists(root.path):
-            missing.append(f"linux: missing root {root.path} not granted")
+            if root.label == "write extra":
+                missing.append(f"linux: missing root {root.path} not granted")
             continue
         inside = [path for path in protected if path.startswith(root.path + "/")]
         if inside:
