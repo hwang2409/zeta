@@ -5,6 +5,24 @@ const text = (tag, value) => Object.assign(document.createElement(tag), {textCon
 const hexId = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const has = (link, method, feature) => link?.requests.includes(method) && (!feature || link.features.includes(feature));
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
+const utf8Encoder = new TextEncoder();
+const isCut = (value) => typeof value === "string" && utf8Encoder.encode(value).length >= 65533;
+const cutNote = (label) => {
+  const note = text("p", `${label} cut at 64 KiB. Open it in the zeta TUI to read the rest.`);
+  note.className = "help question-truncated";
+  return note;
+};
+const appendStamp = (meta, hasParts, stamp) => {
+  if (!stamp) return;
+  if (hasParts) {
+    const group = document.createElement("span");
+    group.className = "meta-age";
+    group.append("· ", stamp);
+    meta.append(group);
+  } else {
+    meta.append(stamp);
+  }
+};
 const kindLabels = {
   answer: "FYI", decision: "Decision", deferred: "Deferred", decided: "Decided",
   info: "Info", question: "Question", bug_report: "Bug report", change_request: "Change request", reply: "Reply",
@@ -61,16 +79,30 @@ export function inboxView() {
   function sessionLabel(sessionId) {
     if (typeof sessionId !== "string" || !sessionId) return "";
     const cached = sessionNames.get(sessionId);
-    if (cached) return cached;
+    if (cached && !hexId(cached)) return cached;
     for (const button of document.querySelectorAll("#rows .session-select")) {
       if (button.dataset.session === sessionId && button.textContent.trim()) {
         const name = button.textContent.trim();
-        sessionNames.set(sessionId, name);
-        return name;
+        if (!hexId(name)) {
+          sessionNames.set(sessionId, name);
+          return name;
+        }
       }
     }
     return "";
   }
+
+  function ownerLabel(currentOwner) {
+    if (!currentOwner) return "";
+    const direct = typeof currentOwner.name === "string" ? currentOwner.name.trim() : "";
+    if (direct && !hexId(direct)) return direct;
+    const fromCatalog = sessionLabel(currentOwner.id);
+    if (fromCatalog && !hexId(fromCatalog)) return fromCatalog;
+    return "this session";
+  }
+
+  const isReadOnly = () => Boolean(connection && has(connection, "state_projects", "state_read_v1") &&
+    !connection.requests.includes("state_inbox_detail"));
 
   function hideDetail() {
     detail.hidden = true;
@@ -91,6 +123,7 @@ export function inboxView() {
     if (!has(owner.link, "slash_run")) return "Serve did not negotiate decisions commands.";
     if (owner.project !== row.project_id && row.requires_action !== true) return "Open an owner session in this project to act on this FYI.";
     if (!owner.idle) return "Wait for this session to become idle to use a decisions command.";
+    if (owner.backgroundWork > 0) return "Background work is running; you can reply when it ends, or use Send correlated message.";
     return "";
   }
 
@@ -107,7 +140,7 @@ export function inboxView() {
     const reasons = [availability("message", current.row), current.row && availability("reply", current.row)];
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = current.sending || Boolean(current.uncertain);
     $("inbox-write-help").textContent = [...new Set(reasons.filter(Boolean))].join(" ");
-    $("inbox-write-sender").textContent = owner ? `Sending as session ${owner.id}` : "No owner session attached";
+    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "No owner session attached";
   }
 
   function clearDraft() {
@@ -115,6 +148,7 @@ export function inboxView() {
     form.hidden = true;
     question.hidden = true;
     question.replaceChildren();
+    if (form.parentElement !== panel) rows.before(form);
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
     $("inbox-write-status").textContent = "";
     $("inbox-write-help").textContent = "";
@@ -139,19 +173,32 @@ export function inboxView() {
       if (connection !== link || draft !== entry || project !== projects.value) return;
       if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
       const nodes = [];
+      let noted = false;
       if (typeof response.why === "string" && response.why.length) {
         const whyLabel = text("p", "Question");
         whyLabel.className = "entry-label";
         const whyBody = text("pre", response.why);
         whyBody.className = "question-why";
         nodes.push(whyLabel, whyBody);
+        if (response.truncated === true && isCut(response.why)) {
+          nodes.push(cutNote("Question"));
+          noted = true;
+        }
       }
       if (Array.isArray(response.options) && response.options.length) {
         const optLabel = text("p", "Options");
         optLabel.className = "entry-label";
         const list = document.createElement("ol");
         list.className = "question-options";
-        for (const option of response.options) list.append(text("li", String(option)));
+        for (const option of response.options) {
+          const textValue = String(option);
+          const li = text("li", textValue);
+          if (response.truncated === true && isCut(textValue)) {
+            li.append(cutNote("Option"));
+            noted = true;
+          }
+          list.append(li);
+        }
         nodes.push(optLabel, list);
       }
       if (typeof response.recommendation === "string" && response.recommendation.length) {
@@ -160,11 +207,13 @@ export function inboxView() {
         const recBody = text("p", response.recommendation);
         recBody.className = "question-recommendation";
         nodes.push(recLabel, recBody);
+        if (response.truncated === true && isCut(response.recommendation)) {
+          nodes.push(cutNote("Recommendation"));
+          noted = true;
+        }
       }
-      if (response.truncated === true) {
-        const note = text("p", "Serve returned truncated question text.");
-        note.className = "help";
-        nodes.push(note);
+      if (response.truncated === true && !noted) {
+        nodes.push(cutNote("Question"));
       }
       if (!nodes.length) nodes.push(text("p", "No question details stored."));
       question.replaceChildren(...nodes);
@@ -202,13 +251,15 @@ export function inboxView() {
     correlation.hidden = !row;
     if (row) {
       correlation.textContent = row.requires_action === true ?
-        "Reply and close records your decision and closes this item (needs an idle session). Send correlated message sends a project message and closes this item when delivered, even while busy." :
-        "Reply and close records your reply and closes this FYI (needs an idle session). Send correlated message closes this FYI when delivered and works while busy. Dismiss closes it without a reply.";
+        "Reply and close records your decision and closes this item (needs an idle session with no running background work). Send correlated message sends a project message and closes this item when delivered, even while busy." :
+        "Reply and close records your reply and closes this FYI (needs an idle session with no running background work). Send correlated message closes this FYI when delivered and works while busy. Dismiss closes it without a reply.";
       void loadQuestion(nextDraft);
     } else {
       question.hidden = true;
       question.replaceChildren();
     }
+    if (entry) entry.append(form);
+    else if (form.parentElement !== panel) rows.before(form);
     form.hidden = false;
     controls();
     (row ? body : $("inbox-title")).focus();
@@ -241,16 +292,13 @@ export function inboxView() {
       const metaParts = [kindLabel(msg.kind ?? row.kind), senderLabel(msg.sender ?? row.sender)].filter(Boolean);
       if (metaParts.length) meta.append(metaParts.join(" · "));
       const stamp = timeNode(msg.created_ns ?? row.created_ns, {full: true});
-      if (stamp) {
-        if (metaParts.length) meta.append(" · ");
-        meta.append(stamp);
-      }
+      appendStamp(meta, metaParts.length > 0, stamp);
       const close = text("button", "Close message");
       close.type = "button";
       close.onclick = () => { hideDetail(); button.focus(); };
       const children = [heading, meta, text("pre", response.body)];
       if (response.truncated) {
-        const cut = text("p", "Serve returned a truncated body.");
+        const cut = text("p", "Message cut at 64 KiB. Open it in the zeta TUI to read the rest.");
         cut.className = "help";
         children.push(cut);
       }
@@ -279,15 +327,11 @@ export function inboxView() {
       isInbox ? senderLabel(row.sender) : sessionLabel(row.session_id),
     ].filter(Boolean);
     if (parts.length) meta.append(parts.join(" · "));
-    const age = timeNode(row.created_ns);
-    if (age) {
-      if (parts.length) meta.append(" · ");
-      meta.append(age);
-    }
+    appendStamp(meta, parts.length > 0, timeNode(row.created_ns));
     entry.append(text("strong", title), meta);
     if (row.resolved_by?.message_id) entry.append(text("p", "Closed by message"));
     if ((isInbox && hexId(row.message_id)) || (!isInbox && row.status === "open" && hexId(row.attention_id))) {
-      const button = text("button", isInbox ? "Read message" : "Review actions");
+      const button = text("button", isInbox ? "Read message" : isReadOnly() ? "View" : "Review actions");
       button.type = "button";
       button.setAttribute("aria-label", `${button.textContent}: ${title}`);
       button.onclick = () => isInbox ? void readBody(row, button, entry) : compose(row, button, entry);
@@ -317,6 +361,7 @@ export function inboxView() {
     const epoch = ++listEpoch;
     if (!append && !focusRow) {
       hideDetail();
+      if (rows.contains(form)) clearDraft();
       rows.replaceChildren();
       cursor = undefined;
       pagesLoaded = 1;
@@ -356,6 +401,7 @@ export function inboxView() {
           if (!nextCursor) break;
         }
         hideDetail();
+        if (rows.contains(form)) clearDraft();
         rows.replaceChildren(...collected);
         cursor = nextCursor;
         pagesLoaded = fetchedPages;
@@ -433,6 +479,8 @@ export function inboxView() {
     const cleanOutput = (value) => (row?.attention_id && typeof value === "string") ?
       value.replaceAll(row.attention_id, row.title?.trim() || "this item") : value;
     const receipt = $("inbox-write-status");
+    const button = $(`inbox-${operation}`);
+    let refused = false;
     entry.sending = true;
     controls();
     receipt.textContent = "Submitting…";
@@ -447,12 +495,14 @@ export function inboxView() {
           (title ? `Message sent · ${title}` : "Message sent.");
       } else if (operation === "reply") {
         if (result?.kind !== "output" || result.text !== "replied to 1 attention item(s)") {
+          refused = true;
           receipt.textContent = (result?.kind === "output" && cleanOutput(result.text)) || "Decision not confirmed. Check the current attention list.";
           return;
         }
         feedback = row.title?.trim() ? `Replied to ${row.title}` : "Reply recorded.";
       } else {
         if (result?.kind !== "output" || result.text !== `dismissed ${row.attention_id}`) {
+          refused = true;
           receipt.textContent = (result?.kind === "output" && cleanOutput(result.text)) || "Decision not confirmed. Check the current attention list.";
           return;
         }
@@ -467,6 +517,7 @@ export function inboxView() {
       void load({pages: keepPages, focusRow});
     } catch (error) {
       if (draft !== entry) return;
+      refused = true;
       if (operation === "message" && !error.code) {
         entry.uncertain = params;
         $("inbox-message").textContent = "Retry same message";
@@ -474,16 +525,30 @@ export function inboxView() {
       } else if (error.code === -32004 && operation !== "message") {
         receipt.textContent =
           'This session has running background work, so the reply cannot be recorded now. Try again when it is idle, or use "Send correlated message", which works while it runs.';
+        owner?.syncBackground?.(panel.open);
       } else receipt.textContent = error.code === -32004 ? "The session is busy. Wait for it to become idle, then refresh." :
         "Write not confirmed. Check the current list before trying again.";
     } finally {
       entry.sending = false;
       if (draft === entry && receipt.textContent === "Submitting…") receipt.textContent = "";
       controls();
+      if (refused && draft === entry && (document.activeElement === document.body || form.contains(document.activeElement))) {
+        if (button && !button.hidden && !button.disabled) button.focus();
+        else { receipt.tabIndex = -1; receipt.focus(); }
+      }
     }
   }
 
-  panel.ontoggle = () => { if (panel.open && projects.options.length === 1) void loadProjects(); };
+  function cancelDraft() {
+    const trigger = draft?.trigger;
+    clearDraft();
+    (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
+  }
+
+  panel.ontoggle = () => {
+    if (panel.open && projects.options.length === 1) void loadProjects();
+    owner?.syncBackground?.(panel.open);
+  };
   $("inbox-project-more").onclick = () => void loadProjects();
   $("inbox-refresh").onclick = () => { if (!projects.value) void loadProjects(); else void load(); };
   $("inbox-more").onclick = () => void load({append: true});
@@ -491,10 +556,12 @@ export function inboxView() {
   for (const select of [projects, filter]) select.onchange = () => {
     clearDraft(); $("inbox-feedback").textContent = ""; void load();
   };
-  $("inbox-cancel").onclick = () => {
-    const trigger = draft?.trigger;
-    clearDraft();
-    (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
+  $("inbox-cancel").onclick = cancelDraft;
+  form.onkeydown = (event) => {
+    if (event.key === "Escape" && !event.isComposing && !draft?.sending) {
+      event.preventDefault();
+      cancelDraft();
+    }
   };
   form.onsubmit = (event) => { event.preventDefault(); void submit("message"); };
   for (const operation of ["reply", "dismiss"]) $(`inbox-${operation}`).onclick = () => void submit(operation);
@@ -516,8 +583,14 @@ export function inboxView() {
     },
     access(next) {
       // A transient lock or disconnect may disable writes, but never retarget a draft.
+      const prev = owner;
       if (next && draft && draft.sender !== next.link) clearDraft();
       owner = next;
+      const wasBlocked = Boolean(prev && (!prev.idle || prev.backgroundWork > 0));
+      const nowReady = Boolean(next && next.idle && !next.backgroundWork);
+      if (draft && wasBlocked && nowReady && !draft.sending && !draft.uncertain) {
+        $("inbox-write-status").textContent = "";
+      }
       controls();
     },
   };

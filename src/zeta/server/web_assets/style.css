@@ -179,13 +179,23 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 #approval-cards details { margin-block: .35rem; }
 .approval-id { color: var(--muted); font: .75rem/1.5 var(--mono); margin-top: .35rem; overflow-wrap: anywhere; }
 #approval-panel pre, #project-inbox pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.5 var(--mono); margin: .25rem 0; }
-#project-inbox pre { max-height: 14rem; overflow: auto; }
+#project-inbox pre { max-height: 11rem; overflow: auto; }
+#project-inbox .meta { gap: .2rem .35rem; }
+.meta-age { white-space: nowrap; }
 #project-inbox .help:not(:empty) { margin-block: .4rem; }
 .inbox-controls, #inbox-compose:not([hidden]), #inbox-message-fields:not([hidden]) { display: grid; gap: .35rem; min-width: 0; }
 .inbox-controls, #inbox-compose:not([hidden]) { margin-block: .5rem; }
+#inbox-rows #inbox-compose { margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); }
 .inbox-question { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); display: grid; gap: .3rem; min-width: 0; }
-.question-options { margin: 0; padding-inline-start: 1.25rem; font-size: .875rem; display: grid; gap: .2rem; }
-.question-recommendation { font-size: .875rem; overflow-wrap: anywhere; }
+#inbox-rows #inbox-compose .inbox-question { background: var(--canvas); }
+.question-options { margin: 0; padding-inline-start: 1.25rem; font-size: .875rem; display: grid; gap: .2rem; max-height: 7rem; overflow: auto; }
+.question-recommendation { font-size: .875rem; overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
+@media (min-width: 44.01rem) {
+  .layout.in-session:has(#inbox-compose:not([hidden])) { grid-template-columns: minmax(24rem, 46%) minmax(0, 1fr); }
+  #project-inbox .question-why { max-height: min(34rem, 50dvh); }
+  .question-options { max-height: min(12rem, 20dvh); }
+  .question-recommendation { max-height: min(10rem, 16dvh); }
+}
 #inbox-detail { margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); display: grid; gap: .35rem; min-width: 0; }
 #inbox-detail h4 { margin: 0; font-size: .875rem; overflow-wrap: anywhere; }
 #inbox-body { width: 100%; resize: vertical; border: 1px solid var(--muted); border-radius: 3px; color: var(--ink); background: var(--surface); font: 1rem/1.4 var(--mono); padding: .35rem .55rem; }

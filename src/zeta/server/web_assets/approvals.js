@@ -3,7 +3,6 @@ import {formatArguments} from "./replay.js";
 
 const methods = ["approve", "deny"];
 const make = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
-const timeFormat = new Intl.DateTimeFormat(undefined, {timeStyle: "medium"});
 
 function setButtonDisabled(button, disabled) {
   if (!disabled) {
@@ -39,7 +38,6 @@ function outcomeText(method, decision, lostRace) {
 
 export function approvalView(reconcile) {
   const cards = new Map();
-  const seenTimes = new Map();
   const list = $("approval-cards");
   const status = $("approval-status");
   const jump = $("approval-jump");
@@ -56,17 +54,6 @@ export function approvalView(reconcile) {
         ?? $("approval-panel");
       target.focus();
     };
-  }
-
-  function requestedTime(row) {
-    const id = row.request_id;
-    if (seenTimes.has(id)) return seenTimes.get(id);
-    const raw = row.created_at ?? row.timestamp ?? row.ts;
-    let at = raw != null ? new Date(typeof raw === "number" && raw > 1e14 ? raw / 1e6 : raw) : new Date();
-    if (!Number.isFinite(at.valueOf())) at = new Date();
-    seenTimes.set(id, at);
-    while (seenTimes.size > 128) seenTimes.delete(seenTimes.keys().next().value);
-    return at;
   }
 
   const hasOtherPending = (pending, id) => {
@@ -136,13 +123,12 @@ export function approvalView(reconcile) {
   function create(row) {
     const item = make("li", "");
     const title = make("strong", String(row.tool_call?.name ?? "Tool request"));
-    const meta = make("p", "");
-    meta.className = "meta";
-    const at = requestedTime(row);
-    if (row.delegated || row.agent_instance_id) meta.append("Delegated · ");
-    const stamp = make("time", timeFormat.format(at));
-    stamp.dateTime = at.toISOString();
-    meta.append(stamp);
+    const header = [title];
+    if (row.delegated || row.agent_instance_id) {
+      const meta = make("p", "Delegated");
+      meta.className = "meta";
+      header.push(meta);
+    }
     const actions = document.createElement("div");
     actions.className = "actions";
     const controls = [make("button", "Approve once"), make("button", "Deny")];
@@ -170,7 +156,7 @@ export function approvalView(reconcile) {
       });
     });
     actions.append(...controls);
-    item.append(title, meta, actions, state, detail);
+    item.append(...header, actions, state, detail);
     return card;
   }
 
