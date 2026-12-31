@@ -17,6 +17,7 @@ from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.checkpoints import _now
 from ..core.child_spawn_operation import ChildSpawnLockKind, track_child_spawn_lock
 from ..core.context_parts.code_audit import nested_call_data
+from ..core.process.os_sandbox import describe_sandbox
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
@@ -52,6 +53,7 @@ from ..providers.rate_limit_hold import (
     rate_limit_hold_text,
 )
 from ..runtime.offload import await_joined_offload
+from ..storage_format import StorageFeature, feature_enabled
 from ..telemetry.final_body import current_effect_link, tool_observation_scope
 from ..tools import ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
@@ -369,6 +371,9 @@ async def consume_child(
         return child_failure_result(
             terminal_result, clean_no_output, failure_message, failure_error,
             pending_edge=background and bool(child_loop.step_delivery and child_loop.step_delivery.has_pending_edge),
+            catalog_terminal_error_enabled=feature_enabled(
+                child_loop.store._storage_lease.observed_epoch, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+            ),
         )
     if final_message is None:
         return clean_no_output("agent error: child ended without a final response")
@@ -1338,6 +1343,7 @@ async def _run_installed_child(
         loop._tracked_tasks.discard(watcher)
         if activation is not None:
             return child_instance_id
+        scope = child_loop.tool_registry.write_scope
         running_result = child_result(
             (
                 f"background agent started: handle={child_instance_id} "
@@ -1345,6 +1351,7 @@ async def _run_installed_child(
                 "while you run, after your current tool call and before your "
                 "next model call; while you are idle, at your next turn. Use "
                 "agent_status or agent_output only for on-demand inspection."
+                + (f"\nsandbox: {describe_sandbox(scope.state, scope.reason)}" if scope is not None else "")
             ),
             error=False,
             status="running",
