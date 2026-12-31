@@ -21,7 +21,10 @@ from ...durable_roles.lane_control import (
 from ..registry import AbortSignal, ToolRegistry, text_block
 
 
-def register(registry: ToolRegistry, loop: Any) -> None:
+def register(registry: ToolRegistry, loop: Any = None) -> None:
+    # Module discovery registers every tool package with no loop; only a role root's composition passes one.
+    if loop is None:
+        return
     opened = loop._role_opened
     project_id, role_id = opened.metadata.project_id, opened.record.role_id
 
