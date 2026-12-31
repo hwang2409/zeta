@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
+import sys
 import threading
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -13,7 +15,7 @@ import pytest
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_client import approve_and_collect_grant, event, request
 from tests.support.sockets import short_socket_path as _socket_path
@@ -21,6 +23,7 @@ from zeta.accounts import AccountId
 from zeta.agent.receipt import build_agent_receipt
 from zeta.agent.turn_limit import ChildTurnControl, build_turn_limit_result
 from zeta.core.approval import ApprovalDecision
+from zeta.protocol import MAX_FRAME_BYTES
 from zeta.protocol.types import (
     CompletionBackend,
     Message,
@@ -1375,3 +1378,108 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
         for b in fid_tr_unmarked_norm["content_blocks"]
     ]
     assert fid_tr_marked_no_summary == fid_tr_unmarked_norm
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("legacy_issuer", [False, True])
+async def test_task_output_fidelity_socket_continuation_is_lossless(
+    tmp_path: Path, legacy_issuer: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = """import sys
+sys.stdout.buffer.write(bytes((255,240,159,152,128))*3800 + b'sentinel')
+sys.stdout.flush()
+sys.stdin.buffer.read(1)
+"""
+    launch = ToolCall("launch-page", "run_background", {
+        "command": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(command)}",
+        "max_output": 10000,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")])])
+    server, reader, writer, session_id = await _open(tmp_path, backend)
+    observer_writer = None
+    try:
+        if legacy_issuer:
+            writer.close()
+            await writer.wait_closed()
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+            hello = (await request(reader, writer, 10, "hello", {"protocol_version": "1.1"}))[-1]["result"]
+            assert hello["protocol_version"] == "1.1"
+        observer_reader, observer_writer = await asyncio.open_unix_connection(
+            str(server.socket_path), limit=MAX_FRAME_BYTES,
+        )
+        observer_admission = (await request(observer_reader, observer_writer, 1, "hello", {
+            "protocol_version": "1.2", "role": "observer",
+            "features": ["serve_observers", "session_history_fidelity", "session_replay_seq"],
+        }))[-1]
+        assert "result" in observer_admission, observer_admission
+        observer_hello = observer_admission["result"]
+        assert "session_history_fidelity" in observer_hello["capabilities"]["features"]
+        joined = (await request(observer_reader, observer_writer, 2, "session_history_and_subscribe", {
+            "session_id": session_id,
+        }))[-1]
+        assert "result" in joined, joined
+        runtime = server.controllers.attached().runtime
+        runtime.loop.tool_registry.approval_policy.default = ApprovalDecision.ALLOW
+        registry = runtime.loop.tool_registry.background_tasks
+        output_ready = asyncio.Event()
+        # test-contract: seam observe real output publication.
+        original_append = registry._append
+
+        def appended(record, chunk):
+            original_append(record, chunk)
+            if record.total_bytes == 19008:
+                output_ready.set()
+
+        # test-contract: seam observe real output publication; there is no public ready event.
+        monkeypatch.setattr(registry, "_append", appended)
+        start_send = (await request(reader, writer, 101, "send", {"text": "launch"}))[-1]
+        assert "result" in start_send, start_send
+        start = (await event(reader, "tool_end"))["tool_result"]
+        assert start.get("is_error") is not True, "the provider must be able to start with a page limit"
+        task_id = start["structured_content"]["task_id"]
+        await event(observer_reader, "tool_end")
+        await event(reader, "agent_end")
+        await asyncio.wait_for(output_ready.wait(), hang_guard())
+        cursor = 0
+        text = ""
+        pages = []
+        for index in range(4):
+            backend.turns.extend([
+                ScriptedTurn(tool_calls=[ToolCall(f"page-{index}", "task_output", {
+                    "task_id": task_id, "since": cursor,
+                })]), ScriptedTurn([TextContent("done")]),
+            ])
+            sent = (await request(reader, writer, 102 + index, "send", {"text": "page"}))[-1]
+            assert "result" in sent, sent
+            issuer = (await event(reader, "tool_end"))["tool_result"]
+            result = (await event(observer_reader, "tool_end"))["tool_result"]
+            assert not result["is_error"]
+            data = result["structured_content"]
+            page = data["output"]
+            assert issuer["structured_content"] == data
+            assert issuer["content"] == result["content"]
+            assert result.get("structured_content_truncated") is not True
+            assert len(result["content"].encode()) <= 8000 and page in result["content"]
+            assert "[truncated" not in result["content"]
+            assert data["cursor"] - cursor == len(page.encode()) - 2 * page.count("�")
+            assert data["total_bytes"] == 19008
+            assert data["remaining_bytes"] == 19008 - data["cursor"]
+            if data["has_more"]:
+                assert f"next_cursor: {data['cursor']}" in result["content"]
+            pages.append(data)
+            text += page
+            cursor = data["cursor"]
+            await event(reader, "agent_end")
+            if not data["has_more"]:
+                break
+        assert text == "�😀" * 3800 + "sentinel"
+        assert cursor == 19008 and len(pages) > 1
+        rows = await _history(observer_reader, observer_writer, session_id)
+        assert [row["tool_result"]["structured_content"] for row in rows
+                if (row.get("tool_result") or {}).get("tool_call_id", "").startswith("page-")] == pages
+    finally:
+        if observer_writer is not None:
+            observer_writer.close()
+            await observer_writer.wait_closed()
+        await close_serve(server, writer)

@@ -85,7 +85,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             has_notification=lambda: (
                 self._host.loop.notification_system_message() is not None
             ),
-            schedule_history=self._host.loop.schedule_notification_history_retry,
+            admit_history=self._host.loop.admit_notification_history_retry,
+            rearm_history=self._host.loop.rearm_notification_history_retry,
             report_failure=lambda message: self._host._print_system(
                 f"notification failed; retrying automatically: {message}"
             ),
@@ -569,7 +570,11 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         entry = _Entry(
             submission, state=SubmissionState.DISPATCHED, signal=self._new_signal()
         )
-        self._dispatch_provider(entry, user_text="", notification=True)
+        try:
+            self._dispatch_provider(entry, user_text="", notification=True)
+        except Exception:
+            self._host.loop.cancel_scheduled_notification_turn()
+            raise
         self._entries[submission.id] = entry
 
     def _on_retry(self, message: _Retry) -> None:
@@ -936,6 +941,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             return
         entry = self._provider_entry
         if entry.message is None:
+            # A task cancelled before entering the turn did not consume its admission.
+            self._host.loop.cancel_scheduled_notification_turn()
             self._notification_retry.provider_finished(message.task)
         pending = self._host.loop.store.pending_client_steering()
         if self._provider_entry.message is not None and pending:

@@ -11,6 +11,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
+import zeta.agent.child_context as child_context_module
 import zeta.agent.finish_gate as finish_gate_module
 import zeta.agent.result_payload as result_payload_module
 import zeta.agent.runner as agent_runner_module
@@ -96,6 +97,8 @@ async def _unset_child_snapshot(
         return await real_run_finish_gate(*args, **kwargs)
 
     monkeypatch.setattr(agent_runner_module, "run_finish_gate", run_finish_gate)
+    # test-contract: seam the baseline predates the child write sandbox, whose state differs by host OS.
+    monkeypatch.setattr(child_context_module, "_build_write_scope", lambda cwd, key: None)
 
     # Release the nested child only after the finish-gate notice turn has run, so
     # its completion is always delivered as its own notification turn. Releasing
