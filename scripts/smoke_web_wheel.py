@@ -293,6 +293,13 @@ def offline_model():
                     }
                     self.wfile.write((json.dumps(payload) + "\n").encode())
                     return
+                if "ABORT_MULTI_CHUNK" in utext:
+                    self.frame({"content": "Fixture reply"}, False)
+                    for idx in range(8):
+                        self.frame({"content": f" word{idx}"}, False)
+                    release.wait(15)
+                    self.frame({"content": " tail"}, True)
+                    return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
                 release.wait(15)
@@ -317,6 +324,17 @@ def offline_model():
             beta_release.set()
             server.shutdown()
             thread.join(timeout=5)
+
+
+def take_explicitly(page):
+    """A tab that never owned a resident session reads it; Join live work, then Reclaim session takes it."""
+    from playwright.sync_api import expect
+
+    acquire = page.locator("#acquire")
+    expect(acquire).to_have_text("Join live work", timeout=15000)
+    acquire.click()
+    expect(acquire).to_have_text("Reclaim session", timeout=15000)
+    acquire.click()
 
 
 def check_replay(browser, base, tokens, release, artifacts):
@@ -394,7 +412,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         catalog_client, catalog_raw = late_lists.pop()
         catalog_client.send(catalog_raw)
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing")
         page.clock.resume()
         expect(page.locator("#delivery-status")).to_have_text("Message accepted.", timeout=15000)
@@ -711,7 +729,7 @@ def check_ux_regressions(browser, base, tokens, release):
             expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
             expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
             expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
-            assert tab2_hellos.count(root) == 1, f"expected one exact-id reclaim probe on selection, got {tab2_hellos!r}"
+            assert root not in tab2_hellos, f"a tab that never owned the session must not reclaim it: {tab2_hellos!r}"
 
         # Observer-role connection must never try exact-id reclaim on a resident row.
         with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:
@@ -1446,6 +1464,7 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 010")]), MessageOrigin.USER))
     partial.store.append_message(Message(MessageRole.ASSISTANT, [
         TextContent("partial group part A"),
+        ToolUseContent(ToolCall(id="pg_split_1", name="bash", arguments={"command": "true"})),
         TextContent("partial group part B"),
     ]))
     for i in range(11, 138):
@@ -2025,7 +2044,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         # 7a: stored snapshot of an in-use session (other process) keeps running tool card "Running", not "Done".
         mark_in_use["on"] = True
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         in_use_row = page.locator("#rows .session", has_text="In-use running tool fixture")
         expect(in_use_row).to_contain_text("Other process", timeout=15000)
         page.get_by_role("button", name="In-use running tool fixture", exact=True).click()
@@ -2034,7 +2053,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Running", timeout=15000)
         mark_in_use["on"] = False
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(in_use_row).to_contain_text("Stored", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Done", timeout=15000)
 
@@ -2048,6 +2067,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
         page = connect(ctx)
         page.get_by_role("button", name="Live split tool fixture", exact=True).click()
+        take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
@@ -2105,9 +2125,13 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="Partial group fixture").click()
-        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        expect(page.locator("#access")).to_have_text(
+            re.compile(r"^(Live · owner|Live · read-only|Stored · read-only)$"), timeout=15000,
+        )
         if page.locator("#access").inner_text() == "Stored · read-only":
             page.get_by_role("button", name="Resume session").click()
+        elif page.locator("#access").inner_text() == "Live · read-only":
+            take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
         target_text = "pg user 050"
@@ -2121,9 +2145,13 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
         shift_live["on"] = True
         page.get_by_role("button", name="Partial group fixture").click()
-        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        expect(page.locator("#access")).to_have_text(
+            re.compile(r"^(Live · owner|Live · read-only|Stored · read-only)$"), timeout=15000,
+        )
         if page.locator("#access").inner_text() == "Stored · read-only":
             page.get_by_role("button", name="Resume session").click()
+        elif page.locator("#access").inner_text() == "Live · read-only":
+            take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
         expect_top(page, target_text, "B4: stable anchor not kept after shifted rejoin")
@@ -2139,11 +2167,11 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
         expect(page.get_by_text("decoy msg", exact=True)).to_be_visible(timeout=15000)
         drop_from_catalog["name"] = "Split tool fixture"
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(0)
         drop_from_catalog["name"] = None
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(1, timeout=15000)
         page.get_by_role("button", name="Split tool fixture", exact=True).click()
         expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
@@ -2610,6 +2638,8 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{root_id}"]').click()
+        # A new context never owned the resident session: it reads, and takes it explicitly.
+        take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
         expect(page.locator("#entries details.tool.tool-diff")).to_have_count(0)
@@ -2634,6 +2664,182 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
     print("diff smoke: live, reload, child, no-fidelity fallback, and TUI parity passed")
 
 
+def _seed_aborted_stored_session(zeta_home: Path, user_home: Path) -> str:
+    import asyncio
+
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        ASSISTANT_RESPONSE_ABORTED,
+        ASSISTANT_RESPONSE_STATE,
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+
+    manager = SessionManager(zeta_home, user_home=user_home)
+    opened = manager.create(
+        provider="ollama",
+        model="fixture:1",
+        cwd=user_home,
+        auto_project=False,
+        name="Aborted stored fixture",
+    )
+    try:
+        opened.store.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("Stored abort prompt")]),
+                MessageOrigin.USER,
+            )
+        )
+        opened.store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [
+                    TextContent("Stored reply"),
+                    TextContent(" part1"),
+                    TextContent(" part2"),
+                    TextContent(" part3"),
+                ],
+                metadata={ASSISTANT_RESPONSE_STATE: ASSISTANT_RESPONSE_ABORTED},
+            )
+        )
+        asyncio.run(opened.store.append_turn_end_async("0" * 32, "user_stop"))
+        return opened.metadata.session_id
+    finally:
+        opened.store.close()
+
+
+def check_aborted_stream_replay(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import expect
+
+    expected_live = "Fixture reply word0 word1 word2 word3 word4 word5 word6 word7"
+    expected_stored = "Stored reply part1 part2 part3"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stored_sid = pool.submit(_seed_aborted_stored_session, home / "zeta", home).result()
+
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        page_errors = []
+        page.on("pageerror", lambda _error: page_errors.append("uncaught page exception"))
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = page.locator("#session-meta").inner_text().split(" · ")[0]
+        release.clear()
+        try:
+            draft = page.get_by_role("textbox", name="Message")
+            draft.fill("ABORT_MULTI_CHUNK stop mid-stream")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(page.locator('#entries li[data-kind="assistant"] .entry-text')).to_have_text(
+                expected_live, timeout=15000
+            )
+            page.locator("#stop").click()
+            expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+            expect(page.locator('#entries li[data-kind="assistant"]')).to_have_count(1, timeout=15000)
+            expect(page.locator('#entries li[data-kind="assistant"] .entry-text')).to_have_text(
+                expected_live, timeout=15000
+            )
+            expect(page.locator('#entries li[data-kind="notice"] .entry-text')).to_have_text(
+                "Stopped", timeout=15000
+            )
+        finally:
+            release.set()
+
+        # Reopen after switching to another session (live resident history).
+        page.locator(f'.session-select[data-session="{stored_sid}"]').click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-reopened.png")
+        reopened_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        reopened_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert reopened_assistants == [expected_live], (
+            f"M-1 reopen: expected 1 coalesced assistant entry, got {len(reopened_assistants)}: {reopened_assistants!r}"
+        )
+        assert reopened_notices == ["Stopped"], (
+            f"M-1 reopen: expected Stopped notice in history, got {reopened_notices!r}"
+        )
+
+        # Reload browser, reconnect, and reopen the aborted session.
+        page.reload()
+        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-reloaded.png")
+        reloaded_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        reloaded_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert reloaded_assistants == [expected_live], (
+            f"M-1 reload: expected 1 coalesced assistant entry, got {len(reloaded_assistants)}: {reloaded_assistants!r}"
+        )
+        assert reloaded_notices == ["Stopped"], (
+            f"M-1 reload: expected Stopped notice in history, got {reloaded_notices!r}"
+        )
+
+        # Stored (non-resident) session read via session_history_read.
+        page.locator(f'.session-select[data-session="{stored_sid}"]').click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-stored.png")
+        stored_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        stored_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert stored_assistants == [expected_stored], (
+            f"M-1 stored: expected 1 coalesced assistant entry, got {len(stored_assistants)}: {stored_assistants!r}"
+        )
+        assert stored_notices == ["Stopped"], (
+            f"M-1 stored: expected Stopped notice in history, got {stored_notices!r}"
+        )
+        # Direct replay.js check: coalesces adjacent text across thinking, splits at tool_use,
+        # and emits Stopped only for user_stop (not completed).
+        # Runs with and without session_history_fidelity, so diff-shaped tool rows split text too.
+        replay_checks = page.evaluate("""async () => {
+          const {projection} = await import("/web/replay.js");
+          return [false, true].map((fidelity) => {
+          const p = projection(null, {fidelity});
+          p.message({
+            id: "m-multi",
+            role: "assistant",
+            content: [
+              {type: "text", text: "alpha"},
+              {type: "thinking", text: "internal"},
+              {type: "text", text: " beta"},
+              {type: "tool_use", tool_call: {id: "t1", name: "edit", arguments: {path: "a.py", old_string: "x = 1", new_string: "x = 2"}}},
+              {type: "text", text: "gamma"},
+              {type: "text", text: " delta"},
+            ],
+          });
+          p.message({id: "te-done", role: "system", event: "served_turn_end", data: {turn_id: "1", reason: "completed"}});
+          p.message({id: "te-stop", role: "system", event: "served_turn_end", data: {turn_id: "2", reason: "user_stop"}});
+          return [...p.entries.values()].map((r) => [r.kind, r.kind === "tool" ? r.name : r.text]);
+          });
+        }""")
+        for fidelity, replay_check in zip((False, True), replay_checks):
+            assert replay_check == [
+                ["assistant", "alpha beta"],
+                ["tool", "edit"],
+                ["assistant", "gamma delta"],
+                ["notice", "Stopped"],
+            ], f"M-1 replay.js projection mismatch (fidelity={fidelity}): {replay_check!r}"
+        assert not page_errors
+    print("M-1 smoke: aborted multi-chunk reply coalesces and keeps Stopped marker across stored/reopen/reload")
+    # The root is idle and its tab is closed: later checks reuse it instead of a new resident session.
+    return root
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -2649,13 +2855,24 @@ def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
         long_fixture = number == 20
+        preview_fallback = number == 1
+        cwd_fallback = number == 2
+        session_cwd = user_home / "fallback-cwd" if cwd_fallback else user_home
+        session_cwd.mkdir(parents=True, exist_ok=True)
         opened = manager.create(
             provider="ollama" if long_fixture else "codex",
             model="fixture:1" if long_fixture else "offline",
-            cwd=user_home, auto_project=False,
+            cwd=session_cwd, auto_project=False,
             project_id=project.project_id if number == 0 else None,
-            name=f"Catalog fixture {number + 1:02d}",
+            name="" if (preview_fallback or cwd_fallback) else f"Catalog fixture {number + 1:02d}",
         )
+        if preview_fallback:
+            opened.store.append_message(
+                with_message_origin(
+                    Message(MessageRole.USER, [TextContent("First line fallback\nsecond line trimmed")]),
+                    MessageOrigin.USER,
+                )
+            )
         if long_fixture:
             for i in range(200):
                 opened.store.append_message(
@@ -2723,7 +2940,16 @@ def check_browser(
         expect(page.locator("#role")).to_have_text("Controller")
         expect(page.get_by_role("listitem")).to_have_count(20)
         expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
+        expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()
+        expect(page.locator("#rows .session-select", has_text="fallback-cwd · ")).to_have_count(1)
+        expect(page.get_by_role("button", name="Untitled session")).to_have_count(0)
         page.screenshot(path=artifacts / "02-after-connect.png")
+        session_filter = page.locator("#session-filter")
+        session_filter.fill("fallback-cwd")
+        expect(page.get_by_role("listitem")).to_have_count(1)
+        expect(page.locator("#list-status")).to_contain_text("Showing 1 of 20 loaded")
+        session_filter.fill("")
+        expect(page.get_by_role("listitem")).to_have_count(20)
         page.get_by_role("button", name="Next", exact=True).press("Enter")
         expect(page.get_by_role("listitem")).to_have_count(1)
         expect(page.locator("#list-status")).to_have_text("Showing 21–21")
@@ -2733,6 +2959,9 @@ def check_browser(
         page.screenshot(path=artifacts / "03-narrow-dark.png", full_page=True)
         page.get_by_role("button", name="Previous").press("Enter")
         expect(page.get_by_role("listitem")).to_have_count(20)
+        page.get_by_role("button", name="First line fallback second line trimmed").click()
+        expect(page.locator("#session-title")).to_have_text("First line fallback second line trimmed")
+        page.get_by_role("button", name="← Sessions").click()
         project = page.locator("#project")
         project.focus()
         project.select_option(label="smoke")
@@ -2757,9 +2986,16 @@ def check_browser(
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
         check_followups(browser, base, tokens, home, release, artifacts)
+        read_render = runpy.run_path(str(Path(__file__).with_name("smoke_web_read_render.py")))
+        read_render["check_read_render"](browser, base, tokens, home)
         check_diffs(browser, base, tokens, home, release, artifacts)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
+        # Each closed tab keeps its session resident for the 90 s reconnect grace, near serve's
+        # resident cap: nav-inbox reuses the M-1 root rather than starting another session.
+        aborted_root = check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
+        nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
+        nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
 
 
 def main(artifacts: Path) -> None:

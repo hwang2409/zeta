@@ -1,4 +1,4 @@
-import {$, phoneMedia} from "./transcript.js";
+import {$, phoneMedia, sessionTitle} from "./transcript.js";
 import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from "./child-replay.js";
 import {childTree, childName} from "./child-tree.js";
 
@@ -91,11 +91,12 @@ function setActionDisabled(el, disabled) {
   }
 }
 
-export function childrenView() {
+export function childrenView(onNavChange = null) {
   const panel = $("children"), draft = $("child-draft"), detail = $("child-detail");
-  const transcript = childTranscript();
+  const transcript = childTranscript(() => void older());
   const tree = childTree(select);
   let root, scope, selection;
+  let pendingChildId = null;
   let savedRootScroll = null;
   let fastRefreshTimer;
   const drafts = new Map();
@@ -135,7 +136,8 @@ export function childrenView() {
       selection.syncAgain = false;
     }
   }
-  function close(focus = false) {
+  function close(focus = false, {fromHistory = false} = {}) {
+    pendingChildId = null;
     if (!paneOpen()) return;
     panel.hidden = true;
     $("transcript").classList.remove("child-view-open");
@@ -144,6 +146,7 @@ export function childrenView() {
       savedRootScroll = null;
     }
     stopReader();
+    if (!fromHistory) onNavChange?.(null, null);
     if (focus) $("open-children").focus();
   }
   function updateBackRoot() {
@@ -161,8 +164,18 @@ export function childrenView() {
     if (selection?.live && selection.stream?.hasPendingApprovals()) runs.add(selection.id);
     return runs;
   }
-  function open() {
-    if (!root) return;
+  function open({fromHistory = false, childId = null} = {}) {
+    if (!root) return false;
+    if (childId) pendingChildId = childId;
+    if (paneOpen()) {
+      if (childId && selection?.id !== childId && known(childId)) {
+        pendingChildId = null;
+        select(childId, {fromHistory: true});
+      } else if (!childId && panel.dataset.narrow === "detail") {
+        panel.dataset.narrow = "tree";
+      }
+      return true;
+    }
     const layout = document.querySelector(".layout");
     if (layout?.dataset.panel) {
       delete layout.dataset.panel;
@@ -174,9 +187,11 @@ export function childrenView() {
     panel.dataset.narrow = "tree";
     panel.hidden = false;
     updateBackRoot();
-    note("children-root", [`Parent: ${root.name || "Untitled session"}`, root.id].filter(Boolean).join(" · "));
+    note("children-root", [`Parent: ${root.name || sessionTitle(root.row)}`, root.id].filter(Boolean).join(" · "));
+    if (!fromHistory) onNavChange?.("children", childId || null);
     $("children-title").focus();
     void refresh();
+    return true;
   }
   const known = (id) => scope?.rows?.get(id) ?? nested.get(id);
   function discover(s, rows, older = false) {
@@ -230,16 +245,19 @@ export function childrenView() {
       }
     }
   }
-  function select(id) {
+  function select(id, {fromHistory = false} = {}) {
     if (!scope?.rows || !known(id)) return;
     if (selection?.id !== id) {
       if (!drafts.has(id)) drafts.set(id, {text: "", revision: 0, notice: "", pending: false, uncertain: false, queued: false});
       selection = {id, draft: drafts.get(id)};
       panel.dataset.narrow = "detail";
+      if (!fromHistory) onNavChange?.("children", id);
       paint(true);
       void join();
     } else {
+      const wasTree = panel.dataset.narrow !== "detail";
       panel.dataset.narrow = "detail";
+      if (!fromHistory && wasTree) onNavChange?.("children", id);
     }
     $("child-title").focus();
   }
@@ -303,9 +321,13 @@ export function childrenView() {
         "Child transcript not connected."));
     const page = s.older ?? s.newest;
     note("child-position", s.older ? "Earlier child history" : page?.model.trimmed ? "Recent child history · preview limited" : page ? "Newest child history" : "");
-    setActionDisabled($("child-older"), !(s.live || s.historyOnly && scope?.rows) || s.paging || page?.before == null);
+    const hasEarlier = Boolean((s.live || s.historyOnly && scope?.rows) && page?.before != null);
+    const canOlder = Boolean(hasEarlier && !s.paging);
+    setActionDisabled($("child-older"), !canOlder);
     setActionDisabled($("child-latest"), !s.newest || s.paging);
-    transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset);
+    transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset, {
+      hasEarlier, canLoadEarlier: canOlder,
+    });
     if (terminal && s.draft.queued && !s.draft.pending && !s.draft.uncertain) {
       s.draft.queued = false;
       s.draft.notice = deliveredNotice;
@@ -431,6 +453,14 @@ export function childrenView() {
       }
       note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
         (nested.size === 0 || hasUndiscoveredNested()) ? discoverHint : "") : "No child runs under this parent.");
+      if (pendingChildId && known(pendingChildId)) {
+        const targetId = pendingChildId;
+        pendingChildId = null;
+        select(targetId, {fromHistory: true});
+      } else if (pendingChildId && (!rows.size || offset == null)) {
+        pendingChildId = null;
+        onNavChange?.("children", null, {replace: true}); // An unknown child id leaves the link.
+      }
       if (selection && !known(selection.id)) {
         selection.live = false;
         selection.receiver = null;
@@ -591,7 +621,7 @@ export function childrenView() {
     }
   }
 
-  $("open-children").onclick = open;
+  $("open-children").onclick = () => open();
   $("child-back-root").onclick = () => {
     const hasPending = (root?.pendingApprovals?.size ?? 0) > 0;
     if (!hasPending) {
@@ -605,7 +635,11 @@ export function childrenView() {
       $("approval-jump")?.click();
     }
   };
-  $("child-back-tree").onclick = () => { panel.dataset.narrow = "tree"; tree.focus(selection?.id); };
+  $("child-back-tree").onclick = () => {
+    panel.dataset.narrow = "tree";
+    onNavChange?.("children", null);
+    tree.focus(selection?.id);
+  };
   $("child-refresh").onclick = () => {
     if ($("child-refresh").getAttribute("aria-disabled") === "true") return;
     void refresh();
@@ -649,10 +683,12 @@ export function childrenView() {
     if (!$("child-compose").hidden && !draft.disabled && !draft.readOnly) draft.focus();
   };
   return {
-    close() { close(false); },
+    open(opts) { open(opts); },
+    close(focus = false, opts) { close(focus, opts); },
+    isOpen() { return paneOpen(); },
     update(next) {
       if (!next || next.id !== root?.id || next.instance !== root?.instance) {
-        close();
+        close(false, {fromHistory: true});
         selection = undefined;
         drafts.clear();
         nested.clear();

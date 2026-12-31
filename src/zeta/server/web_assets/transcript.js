@@ -1,7 +1,35 @@
+import {renderMarkdown} from "./markdown.js";
 import {renderToolCard} from "./diff.js";
 
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
+const startDateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium"});
+
+export function cwdBasename(cwd) {
+  if (typeof cwd !== "string") return "";
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return cwd.trim() ? "/" : "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts.at(-1) || trimmed;
+}
+
+export function sessionTitle(row) {
+  if (!row) return "Untitled session";
+  const name = typeof row.name === "string" ? row.name.trim() : "";
+  if (name) return name;
+  const preview = typeof row.first_message_preview === "string"
+    ? row.first_message_preview.replace(/\s+/g, " ").trim()
+    : "";
+  if (preview) return preview;
+  const base = cwdBasename(row.cwd);
+  const stamp = row.created_at || row.updated_at;
+  const date = stamp ? new Date(stamp) : null;
+  const dateText = date && Number.isFinite(date.valueOf()) ? startDateFormat.format(date) : "";
+  if (base && dateText) return `${base} · ${dateText}`;
+  if (base) return base;
+  if (dateText) return `Session · ${dateText}`;
+  return "Untitled session";
+}
 
 function element(tag, className, text = "") {
   const node = document.createElement(tag);
@@ -15,16 +43,20 @@ function entry(row) {
   li.dataset.kind = row.kind;
   if (row.kind === "tool") {
     li.append(element("details", "tool"));
+  } else if (row.kind === "assistant") {
+    li.append(element("p", "entry-label", "Assistant"), element("div", "entry-text entry-markdown"));
   } else {
-    li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
+    li.append(element("p", "entry-label", {user: "You", notice: "Session"}[row.kind]),
       element("p", "entry-text"));
   }
   return li;
 }
 
-function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
+function render(li, row, {canCopy = false, onCopyToDraft = null, hasEarlier = false, canLoadEarlier = false, onLoadEarlier = null} = {}) {
   if (row.kind === "tool") {
-    renderToolCard(li.firstChild, row);
+    renderToolCard(li.firstChild, row, {hasEarlier, canLoadEarlier, onLoadEarlier});
+  } else if (row.kind === "assistant") {
+    renderMarkdown(li.children[1], row.text);
   } else {
     if (row.kind === "user") {
       li.firstChild.textContent = row.dropped ? "You · dropped" : "You";
@@ -44,7 +76,7 @@ function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
   }
 }
 
-export function transcriptView(onBeforeHide, onCopyToDraft = null) {
+export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
   $("skip").addEventListener("click", () => {
@@ -57,6 +89,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
   let scheduled = false;
   let model;
   let canCopyDraft = false;
+  let hasEarlier = false;
+  let canLoadEarlier = false;
   let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
@@ -81,11 +115,14 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
     }
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
-      if (previous?.row === row && previous?.canCopy === canCopyDraft) continue;
+      // Only tool cards read the earlier-page state; other rows must not re-render when it toggles.
+      const earlierChanged = row.kind === "tool" &&
+        (previous?.hasEarlier !== hasEarlier || previous?.canLoadEarlier !== canLoadEarlier);
+      if (previous?.row === row && previous?.canCopy === canCopyDraft && !earlierChanged) continue;
       const li = previous?.li ?? entry(row);
-      render(li, row, {canCopy: canCopyDraft, onCopyToDraft});
+      render(li, row, {canCopy: canCopyDraft, onCopyToDraft, hasEarlier, canLoadEarlier, onLoadEarlier});
       if (!previous) list.append(li);
-      nodes.set(key, {row, li, canCopy: canCopyDraft});
+      nodes.set(key, {row, li, canCopy: canCopyDraft, hasEarlier, canLoadEarlier});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
     if (pendingAnchor && nodes.size) {
@@ -109,13 +146,15 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
     } else if (follow) bottom();
   }
   return {
-    show(session, {reveal = false} = {}) {
-      layout.classList.toggle("in-session", Boolean(session));
+    show(session, {reveal = false, keepHidden = false} = {}) {
+      if (!keepHidden) layout.classList.toggle("in-session", Boolean(session));
       if (!session) { shownSession = null; return; }
       if (shownSession !== session) {
         shownSession = session;
-        delete layout.dataset.panel;
-        layout.dataset.pane = "transcript";
+        if (!keepHidden) {
+          delete layout.dataset.panel;
+          layout.dataset.pane = "transcript";
+        }
         delete $("transcript").dataset.headOpen;
         $("head-toggle")?.setAttribute("aria-expanded", "false");
         $("open-approvals")?.setAttribute("aria-expanded", "false");
@@ -125,13 +164,14 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
         layout.dataset.pane = "transcript";
       }
       $("session-head").hidden = false;
-      $("session-title").textContent = session.name || "Untitled session";
+      $("session-title").textContent = sessionTitle(session);
       $("session-meta").textContent = [session.session_id, [session.provider, session.model].filter(Boolean).join(" / ")].filter(Boolean).join(" · ");
     },
     catalog() {
       delete layout.dataset.panel;
       $("open-approvals")?.setAttribute("aria-expanded", "false");
       $("open-inbox")?.setAttribute("aria-expanded", "false");
+      layout.classList.remove("in-session");
       layout.dataset.pane = "catalog";
       (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
     },
@@ -157,7 +197,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       return {follow: false, anchor: chosen};
     },
-    update(next, empty, reset = false, anchor = null, {canCopy = false} = {}) {
+    update(next, empty, reset = false, anchor = null, {canCopy = false, hasEarlier: earlier = false, canLoadEarlier: canEarlier = false} = {}) {
       if (anchor) {
         pendingAnchor = anchor;
         follow = false;
@@ -167,6 +207,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       model = next;
       canCopyDraft = Boolean(canCopy);
+      hasEarlier = Boolean(earlier);
+      canLoadEarlier = Boolean(canEarlier);
       $("transcript-empty").textContent = empty;
       if (!scheduled) {
         scheduled = true;

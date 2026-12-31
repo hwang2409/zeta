@@ -1,4 +1,4 @@
-import {$, phoneMedia} from "./transcript.js";
+import {$, phoneMedia, sessionTitle} from "./transcript.js";
 
 export const inboxFeatures = ["state_read_v1", "attention_card_v1", "project_writes_v1", "inbox_reply_to_v1"];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
@@ -21,6 +21,7 @@ const kindLabels = {
   info: "Info", question: "Question", bug_report: "Bug report", change_request: "Change request", reply: "Reply",
 };
 const kindLabel = (kind) => kindLabels[kind] ?? String(kind ?? "");
+const isQuestionKind = (row) => row?.requires_action === true || row?.kind === "decision" || row?.kind === "deferred";
 const nsToDate = (ns) => {
   if (typeof ns !== "number" || !Number.isFinite(ns) || ns <= 0) return null;
   const date = new Date(ns / 1e6);
@@ -42,7 +43,7 @@ const timeNode = (ns, {full = false} = {}) => {
   return node;
 };
 
-export function inboxView() {
+export function inboxView(onPanelChange = null) {
   const panel = $("project-inbox");
   const layout = document.querySelector(".layout");
   const openBtn = $("open-inbox");
@@ -60,12 +61,14 @@ export function inboxView() {
   const projectNames = new Map();
   const sessionNames = new Map();
   const sessionProjectsLoaded = new Set();
-  let connection, owner, draft, detailRow, cursor, projectCursor;
+  let connection, owner, draft, detailRow, detailTrigger, cursor, projectCursor;
   let pagesLoaded = 1;
   let listEpoch = 0;
   let projectLoading = false;
-  let preferredProject = "";
+  let sessionProject = "";
+  let lastUsedProject = "";
   let canAutoSelect = false;
+  let expectedOpen = panel.open;
 
   function senderLabel(sender) {
     if (typeof sender !== "string" || !sender) return "";
@@ -116,6 +119,7 @@ export function inboxView() {
     detail.hidden = true;
     detail.replaceChildren();
     detailRow = undefined;
+    detailTrigger = undefined;
     if (detail.parentElement !== panel) rows.before(detail);
   }
 
@@ -148,18 +152,29 @@ export function inboxView() {
     const reasons = [availability("message", current.row), current.row && availability("reply", current.row)];
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = current.sending || Boolean(current.uncertain);
     $("inbox-write-help").textContent = [...new Set(reasons.filter(Boolean))].join(" ");
-    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "No owner session attached";
+    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "Open a session you control to reply or send.";
   }
 
   function clearDraft() {
     draft = undefined;
     form.hidden = true;
+    $("inbox-compose-meta").hidden = true;
+    $("inbox-compose-meta").replaceChildren();
     question.hidden = true;
     question.replaceChildren();
     if (form.parentElement !== panel) rows.before(form);
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
     $("inbox-write-status").textContent = "";
     $("inbox-write-help").textContent = "";
+  }
+
+  function whyNodes(row) {
+    if (typeof row.why !== "string" || !row.why.length) return [];
+    const whyLabel = text("p", isQuestionKind(row) ? "Why" : "Details");
+    whyLabel.className = "entry-label";
+    const whyBody = text("pre", row.why);
+    whyBody.className = "question-why";
+    return [whyLabel, whyBody];
   }
 
   function renderQuestion(entry) {
@@ -202,14 +217,8 @@ export function inboxView() {
       recBody.className = "question-recommendation";
       nodes.push(recLabel, recBody);
     }
-    if (typeof row.why === "string" && row.why.length) {
-      const whyLabel = text("p", "Why");
-      whyLabel.className = "entry-label";
-      const whyBody = text("pre", row.why);
-      whyBody.className = "question-why";
-      nodes.push(whyLabel, whyBody);
-    }
-    if (!nodes.length) nodes.push(text("p", "No question details stored."));
+    nodes.push(...whyNodes(row));
+    if (!nodes.length) nodes.push(text("p", isQuestionKind(row) ? "No question details stored." : "No details stored."));
     question.replaceChildren(...nodes);
   }
 
@@ -233,7 +242,17 @@ export function inboxView() {
     $("inbox-title").required = !row;
     $("inbox-kind").value = row ? "reply" : "info";
     $("inbox-title").value = row ? (row.title?.trim() ? `Re: ${row.title}` : "Re: attention item") : "";
-    $("inbox-compose-title").textContent = row ? `Reply to ${row.title}` : "Send project message";
+    $("inbox-compose-title").textContent = row ? (row.title || "Attention item") : "Send project message";
+    const composeMeta = $("inbox-compose-meta");
+    composeMeta.replaceChildren();
+    if (row) {
+      const parts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
+      if (parts.length) composeMeta.append(parts.join(" · "));
+      appendStamp(composeMeta, parts.length > 0, timeNode(row.created_ns, {full: true}));
+      composeMeta.hidden = false;
+    } else {
+      composeMeta.hidden = true;
+    }
     $("inbox-message").textContent = row ? "Send correlated message" : "Send message";
     $("inbox-write-status").textContent = "";
     const correlation = $("inbox-correlation");
@@ -259,6 +278,7 @@ export function inboxView() {
     const project = projects.value;
     if (row.project_id !== project) return;
     detailRow = row;
+    detailTrigger = button;
     entry.append(detail);
     detail.hidden = false;
     detail.tabIndex = -1;
@@ -302,6 +322,41 @@ export function inboxView() {
     }
   }
 
+  function readAttention(row, button, entry) {
+    const link = connection;
+    if (row.project_id !== projects.value) return;
+    detailRow = row;
+    detailTrigger = button;
+    entry.append(detail);
+    detail.hidden = false;
+    detail.tabIndex = -1;
+    if (!link?.features.includes("attention_card_v1")) {
+      detail.replaceChildren(text("p", "This server cannot show item details; open it in the zeta TUI."));
+      detail.focus();
+      return;
+    }
+    if (link.role === "observer") {
+      detail.replaceChildren(text("p", "Item details require controller access."));
+      detail.focus();
+      return;
+    }
+    const heading = text("h4", row.title);
+    heading.tabIndex = -1;
+    const meta = document.createElement("p");
+    meta.className = "meta";
+    const metaParts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
+    if (metaParts.length) meta.append(metaParts.join(" · "));
+    appendStamp(meta, metaParts.length > 0, timeNode(row.created_ns, {full: true}));
+    const close = text("button", "Close");
+    close.type = "button";
+    close.onclick = () => { hideDetail(); button.focus(); };
+    // A done item's read view shows its body only: options, recommendation, and reply stay in the TUI.
+    const body = whyNodes(row);
+    if (!body.length) body.push(text("p", "No details stored."));
+    detail.replaceChildren(heading, meta, ...body, close);
+    heading.focus();
+  }
+
   function item(row, mode) {
     const entry = document.createElement("li");
     const isInbox = mode === "inbox";
@@ -319,11 +374,15 @@ export function inboxView() {
     appendStamp(meta, parts.length > 0, timeNode(row.created_ns));
     entry.append(text("strong", title), meta);
     if (row.resolved_by?.message_id) entry.append(text("p", "Closed by message"));
-    if ((isInbox && hexId(row.message_id)) || (!isInbox && row.status === "open" && hexId(row.attention_id))) {
-      const button = text("button", isInbox ? "Read message" : isReadOnly() ? "View" : "Review actions");
+    if ((isInbox && hexId(row.message_id)) || (!isInbox && hexId(row.attention_id))) {
+      const label = isInbox ? "Read message" :
+        (row.status !== "open" || isReadOnly()) ? "View" : "Review actions";
+      const button = text("button", label);
       button.type = "button";
-      button.setAttribute("aria-label", `${button.textContent}: ${title}`);
-      button.onclick = () => isInbox ? void readBody(row, button, entry) : compose(row, button, entry);
+      button.setAttribute("aria-label", `${label}: ${title}`);
+      button.onclick = () => isInbox ? void readBody(row, button, entry) :
+        row.status !== "open" ? readAttention(row, button, entry) :
+        compose(row, button, entry);
       entry.append(button);
     }
     return entry;
@@ -547,25 +606,29 @@ export function inboxView() {
     (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
   }
 
-  function closePanel(focusTrigger = false) {
+  function closePanel(focusTrigger = false, {fromHistory = false, closeDetails = false} = {}) {
     const wasPanel = layout?.dataset.panel === "inbox";
+    const wasOpen = wasPanel || (closeDetails && panel.open);
     if (wasPanel) delete layout.dataset.panel;
     openBtn?.setAttribute("aria-expanded", "false");
-    if (wasPanel && panel.open) {
+    if ((wasPanel || closeDetails) && panel.open) {
+      expectedOpen = false;
       panel.open = false;
       owner?.syncBackground?.(false);
     }
+    if (!fromHistory && wasOpen) onPanelChange?.(null);
     if (focusTrigger && openBtn && openBtn.offsetParent !== null) {
       openBtn.focus();
     }
   }
 
   function maybePreselectProject() {
-    if (!preferredProject || projects.value === preferredProject) return false;
+    const target = sessionProject || lastUsedProject;
+    if (!target || projects.value === target) return false;
     if (projects.value && !canAutoSelect) return false;
-    const exists = [...projects.options].some((option) => option.value === preferredProject);
+    const exists = [...projects.options].some((option) => option.value === target);
     if (!exists) return false;
-    projects.value = preferredProject;
+    projects.value = target;
     canAutoSelect = false;
     clearDraft();
     clearFeedback();
@@ -573,15 +636,24 @@ export function inboxView() {
     return true;
   }
 
-  function openPanel() {
-    if (!layout || panel.hidden) return;
-    layout.dataset.panel = "inbox";
-    openBtn?.setAttribute("aria-expanded", "true");
-    if (!panel.open) panel.open = true;
+  function openPanel({fromHistory = false} = {}) {
+    if (!layout || panel.hidden) return false;
+    const isPhone = Boolean(window.matchMedia?.(phoneMedia)?.matches);
+    const wasOpen = isPhone ? layout.dataset.panel === "inbox" : panel.open;
+    if (isPhone) {
+      layout.dataset.panel = "inbox";
+      openBtn?.setAttribute("aria-expanded", "true");
+    }
+    if (!panel.open) {
+      expectedOpen = true;
+      panel.open = true;
+    }
     if (projects.options.length === 1) void loadProjects();
     else maybePreselectProject();
     owner?.syncBackground?.(true);
-    (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+    if (!fromHistory && !wasOpen) onPanelChange?.("inbox");
+    if (isPhone) (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+    return true;
   }
 
   if (openBtn) {
@@ -591,9 +663,16 @@ export function inboxView() {
     };
   }
   if (closeBtn) closeBtn.onclick = () => closePanel(true);
+  detail.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || detail.hidden) return;
+    event.preventDefault();
+    const trigger = detailTrigger;
+    hideDetail();
+    if (trigger?.isConnected) trigger.focus();
+  });
   panel.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || layout?.dataset.panel !== "inbox") return;
-    if (!form.hidden) return;
+    if (!form.hidden || !detail.hidden) return;
     event.preventDefault();
     closePanel(true);
   });
@@ -607,11 +686,14 @@ export function inboxView() {
   }
 
   panel.ontoggle = () => {
+    const userToggle = panel.open !== expectedOpen;
+    expectedOpen = panel.open;
     if (panel.open) {
       if (projects.options.length === 1) void loadProjects();
       else maybePreselectProject();
     }
     owner?.syncBackground?.(panel.open);
+    if (userToggle) onPanelChange?.(panel.open ? "inbox" : null);
   };
   $("inbox-project-more").onclick = () => void loadProjects();
   $("inbox-refresh").onclick = () => { if (!projects.value) void loadProjects(); else void load(); };
@@ -619,6 +701,7 @@ export function inboxView() {
   $("inbox-compose-toggle").onclick = () => compose();
   projects.onchange = () => {
     canAutoSelect = false;
+    if (projects.value) lastUsedProject = projects.value;
     clearDraft(); clearFeedback(); void load();
   };
   filter.onchange = () => {
@@ -647,7 +730,7 @@ export function inboxView() {
       projectLoading = false;
       projectCursor = undefined;
       pagesLoaded = 1;
-      canAutoSelect = Boolean(preferredProject);
+      canAutoSelect = Boolean(sessionProject || lastUsedProject);
       clearDraft();
       clearFeedback();
       void load();
@@ -667,11 +750,23 @@ export function inboxView() {
     },
     setProject(projectId) {
       const next = typeof projectId === "string" ? projectId : "";
-      if (next !== preferredProject) {
-        preferredProject = next;
-        canAutoSelect = Boolean(next);
+      if (next !== sessionProject) {
+        sessionProject = next;
+        if (next) canAutoSelect = true;
+        if (panel.open && projects.options.length > 1) maybePreselectProject();
       }
     },
-    closePanel(focusTrigger = false) { closePanel(focusTrigger); },
+    rememberSessions(list) {
+      if (!Array.isArray(list)) return;
+      for (const row of list) {
+        if (typeof row?.session_id !== "string" || !row.session_id) continue;
+        const title = sessionTitle(row);
+        if (title && title !== "Untitled session" && !hexId(title)) {
+          sessionNames.set(row.session_id, title);
+        }
+      }
+    },
+    openPanel(opts) { return openPanel(opts); },
+    closePanel(focusTrigger = false, opts) { closePanel(focusTrigger, opts); },
   };
 }
