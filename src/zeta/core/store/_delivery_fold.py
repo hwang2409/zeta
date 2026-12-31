@@ -41,6 +41,11 @@ if TYPE_CHECKING:
 
 
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+# The chain fields only prove which rows a fold covers (``covers_branch``); every
+# fold is self-consistent with them and readers check them against the resident
+# rows. They stay out of equality so a fold-neutral row (a checkpoint) still
+# compares equal in the worker patch install check.
+_PROOF_SLOTS = frozenset({"chain_intact", "chain_tip"})
 
 
 def is_waking_notification(data: Mapping[str, object]) -> bool:
@@ -126,6 +131,8 @@ class DeliveryFold:
         "agent_receipts",
         "approval_decisions",
         "approval_request_seqs",
+        "chain_intact",
+        "chain_tip",
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
@@ -158,7 +165,14 @@ class DeliveryFold:
         self.approval_request_seqs: dict[str, int] = {}
         self.tool_result_seqs: dict[str, int] = {}
         self.tool_result_receipts: dict[str, tuple[str, str]] = {}
-        self.open_tool_calls: set[str] = set()
+        # Insertion-ordered (first call row first), so the open calls answer
+        # unresolved_tool_call_ids() in branch order without a branch decode.
+        self.open_tool_calls: dict[str, None] = {}
+        # The fold proves it covers exactly the active branch when every
+        # applied entry's parent was the previously applied entry, starting at
+        # a root, and the last one is the branch tip (see covers_branch).
+        self.chain_tip: str | None = None
+        self.chain_intact = True
         self.agent_call_ids: set[str] = set()
         self.agent_receipts: list[tuple[str, str]] = []
         self.notification_ids: set[str] = set()
@@ -209,7 +223,10 @@ class DeliveryFold:
             return True
         if not isinstance(other, DeliveryFold):
             return NotImplemented
-        return all(getattr(self, name) == getattr(other, name) for name in self.__slots__)
+        return all(
+            getattr(self, name) == getattr(other, name) for name in self.__slots__
+            if name not in _PROOF_SLOTS
+        )
 
     __hash__ = None
 
@@ -220,7 +237,9 @@ class DeliveryFold:
         new.approval_request_seqs = dict(self.approval_request_seqs)
         new.tool_result_seqs = dict(self.tool_result_seqs)
         new.tool_result_receipts = dict(self.tool_result_receipts)
-        new.open_tool_calls = set(self.open_tool_calls)
+        new.open_tool_calls = dict(self.open_tool_calls)
+        new.chain_tip = self.chain_tip
+        new.chain_intact = self.chain_intact
         new.agent_call_ids = set(self.agent_call_ids)
         new.agent_receipts = list(self.agent_receipts)
         new.notification_ids = set(self.notification_ids)
@@ -286,6 +305,9 @@ class DeliveryFold:
         """
         if approvals is not None:
             approvals.record(entry)
+        if entry.parent_id != self.chain_tip:
+            self.chain_intact = False
+        self.chain_tip = entry.id
         entry_type = entry.type
         if entry_type == "client_delivery" and "outcome" in entry.data:
             self._apply_client_delivery_policy(entry.data)
@@ -361,6 +383,21 @@ class DeliveryFold:
                 # history. Unlike an ack, this confers no delivery evidence.
                 for prompt_id in self.unread_follow_ups():
                     del self.active_prompts[prompt_id]
+
+    def covers_branch(self, tip_id: str | None) -> bool:
+        """Whether this fold was applied along one unbroken chain ending at ``tip_id``.
+
+        Parent ids are unique per row, so such a chain from a root to the tip is
+        exactly the active branch, in branch order.
+        """
+        return self.chain_intact and self.chain_tip == tip_id
+
+    def unresolved_tool_call_ids(self) -> list[str]:
+        """Tool call ids with no result on the folded branch, first call first."""
+        return [
+            call_id for call_id in self.open_tool_calls
+            if call_id not in self.tool_result_seqs
+        ]
 
     def unread_follow_ups(self) -> tuple[str, ...]:
         """The accepted, unstaged sends eligible for return to the parent."""
@@ -446,14 +483,14 @@ class DeliveryFold:
             # O(1) fold read. Add the ids first, then discard the result id
             # below, matching the per-message order of the branch scan it
             # replaces.
-            self.open_tool_calls.add(block.tool_call.id)
+            self.open_tool_calls[block.tool_call.id] = None
             if block.tool_call.name.casefold() == "agent":
                 self.agent_call_ids.add(block.tool_call.id)
                 prior_receipt = self.tool_result_receipts.get(block.tool_call.id)
                 if prior_receipt is not None:
                     self.agent_receipts.append(prior_receipt)
         if tool_result is not None:
-            self.open_tool_calls.discard(tool_result.tool_call_id)
+            self.open_tool_calls.pop(tool_result.tool_call_id, None)
             if tool_result.tool_call_id in self.agent_call_ids:
                 self._record_agent_receipt(tool_result)
 
