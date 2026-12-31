@@ -51,13 +51,7 @@ PROVIDER_MODELS: dict[str, frozenset[str]] = {
     "codex": frozenset(
         {
             "codex-auto-review",
-            "gpt-5.3-codex-spark",
-            "gpt-5.4",
-            "gpt-5.4-mini",
-            "gpt-5.5",
             "gpt-5.6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
             "gpt-reserve",
         }
     ),
@@ -490,22 +484,28 @@ def refused_everywhere(provider: str, model: str, *, now: float | None = None) -
 
 _VERSION_TOKEN = re.compile(r"\d+(?:\.\d+)*")
 _FAMILY_TOKEN = re.compile(r"[a-z]+")
+_DATE_TOKEN = re.compile(r"\d{8}")
 _VENDOR_PREFIXES = frozenset({"gpt", "claude"})
 
 
-def model_family(model: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
-    """The tier family and numeric version of a native model name, or None.
+def model_family(model: str) -> tuple[tuple[str, ...], tuple[int, ...], int] | None:
+    """The tier family, numeric version, and release date of a native model name, or None.
 
-    The name splits on ``-`` after its vendor prefix (``gpt``, ``claude``). Numeric
-    tokens are the version, read part by part (``5.6`` is (5, 6); a trailing date is
-    one more part); the word tokens are the tier family: ``gpt-5.6-sol`` is
-    (("sol",), (5, 6)) and ``claude-opus-4-7`` is (("opus",), (4, 7)). A name with any
-    other token, no family word, or no version has no family.
+    The name splits on ``-`` after its vendor prefix (``gpt``, ``claude``). A trailing
+    8-digit token is the date (0 when absent), never part of the version. The other
+    numeric tokens are the version, read part by part (``5.6`` is (5, 6); trailing
+    zero parts drop, so the alias ``claude-opus-4-0`` is version (4,)); the word
+    tokens are the tier family: ``gpt-5.6-sol`` is (("sol",), (5, 6), 0) and
+    ``claude-opus-4-20250514`` is (("opus",), (4,), 20250514). Rank by (version, date).
+    A name with any other token, no family word, or no version has no family.
     """
 
     prefix, *tokens = model.split("-")
     if prefix not in _VENDOR_PREFIXES:
         return None
+    date = 0
+    if tokens and _DATE_TOKEN.fullmatch(tokens[-1]):
+        date = int(tokens.pop())
     family: list[str] = []
     version: list[int] = []
     for token in tokens:
@@ -515,9 +515,11 @@ def model_family(model: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
             family.append(token)
         else:
             return None
+    while len(version) > 1 and version[-1] == 0:
+        version.pop()
     if not family or not version:
         return None
-    return tuple(family), tuple(version)
+    return tuple(family), tuple(version), date
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,7 +537,7 @@ def model_successor(model: str, *, now: float | None = None) -> ModelSuccessor |
 
     The rule: only when ``refused_everywhere`` holds for the model's provider, pick from
     that provider's fresh complete listings the model with the same tier family
-    (``model_family``) and the highest version, never a hidden one and never across
+    (``model_family``) and the highest (version, date), never a hidden one and never across
     providers. ``account`` names the first account (by name) whose listing holds it.
     Pure. Callers apply it only to configured defaults (a profile ``model`` or
     ``fallback_model``, settings ``model`` or ``memory_model``, ``DEFAULT_MODELS``),
@@ -552,15 +554,17 @@ def model_successor(model: str, *, now: float | None = None) -> ModelSuccessor |
     decisive = _decisive_listings(provider, time.time() if now is None else now)
     if not decisive or any(model in listing.models for listing in decisive):
         return None
-    best: tuple[tuple[int, ...], str] | None = None
+    best: tuple[tuple[int, ...], int, str] | None = None
     for listing in decisive:
         for name in listing.models - listing.hidden:
             candidate = model_family(name)
-            if candidate is not None and candidate[0] == family[0] and (best is None or (candidate[1], name) > best):
-                best = (candidate[1], name)
+            if candidate is not None and candidate[0] == family[0] and (
+                best is None or (candidate[1], candidate[2], name) > best
+            ):
+                best = (candidate[1], candidate[2], name)
     if best is None:
         return None
-    successor = best[1]
+    successor = best[2]
     account = min(
         listing.route.account for listing in decisive
         if listing.route is not None and successor in listing.models
@@ -568,9 +572,14 @@ def model_successor(model: str, *, now: float | None = None) -> ModelSuccessor |
     return ModelSuccessor(model, successor, provider, account)
 
 
-def _newest_first(name: str) -> tuple[bool, tuple[int, ...], str]:
-    family = model_family(name)
-    return family is None, tuple(-part for part in (family[1] if family else ())), name
+def _newest_first(names: Iterable[str]) -> list[str]:
+    """Versioned names by (version, date) newest first, then the rest; ties by name."""
+
+    def rank(name: str) -> tuple[bool, tuple[int, ...], int]:
+        family = model_family(name)
+        return (False, (), 0) if family is None else (True, family[1], family[2])
+
+    return sorted(sorted(names), key=rank, reverse=True)
 
 
 def suggested_model_names(providers: Iterable[str], *, now: float | None = None) -> tuple[str, ...]:
@@ -589,9 +598,8 @@ def suggested_model_names(providers: Iterable[str], *, now: float | None = None)
             set().union(*(listing.models - listing.hidden for listing in listings))
             if listings else set(PROVIDER_MODELS.get(provider, ()))
         )
-        names.extend(sorted(
-            (name for name in shown if not refused_everywhere(provider, name, now=now)),
-            key=_newest_first,
+        names.extend(_newest_first(
+            name for name in shown if not refused_everywhere(provider, name, now=now)
         ))
     return tuple(names)
 

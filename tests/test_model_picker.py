@@ -101,7 +101,7 @@ def test_known_models_merges_static_table_and_live_catalog() -> None:
 
 def test_match_models_is_a_case_insensitive_substring_filter() -> None:
     assert match_models("OPUS", known_models("claude")) == OPUS_MODELS
-    assert match_models(" sol ", known_models("codex")) == ("gpt-5.6-sol",)
+    assert match_models(" RESERVE ", known_models("codex")) == ("gpt-reserve",)
     assert match_models("nope", known_models("claude")) == ()
 
 
@@ -160,10 +160,10 @@ async def test_model_unique_substring_switches_directly(tmp_path: Path) -> None:
 
     assert (
         await create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch_async(
-            app, "/model terra"
+            app, "/model reserve"
         )
-    ).startswith("model: gpt-5.6-terra")
-    assert app.model == "gpt-5.6-terra"
+    ).startswith("model: gpt-reserve")
+    assert app.model == "gpt-reserve"
     assert app._model_picker is None
 
 
@@ -228,17 +228,17 @@ async def test_picker_navigation_wraps_and_select_switches_the_model(
     assert picker is not None and picker.selected == "gpt-5.6-luna"
 
     app.model_picker_move(1)
-    assert picker.selected == "gpt-5.6-sol"
+    assert picker.selected == "gpt-reserve"
     app.model_picker_move(-1)
     assert picker.selected == "gpt-5.6-luna"
     app.model_picker_move(1)
-    assert picker.selected == "gpt-5.6-sol"
+    assert picker.selected == "gpt-reserve"
 
     app.model_picker_select()
     assert app._model_picker is None
     try:
-        await wait_until(lambda: app.model == "gpt-5.6-sol")
-        await wait_until(lambda: "model: gpt-5.6-sol" in output.getvalue())
+        await wait_until(lambda: app.model == "gpt-reserve")
+        await wait_until(lambda: "model: gpt-reserve" in output.getvalue())
     finally:
         await app.loop.close()
 
@@ -257,7 +257,7 @@ async def test_the_picker_card_follows_the_picker_and_never_enters_the_transcrip
         assert "❯ gpt-5.6-luna" in _plain(app._picker_card())
 
         app.model_picker_move(1)
-        assert "❯ gpt-5.6-sol" in _plain(app._picker_card())
+        assert "❯ gpt-reserve" in _plain(app._picker_card())
 
         app.model_picker_cancel()
         assert app._picker_card() is None
