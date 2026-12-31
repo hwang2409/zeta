@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.core.store import ConversationStore
@@ -23,7 +24,7 @@ async def test_owner_cancel_is_scoped_and_idempotent(
     finished = asyncio.Event()
 
     async def watcher() -> None:
-        await finished.wait()
+        await await_or_fail(finished.wait(), what="cancel request")
         owner.unregister("root:1")
 
     task = asyncio.create_task(watcher())
@@ -31,7 +32,7 @@ async def test_owner_cancel_is_scoped_and_idempotent(
     assert owner.cancel("root:1", "unspecified") is True
     assert owner.cancel("root:1", "unspecified") is True
     assert canceled == ["root:1"]
-    await task
+    await await_or_fail(task, what="watcher exits")
     assert owner.cancel("root:1", "unspecified") is False
 
 
@@ -93,7 +94,7 @@ async def test_owner_cancel_only_cancels_selected_subtree(tmp_path: Path) -> Non
     assert canceled == ["root", "grandchild"]
     for task in tasks.values():
         task.cancel()
-    await asyncio.gather(*tasks.values(), return_exceptions=True)
+    await await_or_fail(asyncio.gather(*tasks.values(), return_exceptions=True), what="join watchers")
     for handle in tuple(tasks):
         owner.unregister(handle)
 
@@ -131,7 +132,7 @@ async def test_owner_cancel_follows_reparented_deep_descendants(tmp_path: Path) 
     assert "sibling" not in canceled
     for task in tasks.values():
         task.cancel()
-    await asyncio.gather(*tasks.values(), return_exceptions=True)
+    await await_or_fail(asyncio.gather(*tasks.values(), return_exceptions=True), what="join watchers")
     for handle in ("survivor", "great-grandchild", "sibling"):
         owner.unregister(handle)
 

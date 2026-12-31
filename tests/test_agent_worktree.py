@@ -357,8 +357,13 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path:
     assert lifecycle["state"] == "canceled"
     assert lifecycle["worktree"]["state"] == "kept: canceled"
     if epoch >= 30:
+        from zeta.tui.layout import _child_state_label, _child_worktree_label
+
         assert lifecycle["cancel_reason"] == "superseded"
         assert (lifecycle["worktree"]["head"], lifecycle["worktree"]["dirty"]) == (head, False)
+        # the viewed child's status bar
+        assert _child_state_label(lifecycle) == "canceled: superseded"
+        assert _child_worktree_label(lifecycle) == f"wt w1 @{head[:12]} clean (kept: canceled)"
     else:
         assert "cancel_reason" not in lifecycle and "head" not in lifecycle["worktree"], "an older home stores no new keys"
     assert f"worktree {path} kept (canceled): HEAD {head[:12]}, clean" in text, text

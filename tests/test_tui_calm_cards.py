@@ -121,8 +121,8 @@ def test_child_question_card_hides_the_reply_prefix_instruction() -> None:
 
 
 def test_cancel_card_is_one_line_unless_it_failed() -> None:
-    def cancel(content: str, structured: dict[str, object], is_error: bool) -> str:
-        call = ToolCall("cancel-1", "agent_cancel", {"handle": HANDLE})
+    def cancel(content: str, structured: dict[str, object], is_error: bool, **arguments: str) -> str:
+        call = ToolCall("cancel-1", "agent_cancel", {"handle": HANDLE, **arguments})
         result = ToolResult(call.id, content, is_error=is_error, structured_content=structured)
         return _plain(render_event(StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result)))
 
@@ -130,6 +130,11 @@ def test_cancel_card_is_one_line_unless_it_failed() -> None:
     assert done.strip().startswith("⏺ cancel → ")
     assert done.strip().endswith("· canceled")
     assert len(done.strip().splitlines()) == 1
+    reasoned = cancel(
+        "agent cancellation confirmed", {"handle": HANDLE, "status": "cancellation_confirmed"}, False,
+        reason="no_longer_needed",
+    )
+    assert reasoned.strip().endswith("· canceled · no longer needed"), "the card shows the reason the parent gave"
     failed = cancel("agent error: unknown child handle", {}, True)
     assert "cancel → " in failed and "error" in failed
     assert "unknown child handle" in failed
