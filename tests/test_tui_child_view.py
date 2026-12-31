@@ -3039,3 +3039,62 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
             app.request_exit()
             await await_or_fail(task, what="parked TUI shutdown")
             opened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_root_agent_list_rereads_only_when_the_agent_tree_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _one_child_tui(tmp_path, vim_mode=False) as (app, _pipe, _processed):
+        navigation = app._agent_navigation
+        control = navigation.transcript_control
+        await _wait_until(lambda: [entry.path.name for entry in navigation.entries] == ["root", "1"], what="agent list rows")
+        root_path = navigation.root_path
+        now = [agent_card._monotonic() + 100.0]
+        # test-contract: complexity the recurring tick is driven by a frozen clock; reads are counted at the prepare and sync seams
+        monkeypatch.setattr(agent_card, "_monotonic", lambda: now[0])
+        prepares: list[Path] = []
+        syncs: list[Path] = []
+        prepare = control._prepare_path
+        assert prepare is not None
+        control._prepare_path = lambda path: (prepares.append(path), prepare(path))[1]
+        request_sync = control.request_sync
+        monkeypatch.setattr(control, "request_sync", lambda path, *args: (syncs.append(path), request_sync(path, *args))[1])
+
+        async def tick() -> None:
+            # One recurring tick: a second has passed since the last refresh.
+            now[0] += 1.0
+            navigation.refresh()
+            await navigation.wait_for_publication()
+
+        await tick()
+        prepares.clear()
+        syncs.clear()
+        for _ in range(5):
+            await tick()
+        assert syncs == [] and prepares == [], "an idle root re-read its agent tree with no file changed"
+
+        lifecycle = root_path / "agents" / "1" / "agent_lifecycle.json"
+        stat = lifecycle.stat()
+        os.utime(lifecycle, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        for _ in range(3):
+            await tick()
+        assert syncs == [root_path] and prepares == [root_path], "a changed lifecycle must re-read the tree exactly once"
+
+        with ConversationStore(root_path / "agents", session_id="2") as second:
+            second.start_agent_lifecycle(
+                model="offline", handle="root:2", started_at="2026-01-01T00:00:00+00:00",
+                depth=1, agent_type="worker", description="worker 2",
+            )
+        await tick()
+        assert [entry.path.name for entry in navigation.entries] == ["root", "1", "2"], "a new child must list within one tick"
+
+        with ConversationStore(root_path / "agents", session_id="1") as first:
+            first.finish_agent_lifecycle("completed", final_result="done")
+        await tick()
+        assert [entry.path.name for entry in navigation.entries] == ["root", "2"], "a finished child must leave the list within one tick"
+
+        now[0] += agent_card._AGENT_RECONCILE_INTERVAL_SECONDS
+        syncs.clear()
+        await tick()
+        assert syncs == [root_path], "an unchanged tree is still re-read once per reconcile interval"

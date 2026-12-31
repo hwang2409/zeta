@@ -17,6 +17,7 @@ from ._async_writes import (
     _PresentNotificationsCommand,
     _RecordNotificationDeliveryCommand,
 )
+from ._delivery_fold import is_waking_notification
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
     CHILD_QUESTION_NOTIFICATION_KIND,
@@ -340,7 +341,7 @@ class NotificationStateMixin:
         return [
             self._snapshot_entry(entry)
             for entry in entries
-            if not pending_only or entry.data.get("display_only") is not True
+            if not pending_only or is_waking_notification(entry.data)
         ]
 
     def is_agent_notification_active(

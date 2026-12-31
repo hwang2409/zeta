@@ -16,6 +16,7 @@ from ..checkpoints import ConversationEntry
 from ..checkpoints.mutation import ConversationGenerationConflict
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
+from ._delivery_fold import is_ordinary_child_update, is_waking_notification
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -286,8 +287,8 @@ def _commit_delivery_input(
             if kind == "watch_result" and existing.data != data:
                 raise ValueError("watch result conflicts with the accepted input")
             if (
-                existing.data.get("display_only") is True
-                and data.get("display_only") is not True
+                not is_waking_notification(existing.data)
+                and is_waking_notification(data)
             ):
                 # Upgrade the root's display-only mirror to the model-visible
                 # report (the drain or a sealed retry moved the completion to
@@ -536,7 +537,7 @@ def _stage_delivery_request(
                     break
         priority = [
             entry for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
             and not is_reserved_watch_notice(entry)
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
@@ -566,7 +567,7 @@ def _stage_delivery_request(
         represented_ids = tuple(entry.id for entry in notification_entries)
         published = tuple(
             store._snapshot_entry(entry) for entry in notification_entries
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         )
         return StagedDelivery(
             notification_message,
@@ -601,7 +602,7 @@ def _acknowledge_staged_delivery(
         notifications = tuple(
             store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
             for entry_id in live_ids
-            if store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
+            if is_waking_notification(store._delivery_fold.active_notifications[entry_id].data)
         )
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
@@ -623,7 +624,7 @@ def _admit_terminal(
         notifications = [
             entry
             for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         ]
         pending = bool(prompts or notifications)
         if intent == "segment_end" and not pending:
@@ -663,7 +664,7 @@ def _settle_terminal(
         rows: list[tuple[str, dict[str, Any]]] = []
         folded: list[ConversationEntry] = []
         for entry in store._delivery_fold.active_notifications.values():
-            if entry.data.get("display_only") is True or entry.id in suppressed_ids:
+            if not is_waking_notification(entry.data) or entry.id in suppressed_ids:
                 continue
             disposition = TERMINAL_DISPOSITION[
                 entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
@@ -696,7 +697,9 @@ def _drain_terminal(store: ConversationStore) -> tuple[ConversationEntry, ...]:
         rerouted: list[ConversationEntry] = []
         ack_rows: list[tuple[str, dict[str, Any]]] = []
         for entry in store._delivery_fold.active_notifications.values():
-            if entry.data.get("display_only") is True:
+            # An ordinary child update is never read in a child run (the digest
+            # rides only user turns), so it moves on with the other notices.
+            if not is_waking_notification(entry.data) and not is_ordinary_child_update(entry.data):
                 continue
             late = TERMINAL_DISPOSITION[
                 entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
