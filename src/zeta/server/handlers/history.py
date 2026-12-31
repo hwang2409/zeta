@@ -17,10 +17,11 @@ from ..protocol import (
     ProtocolError,
 )
 from ..runtime import ServerRuntime
-from . import child_run_lifecycle
+from . import child_run_lifecycle, legacy_join_tail
 from .history_projection import (
     _MAX_CACHED_TRANSCRIPT_BYTES,
     HistoryProjection,
+    RawHistoryGroup,
     _cache,
     _CachedProjection,
     _cursor_size_delta,
@@ -196,6 +197,7 @@ def _fit_history_groups(
     window_budget: bool = False,
     notification_context: bool = False,
     retain_prefix: bool = True,
+    raw_tail: dict[int, RawHistoryGroup] | None = None,
 ) -> tuple[
     list[dict[str, object]],
     list[int],
@@ -245,6 +247,7 @@ def _fit_history_groups(
             request_id=request_id,
             forward_empty_size=forward_end_empty,
             backward_empty_size=backward_end_empty,
+            sized_raw=raw_tail[index] if raw_tail is not None else None,
         )
 
     def group_at(index):
@@ -264,7 +267,7 @@ def _fit_history_groups(
     for index in indexes:
         group, size = group_at(index)
         cursor = index if backward else index + 1
-        raw_group = projection.entry_groups[index]
+        raw_group = projection.entry_groups[index] if raw_tail is None else ()
         page_empty_size = (
             backward_empty_base + _cursor_size_delta(cursor or None)
             if backward and backward_empty_base is not None
@@ -297,6 +300,7 @@ def _fit_history_groups(
                 window_budget=window_budget,
                 notification_context=notification_context,
                 empty_page_size=page_empty_size,
+                sized_raw=raw_tail[index] if raw_tail is not None else None,
             )
             if fits or rows or not reserve:
                 break
@@ -396,7 +400,7 @@ def _backward_page_history(
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "before must not exceed history end"
         )
-    rows, selected, response_groups, expanded = _fit_history_groups(
+    _, selected, response_groups, expanded = _fit_history_groups(
         projection,
         range(before - 1, -1, -1),
         end=end,
@@ -412,15 +416,16 @@ def _backward_page_history(
         child_runs=child_runs,
         retain_prefix=retain_prefix,
     )
-    selected.reverse()
-    response_groups.reverse()
-    rows = [row for group in response_groups for row in group]
-    boundary = selected[0] if selected else 0
+    return _backward_page_result(selected, response_groups, validator), expanded
+
+
+def _backward_page_result(selected, response_groups, validator):
+    boundary = selected[-1] if selected else 0
     return {
-        "messages": rows,
+        "messages": [row for group in reversed(response_groups) for row in group],
         "next_before": boundary if boundary > 0 else None,
         "history_validator": validator,
-    }, expanded
+    }
 
 
 def page_history(
@@ -553,6 +558,35 @@ def _legacy_join_key(store, caller: LegacyJoinCaller | None, row_features):
     )
 
 
+def _extended_join_page(store, cached, key, live_key, supplied_validator, projection_features, row_features):
+    """Refit the cached raw tail after a proven append, or None for the full path."""
+    if (
+        key is None or cached is None or cached.tail is None or cached.key[0] == key[0]
+        or supplied_validator is not _MISSING_VALIDATOR
+        or (cached.key[1], *cached.key[3:]) != (key[1], *key[3:])
+    ):
+        return None
+    tail = cached.tail.extend(store, cached.key, key, projection_features)
+    if tail is None:
+        return None
+    validator = history_validator((tail.end, tail.endpoint, key[1]))
+    oldest = next(iter(tail.groups))
+    _, selected, groups, _ = _fit_history_groups(
+        HistoryProjection((), {}), range(tail.end, oldest - 1, -1),
+        end=tail.end, backward=True, validator=validator, retain_prefix=False,
+        raw_tail=tail.groups, **row_features,
+    )
+    # We need either the root or a real rejected group, not just the last
+    # group we happen to have retained.
+    exhausted = len(selected) == tail.end - oldest + 1
+    if (exhausted and oldest != 0) or key != live_key():
+        return None
+    result = _backward_page_result(selected, groups, validator)
+    page = result, *key[2]
+    store._serve_legacy_join_page = legacy_join_tail.JoinPage(key, page, tail.trim(result["next_before"]))
+    return page
+
+
 def _legacy_replay_history(
     store,
     supplied_validator: object,
@@ -570,13 +604,17 @@ def _legacy_replay_history(
         supplied_validator = history_validator(supplied=supplied_validator)
     key = live_key()
     cached = getattr(store, "_serve_legacy_join_page", None)
-    if key is not None and cached is not None and cached[0] == key:
-        page = cached[1]
+    if key is not None and cached is not None and cached.key == key:
+        page = cached.page
         if (
             (supplied_validator is _MISSING_VALIDATOR or supplied_validator == page[0]["history_validator"])
             and key == live_key()
         ):
             return page
+
+    page = _extended_join_page(store, cached, key, live_key, supplied_validator, projection_features, row_features)
+    if page is not None:
+        return page
 
     large_branch = key is not None and (
         sum(getattr(ref, "length", 0) for ref in store.branch_refs()) > _MAX_CACHED_TRANSCRIPT_BYTES
@@ -598,17 +636,19 @@ def _legacy_replay_history(
         page = result, projection.frontier, projection.frontier_row_id
         if not tail_only:
             _publish_projected_page(store, generation, result, expanded, **projection_features)
-        return page, newest, tail_only
+        return page, newest, tail_only, projection
 
     def current(page):
         return key == live_key() and page[1:] == key[2]
 
     # A mismatch uses the old full fitter, even if it can seed the next join.
-    page, newest, tail_only = project(tail_only=large_branch and cached is None)
+    page, newest, tail_only, projection = project(tail_only=large_branch and cached is None)
     if tail_only and not current(page):
         return project(tail_only=False)[0]
     if large_branch and newest and current(page):
-        store._serve_legacy_join_page = key, page
+        tail = legacy_join_tail.JoinTail.from_page(projection, page[0], row_features)
+        if current(page):
+            store._serve_legacy_join_page = legacy_join_tail.JoinPage(key, page, tail)
     return page
 
 
