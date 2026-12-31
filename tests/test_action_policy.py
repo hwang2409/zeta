@@ -327,10 +327,11 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"list.enum": ["action", "fyi"], "offset.minimum": 0},
         ),
         "generate_image": (
-            "prompt=string quality=string size=string",
+            "image=string prompt=string quality=string size=string",
             "prompt",
             {
                 "additionalProperties": False,
+                "image.minLength": 1,
                 "prompt.minLength": 1,
                 "quality.enum": ["auto", "low", "medium", "high"],
                 "size.enum": ["auto", "1024x1024", "1536x1024", "1024x1536"],

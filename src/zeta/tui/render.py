@@ -152,7 +152,7 @@ def _websearch_summary(call: ToolCall, structured: object) -> str | None:
 
 
 def _generated_image_label(structured: object) -> str | None:
-    """One line for a generate_image result: its size, format, and saved path."""
+    """One line for a generate_image result: its size, format, input if edited, and saved path."""
 
     if not isinstance(structured, dict):
         return None
@@ -160,6 +160,9 @@ def _generated_image_label(structured: object) -> str | None:
     if not all(isinstance(value, str) and value for value in fields):
         return None
     size, image_format, path = (_strip_terminal_controls(str(value)) for value in fields)
+    source = structured.get("source")
+    if isinstance(source, str) and source:
+        return f"edited {size} {image_format} {_strip_terminal_controls(source)} -> {path}"
     return f"generated {size} {image_format} -> {path}"
 
 
