@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import multiprocessing
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,8 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
+from tests.support.pool_alert_processes import spawn_in_other_root
 from tests.test_accounts_exhaustion import _codex_token
 from tests.test_anthropic import SSE, client_for
 from tests.test_anthropic_exhaustion import (
@@ -29,7 +31,7 @@ from tests.test_child_hold_wake import _plain, _serve_frames, _usage_limit_reach
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import SessionAccountContext
 from zeta.accounts.exhaustion import classify_subscription_limit
-from zeta.accounts.pool import Choice, Mark, PoolFact, pool_wake_stamp
+from zeta.accounts.pool import Choice, Mark, PoolFact, clear_login_mark, pool_wake_stamp
 from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent import provider_failover, runner
@@ -534,6 +536,53 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         assert tree.wakes == 1, "one wake for the hold, no loop"
         assert tree.failovers() == []
         assert "provider_switch" not in tree.lifecycle()
+        (item,) = await asyncio.to_thread(_attention_items, tree.home)
+        assert item["session_id"] == tree.opened.store.session_id and item["kind"] == "deferred"
+        assert item["title"].startswith("deferred: no usable account for model class "), item["title"]
+        assert "codex:first resets " in item["why"], item["why"]
+    finally:
+        await tree.close()
+
+
+def _attention_items(home: Path) -> list[dict[str, object]]:
+    return [json.loads(path.read_bytes()) for path in sorted((home / "sessions").glob("*/attention/*.json"))]
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_two_roots_see_one_switch_and_only_the_moved_child_reports_it(tmp_path: Path, monkeypatch) -> None:
+    tree_ref: list[Tree] = []
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
+    moved = TargetBackend("codex", "gpt-6.2-sol", tree_ref)
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={},
+        catalog=(_profile("worker", "codex_only"),),
+    )
+    tree_ref.append(tree)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_FIRST, 10.0)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_SECOND, 40.0)
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, moved)
+    out = tmp_path / "root-b.json"
+    try:
+        await tree.start()
+        await tree.ended()
+        assert [item["to_account"] for item in tree.failovers()] == ["codex:second"], "root A's child moved"
+        assert await asyncio.to_thread(tree.loop.account_context.store.pool.marks.wait_idle, 10)
+        # root B is another zeta process on the same host
+        process = multiprocessing.get_context("spawn").Process(
+            target=spawn_in_other_root, args=(str(tree.home), str(out)),
+        )
+        process.start()
+        await asyncio.to_thread(process.join, hang_guard(30))
+        assert process.exitcode == 0
+        process.close()
+        seen = json.loads(out.read_text())
+        assert seen["pin"] == "codex:second", "B's next spawn skips the account A's child left"
+        (row,) = [row for row in seen["pool"]["accounts"] if row["account"] == "codex:first"]
+        assert row["mark"] is not None and row["mark"]["until"] > time.time(), row
+        assert seen["pool"]["alert"] is None and seen["attention"] == [], "B gets no notice"
+        assert await asyncio.to_thread(_attention_items, tree.home) == [], "a move files no attention item"
     finally:
         await tree.close()
 
@@ -1325,12 +1374,17 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
         assert await asyncio.to_thread(tree.loop.account_context.store.pool.marks.wait_idle, 10)
         # the operator logs codex:first in again: one usable-again fact wakes the pool once
         store = AccountStore(tree.home)
-        assert await asyncio.to_thread(store.pool.commit, [PoolFact(str(CODEX_FIRST), "login", None)])
+        (item,) = await asyncio.to_thread(_attention_items, tree.home)
+        assert item["status"] == "open" and "codex:first needs login" in item["why"], item
+        # S5's login publication step: the same call every login path makes
+        assert await asyncio.to_thread(clear_login_mark, store.credential_path(CODEX_FIRST))
         assert await asyncio.to_thread(pool_wake_stamp, tree.home) != stamp
         await tree.ended()
         assert decisions == ["login_required", "login_required"], "the wake runs Deciding once"
         assert builds == [], "the same account and model resume on the child's own backend"
         assert tree.wakes == 2 and len(tree.holds()) == 1, "the completion is the only other wake"
+        (item,) = await asyncio.to_thread(_attention_items, tree.home)
+        assert (item["status"], item["decision"]) == ("resolved", "accounts available again: codex:first")
     finally:
         await tree.close()
 

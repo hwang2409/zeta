@@ -140,6 +140,7 @@ PRODUCT_NEUTRAL = {
         ),
         "store lock file",
     ),
+    "zeta.accounts.pool_alert": "os.kill(pid, 0) liveness probe of the serve discovery pid; its tests carry the mark",
     "zeta.core.project_context": "git discovery; same behavior on both OSes, tests that run git directly are selected",
     "zeta.providers.anthropic": "darwin-gated keychain read; its tests set sys.platform",
     "zeta.remote_sync": "one git query and a lock file; the ssh transport is zeta.remote_sync.ssh",
