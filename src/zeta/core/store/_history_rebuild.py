@@ -64,19 +64,25 @@ def rebuild_history_index(store: ConversationStore) -> None:
         writer.close()
 
 
-def recover_closed_history(path: Path, directory_fd: int) -> bool | None:
-    """Rebuild a known finished store's index, without opening a runtime.
+def catch_up_history(path: Path, directory_fd: int) -> bool | None:
+    """Catch a store's lagging index up to its committed log, without opening a runtime.
 
-    None means temporary lock contention: a runtime or append/snapshot holder
-    is active. False means the source is unavailable or corrupt. Hold both
-    existing lock files through validation and publication; a momentary
+    None means temporary lock contention: an append or snapshot holder is
+    active. False means the source is unavailable or corrupt. Lock order is
+    the runtime lease, then ``.lock``, both non-blocking. A finished store
+    (free runtime lease) is revalidated and rebuilt if needed. A live
+    store's runtime keeps its lease: then ``.lock`` alone stops its appends,
+    and only the rows its existing index is missing are added, so the
+    owner's own update finds a contiguous index or one already at its facts.
+    Hold the locks through validation and publication; a momentary
     observation that a writer is absent is not sufficient.
     """
     from ._store import ConversationStore
 
-    session_files.require_off_loop_lock("closed history recovery")
+    session_files.require_off_loop_lock("history catch-up")
     directory = os.fstat(directory_fd)
     with ExitStack() as locks:
+        finished = True
         for name in (RUNTIME_LEASE_NAME, ".lock"):
             try:
                 fd = session_files.open_session_file(directory_fd, name, os.O_RDWR)
@@ -86,9 +92,13 @@ def recover_closed_history(path: Path, directory_fd: int) -> bool | None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return None
+                if name != RUNTIME_LEASE_NAME:
+                    return None
+                finished = False  # A live runtime: suffix only, under .lock.
             except OSError:
                 return False
+        if not finished and not session_files.regular_file_exists(directory_fd, HistoryIndex._NAME):
+            return None  # A live owner rebuilds its own lost index.
         try:
             with ConversationStore(
                 path.parent, session_id=path.name, _read_only=True, _must_exist=True,
@@ -96,7 +106,12 @@ def recover_closed_history(path: Path, directory_fd: int) -> bool | None:
             ) as observer:
                 index = HistoryIndex(path, observer.directory_fd)
                 try:
-                    _sync_validated_history(observer, index)
+                    if finished:
+                        _sync_validated_history(observer, index)
+                    else:
+                        index.catch_up_validated(
+                            observer._history_index_facts(), observer._resident_rows.lazy_branch()
+                        )
                     return index.available
                 finally:
                     index.close()

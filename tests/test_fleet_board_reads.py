@@ -5,15 +5,19 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from tests.support.owned import await_or_fail, hang_guard
 from zeta import fleet_board
+from zeta.core import history_status
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
+from zeta.core.store._history_rebuild import history_index_ready
 from zeta.fleet_board import (
     BoardPage,
     BoardStatus,
@@ -25,6 +29,7 @@ from zeta.fleet_board import (
     read_board,
     reserve_ci,
 )
+from zeta.protocol.types import Message, MessageRole, TextContent
 
 pytestmark = pytest.mark.platform
 NOW = '2026-12-30T12:00:00+00:00'
@@ -122,13 +127,12 @@ async def test_reads_advance_in_bounded_batches(
         assert {c.child_instance_id for c in page.children} == {f'{root.name}:{i}' for i in range(1, 6)}
 
         # A sync commit on the loop leaves the live history index behind its
-        # file: the board reads PARTIAL at the last verified tip, never
-        # UNAVAILABLE, until the store's next commit catches its index up.
+        # file: the read itself catches the index up, with no later commit.
         monkeypatch.setattr(_projection, 'ADVANCE_PASSES', 8)
         store.append_child_run_started(f'{root.name}:6', None, None, 'offline', NOW)
-        behind = await _read(root)
-        assert behind.status is BoardStatus.PARTIAL, 'a live root with a lagging index read as unavailable'
-        assert behind.watermark is not None and behind.watermark.row_id == row.id
+        page = await _current(root, reads=1)
+        assert page.watermark is not None and page.watermark.sequence == row.seq + 1
+        assert f'{root.name}:6' in {c.child_instance_id for c in page.children}
         row = await store.append_child_run_started_async(f'{root.name}:7', None, None, 'offline', NOW)
         page = await _current(root, reads=1)
         assert page.watermark is not None and page.watermark.row_id == row.id
@@ -251,7 +255,7 @@ async def test_board_recovers_finished_lead_after_runtime_unlock(
 ) -> None:
     closing, unlock_now = threading.Event(), threading.Event()
     recoveries: list[bool | None] = []
-    recover = _projection.recover_closed_history
+    recover = _projection.catch_up_history
 
     def observe_recovery(path, fd):
         outcome = recover(path, fd)
@@ -259,7 +263,7 @@ async def test_board_recovers_finished_lead_after_runtime_unlock(
         return outcome
 
     # test-contract: seam observe recovery contention while the runtime still holds its lease.
-    monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
+    monkeypatch.setattr(_projection, 'catch_up_history', observe_recovery)
     manager = SessionManager(tmp_path)
     opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
     store, root = opened.store, opened.store.session_dir
@@ -370,7 +374,7 @@ async def test_permanent_unavailable_closed_lead_stays_partial_without_spinning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     recoveries: list[bool | None] = []
-    recover = _projection.recover_closed_history
+    recover = _projection.catch_up_history
 
     def observe_recovery(path, fd):
         outcome = recover(path, fd)
@@ -378,7 +382,7 @@ async def test_permanent_unavailable_closed_lead_stays_partial_without_spinning(
         return outcome
 
     # test-contract: seam count recovery attempts per read.
-    monkeypatch.setattr(_projection, 'recover_closed_history', observe_recovery)
+    monkeypatch.setattr(_projection, 'catch_up_history', observe_recovery)
     manager = SessionManager(tmp_path)
     store, root, lead_id, _, lead_path = await _finished_lead(manager, tmp_path)
     try:
@@ -487,6 +491,177 @@ async def test_reads_stay_out_of_the_session_and_never_hold_it_in_use(
         await await_or_fail(read, what='parked board read')
         assert not root.exists()
         assert not _projection.board_path(root).exists(), 'a board read outlived its deleted root'
+    finally:
+        release.set()
+        if read is not None:
+            await await_or_fail(read, what='parked board read')
+
+
+async def _live_lead(manager: SessionManager, tmp_path: Path) -> tuple[ConversationStore, ConversationStore, Path, str, str]:
+    """A live root whose live lead started one grandchild; both hold their runtime lease."""
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    lead_id, child = f'{root.name}:1', f'{root.name}:1:2'
+    _lifecycle(root, lead_id)
+    _lifecycle(root, child)
+    await store.append_child_run_started_async(lead_id, None, None, 'offline', NOW)
+    lead = await asyncio.to_thread(
+        ConversationStore, root / 'agents', session_id='1', cwd=tmp_path,
+        _storage_lease=store._storage_lease, _owner_surface='child',
+    )
+    await lead.append_child_run_started_async(child, lead_id, None, 'offline', NOW)
+    return store, lead, root, lead_id, child
+
+
+def _lease_held(session: Path) -> bool:
+    with (session / 'runtime.lease').open('r+b') as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return False
+
+
+def _turn(text: str) -> Message:
+    return Message(MessageRole.ASSISTANT, [TextContent(text)])
+
+
+async def test_live_lead_on_loop_append_reads_current_without_another_commit(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path)
+    store, lead, root, lead_id, child = await _live_lead(manager, tmp_path)
+    try:
+        assert {e.child_instance_id for e in (await _current(root)).children} == {lead_id, child}
+        # A child loop writes each turn message synchronously on the event loop.
+        lead.append_message(_turn('waiting for my worker'))
+        assert _lease_held(lead.session_dir), 'the lead must still be live'
+        journal = lead.session_dir / 'conversation.jsonl'
+        committed = journal.read_bytes()
+        page = await _current(root, reads=2)
+        assert {e.child_instance_id for e in page.children} == {lead_id, child}, 'the live lead lost its grandchild'
+        assert journal.read_bytes() == committed, 'a board read wrote the lead transcript'
+    finally:
+        await asyncio.to_thread(lead.close)
+        await asyncio.to_thread(store.close)
+
+
+async def test_live_root_on_loop_append_reads_current(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    try:
+        _lifecycle(root, f'{root.name}:1')
+        await store.append_child_run_started_async(f'{root.name}:1', None, None, 'offline', NOW)
+        await _current(root, reads=1)
+        store.append_message(_turn('root turn'))
+        assert _lease_held(root)
+        page = await _current(root, reads=2)
+        assert [e.child_instance_id for e in page.children] == [f'{root.name}:1']
+        assert page.watermark is not None and page.watermark.sequence == store._history_index_facts()['last_seq']
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+async def test_closed_root_with_lagging_index_is_repaired_by_a_read(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    try:
+        _lifecycle(root, f'{root.name}:1')
+        await store.append_child_run_started_async(f'{root.name}:1', None, None, 'offline', NOW)
+        history = root / 'history-index.sqlite3'
+        indexed = history.read_bytes()
+        store.append_message(_turn('last root turn'))
+        rows = store._history_index_facts()['last_seq']
+    finally:
+        await asyncio.to_thread(store.close)
+    # The runtime died before any off-loop commit caught its index up.
+    history.write_bytes(indexed)
+    assert not _lease_held(root)
+    page = await _current(root, reads=2)
+    assert [e.child_instance_id for e in page.children] == [f'{root.name}:1']
+    assert page.watermark is not None and page.watermark.sequence == rows
+
+
+async def test_owner_appends_after_an_external_catch_up(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path)
+    store, lead, root, lead_id, child = await _live_lead(manager, tmp_path)
+    second = f'{root.name}:1:3'
+    history = lead.session_dir / 'history-index.sqlite3'
+
+    def stored() -> tuple[dict[str, object], tuple[int, int]]:
+        with closing(sqlite3.connect(f'file:{history}?mode=ro', uri=True)) as db:
+            facts, projection = history_status.stored_facts(db), history_status.load(db)
+        assert facts is not None and projection is not None
+        return facts, projection[:2]
+
+    try:
+        await _current(root)
+        # On-loop rows the owner never indexes itself, including a counted checkpoint.
+        lead.append_message(_turn('before the read'))
+        lead.append_checkpoint('external')
+        await _current(root, reads=2)  # The read catches the live lead's index up.
+        assert stored()[1] == (0, 1) and not lead._history_index.available
+
+        # The owner appends again on the loop, then its next read catches up
+        # only the suffix after the boundary another writer indexed.
+        lead.append_message(_turn('after the read'))
+        assert await asyncio.to_thread(history_index_ready, lead)
+        projection = lead.slash_status_projection()
+        assert projection is not None and projection[:2] == (0, 1), \
+            'the owner folded its stale status projection over rows another writer indexed'
+
+        # An off-loop commit, then the owner's own history read and the board.
+        _lifecycle(root, second)
+        await lead.append_child_run_started_async(second, lead_id, None, 'offline', NOW)
+        latest = await asyncio.to_thread(lead.tui_history_index_page, {'backward': True, 'before': None})
+        assert latest is not None and latest.groups[-1][-1].type == 'child_run_started'
+        assert lead._history_index.available, 'the owner did not accept the externally advanced index'
+        facts, counts = stored()
+        assert {key: facts[key] for key in history_status.facts(lead._history_index_facts())} \
+            == history_status.facts(lead._history_index_facts())
+        assert counts == lead.slash_status_projection()[:2] == (0, 1)
+        page = await _current(root, reads=2)
+        assert {e.child_instance_id for e in page.children} == {lead_id, child, second}
+    finally:
+        await asyncio.to_thread(lead.close)
+        await asyncio.to_thread(store.close)
+
+
+async def test_board_read_after_discard_timeout_never_recreates_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    advance = _projection.advance_board
+
+    def parked_advance(path, fd):
+        if not entered.is_set():
+            entered.set()
+            if not release.wait(hang_guard()):
+                raise TimeoutError('parked board read was not released')
+        return advance(path, fd)
+
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    root = opened.store.session_dir
+    read = None
+    try:
+        await opened.store.append_child_run_started_async(f'{root.name}:1', None, None, 'offline', NOW)
+    finally:
+        await asyncio.to_thread(opened.store.close)
+    # test-contract: seam park the read inside the board lock before its first write pass.
+    monkeypatch.setattr('zeta.fleet_board._read.advance_board', parked_advance)
+    # test-contract: latency the deletion's discard gives up on the busy board lock.
+    monkeypatch.setattr(_projection, 'LOCK_SECONDS', 0.05)
+    try:
+        read = asyncio.create_task(_read(root))
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await asyncio.to_thread(manager.delete, root.name)
+        assert not root.exists() and not _projection.board_path(root).exists()
+        release.set()
+        page = await await_or_fail(read, what='parked board read')
+        assert page.status is not BoardStatus.CURRENT
+        assert not _projection.board_path(root).exists(), 'a read recreated a discarded root board'
     finally:
         release.set()
         if read is not None:

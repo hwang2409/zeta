@@ -19,7 +19,7 @@ from .._unix_permissions import Absent, private_dir
 from ..core import session_files
 from ..core.store._child_runs import child_run_segments
 from ..core.store._history_index import HistoryIndex, HistoryIndexError
-from ..core.store._history_rebuild import recover_closed_history
+from ..core.store._history_rebuild import catch_up_history
 from ._ci import child_components
 
 # A home-level derived cache, one file per root, never inside a session tree:
@@ -428,8 +428,20 @@ def _advance(
     return False
 
 
+def _root_present(path: Path, fd: int) -> bool:
+    """The pinned root is still the named one: a deletion's discard may have given up waiting."""
+    try:
+        named = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    pinned = os.fstat(fd)
+    return (named.st_dev, named.st_ino) == (pinned.st_dev, pinned.st_ino)
+
+
 def _apply(path: Path, fd: int) -> bool | None | list[str]:
-    """One batch per source; return candidates for closed-index recovery when stalled."""
+    """One batch per source; return stalled sources to catch up when no source progressed."""
+    if not _root_present(path, fd):
+        return None  # Never recreate a discarded root's board.
     with database(path, write=True) as db:
         _prepare(db)
         unindexed = unindexed_live_children(db)
@@ -450,12 +462,10 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
         complete = len(sources) <= SOURCE_LIMIT and len(unindexed) <= SOURCE_LIMIT
         if complete and all(outcomes):
             return True
-        if outcomes[-1] is True:
-            return [transcript for (transcript, _), outcome in zip(selected, outcomes[:-1], strict=True)
-                    if outcome is None and db.execute(
-                        'SELECT terminal_rank IS NOT NULL FROM child WHERE child_id=?', (transcript,),
-                    ).fetchone() == (1,)]
-        return None
+        # Any stalled source may only lag its log: a live store's on-loop
+        # append leaves its index behind until the owner's next off-loop commit.
+        return [transcript for (transcript, _), outcome in zip(
+            [*selected, (ROOT_TRANSCRIPT, None)], outcomes, strict=True) if outcome is None]
 
 
 def _pass(root_path: Path, fd: int) -> bool | None:
@@ -468,13 +478,13 @@ def _pass(root_path: Path, fd: int) -> bool | None:
         outcome = _apply(root_path, fd)
         if not isinstance(outcome, list):
             return outcome
-        # No board write transaction during validation. Rebuild at most one
-        # closed transcript per pass; busy or unavailable sources do not block siblings.
+        # No board write transaction during validation. Catch up at most one
+        # transcript per pass; busy or unavailable sources do not block siblings.
         for transcript in outcome:
             try:
                 with transcript_directory(fd, root_path.name, transcript) as child_fd:
-                    path = root_path.joinpath(*child_components(root_path.name, transcript))
-                    recovered = recover_closed_history(path, child_fd)
+                    path = root_path.joinpath(*child_components(root_path.name, transcript)) if transcript else root_path
+                    recovered = catch_up_history(path, child_fd)
                     if recovered is True:
                         # Continue only if the index can actually be consumed.
                         # Failed or raced recovery must not spin.
