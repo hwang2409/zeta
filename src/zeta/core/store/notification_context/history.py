@@ -14,7 +14,7 @@ from . import _ROW, ASSOCIATED_EVENT, STAGED_CONTEXT
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from ...checkpoints import ConversationEntry
     from .fold import AssociationFold
@@ -24,6 +24,20 @@ def affects_ownership(entry: ConversationEntry) -> bool:
     return entry.type in {_ROW, 'notification_ack'} or (
         entry.type == 'message' and STAGED_CONTEXT in (entry.data['message'].get('metadata') or {})
     )
+
+
+def requires_rebuild(
+    entries: Iterable[ConversationEntry], proves_no_registrations: Callable[[], bool],
+) -> bool:
+    has_ack = False
+    for entry in entries:
+        if entry.type == 'notification_ack':
+            has_ack = True
+        elif affects_ownership(entry):
+            return True
+    # An ack can consume an existing registration, but it cannot create one.
+    # Use the pinned fact from physical ingestion, not a negative cache lookup.
+    return has_ack and not proves_no_registrations()
 
 
 def public_entry_data(kind: str, data: dict) -> dict:

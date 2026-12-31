@@ -15,6 +15,7 @@ from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.explicit_finish import IdleNudgeLifecycle
 from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.agent.recovery_lease import activate_agent_children
+from zeta.agent.turn_limit import parse_turn_limit_result
 from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
@@ -99,21 +100,44 @@ async def test_display_only_wait_preserves_idle_nudge_budget(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["late-answer", "last-turn-restart", "charged-restart"])
+@pytest.mark.parametrize("mode", [
+    "legacy-late-answer", "legacy-last-turn", "late-answer", "last-turn-restart", "charged-restart",
+])
 async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, observe):
-    restart = mode != "late-answer"
+    restart = mode in {"last-turn-restart", "charged-restart"}
+    legacy_last_turn = mode == "legacy-last-turn"
+    limited = restart or legacy_last_turn
+    if mode in {"legacy-late-answer", "legacy-last-turn"}:
+        (tmp_path / "storage-format.json").write_text('{"writer_epoch":12}\n')
     root = tmp_path / "sessions"
     first = ScriptedTurn(tool_calls=[ASK, _finish("early")])
     done = ScriptedTurn(tool_calls=[_finish("settled")])
     with ConversationStore(root, cwd=tmp_path) as store:
         session_id = store.session_id
-        loop = _loop(store, monkeypatch, [first] if restart else [first, done],
-                     limit=1 if restart else None)
+        loop = _loop(store, monkeypatch, [first] if limited else [first, done],
+                     limit=1 if limited else None)
         reached, ended = observe
         try:
             run_id = await await_or_fail(runner.spawn_child(loop, agent_type="run", task="work", cwd=None),
                                          what="start asking child")
             await await_or_fail(reached.wait(), what="child becomes idle or ends")
+            if legacy_last_turn:
+                assert ended == [run_id], "exhausted legacy child must end without waiting for an answer"
+                await await_or_fail(loop._background_owner.wait(), what="legacy turn-limit completion")
+                assert len(loop.backend.calls) == 1
+                receipt, = (
+                    entry.data for entry in store.agent_notifications(pending_only=False)
+                    if entry.data.get("child_instance_id") == run_id
+                    and entry.data.get("status") == "completed"
+                )
+                path = Path(receipt["child_session_path"])
+                state, _ = read_child_lifecycle(store, path)
+                assert isinstance(state, LoadedAgentLifecycle)
+                assert state.value["state"] == "completed"
+                assert state.value["turns_used"] == 1
+                assert parse_turn_limit_result(state.value["final_result"], path) is not None
+                assert (path / "turn-limit-handoff.md").is_file()
+                return
             assert not ended, "unanswered question must hold the child, not end it"
             marker = store.agent_children()[run_id]
             path = Path(marker["child_session_path"])
@@ -136,8 +160,12 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
                 assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")
                 assert len(loop.backend.calls) == 2
-                assert len(ended) == 1
+                assert ended == [run_id]
                 assert not _cards(store)
+                with ConversationStore(path.parent, session_id=path.name, _read_only=True) as child:
+                    assert child.pending_prompt_queue.explicit_finish_report_snapshot() == {
+                        "status": "done", "summary": "approved",
+                    }
         finally:
             await await_or_fail(loop.close(), what="close original parent")
     if not restart:

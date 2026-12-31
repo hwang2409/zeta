@@ -9452,7 +9452,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet, usage"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -9601,7 +9601,7 @@ async def test_serve_request_attention_kind_is_in_tool_end_result(
                     ToolCall(
                         "attention-call",
                         "request_attention",
-                        {"title": "answer", "why": "context", "kind": "answer"},
+                        {"ask": "answer", "why": "context", "kind": "answer"},
                     )
                 ]
             ),
@@ -9611,7 +9611,7 @@ async def test_serve_request_attention_kind_is_in_tool_end_result(
                     ToolCall(
                         "default-attention-call",
                         "request_attention",
-                        {"title": "decision", "why": "choose"},
+                        {"ask": "decision", "why": "choose"},
                     )
                 ]
             ),

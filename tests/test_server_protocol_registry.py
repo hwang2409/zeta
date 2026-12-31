@@ -126,7 +126,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         fleet_read_v1:fleet.list fleet_read_v1:fleet.brief
         fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
@@ -336,6 +336,7 @@ _OWNER_FAILURE_CASES = {
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
+    "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
 }
 
 
@@ -370,7 +371,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
-            controllers=SimpleNamespace(require_current=lambda *_args: None),
+            controllers=SimpleNamespace(require_current=lambda *_args: None, resident=lambda _session_id: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
@@ -677,6 +678,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "usage",
         "vim",
     }
     assert all(
@@ -2070,6 +2072,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2084,7 +2087,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "fleet_send_v1" in storage_gated_off(26)
     assert "fleet_send_v1" in storage_gated_off(27)
     assert "fleet_send_v1" in storage_gated_off(28)
-    assert "fleet_send_v1" not in storage_gated_off(29)
+    assert "fleet_send_v1" in storage_gated_off(29)
+    assert "fleet_send_v1" not in storage_gated_off(30)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS,
@@ -2093,6 +2097,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
@@ -2105,6 +2110,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
         "fleet_send_v1", "resident_budget_ceiling_v1",
@@ -2114,23 +2120,32 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_26.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None
     assert upgrade_27.features == (
-        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.REPLY_CAUSE,
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
+        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["fleet_send_v1"]
-    # a home at 28 written by main upgrades to the provisional fleet epochs 29 (delivery) and 30.
+    # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None
-    assert upgrade_28.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
+    assert upgrade_28.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.ATTENTION_DEFAULT,
+    )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["fleet_send_v1"]
-    # child notice disposition (epoch 30) changes stored notification rows only, no serve method or field.
+    # a home at 29 upgrades to fleet delivery (epoch 30) and child notice disposition (epoch 31).
     upgrade_29 = storage_upgrade(29)
     assert upgrade_29 is not None
-    assert upgrade_29.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
-    assert storage_upgrade(30) is None
+    assert upgrade_29.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["fleet_send_v1"]
+    # child notice disposition (epoch 31) changes stored notification rows only, no serve method or field.
+    upgrade_30 = storage_upgrade(30)
+    assert upgrade_30 is not None
+    assert upgrade_30.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == []
+    assert storage_upgrade(31) is None

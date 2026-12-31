@@ -25,9 +25,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from ...protocol.types import Message, ToolResult, ToolUseContent
+from ...protocol.types import Message, MessageOrigin, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
 from ..child_notice import board_only
+from ..child_questions import answer_question_id
 from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND, FLEET_NOTIFICATION_KIND
 
@@ -337,6 +338,21 @@ class DeliveryFold:
             self.prompt_messages.pop(prompt_id, None)
         elif entry_type == "terminal_transition":
             self.last_terminal_transition = entry
+            if entry.data["action"] == "finish":
+                # Unhandled follow-ups leave the live queue, not the durable
+                # history. Unlike an ack, this confers no delivery evidence.
+                for prompt_id in self.unread_follow_ups():
+                    del self.active_prompts[prompt_id]
+
+    def unread_follow_ups(self) -> tuple[str, ...]:
+        """The accepted, unstaged sends eligible for return to the parent."""
+        return tuple(
+            prompt_id for prompt_id, entry in self.active_prompts.items()
+            if prompt_id not in self.prompt_messages
+            and entry.data.get("origin") in {MessageOrigin.AGENT_SEND.value, MessageOrigin.USER.value}
+            # The same reply syntax is used by legacy (non-durable) questions.
+            and answer_question_id(entry.data["text"]) is None
+        )
 
     def _apply_client_delivery_policy(self, data: Mapping[str, object]) -> None:
         previous = self._delivery_policy

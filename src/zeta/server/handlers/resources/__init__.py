@@ -1,6 +1,9 @@
 """Serve resource families, each with a local feature flag and method list."""
 
+from types import SimpleNamespace
+
 from ... import attention_forms
+from ...resource_protocol import Access, ResourceMethod
 from . import (
     account_list,
     agent_catalog,
@@ -28,6 +31,20 @@ from . import (
 )
 from .fleet import send as fleet_send
 
+
+async def _usage_query(client, request_id, params, controller):
+    # imported here: the adapter imports serve's protocol table, which collects these families
+    from ..usage import usage_query
+
+    return await usage_query(client, request_id, params, controller)
+
+
+# usage_read_v1: the controller-only usage_query resource; its adapter is handlers/usage.py,
+# which cannot be a family module because it imports the protocol table at load time.
+usage = SimpleNamespace(
+    FEATURE="usage_read_v1", METHODS=(ResourceMethod("usage_query", Access.CONTROLLER_READ, _usage_query),),
+)
+
 FAMILIES = (
     attention_forms,
     home_settings,
@@ -54,4 +71,5 @@ FAMILIES = (
     resume_candidates,
     fleet,
     fleet_send,
+    usage,
 )

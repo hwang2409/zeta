@@ -258,6 +258,8 @@ def test_unconfirmed_red_reverts_nothing_and_keeps_the_push_red(
     head = gate.repo.pull(41, {"tests/test_x.py": "other\n"})
     gate.set("GET pulls/41", pr_reply(head))
     gate.set(f"GET commits/{head}/check-runs", checks(head, extra=("merge resolution",)))  # unlabeled: no PR macOS
+    gate.set("DELETE issues/41/labels/macos", {"status": 404, "body": {}})  # the hold requests one PR macOS run
+    gate.set("POST issues/41/labels", {"body": [{"name": "macos"}]})
     code, output = gate.run("run", "41", "--lane", "a")
     assert code == 1 and f"main macOS red on {main.red[:12]}" in output and gate.merges() == [], output
 
@@ -272,6 +274,8 @@ def revert_checks(gate: Harness, main: Main) -> str:
 def test_exact_revert_passes_the_file_hold_and_merges_through_the_gate(gate: Harness) -> None:
     main = proposed(gate)
     tip = revert_checks(gate, main)
+    gate.set(f"DELETE issues/{REVERT}/labels/macos", {"status": 404, "body": {}})  # the hold requests one PR macOS run
+    gate.set(f"POST issues/{REVERT}/labels", {"body": [{"name": "macos"}]})
     code, output = gate.run("run", str(REVERT), "--head", tip, "--lane", "x")  # as a plain PR: the file hold
     assert code == 1 and "fails tests/test_x.py, which this PR changes" in output, output
     code, output = gate.run("run", str(REVERT), "--head", tip, "--macos-revert", "--lane", "macos-repair")

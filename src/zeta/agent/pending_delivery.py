@@ -250,6 +250,10 @@ class StepDeliveryFlow:
             ):
                 # Explicit waits observe receipts independently of frontend wake debt.
                 self._wake_waiters("notification")
+            if isinstance(item, PromptInput) and self.store.pending_prompt_queue.explicit_finish_report_snapshot() is not None:
+                # The send committed before finish, but its continuation lost
+                # the race. Its receipt is still valid; do not re-arm a wake.
+                return result
             changed = (
                 bool(result.affected) if isinstance(item, NotificationInput) and item.kind == "child_completion"
                 else result.changed
@@ -782,6 +786,12 @@ class StepDeliveryFlow:
         else:
             self._edges.clear()
         return settled
+
+    def finish_admitted(self) -> None:
+        """Retire wakes after explicit finish durably closed admission."""
+        self._require_owner_loop()
+        self._edges.clear()
+        self._owed_wake = "none"
 
     async def admit_terminal(self, intent: TerminalIntent) -> TerminalResult:
         """Atomically decide whether terminal processing has durable input."""

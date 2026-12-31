@@ -250,6 +250,7 @@ def _attention_fork_note(record: AttentionRecord) -> str:
     data = {
         "created_at": record.created_at,
         "options": [bounded(option, 2_000) for option in record.options],
+        "default_option": None if record.default is None else record.options[record.default],
         "recommendation": (
             bounded(record.recommendation, 4_000)
             if record.recommendation is not None

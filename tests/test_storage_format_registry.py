@@ -2177,7 +2177,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 30  # provisional fleet branch epoch (main owns 28, delivery 29)
+    assert current["writer_epoch"] == 31  # 28 REPLY_CAUSE, 29 ATTENTION_DEFAULT, 30 FLEET_DELIVERY, 31 CHILD_NOTICE_DISPOSITION
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2225,7 +2225,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 30  # provisional fleet branch epoch (main owns 28, delivery 29)
+    assert current["writer_epoch"] == 31  # 28 REPLY_CAUSE, 29 ATTENTION_DEFAULT, 30 FLEET_DELIVERY, 31 CHILD_NOTICE_DISPOSITION
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

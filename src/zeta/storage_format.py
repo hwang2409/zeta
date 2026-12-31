@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 30
+WRITER_EPOCH: Final = 31
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -74,6 +74,7 @@ class StorageFeature(StrEnum):
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
     REPLY_CAUSE = "reply_cause"  # resident reply_intent rows and relay inbox records
+    ATTENTION_DEFAULT = "attention_default"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -95,8 +96,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
-    StorageFeature.CHILD_NOTICE_DISPOSITION: 30,  # provisional fleet branch epoch (main+2)
-    StorageFeature.FLEET_DELIVERY: 29,  # provisional fleet branch epoch (main+1)
+    StorageFeature.CHILD_NOTICE_DISPOSITION: 31,  # child notice category and disposition
+    StorageFeature.FLEET_DELIVERY: 30,  # fleet message delivery
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,
@@ -113,6 +114,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
     StorageFeature.REPLY_CAUSE: 28,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
+    StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -372,7 +374,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
     'tool_result_meta': frozenset({'io.github.hwang2409.zeta/memory'}),
-    'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
+    'attention_record': frozenset({'created_at', 'default', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
     'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),

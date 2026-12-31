@@ -375,6 +375,9 @@ class HistoryPageStoreMixin:
         # Facts, generation and the pinned branch are taken under the append
         # lock; the sidecar and status writes run after it is released.
         index = self._history_index
+        # The file stat is post-write, but the resident row and digest still
+        # describe the validated predecessor. Only its stable identity and
+        # validated row facts can prove that the index is safe to extend.
         before = self._history_index_facts()
         last = entries[-1]
         facts = {
@@ -391,8 +394,9 @@ class HistoryPageStoreMixin:
             self.directory_fd,
             facts,
             index.generation,
-            resident.lazy_branch(entries),
+            resident.lazy_branch(entries, tail_validated=True),
             entries,
+            predecessor=before,
             catch_up=rebuild_unavailable,
             # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
             rebuild=(

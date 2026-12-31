@@ -119,6 +119,8 @@ _RAW_PUBLICATION = {
     ("transcript_search/index.py", "_rebuild_slice_locked", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
+    # a sealed reply journal that can never close moves out of recovery, kept for repair
+    ("attention_replies.py", "_park_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
     # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
     ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
