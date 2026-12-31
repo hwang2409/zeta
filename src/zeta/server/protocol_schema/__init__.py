@@ -344,6 +344,12 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
         'client can show a decision card: the one-line `title` ask, options, and default before the context'
     ),
+    FeatureDescriptor.ACCOUNT_POOL_V1: (
+        'enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account '
+        'pool, its live picks, marks, and alert'
+    ),
+    FeatureDescriptor.ACCOUNT_FAILOVER_V1: 'reserved for the account autopilot switch event; no effect yet',
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: 'reserved for host-owned remote login; no effect yet',
 }
 
 

@@ -11669,7 +11669,19 @@
       "implies": [],
       "requires": []
     },
+    "account_failover_v1": {
+      "implies": [],
+      "requires": []
+    },
     "account_list_idle_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "account_login_remote_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "account_pool_v1": {
       "implies": [],
       "requires": []
     },
@@ -12694,6 +12706,143 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "account_pool_status": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "account_pool_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account": {
+                  "type": "string"
+                },
+                "extra_usage": {
+                  "type": "boolean"
+                },
+                "headroom": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "login_since": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mark": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "cause": {
+                          "enum": [
+                            "rate_limit",
+                            "usage_limit"
+                          ]
+                        },
+                        "until": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "cause",
+                        "until"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "picks": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "account",
+                "extra_usage",
+                "headroom",
+                "label",
+                "login_since",
+                "mark",
+                "picks"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "accounts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "classes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "episode": {
+                    "type": "string"
+                  },
+                  "opened_at": {
+                    "type": "number"
+                  },
+                  "refs": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "accounts",
+                  "classes",
+                  "episode",
+                  "opened_at",
+                  "refs"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accounts",
+          "alert"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "account_refresh": {
       "access": "controller_write",

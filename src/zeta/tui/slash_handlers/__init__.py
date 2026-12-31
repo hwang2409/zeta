@@ -366,6 +366,7 @@ class SlashHandlerMixin(UsagePanelMixin):
             {item.account for item in displays if not item.available},
             self._accounts_switching_unavailable(),
             background_notice=self._accounts_background_notice(),
+            pool=snapshot.pool,
         )
         self._accounts_picker = picker
         self._invalidate_prompt()
