@@ -1,5 +1,6 @@
 import {projection, staticSettleState} from "./replay.js";
 import {$} from "./transcript.js";
+import {renderMarkdown} from "./markdown.js";
 import {renderToolCard, sameDiff} from "./diff.js";
 
 export const childFeatures = ["child_runs", "child_run_events", "child_run_history", "child_recovery"];
@@ -198,6 +199,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
           fresh.model.entries.set(key, {
             ...live,
             args: existing?.args || live.args,
+            summary: live.summary || existing?.summary,
             text: (live.text?.length ?? 0) >= (existing?.text?.length ?? 0) ? live.text : existing.text,
             state: existing?.state === "Waiting for approval" ? "Waiting for approval" : live.state,
             ...(fidelity ? {
@@ -260,15 +262,16 @@ function sameRow(a, b) {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === "tool") {
-    return a.name === b.name && a.state === b.state && a.args === b.args && a.text === b.text && sameDiff(a.diff, b.diff);
+    return a.name === b.name && a.state === b.state && a.args === b.args && a.summary === b.summary &&
+      a.text === b.text && sameDiff(a.diff, b.diff);
   }
   return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream) && Boolean(a.followup) === Boolean(b.followup);
 }
 
-export function childTranscript() {
+export function childTranscript(onLoadEarlier = null) {
   const scroll = $("child-scroll"), list = $("child-entries");
   const nodes = new Map();
-  let model, queued = false, follow = true, resetPending = false;
+  let model, queued = false, follow = true, resetPending = false, hasEarlier = false, canLoadEarlier = false;
   function bottom() { scroll.scrollTop = scroll.scrollHeight; }
   scroll.addEventListener("scroll", () => {
     if (scroll.offsetHeight) follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
@@ -292,32 +295,37 @@ export function childTranscript() {
     for (const [key, row] of model?.entries ?? []) {
       const prior = nodes.get(key);
       const li = prior?.li ?? element("li", "entry");
-      if (!prior || !sameRow(prior.row, row)) {
+      const earlierChanged = row.kind === "tool" && (prior?.hasEarlier !== hasEarlier || prior?.canLoadEarlier !== canLoadEarlier);
+      if (!prior || !sameRow(prior.row, row) || earlierChanged) {
         li.dataset.kind = row.kind;
         const open = li.firstChild?.open;
         if (row.kind === "tool") {
           const details = li.firstChild ?? element("details", "tool");
           if (!prior) li.append(details);
           details.open = Boolean(open);
-          renderToolCard(details, row);
+          renderToolCard(details, row, {hasEarlier, canLoadEarlier, onLoadEarlier});
+        } else if (row.kind === "assistant") {
+          if (!prior) li.append(element("p", "entry-label", ""), element("div", "entry-text entry-markdown"));
+          li.firstChild.textContent = row.midStream ? "Child assistant · joined mid-message" : "Child assistant";
+          renderMarkdown(li.lastChild, row.text);
         } else {
           if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
-          li.firstChild.textContent = row.kind === "assistant" ?
-            (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
-            row.kind === "user" ? (row.followup ? "Your follow-up" : "Child prompt") : "Child event";
+          li.firstChild.textContent = row.kind === "user" ? (row.followup ? "Your follow-up" : "Child prompt") : "Child event";
           li.lastChild.textContent = row.text;
         }
       }
       if (li !== cursor) list.insertBefore(li, cursor);
       else cursor = cursor.nextSibling;
-      nodes.set(key, {li, row});
+      nodes.set(key, {li, row, hasEarlier, canLoadEarlier});
     }
     $("child-empty").hidden = nodes.size !== 0;
     if (follow) bottom();
   }
-  return (next, empty, reset = false) => {
+  return (next, empty, reset = false, {hasEarlier: earlier = false, canLoadEarlier: canEarlier = false} = {}) => {
     if (reset) { follow = true; resetPending = true; }
     model = next;
+    hasEarlier = Boolean(earlier);
+    canLoadEarlier = Boolean(canEarlier);
     $("child-empty").textContent = empty;
     if (!queued) { queued = true; requestAnimationFrame(flush); }
   };

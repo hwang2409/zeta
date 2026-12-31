@@ -1,3 +1,4 @@
+import {renderMarkdown} from "./markdown.js";
 import {renderToolCard} from "./diff.js";
 
 export const $ = (id) => document.getElementById(id);
@@ -42,16 +43,20 @@ function entry(row) {
   li.dataset.kind = row.kind;
   if (row.kind === "tool") {
     li.append(element("details", "tool"));
+  } else if (row.kind === "assistant") {
+    li.append(element("p", "entry-label", "Assistant"), element("div", "entry-text entry-markdown"));
   } else {
-    li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
+    li.append(element("p", "entry-label", {user: "You", notice: "Session"}[row.kind]),
       element("p", "entry-text"));
   }
   return li;
 }
 
-function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
+function render(li, row, {canCopy = false, onCopyToDraft = null, hasEarlier = false, canLoadEarlier = false, onLoadEarlier = null} = {}) {
   if (row.kind === "tool") {
-    renderToolCard(li.firstChild, row);
+    renderToolCard(li.firstChild, row, {hasEarlier, canLoadEarlier, onLoadEarlier});
+  } else if (row.kind === "assistant") {
+    renderMarkdown(li.children[1], row.text);
   } else {
     if (row.kind === "user") {
       li.firstChild.textContent = row.dropped ? "You · dropped" : "You";
@@ -71,7 +76,7 @@ function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
   }
 }
 
-export function transcriptView(onBeforeHide, onCopyToDraft = null) {
+export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
   $("skip").addEventListener("click", () => {
@@ -84,6 +89,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
   let scheduled = false;
   let model;
   let canCopyDraft = false;
+  let hasEarlier = false;
+  let canLoadEarlier = false;
   let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
@@ -108,11 +115,14 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
     }
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
-      if (previous?.row === row && previous?.canCopy === canCopyDraft) continue;
+      // Only tool cards read the earlier-page state; other rows must not re-render when it toggles.
+      const earlierChanged = row.kind === "tool" &&
+        (previous?.hasEarlier !== hasEarlier || previous?.canLoadEarlier !== canLoadEarlier);
+      if (previous?.row === row && previous?.canCopy === canCopyDraft && !earlierChanged) continue;
       const li = previous?.li ?? entry(row);
-      render(li, row, {canCopy: canCopyDraft, onCopyToDraft});
+      render(li, row, {canCopy: canCopyDraft, onCopyToDraft, hasEarlier, canLoadEarlier, onLoadEarlier});
       if (!previous) list.append(li);
-      nodes.set(key, {row, li, canCopy: canCopyDraft});
+      nodes.set(key, {row, li, canCopy: canCopyDraft, hasEarlier, canLoadEarlier});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
     if (pendingAnchor && nodes.size) {
@@ -184,7 +194,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       return {follow: false, anchor: chosen};
     },
-    update(next, empty, reset = false, anchor = null, {canCopy = false} = {}) {
+    update(next, empty, reset = false, anchor = null, {canCopy = false, hasEarlier: earlier = false, canLoadEarlier: canEarlier = false} = {}) {
       if (anchor) {
         pendingAnchor = anchor;
         follow = false;
@@ -194,6 +204,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       model = next;
       canCopyDraft = Boolean(canCopy);
+      hasEarlier = Boolean(earlier);
+      canLoadEarlier = Boolean(canEarlier);
       $("transcript-empty").textContent = empty;
       if (!scheduled) {
         scheduled = true;

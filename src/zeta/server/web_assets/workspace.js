@@ -45,7 +45,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       paint();
       if (!$("composer").hidden && !$("draft").disabled) $("draft").focus();
     }
-  });
+  }, () => triggerOlder(false));
   const delivery = deliveries(paint);
   const readingPositions = new Map();
   const sessionToolNames = new Map();
@@ -344,7 +344,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const emptyText = !s.transcript ? (s.note || "No transcript loaded.") :
       (hasOlder || s.older || s.transcript.trimmed) ? "No messages on this page." : "No messages yet.";
     const canCopy = Boolean(value && controller() && !value.pending);
-    view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy});
+    view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
   }
   function initialize(row, note, {focus = true, reclaiming = false, probing = false} = {}) {
     saveReading(selected);
