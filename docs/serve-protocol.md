@@ -3605,11 +3605,11 @@ with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
 `to_account`, another account of the same provider with cached headroom, on the
 same model and continues there; the lifecycle records no `provider_switch` for a
 move. `switched` (reason `subscription_limit`) means the child moved
-once to its profile model on the other provider and continues there; `status`
+once to the next model in its model class on another provider and continues there; `status`
 stays `held` and `to_model` is its model from then on. `not_switched` reasons are
-`target_account_held`, `no_target_account`, `no_fallback_model`,
+`target_account_held`, `no_target_account`, `no_target_model`,
 `already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
+`same_provider_headroom` or `no_fallback_model`). A child on an OpenAI-compatible endpoint account never
 moves account or switches provider: its hold reports `not_switched` with reason
 `pinned`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
@@ -3949,7 +3949,7 @@ retryable.
 
 ### model successor (`model_successor_v1` feature)
 
-A configured default model is a profile `model` or `fallback_model`, the
+A configured default model is a profile `model`, a `[model_classes]` entry, the
 settings `model` or `memory_model`, or the built-in default for a provider.
 When no account can serve it, it runs on a successor instead of being
 refused. "No account can serve it" means every fresh, complete model list of
@@ -4508,8 +4508,8 @@ SHA-256 of the canonical JSON of the returned page data, not a document
 revision. Catalog pages are live and may change between requests.
 
 - Skill items: `{name,description,keywords,source,scope,filename,editable,diagnostics}`.
-- Agent profile items: `{name,description,tools,model,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
-  `tools`, `model`, and `max_turns` can be null.
+- Agent profile items: `{name,description,tools,model,model_class,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
+  `tools`, `model`, `model_class`, and `max_turns` can be null.
 
 `source` is `packaged`, `home`, or `project`. The item `scope` is the selector
 for a detail request: `effective` for packaged items, otherwise its source.

@@ -1,5 +1,5 @@
-"""Move one held native child to another account of its provider, or else to its
-profile model on the other provider, once.
+"""Move one held native child to another account of its provider, or else to the
+next model in its model class on another provider, once.
 
 ``HoldWake`` triggers an attempt on the first subscription hold of an episode; this
 module owns the steps. An account move keeps the model and records no
@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ...accounts.model_admission import configured_model
 from ...accounts.session import SessionAccountContext, account_provider, api_key_mode
 from ...accounts.status import AccountStatus, failover_target_blocked
 from ...accounts.store import AccountError
@@ -28,11 +27,15 @@ from ...core.store._async_writes import (
 )
 from ...media.image_policy import image_policy_for_provider
 from ...models.catalog import provider_for_model
+from ...models.classes import (
+    DEFAULT_MODEL_CLASS,
+    next_model_for_other_provider,
+    resolve_model_class,
+)
 from ...protocol.types import is_owned_completion_backend
 from ...runtime.backend_state import PreparedBackendState
 from ...runtime.offload import await_joined_offload
 from ..child_context import _child_model_and_budget, resolve_child_backend
-from ..presets import AgentPreset
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -51,14 +54,6 @@ def _named_provider(model: str) -> str | None:
     except ValueError:
         return None
     return provider if provider in _PROVIDER_LABELS else None
-
-
-def failover_model(preset: AgentPreset, held_provider: str | None) -> str | None:
-    """The profile model on the other named-account provider, or None."""
-    for model in (preset.model, preset.fallback_model):
-        if model is not None and (provider := _named_provider(model)) is not None and provider != held_provider:
-            return model
-    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +115,7 @@ class ChildFailover:
             moved = await self._commit(from_model, from_model, from_account, move=True)
             if isinstance(moved, SwitchOutcome):
                 return moved
-        step = self._refusal(held, status)
+        step = self._refusal(held, status, from_model)
         if isinstance(step, str):
             step = await self._commit(step, from_model, from_account, move=False)
         if isinstance(step, SwitchOutcome):
@@ -131,7 +126,9 @@ class ChildFailover:
             "from_account": from_account, "to_model": None, "to_account": None, "detail": step.detail,
         }, f"No provider switch: {step.note}")
 
-    def _refusal(self, held: str | None, status: AccountStatus | None) -> str | _Refusal:
+    def _refusal(
+        self, held: str | None, status: AccountStatus | None, from_model: str | None = None,
+    ) -> str | _Refusal:
         """The target model, or why this hold does not switch; reads memory only."""
         if held == "openai":
             return _Refusal("pinned", f"OpenAI endpoint accounts never move or switch provider; {_WAITS}")
@@ -143,16 +140,34 @@ class ChildFailover:
         if status is None:
             return _failed("account state unknown")
         try:
-            target = failover_model(self._parent.tool_registry.agent_catalog.find(self._preset_name), held)
+            preset = self._parent.tool_registry.agent_catalog.find(self._preset_name)
         except ValueError:
-            target = None
-        if target is not None:  # a profile model: run on its successor when no account can serve it
-            target, notice = configured_model(target, "profile")
-            self._parent.show_model_notice(notice)
+            preset = None
+        if preset is not None and preset.model_class is None and preset.model is not None:
+            return _Refusal(
+                "no_target_model",
+                f"the {self._preset_name} profile names a single model; this child waits for its reset.",
+            )
+        class_name = (
+            preset.model_class
+            if preset is not None and preset.model_class is not None
+            else DEFAULT_MODEL_CLASS
+        )
+        models = resolve_model_class(
+            class_name,
+            getattr(self._parent.tool_registry, "model_classes", None),
+            on_successor=getattr(self._parent, "show_model_notice", None),
+        )
+        target = next_model_for_other_provider(
+            models,
+            current_model=from_model,
+            held_provider=held,
+            provider_of=_named_provider,
+        )
         if target is None:
             return _Refusal(
-                "no_fallback_model",
-                f"the {self._preset_name} profile names no model on the other provider; this child waits for its reset.",
+                "no_target_model",
+                f"model class {class_name!r} has no model on another provider; this child waits for its reset.",
             )
         return target
 

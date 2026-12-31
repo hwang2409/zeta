@@ -359,6 +359,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             from ..skills.agent_catalog import discover_packaged_agents
             agent_catalog = discover_packaged_agents()
         self.agent_catalog = agent_catalog
+        self.model_classes: Mapping[str, tuple[str, ...]] = {}
         self._register_builtin = register_builtin
         if register_builtin:
             _register_discovered_tools(self)
@@ -753,6 +754,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         clone._agent_runner = None
         clone.delivery_flow = None
         clone.agent_catalog = self.agent_catalog
+        clone.model_classes = self.model_classes
         clone.project_id = self.project_id
         clone.inbox_target_ids = self.inbox_target_ids
         clone.project_registry = self.project_registry
