@@ -30,7 +30,7 @@ from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
-from .base import render_tool_output, safe_text, tool_panel
+from .base import render_tool_output, safe_text, strip_terminal_controls, tool_panel
 from .shared import (
     MAX_CARD_LINES,
     MAX_RESULT,
@@ -873,3 +873,19 @@ def _message_body(body: str) -> Text:
     if scan.truncated or scan.total_lines is None or scan.total_lines > MAX_CARD_LINES:
         return render_tool_output(scan)
     return safe_text(body, style=theme.BODY, wrap=True)
+
+
+def account_failover_row(data: Mapping[str, Any], identity_index: AgentIdentityIndex | None) -> Text:
+    """One compact line: ``worker switched anthropic:work -> codex:work2 (usage limit) · gpt-6.2-sol``.
+
+    A root session's own switch names no child: ``session switched ...``.
+    """
+    handle, target = data.get("agent_instance_id"), data.get("to_account")
+    if (handle is not None and not isinstance(handle, str)) or not isinstance(target, str):
+        return Text("account switch unavailable", style=theme.ERROR)
+    label = "session" if handle is None else (identity_index or AgentIdentityIndex()).resolve(handle).label
+    source = data.get("from_account") if isinstance(data.get("from_account"), str) else "its account"
+    cause = str(data.get("cause", "")).replace("_", " ")
+    model = data.get("to_model") if data.get("to_model") != data.get("from_model") else None
+    line = f"{label} switched {source} -> {target} ({cause})" + (f" · {model}" if model else "")
+    return Text(strip_terminal_controls(line), style=theme.NOTICE, overflow="ellipsis", no_wrap=True)
