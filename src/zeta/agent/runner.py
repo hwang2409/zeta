@@ -1417,7 +1417,10 @@ async def _run_installed_child(
                 # Foreground: the receipt is already committed, so agent_status carries the worktree result.
                 if not run_owner.suspending and await _complete_despite_cancellation(
                     asyncio.create_task(
-                        child_worktree.release_finished_worktree(loop._background_owner, child_store, child_instance_id)
+                        child_worktree.release_finished_worktree(
+                            loop._background_owner, child_store, child_instance_id,
+                            canceled=(child_store.agent_lifecycle() or {}).get("state") == "canceled",
+                        )
                     )
                 ):
                     raise asyncio.CancelledError()

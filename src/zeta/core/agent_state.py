@@ -115,6 +115,11 @@ def _validate_worktree_text(
         raise ValueError(f"invalid child worktree {field}")
 
 
+def is_object_id(value: object) -> bool:
+    """A full lowercase git object id: SHA-1 (40 hex) or SHA-256 (64 hex)."""
+    return type(value) is str and len(value) in (40, 64) and all(ch in "0123456789abcdef" for ch in value)
+
+
 def _validate_worktree(lifecycle: dict[str, Any]) -> None:
     if "worktree" not in lifecycle:
         return
@@ -129,17 +134,13 @@ def _validate_worktree(lifecycle: dict[str, Any]) -> None:
         _validate_worktree_text(worktree["base"], "base", 1024, require_trimmed=True)
     if "base_sha" in worktree:
         sha = worktree["base_sha"]
-        if (
-            type(sha) is not str
-            or len(sha) not in (40, 64)
-            or any(ch not in "0123456789abcdef" for ch in sha)
-        ):
+        if not is_object_id(sha):
             raise ValueError("invalid child worktree base_sha")
     if "state" in worktree:
         _validate_worktree_text(worktree["state"], "state", 512)
     if "head" in worktree:
         head = worktree["head"]
-        if type(head) is not str or len(head) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in head):
+        if not is_object_id(head):
             raise ValueError("invalid child worktree head")
     if "dirty" in worktree and type(worktree["dirty"]) is not bool:
         raise ValueError("invalid child worktree dirty")

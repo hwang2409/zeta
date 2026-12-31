@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from ..core.agent_state import is_object_id
 from ..core.child_spawn_operation import (
     ChildSpawnLockKind,
     RepositoryIdentity,
@@ -424,7 +425,7 @@ def retain_canceled(record: dict[str, str], owner: str) -> RetainedWorktree:
         return RetainedWorktree(
             f"kept: canceled; unavailable: {reason}"[:512], f"worktree {path} kept (canceled); state unavailable: {reason}.",
         )
-    if len(head) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in head):
+    if not is_object_id(head):
         return RetainedWorktree("kept: canceled; unavailable: no HEAD", f"worktree {path} kept (canceled); no HEAD.")
     shown = "dirty" if dirty else "clean"
     return RetainedWorktree(
@@ -433,7 +434,9 @@ def retain_canceled(record: dict[str, str], owner: str) -> RetainedWorktree:
     )
 
 
-async def release_finished_worktree(background_owner: Any, child_store: Any, child_instance_id: str) -> str | None:
+async def release_finished_worktree(
+    background_owner: Any, child_store: Any, child_instance_id: str, *, canceled: bool,
+) -> str | None:
     """At the child's terminal transition, after its tools are closed, release its worktree once; returns the report line.
 
     A canceled child's worktree is always kept, with its HEAD and dirty state, so its work can be recovered.
@@ -444,7 +447,7 @@ async def release_finished_worktree(background_owner: Any, child_store: Any, chi
         return None
     head: str | None = None
     dirty: bool | None = None
-    if (lifecycle or {}).get("state") == "canceled":
+    if canceled:
         retained = await await_joined_offload(retain_canceled, record, child_instance_id)
         state, line, head, dirty = retained.state, retained.line, retained.head, retained.dirty
     else:

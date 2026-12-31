@@ -314,8 +314,15 @@ def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("epoch", [30, 31])
-async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path: Path, repo: Path, epoch: int) -> None:
+@pytest.mark.parametrize(("epoch", "how", "reason"), [
+    (30, "agent_cancel", None),
+    (31, "agent_cancel", "superseded"),
+    # the child's task is canceled before any owner cancel is recorded
+    (31, "task_cancel", "caller_aborted"),
+])
+async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
+    tmp_path: Path, repo: Path, epoch: int, how: str, reason: str | None,
+) -> None:
     from zeta.core.abort import AbortSignal
     from zeta.tools.agent_control import agent_cancel
 
@@ -339,11 +346,15 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path:
         await read_pid_file(ready)  # the child is inside its long command
         lifecycle_path = next((store.session_dir / "agents").glob("*/agent_lifecycle.json"))
         handle = json.loads(lifecycle_path.read_text())["handle"]
-        result = await await_or_fail(
-            agent_cancel(loop.tool_registry, {"handle": handle, "reason": "superseded"}, AbortSignal()),
-            what="cancel the child",
-        )
-        assert result["structuredContent"]["status"] == "cancellation_confirmed", result
+        if how == "agent_cancel":
+            result = await await_or_fail(
+                agent_cancel(loop.tool_registry, {"handle": handle, "reason": "superseded"}, AbortSignal()),
+                what="cancel the child",
+            )
+            assert result["structuredContent"]["status"] == "cancellation_confirmed", result
+        else:
+            (child_task,) = [task for task in asyncio.all_tasks() if task.get_coro().__name__ == "run_child"]
+            child_task.cancel()
         await await_or_fail(finished.wait(), what="background child completion")
         text = store.agent_notifications(pending_only=False)[0].data["text"]
     finally:
@@ -359,10 +370,10 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path:
     if epoch >= 31:
         from zeta.tui.layout import _child_state_label, _child_worktree_label
 
-        assert lifecycle["cancel_reason"] == "superseded"
+        assert lifecycle["cancel_reason"] == reason
         assert (lifecycle["worktree"]["head"], lifecycle["worktree"]["dirty"]) == (head, False)
         # the viewed child's status bar
-        assert _child_state_label(lifecycle) == "canceled: superseded"
+        assert _child_state_label(lifecycle) == f"canceled: {reason.replace('_', ' ')}"
         assert _child_worktree_label(lifecycle) == f"wt w1 @{head[:12]} clean (kept: canceled)"
     else:
         assert "cancel_reason" not in lifecycle and "head" not in lifecycle["worktree"], "an older home stores no new keys"

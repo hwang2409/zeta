@@ -572,7 +572,7 @@ async def finish_background_child(
         )
         # The child's tools are closed; an unproven external tree may still write in its worktree.
         worktree_line = None if cleanup_unproven else await release_finished_worktree(
-            background_owner, child_store, child_instance_id,
+            background_owner, child_store, child_instance_id, canceled=status == "canceled",
         )
         if worktree_line is not None:
             if explicit_finish_report is not None:

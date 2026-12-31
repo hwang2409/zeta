@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import threading
 from pathlib import Path
 
@@ -738,21 +739,32 @@ async def test_child_run_spawn_reports_busy_credentials(tmp_path: Path, monkeypa
 async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_canceled_run(
     tmp_path: Path,
 ) -> None:
+    from tests.test_server_idempotent_child_spawn import _init_repo
+    from zeta import storage_format
+
+    repo = tmp_path / "repo"
+    _init_repo(repo, remote=tmp_path / "remote.git")
+    home = tmp_path / "home"
+    # epoch 31 records the cancel reason and the kept worktree's HEAD
+    storage_format.advance(home, expected_epoch=0, target_epoch=31)
     backend = _GatedChild()
     server = ZetaServer(
-        provider="codex", home=tmp_path / "home", cwd=tmp_path, socket_path=short_socket_path(tmp_path),
+        provider="codex", home=home, cwd=repo, socket_path=short_socket_path(tmp_path),
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     client = await _start_client(server)
     try:
         await client.request("hello", "hello", {
-            "protocol_version": "1.2", "features": ["child_runs", "child_run_control_v1"],
+            "protocol_version": "1.2",
+            "features": ["child_runs", "child_run_control_v1", "idempotent_child_run_spawn_v1"],
         })
         created = await client.request("new", "new_session", {"provider": "codex"})
         session_id = created["result"]["session"]["session_id"]
         spawned = await client.request("spawn", "child_run_spawn", {
-            "session_id": session_id, "agent_type": "explore", "task": "inspect", "cwd": str(tmp_path),
+            "session_id": session_id, "agent_type": "explore", "task": "inspect",
+            "worktree": {"name": "w1", "base": "main"}, "operation_id": "op-cancel-1",
         })
+        assert "result" in spawned, spawned
         run_id = spawned["result"]["data"]["run_id"]
         await await_or_fail(backend.started.wait(), what="child enters model call")
         await _send_agrees_with_row(client, session_id, run_id, False, "running-explore")
@@ -764,6 +776,16 @@ async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_
         owner = server.controllers.attached().runtime.loop._background_owner
         await await_or_fail(owner.wait(), what="canceled child settles")
         await _send_agrees_with_row(client, session_id, run_id, False, "canceled")
+        [row] = (await client.request("list", "child_run_list", {"session_id": session_id}))["result"]["runs"]
+        worktree = repo / ".worktrees/w1"
+        assert row["status"] == "canceled" and row["cancel_reason"] == "user_cancelled", row
+        assert worktree.is_dir(), "a canceled child's worktree is kept"
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=worktree, check=True, timeout=30, capture_output=True, text=True,
+        ).stdout.strip()
+        assert (row["worktree"]["head"], row["worktree"]["dirty"], row["worktree"]["state"]) == (
+            head, False, "kept: canceled",
+        ), row
     finally:
         backend.release.set()
         await client.close()
