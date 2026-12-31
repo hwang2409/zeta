@@ -141,7 +141,7 @@ class RootFailover:
             )
             if isinstance(step, Exhausted):
                 if not failed:
-                    await self._class_exhausted(class_name, step.models)
+                    await self._class_exhausted(class_name or from_model, step.models)
                 return RootOutcome("switch_failed" if failed else "exhausted")
             if step.account == held and step.model == from_model:
                 return RootOutcome("resumed")
@@ -160,10 +160,12 @@ class RootFailover:
             }))
         return RootOutcome("switch_failed")
 
-    async def _class_exhausted(self, class_name: str | None, models: tuple[str, ...]) -> None:
-        """The one root hook for S6: no account has room for any model of the walk.
+    async def _class_exhausted(self, class_name: str, models: tuple[str, ...]) -> None:
+        """The one root hook for S6: no account has room for any model of the walk (``class_name``: the
+        class, or the session's model when it has none).
 
-        S6 (#2826) calls ``pool_alert.class_exhausted(store, session_dir, class_name, models)`` here, off the loop.
+        S6 (#2826) wires: ``await await_joined_offload(class_exhausted, context.store, loop.store.session_dir,
+        class_name, models)``.
         """
 
     def _walk(self, from_model: str) -> tuple[str | None, tuple[str, ...]]:
