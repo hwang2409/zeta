@@ -739,6 +739,7 @@ def full_screen_content(
     overlay_field_windows: Sequence[AnyContainer] = (),
     picker_card: PickerCardControl | None = None,
     modal: AnyContainer | None = None,
+    resume_rows: AnyContainer | None = None,
 ) -> FloatContainer:
     """Transcript over composer chrome, with the command menu floating above it."""
 
@@ -814,6 +815,9 @@ def full_screen_content(
         Condition(lambda: bool(viewed_queue().messages or viewed_queue().main_waiting)),
     )
     bottom_rows = [spacer, todo_panel, queued_rows]
+    if resume_rows is not None:
+        # Directly above the composer: the first screen offers recent sessions.
+        bottom_rows.append(resume_rows)
     picker_row: AnyContainer | None = None
 
     def rows_left_for_picker_and_composer() -> int:

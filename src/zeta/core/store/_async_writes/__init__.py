@@ -36,7 +36,7 @@ from .._pending_prompts import (
 )
 from .._step_delivery import TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
-from ._write_gate import _MutationCancellation
+from ._write_gate import ConversationStoreClosedError, _MutationCancellation
 
 if TYPE_CHECKING:
     from ...checkpoints import ConversationEntry
@@ -342,10 +342,12 @@ class _AcceptExplicitFinishCommand(_StoreMutationCommand):
     notification_ids: frozenset[str]
     prompt_id: str | None
     question_settlement: bool = False
+    return_unread_follow_ups: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._accept_explicit_finish(
-            self.report, self.notification_ids, self.prompt_id, self.question_settlement
+            self.report, self.notification_ids, self.prompt_id,
+            self.question_settlement, self.return_unread_follow_ups,
         )
 
 
@@ -565,7 +567,6 @@ class _ChildQuestionsCommand(_StoreMutationCommand):
 class _ChildActivityCommand(_StoreMutationCommand):
     state: str | None = None
     turns: int | None = None
-
     current_step: str | None = None
 
     def apply(self, store: Any) -> None:
@@ -1144,7 +1145,7 @@ class AsyncDurableWritesMixin:
     def _before_mutation_submit(self: ConversationStore) -> None:
         with self._durable_write_condition:
             if self._closing or self._closed:
-                raise ValueError("session store is closed")
+                raise ConversationStoreClosedError("session store is closed")
             self._durable_writes_in_flight += 1
 
     def _mutation_submission_failed(self: ConversationStore) -> None:
@@ -1367,15 +1368,14 @@ class AsyncDurableWritesMixin:
         prompt_id: str | None,
         *,
         question_settlement: bool = False,
+        return_unread_follow_ups: bool = False,
     ) -> Any:
-        return await self._commit_storage_command(
-            _AcceptExplicitFinishCommand(
-                report=report,
-                notification_ids=notification_ids,
-                prompt_id=prompt_id,
-                question_settlement=question_settlement,
-            )
+        command = _AcceptExplicitFinishCommand(
+            report=report, notification_ids=notification_ids, prompt_id=prompt_id,
+            question_settlement=question_settlement,
+            return_unread_follow_ups=return_unread_follow_ups,
         )
+        return await self._commit_storage_command(command)
 
     async def cancel_explicit_child(self: ConversationStore) -> bool:
         return await self._commit_storage_command(_CancelExplicitChildCommand())

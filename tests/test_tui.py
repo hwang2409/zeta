@@ -4511,6 +4511,102 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("frame-1", "stream", {})
+    chunks = 40
+    last = f"chunk-{chunks - 1}"
+    trailing_painted = asyncio.Event()
+    frame_elapsed = asyncio.Event()
+    paints: list[tuple[StreamEventType | None, str]] = []
+    updates: list[StreamEvent] = []
+
+    async def stream(
+        arguments: dict[str, object],
+        abort_signal: object,
+        publisher: ToolStreamPublisher,
+    ) -> str:
+        del arguments, abort_signal
+        for index in range(chunks):
+            publisher.publish(f"chunk-{index}\n", "stdout")
+            await asyncio.sleep(0)
+        # Hold the call open for one tool frame after the last chunk, so only
+        # the frame timer can paint it before TOOL_EXECUTION_END does.
+        await await_or_fail(frame_elapsed.wait(), what="tool frame after burst")
+        return "done"
+
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([ScriptedTurn(tool_calls=[call])]),
+            ConversationStore(tmp_path),
+            tools={"stream": stream},
+            max_turns=1,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    app._print = lambda _renderable: None
+    last_event: list[StreamEvent] = []
+    handle_tool_event = app._handle_tool_event
+
+    def record_event(event: StreamEvent) -> bool:
+        last_event[:] = [event]
+        if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+            updates.append(event)
+        handled = handle_tool_event(event)
+        if len(updates) == chunks and not frame_elapsed.is_set():
+            # Release the call just after the open tool frame's own timer.
+            frame = app._tool_invalidation_handle
+            if frame is None:
+                frame_elapsed.set()
+            else:
+                asyncio.get_running_loop().call_at(
+                    frame.when() + 0.05, frame_elapsed.set
+                )
+        return handled
+
+    def record_paint() -> None:
+        kind = last_event[0].type if last_event else None
+        region = app._presenter.tool_region
+        text = (
+            renderable_plain(app._presenter._tool_region_renderable())
+            if region is not None
+            else ""
+        )
+        paints.append((kind, text))
+        if (
+            kind is StreamEventType.TOOL_EXECUTION_UPDATE
+            and len(updates) == chunks
+            and last in text
+        ):
+            trailing_painted.set()
+
+    async def no_spinner_pulse() -> None:
+        return None
+
+    # The spinner repaints every SPINNER_INTERVAL; without it, only the tool
+    # frame timer can paint between the burst and TOOL_EXECUTION_END.
+    app._pulse_spinner = no_spinner_pulse
+    app._handle_tool_event = record_event
+    app._invalidate_prompt = record_paint
+    async with owned_app(app):
+        await app._consume_turn("prompt")
+
+    update_paints = [
+        text for kind, text in paints if kind is StreamEventType.TOOL_EXECUTION_UPDATE
+    ]
+    assert len(updates) == chunks
+    assert trailing_painted.is_set(), "frame timer never painted the last chunk"
+    assert len(update_paints) <= 3, (
+        f"{len(update_paints)} paints for {chunks} tool updates in one frame"
+    )
+    assert last in update_paints[-1]
+
+
+@pytest.mark.asyncio
 async def test_tui_cancel_replaces_streamed_region_with_canceled_render(
     tmp_path: Path,
 ) -> None:
@@ -20368,3 +20464,83 @@ def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
     assert "visible response delivered" not in replayed_open
     assert "auto-memory excluded: 1 span" in replayed_folded
     assert "delivered reply receipt" in replayed_open
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_run_background_limits_render_live_and_after_resume(tmp_path: Path) -> None:
+    launch = ToolCall("tui-launch", "run_background", {
+        "command": "trap 'exit 0' TERM; printf abcdef; read -r line",
+        "timeout": 5, "max_output": 4,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")])])
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session", cwd=tmp_path)
+    app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+                 provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+
+    def tool_result(call_id):
+        return next((msg.tool_result for msg in branch_messages(store)
+                     if msg.tool_result and msg.tool_result.tool_call_id == call_id), None)
+
+    try:
+        with create_pipe_input() as pipe:
+            running = asyncio.create_task(app.run(app_session(app, pipe)))
+            try:
+                pipe.send_text("launch with limits\r")
+                await wait_until(lambda: tool_result("tui-launch") is not None and len(backend.calls) >= 2)
+                started = tool_result("tui-launch")
+                assert not started.is_error, "the tui provider must be able to launch with limits"
+                task_id = started.structured_content["task_id"]
+                tasks = app.loop.tool_registry.background_tasks
+                await wait_until(lambda: tasks.snapshot()[0].output_bytes == 6)
+                cursor = 0
+                for index, expected in enumerate(("abcd", "ef")):
+                    call_id = f"tui-page-{index}"
+                    backend.turns.extend([ScriptedTurn(tool_calls=[ToolCall(call_id, "task_output", {
+                        "task_id": task_id, "since": cursor,
+                    })]), ScriptedTurn([TextContent("done")])])
+                    pipe.send_text(f"page {index}\r")
+                    await wait_until(lambda call_id=call_id, index=index: (
+                        tool_result(call_id) is not None and len(backend.calls) >= 4 + index * 2
+                    ))
+                    page = tool_result(call_id)
+                    assert page.structured_content["output"] == expected
+                    assert any(msg.tool_result == page for msg in backend.calls[-1][0])
+                    cursor = page.structured_content["cursor"]
+                backend.turns.append(ScriptedTurn([TextContent("done")]))
+                await asyncio.wait_for(tasks.wait(task_id), hang_guard())
+                needle = f"task {task_id} timed out (0)"
+                def live_text():
+                    return Text.from_ansi(app._transcript.render(160)).plain + output.getvalue()
+                await wait_until(lambda: needle in live_text())
+                assert "next_cursor: 4" in live_text()
+                assert f"started background task {task_id}" in live_text()
+                assert "timed out" in app.slash_tasks("")
+                await wait_until(lambda: len(backend.calls) >= 7)
+                receipts = [entry for entry in store.agent_notifications(pending_only=False)
+                            if entry.data.get("kind") == "task_exited"]
+                assert len(receipts) == 1 and receipts[0].data["exit_code"] == 0
+                assert len(backend.calls) == 7
+            finally:
+                app.request_exit()
+                await asyncio.wait_for(running, hang_guard())
+    finally:
+        await app.close()
+        store.close()
+
+    reopened = ConversationStore(store.root_dir, session_id=store.session_id)
+    resumed_output = StringIO()
+    resumed = TUIApp(AgentLoop(FakeBackend([]), reopened, skill_catalog=SkillCatalog.empty()),
+                     provider="codex", model="offline",
+                     console=Console(file=resumed_output, force_terminal=False, width=160))
+    try:
+        await resumed._rebuild_transcript_async()
+        replay = Text.from_ansi(resumed_output.getvalue()).plain
+        assert replay.count(needle) == 1
+        assert "timed out after 5s" in replay
+        assert "timed out" in resumed.slash_tasks("")
+    finally:
+        await resumed.close()
+        reopened.close()

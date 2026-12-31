@@ -22,6 +22,14 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
 
     parser = commands.add_parser("session", help="manage stored zeta sessions")
     verbs = parser.add_subparsers(dest="session_verb", required=True)
+    verbs.add_parser(
+        "scrub", help="offline: redact pasted OAuth callbacks in stored sessions",
+        description=(
+            "Stop all zeta processes using this ZETA_HOME first. Redacts callback URLs "
+            "from persisted session text, drops rebuildable history indexes, and makes no backup. "
+            "Does not erase filesystem snapshots, remote copies, or logs."
+        ),
+    )
     listing = verbs.add_parser("list", help="list stored sessions (id, name, age, preview)")
     listing.add_argument(
         "--retention-dry-run",
@@ -89,6 +97,16 @@ def run(
         return run_stats(args.session_id, as_json=args.json, out=out, err=err)
     if verb == "list" and args.retention_dry_run:
         return _run_retention_dry_run(out, err)
+    if verb == "scrub":
+        from ..core.store.session_scrub import SessionScrubError, scrub_sessions
+
+        try:
+            count = scrub_sessions(env_home())
+        except SessionScrubError as exc:
+            print(f"zeta: {exc}", file=err)
+            return 1
+        print(f"scrub complete: {count} files rewritten", file=out)
+        return 0
     manager = SessionManager(env_home())
     if verb == "list":
         return _run_list(manager, out)

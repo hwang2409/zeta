@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +16,7 @@ from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
 from ._completion import ensure_context_reduced
+from .nested_tools import authority_snapshot
 
 if TYPE_CHECKING:
     from .agent import AgentLoop
@@ -113,6 +114,7 @@ async def prepare_delivery(
             scope.enter_context(loop.tool_registry.delivery_turn(claim.binding))
         loop._viewed_delivery_binding = claim.binding
         schemas = loop._active_tool_schemas()
+        code_authority = authority_snapshot(loop.tool_registry, schemas, headless=loop.one_shot)
         reserve = await flow.reserved_claim_tokens(claim, schemas)
         try:
             should_compact = await watchdog.wait(
@@ -155,7 +157,7 @@ async def prepare_delivery(
         finally:
             assembler.discard_prepared_context()
         if prepared.overflow_message is None:
-            yield prepared
+            yield replace(prepared, code_authority=code_authority)
             return
         fallback = flow.defer_claim(claim, foreground)
         if fallback is None:

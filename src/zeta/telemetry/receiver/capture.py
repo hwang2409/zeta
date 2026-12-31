@@ -1088,7 +1088,8 @@ class CaptureServer:
             pump.stop()
             child.close()
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Close capture and report whether every write owner actually stopped."""
         with self._ingress:
             first_close = not self._closed
             self._closed = True
@@ -1143,3 +1144,6 @@ class CaptureServer:
         self._wake_r = self._wake_w = -1
         self._writer.attach_capture_ledger(None)
         self._ledger.close()
+        return not (self._accept_thread is not None and self._accept_thread.is_alive()) and not any(
+            handler.is_alive() for handler in handlers
+        )
