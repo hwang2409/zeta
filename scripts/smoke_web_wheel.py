@@ -1109,13 +1109,11 @@ def check_children(
             return page
 
         owner = connect(observe_owner=True)
-        # Unsupported scope fails closed on a stored parent.
+        # A stored parent is read from stored data (smoke_web_child_stored.py covers a tree).
         owner.get_by_role("button", name="Catalog fixture 20").click()
         expect(owner.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
         owner.get_by_role("button", name="Child agents").click()
-        expect(owner.locator("#child-list-status")).to_contain_text(
-            "Stored and other-process parents are unsupported", timeout=15000
-        )
+        expect(owner.locator("#child-list-status")).to_have_text("No child runs under this parent.", timeout=15000)
         owner.get_by_role("button", name="Parent transcript").click()
 
         owner.get_by_role("button", name="New session").click()
@@ -2986,6 +2984,8 @@ def check_browser(
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
         check_followups(browser, base, tokens, home, release, artifacts)
+        child_stored = runpy.run_path(str(Path(__file__).with_name("smoke_web_child_stored.py")))
+        child_stored["check_child_stored"](browser, base, tokens, home, artifacts)
         read_render = runpy.run_path(str(Path(__file__).with_name("smoke_web_read_render.py")))
         read_render["check_read_render"](browser, base, tokens, home)
         check_diffs(browser, base, tokens, home, release, artifacts)

@@ -1183,13 +1183,16 @@ exemption, for one session id at a time: `resume` may continue a session that
 is resident in this serve right now (attached, or parked in its reconnect
 grace). The attached session's own history, content, and child runs are read
 through the resident methods (`session_history`, `content_read`,
-`child_run_*`), which this rule does not cover. So a session created in another
+`child_run_*`), which this rule does not cover. `child_run_list` and
+`child_run_history` of a root that is not resident on this serve (stored, or
+owned by another process) are covered (see "child runs"). So a session created in another
 project stays reachable while this serve holds it, but no other session of that
 project becomes reachable through it, and after its grace ends it is out of
 scope.
 
 Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
-or `state_background_tasks` with a `session_id`, and the writes by id
+or `state_background_tasks` with a `session_id`, `child_run_list` and
+`child_run_history` of a root that is not resident on this serve, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
 `slash_run` of `/repair-transcript` runs the same checks as `repair_transcript`
@@ -1206,7 +1209,7 @@ state_unavailable` and deletes nothing. Not covered: the lists
 `list_sessions` and `state_sessions` show every session in the home and, with
 `session_in_scope`, flag each row's `in_scope` instead of hiding it; methods on
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
-reached only through `resume`.
+reached only through `resume`, except the two read-only child reads above.
 
 `delete_session` returns `{session_id, index_repair}`. The removal of the
 session directory is the commit point: a result means the session is gone, and
@@ -2858,7 +2861,8 @@ the current state.
 ### child runs (`child_runs` feature)
 
 `child_run_list` lets a controller or observer inspect child runs owned by the
-active session. Params are `session_id` plus optional nonnegative `offset` and `limit`
+active session, or read-only those of a root that is not resident on this serve
+(see "roots not resident on this serve" below). Params are `session_id` plus optional nonnegative `offset` and `limit`
 from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
@@ -2944,6 +2948,41 @@ additive and needs no new feature. `child_run_list` exists only with
 `child_run_events`, the agent run catalog, and lifecycle event rows do not
 carry `accepts_send`: those rows come from durable lifecycle records, not from
 the live run owner.
+
+#### roots not resident on this serve
+
+`child_run_list` and `child_run_history` also read a root that is not resident
+on this serve: a stored root, or one that another process (a TUI, another
+serve, or a headless run) owns. The read is read-only and uses the stored data,
+the same child lifecycle files and child logs that the TUI reads. It takes no
+lease or lock the root's owner waits for, and it never reads the root's own
+transcript. The session visibility rule applies (see "Session visibility"):
+an absent root returns `-32602 session_not_found`, a root outside the read
+scope returns `-32602 session_out_of_scope`, and unreadable stored state
+returns `-32005 state_unavailable`. The rows have the same shape, with these
+differences:
+
+- The list has the whole tree: direct children and nested runs of every depth,
+  each with its `parent_run_id`. A resident root lists its direct children
+  only, and clients discover nested runs from child history.
+- At most the first 1,000 runs, in tree order, are listed; the page is sorted
+  by `started_at` like a resident list. When the tree has more, the page that
+  ends at the last listed run still has `next_offset` (`1000`), and a read
+  from there returns no runs.
+- `accepts_send` and `accepts_follow_ups` are `false` on every row, and no row
+  has `delivery_tool_policy`. `child_run_send`, `child_run_spawn`,
+  `child_run_cancel`, and `child_run_events` stay resident-only and return
+  `-32003` for such a root.
+- `status` is the recorded lifecycle state. A run whose owner process exited
+  can keep a running state until its parent is resumed, which projects it.
+
+A child slot with no readable lifecycle record (for example a child that its
+owner is still creating) is not listed, as in `state_agents`. A recorded
+lifecycle that cannot be projected is listed as `failed` with `current_step`
+`unreadable`, as in a resident list.
+`child_run_history` of such a root keeps the paging, validator, and errors of
+a resident root. The first read of a child opens its log once, and serve keeps
+a bounded number of open child readers, so later pages read only what changed.
 
 `child_run_send` queues one message at the child's existing safe delivery
 point. Params are `session_id`, `run_id`, and nonempty `text`; success returns
@@ -5583,7 +5622,7 @@ error code and message. Provider status and origin remain internal.
   these limits as one holder per scope until pressure eviction, then remain
   bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
-- `child_run_history`: takes `session_id` for the active top-level session and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
+- `child_run_history`: takes `session_id` for the active top-level session, or for a root that is not resident on this serve (read-only; see "roots not resident on this serve"), and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires
   `session_replay_seq`): history has no row for an assistant reply until its
   `assistant_message`, and a running tool's streamed output has no row at all.
